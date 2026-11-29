@@ -58,6 +58,16 @@ fn locale_code(locale: crate::localization::Locale) -> u8 {
 }
 
 /// Context-menu labels, strictly in this order: Open, Refresh, Settings, Exit.
+/// Window title of the tray menu (not drawn; announced by screen readers).
+pub fn menu_title(locale: crate::localization::Locale) -> &'static str {
+    match locale {
+        crate::localization::Locale::Uk => "Меню AgentUsageMonitor",
+        crate::localization::Locale::En => "AgentUsageMonitor menu",
+        crate::localization::Locale::Pl => "Menu AgentUsageMonitor",
+        crate::localization::Locale::Ru => "Меню AgentUsageMonitor",
+    }
+}
+
 pub fn menu_labels(locale: crate::localization::Locale) -> [&'static str; 4] {
     match locale {
         crate::localization::Locale::Uk => ["Відкрити", "Оновити ліміти", "Налаштування", "Вихід"],

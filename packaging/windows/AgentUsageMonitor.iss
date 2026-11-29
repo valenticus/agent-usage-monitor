@@ -35,20 +35,29 @@
   #define OutputDir "..\..\rust\target\installer"
 #endif
 
-#define AppName "AgentUsageMonitor"
+  #define AppName "AgentUsageMonitor"
+  #define AppIdValue "{{11666F0A-E4E2-413E-B875-2472A4EFDB84}"
+  #define AumDefaultDirName "{autopf}\AgentUsageMonitor"
+  #define StartMenuGroup "AgentUsageMonitor"
+  #define AppUserModelID "Valenticus.AgentUsageMonitor"
+  #define AppMutexName "Local\AgentUsageMonitor.Singleton"
+  #define InstallerMutexName "Local\AgentUsageMonitor.Setup"
+  #define UninstallKey "Software\Microsoft\Windows\CurrentVersion\Uninstall\{11666F0A-E4E2-413E-B875-2472A4EFDB84}_is1"
+  #define MigrationKey "Software\Valenticus\AgentUsageMonitor\InstallerMigration"
+  #define RunKey "Software\Microsoft\Windows\CurrentVersion\Run"
+  #define RunValueName "AgentUsageMonitor"
+  #define AppDataDirectory "{userappdata}\Agent Usage Monitor"
+  ; An ISPP expression: {#...} inside a #define string literal is not expanded.
+  #define OutputBaseFilename "AgentUsageMonitor-" + AppVersion + "-win-x64-setup"
+
 #define AppExe "agent-usage-monitor.exe"
 #define BridgeExe "agent-usage-monitor-claude-bridge.exe"
-#define AppUserModelID "Valenticus.AgentUsageMonitor"
-#define AppMutexName "Local\AgentUsageMonitor.Singleton"
-#define InstallerMutexName "Local\AgentUsageMonitor.Setup"
 #define RepoUrl "https://github.com/valenticus/agent-usage-monitor"
-#define UninstallKey "Software\Microsoft\Windows\CurrentVersion\Uninstall\{11666F0A-E4E2-413E-B875-2472A4EFDB84}_is1"
-#define MigrationKey "Software\Valenticus\AgentUsageMonitor\InstallerMigration"
 #define LegacyMigrationCutoff "0.3.0"
 
 [Setup]
 ; Never change AppId: it links upgrades and the uninstall entry.
-AppId={{11666F0A-E4E2-413E-B875-2472A4EFDB84}
+AppId={#AppIdValue}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
@@ -61,20 +70,33 @@ VersionInfoVersion={#AppVersion}.0
 VersionInfoProductName={#AppName}
 VersionInfoDescription={#AppName} Setup
 PrivilegesRequired=lowest
-DefaultDirName={autopf}\{#AppName}
-DefaultGroupName={#AppName}
+DefaultDirName={#AumDefaultDirName}
+DefaultGroupName={#StartMenuGroup}
 DisableProgramGroupPage=yes
 DisableDirPage=yes
 UsePreviousAppDir=yes
 DisableWelcomePage=yes
 DisableReadyPage=yes
+; A successful interactive install closes Setup and launches AUM. Inno still
+; shows its native Finished page whenever a restart is required.
 DisableFinishedPage=yes
+; Always offer the language list in interactive Setup (Inno never shows it for
+; /SILENT or /VERYSILENT). It preselects the Windows UI language when supported,
+; otherwise the first entry (English). Not the previous install's language.
+ShowLanguageDialog=yes
+UsePreviousLanguage=no
+; Larger than Inno's 120% default so the full license stays easy to read; the
+; progress view is resized separately to its compact layout.
+WizardSizePercent=125
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 ; Windows 10 1809 or later (toast AppUserModelID registration, DWM APIs).
 MinVersion=10.0.17763
-LicenseFile=..\..\LICENSE
+LicenseFile={#StageDir}\LICENSE
 SetupIconFile={#StageDir}\aum.ico
+; The compact layout draws the AUM icon itself (from aum.ico) and hides Inno's
+; header panel, so no generic wizard artwork is embedded.
+WizardSmallImageFile=
 UninstallDisplayIcon={app}\{#AppExe}
 UninstallDisplayName={#AppName}
 ; The custom guard waits for a manual tray Exit. Setup never sends window
@@ -83,14 +105,15 @@ SetupMutex={#InstallerMutexName}
 CloseApplications=no
 RestartApplications=no
 OutputDir={#OutputDir}
-OutputBaseFilename=AgentUsageMonitor-{#AppVersion}-win-x64-setup
+OutputBaseFilename={#OutputBaseFilename}
 Compression=lzma2/max
 SolidCompression=yes
-WizardStyle=modern
+WizardStyle=modern dynamic windows11 hidebevels
 
 [Languages]
-Name: "ukrainian"; MessagesFile: "compiler:Languages\Ukrainian.isl"
+; English is first: Inno's fallback when Windows uses an unsupported language.
 Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "ukrainian"; MessagesFile: "compiler:Languages\Ukrainian.isl"
 Name: "polish"; MessagesFile: "compiler:Languages\Polish.isl"
 Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 
@@ -147,10 +170,22 @@ ukrainian.MigrationPersistenceFailed=Не вдалося зберегти ста
 english.MigrationPersistenceFailed=The AUM migration state could not be saved. No files were changed; resolve the registry access issue and retry setup.
 polish.MigrationPersistenceFailed=Nie można zapisać stanu migracji AUM. Pliki nie zostały zmienione; usuń problem z dostępem do rejestru i ponów instalację.
 russian.MigrationPersistenceFailed=Не удалось сохранить состояние миграции AUM. Файлы не изменены; устраните проблему доступа к реестру и повторите установку.
-ukrainian.InstallAfterLicense=Встановлення AgentUsageMonitor почнеться автоматично після прийняття ліцензії.
-english.InstallAfterLicense=AgentUsageMonitor will install automatically after you accept the license.
-polish.InstallAfterLicense=Instalacja AgentUsageMonitor rozpocznie się automatycznie po zaakceptowaniu licencji.
-russian.InstallAfterLicense=Установка AgentUsageMonitor начнётся автоматически после принятия лицензии.
+ukrainian.InstallAfterLicense=Прочитайте ліцензію MIT. Встановлення почнеться після її прийняття.
+english.InstallAfterLicense=Read the MIT License. Installation starts when you accept it.
+polish.InstallAfterLicense=Przeczytaj licencję MIT. Instalacja rozpocznie się po jej zaakceptowaniu.
+russian.InstallAfterLicense=Прочитайте лицензию MIT. Установка начнётся после её принятия.
+ukrainian.AcceptAndInstall=&Прийняти та встановити
+english.AcceptAndInstall=&Accept and install
+polish.AcceptAndInstall=&Akceptuj i zainstaluj
+russian.AcceptAndInstall=&Принять и установить
+ukrainian.LicenseViewerLabel=Ліцензія MIT для AgentUsageMonitor. Прочитайте її, потім натисніть «Прийняти та встановити», щоб почати встановлення.
+english.LicenseViewerLabel=MIT License for AgentUsageMonitor. Read it, then select “Accept and install” to start the installation.
+polish.LicenseViewerLabel=Licencja MIT dla AgentUsageMonitor. Przeczytaj ją, a następnie wybierz „Akceptuj i zainstaluj”, aby rozpocząć instalację.
+russian.LicenseViewerLabel=Лицензия MIT для AgentUsageMonitor. Прочитайте её, затем нажмите «Принять и установить», чтобы начать установку.
+ukrainian.InstallComplete=AgentUsageMonitor встановлено. Запуск…
+english.InstallComplete=AgentUsageMonitor is installed. Starting…
+polish.InstallComplete=AgentUsageMonitor został zainstalowany. Uruchamianie…
+russian.InstallComplete=AgentUsageMonitor установлен. Запуск…
 ukrainian.RetryPreparation=Повторити
 english.RetryPreparation=Retry
 polish.RetryPreparation=Ponów
@@ -159,10 +194,6 @@ ukrainian.RetryBackFallback=Не вдалося повернутися до по
 english.RetryBackFallback=Setup could not return to the previous step. Select Back to return; the checks will run again automatically.
 polish.RetryBackFallback=Instalator nie mógł wrócić do poprzedniego kroku. Wybierz Wstecz; sprawdzanie uruchomi się ponownie automatycznie.
 russian.RetryBackFallback=Не удалось вернуться к предыдущему шагу. Нажмите «Назад»; проверка запустится автоматически повторно.
-ukrainian.AutoStartUnavailable=Не вдалося автоматично перейти до наступного кроку. Скористайтеся доступною кнопкою, щоб продовжити.
-english.AutoStartUnavailable=Setup could not advance automatically. Use the visible button to continue.
-polish.AutoStartUnavailable=Instalator nie mógł przejść dalej automatycznie. Użyj widocznego przycisku, aby kontynuować.
-russian.AutoStartUnavailable=Не удалось автоматически перейти к следующему шагу. Используйте доступную кнопку, чтобы продолжить.
 ukrainian.InstallNow=Встановити
 english.InstallNow=Install now
 polish.InstallNow=Zainstaluj
@@ -177,34 +208,47 @@ polish.LaunchFailed=AgentUsageMonitor został zainstalowany, ale nie można go u
 russian.LaunchFailed=AgentUsageMonitor установлено, но запустить программу не удалось (ошибка Windows %1). Запустите её из меню «Пуск».
 
 [Files]
+; Embedded for the Setup window's own branding only; never installed. Listed
+; first so solid compression does not unpack the app to extract it.
+Source: "{#StageDir}\aum.ico"; Flags: dontcopy
 ; Replace the independently invoked helper first. If Claude locks it, setup
 ; follows Inno's normal file error/retry flow; close the helper and retry.
 ; Setup never force-closes it or promises replacement at reboot/atomic rollback.
 Source: "{#StageDir}\{#BridgeExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+; Branding for the uninstall window, which cannot read Setup's embedded files.
+; Removed with the application.
+Source: "{#StageDir}\aum.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 ; Same AppUserModelID as the running app, so toasts and the taskbar group
 ; under the shortcut's name and icon.
-Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"; AppUserModelID: "{#AppUserModelID}"; Check: ShouldCreateStartMenuShortcut
+Name: "{autoprograms}\{#StartMenuGroup}"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"; AppUserModelID: "{#AppUserModelID}"; Check: ShouldCreateStartMenuShortcut
 
 [Registry]
 ; AUM registers this per-user notification identity at runtime
 ; (DisplayName, IconUri); remove it with the application. Not created here.
 Root: HKCU; Subkey: "Software\Classes\AppUserModelId\{#AppUserModelID}"; Flags: uninsdeletekey dontcreatekey
-; Remove only AUM's own Run value; preserve every unrelated startup entry.
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "AgentUsageMonitor"; Flags: uninsdeletevalue dontcreatekey
+; No Run entry here: a [Registry] value entry is written at every install
+; (dontcreatekey only skips a missing key, and the Run key always exists), so
+; it replaced an existing autostart command with an empty string. Setup never
+; writes the Run value; uninstall removes it in code only when it starts this
+; installation (RemoveOwnedRunValue).
 ; Positive-evidence Pending is written before replacement; no-evidence Done
 ; is written only after a successful install. Existing markers stay terminal.
 Root: HKCU; Subkey: "{#MigrationKey}"; Flags: uninsdeletekey dontcreatekey
 
 [UninstallDelete]
 ; Generated by the app for the notification identity; not user data.
-Type: files; Name: "{userappdata}\Agent Usage Monitor\notification-icon.png"
+Type: files; Name: "{#AppDataDirectory}\notification-icon.png"
 
 [Code]
+function GetLastError(): LongWord;
+  external 'GetLastError@kernel32.dll stdcall';
+
+
 var
   PreviousInstallFound: Boolean;
   PreviousInstallIsLegacy: Boolean;
@@ -228,11 +272,17 @@ var
   InstallCompleted: Boolean;
   InstallLaunchAttempted: Boolean;
   RetryButton: TNewButton;
+  AcceptButton: TNewButton;
+  BrandIcon: TBitmapImage;
+  BrandTitle: TNewStaticText;
+  BrandSubtitle: TNewStaticText;
+  WizardDefaultWidth: Integer;
+  WizardDefaultHeight: Integer;
+  LayoutMetricsReady: Boolean;
+  NotebookBottomGap: Integer;
 
 function CreateMutexW(Attributes: LongWord; InitialOwner: Boolean; Name: String): THandle;
   external 'CreateMutexW@kernel32.dll stdcall';
-function GetLastError(): LongWord;
-  external 'GetLastError@kernel32.dll stdcall';
 procedure SetLastError(Error: LongWord);
   external 'SetLastError@kernel32.dll stdcall';
 function CloseHandle(Handle: THandle): Boolean;
@@ -246,6 +296,165 @@ function SendMessageW(hWnd: THandle; Msg: LongWord; wParam, lParam: THandle): TH
 
 const
   BM_CLICK = $00F5;
+  EM_SETSEL = $00B1;
+  WM_VSCROLL = $0115;
+  SB_TOP = 6;
+  { Logical (96 DPI) units; ScaleX/ScaleY apply the user's DPI. }
+  CompactClientWidth = 480;
+  BrandTop = 22;
+  BrandIconSize = 40;
+  BrandTextGap = 14;
+  BrandContentGap = 18;
+  StatusGaugeGap = 10;
+  CompletionHoldMs = 700;
+
+{ True for the compact progress view: Preparing (without an error, restart or
+  application list) and Installing. The license, every error/Retry page and
+  Inno's restart-required Finished page keep the full-size window. }
+function IsCompactPage(PageID: Integer): Boolean;
+begin
+  Result := (PageID = wpInstalling) or
+    ((PageID = wpPreparing) and not PrepareFailurePending and
+     not WizardForm.PreparingYesRadio.Visible and
+     not WizardForm.PreparingNoRadio.Visible and
+     not WizardForm.PreparingMemo.Visible);
+end;
+
+procedure CaptureLayoutMetrics;
+begin
+  { Measured once, at Inno's own default size, while InnerPage is active. }
+  if LayoutMetricsReady then exit;
+  NotebookBottomGap := WizardForm.InnerPage.ClientHeight -
+    (WizardForm.InnerNotebook.Top + WizardForm.InnerNotebook.Height);
+  if NotebookBottomGap < 0 then
+    NotebookBottomGap := 0;
+  LayoutMetricsReady := True;
+end;
+
+{ AUM brand row (icon, name, one line of context) replaces Inno's header
+  panel. Returns the top of the page content below it. }
+function LayoutBrandRow(PageID: Integer): Integer;
+var
+  TextLeft, TextWidth, BrandBottom: Integer;
+begin
+  WizardForm.MainPanel.Visible := False;
+  WizardForm.Bevel1.Visible := False;
+
+  BrandIcon.Left := WizardForm.InnerNotebook.Left;
+  BrandIcon.Top := ScaleY(BrandTop);
+  if BrandIcon.Visible then
+    TextLeft := BrandIcon.Left + BrandIcon.Width + ScaleX(BrandTextGap)
+  else
+    TextLeft := WizardForm.InnerNotebook.Left;
+  TextWidth := WizardForm.InnerPage.ClientWidth - TextLeft - WizardForm.InnerNotebook.Left;
+
+  if PageID = wpLicense then
+    BrandSubtitle.Caption := CustomMessage('InstallAfterLicense')
+  else
+    BrandSubtitle.Caption := 'v{#AppVersion}';
+
+  BrandTitle.Left := TextLeft;
+  BrandTitle.Top := BrandIcon.Top;
+  BrandTitle.Width := TextWidth;
+  BrandTitle.AdjustHeight;
+  BrandSubtitle.Left := TextLeft;
+  BrandSubtitle.Top := BrandTitle.Top + BrandTitle.Height + ScaleY(2);
+  BrandSubtitle.Width := TextWidth;
+  BrandSubtitle.AdjustHeight;
+
+  BrandBottom := BrandSubtitle.Top + BrandSubtitle.Height;
+  if BrandIcon.Visible and (BrandIcon.Top + BrandIcon.Height > BrandBottom) then
+    BrandBottom := BrandIcon.Top + BrandIcon.Height;
+  Result := BrandBottom + ScaleY(BrandContentGap);
+end;
+
+procedure FitNotebookBelowBrand(ContentTop: Integer);
+begin
+  WizardForm.InnerNotebook.Top := ContentTop;
+  WizardForm.InnerNotebook.Height :=
+    WizardForm.InnerPage.ClientHeight - ContentTop - NotebookBottomGap;
+end;
+
+procedure LayoutLicensePage;
+begin
+  { The brand row carries the single instruction line; the full MIT text gets
+    the whole page. Acceptance is the explicit AcceptButton below it. }
+  WizardForm.LicenseLabel1.Visible := False;
+  WizardForm.LicenseAcceptedRadio.Visible := False;
+  WizardForm.LicenseNotAcceptedRadio.Visible := False;
+  WizardForm.LicenseMemo.SetBounds(0, 0,
+    WizardForm.LicensePage.ClientWidth, WizardForm.LicensePage.ClientHeight);
+end;
+
+{ Inno 6.7.3 recolours the license text for its custom (dark/windows11) style
+  by selecting all of it (EM_SETSEL 0,-1), which scrolls the RichEdit to the
+  end; restoring the old selection does not scroll back. Call this after the
+  layout and after focus is assigned (Inno's AdjustFocus runs before
+  CurPageChanged): it puts the caret at the first character and the view at
+  the top. Text, selection, wheel and scrollbar behaviour are unchanged. }
+procedure ResetLicenseViewToTop;
+begin
+  SendMessageW(WizardForm.LicenseMemo.Handle, EM_SETSEL, 0, 0);
+  SendMessageW(WizardForm.LicenseMemo.Handle, WM_VSCROLL, SB_TOP, 0);
+end;
+
+function InstallingContentHeight: Integer;
+begin
+  Result := WizardForm.StatusLabel.Height + ScaleY(StatusGaugeGap) +
+    WizardForm.ProgressGauge.Height;
+end;
+
+procedure LayoutInstallingPage;
+begin
+  { Real Inno status text and the native, real progress gauge only. }
+  WizardForm.FilenameLabel.Visible := False;
+  WizardForm.StatusLabel.SetBounds(0, 0,
+    WizardForm.InstallingPage.ClientWidth, WizardForm.StatusLabel.Height);
+  WizardForm.ProgressGauge.SetBounds(0,
+    WizardForm.StatusLabel.Height + ScaleY(StatusGaugeGap),
+    WizardForm.InstallingPage.ClientWidth, WizardForm.ProgressGauge.Height);
+end;
+
+procedure ApplyWizardLayout(PageID: Integer);
+var
+  CenterX, CenterY, ContentTop, SpareHeight: Integer;
+  Compact: Boolean;
+begin
+  CenterX := WizardForm.Left + WizardForm.Width div 2;
+  CenterY := WizardForm.Top + WizardForm.Height div 2;
+  Compact := IsCompactPage(PageID);
+
+  { Start every page from Inno's full default size. Error, Retry and
+    restart pages, and the license, stay at this readable size. }
+  WizardForm.Width := WizardDefaultWidth;
+  WizardForm.Height := WizardDefaultHeight;
+  if (PageID = wpWelcome) or (PageID = wpFinished) then begin
+    { Outer pages live outside InnerPage: hidden Welcome (skipped at once) and
+      the native restart-required Finished page. Measure nothing here. }
+    WizardForm.Left := CenterX - WizardForm.Width div 2;
+    WizardForm.Top := CenterY - WizardForm.Height div 2;
+    exit;
+  end;
+  CaptureLayoutMetrics;
+
+  if Compact then
+    WizardForm.ClientWidth := ScaleX(CompactClientWidth);
+  ContentTop := LayoutBrandRow(PageID);
+  FitNotebookBelowBrand(ContentTop);
+  if Compact then begin
+    { Shrink the window by exactly the unused page height. }
+    SpareHeight := WizardForm.InnerNotebook.Height - InstallingContentHeight;
+    if SpareHeight > 0 then
+      WizardForm.Height := WizardForm.Height - SpareHeight;
+    FitNotebookBelowBrand(ContentTop);
+  end;
+
+  LayoutLicensePage;
+  LayoutInstallingPage;
+
+  WizardForm.Left := CenterX - WizardForm.Width div 2;
+  WizardForm.Top := CenterY - WizardForm.Height div 2;
+end;
 
 procedure StopAutoAdvanceTimer;
 begin
@@ -256,38 +465,76 @@ begin
   end;
 end;
 
+{ The single gate for every automatic or programmatic Next click. Hidden
+  pre-license pages (Welcome; Inno does not skip it while Next is hidden) may
+  advance. The license may advance only after AcceptLicenseClick recorded the
+  user's explicit acceptance; nothing else ever checks LicenseAcceptedRadio.
+  Preparing, Installing and Finished are driven by Inno itself. }
+function MayAutoAdvance(PageID: Integer): Boolean;
+begin
+  if PageID in [wpPreparing, wpInstalling, wpInfoAfter, wpFinished] then
+    Result := False
+  else if PageID = wpLicense then
+    Result := WizardForm.LicenseAcceptedRadio.Checked
+  else
+    Result := True;
+end;
+
 procedure ShowManualInstallFallback;
 begin
   StopAutoAdvanceTimer;
+  AcceptButton.Visible := False;
+  AcceptButton.Enabled := False;
   WizardForm.BackButton.Visible := False;
   WizardForm.NextButton.Caption := CustomMessage('InstallNow');
   WizardForm.NextButton.Visible := True;
   MsgBox(CustomMessage('AutoStartUnavailable'), mbError, MB_OK);
 end;
 
-procedure AutoAdvanceTimerProc(Arg1, Arg2, Arg3, Arg4: LongWord);
+{ Leave the current page through Inno's normal Next action, which runs all
+  page validation and, after the license, PrepareToInstall. }
+procedure AdvanceWizard;
 var
   PreviousPageID: Integer;
 begin
-  if (WizardForm = nil) or not AutoAdvanceActive then exit;
-  if AutoAdvancePageID = wpLicense then
-    if not WizardForm.LicenseAcceptedRadio.Checked then exit;
-  if AutoAdvancePageID in [wpPreparing, wpInstalling, wpInfoAfter, wpFinished] then exit;
-
+  if not MayAutoAdvance(CurrentWizardPageID) then exit;
   PreviousPageID := CurrentWizardPageID;
   StopAutoAdvanceTimer;
+  AcceptButton.Visible := False;
+  AcceptButton.Enabled := False;
   WizardForm.NextButton.Visible := True;
-  if not WizardForm.NextButton.CanFocus then begin
+  if not WizardForm.NextButton.Enabled or not WizardForm.NextButton.CanFocus then begin
     ShowManualInstallFallback;
     exit;
   end;
 
-  { Send the standard button message only while the control is visible and
-    focusable. This runs the normal VCL event path synchronously from the
-    asynchronous timer callback, never recursively from CurPageChanged. }
+  { Send the standard button message only while the control is visible,
+    enabled and focusable. This runs the normal VCL event path synchronously,
+    never recursively from CurPageChanged. }
   SendMessageW(WizardForm.NextButton.Handle, BM_CLICK, 0, 0);
   if not PrepareFailurePending and (CurrentWizardPageID = PreviousPageID) then
     ShowManualInstallFallback;
+end;
+
+procedure AutoAdvanceTimerProc(Arg1, Arg2, Arg3, Arg4: LongWord);
+begin
+  if (WizardForm = nil) or not AutoAdvanceActive then exit;
+  { Skips hidden Welcome; on the license it acts only on the Retry path, where
+    acceptance was already given by an explicit AcceptButton click. }
+  if (AutoAdvancePageID <> CurrentWizardPageID) or
+     not MayAutoAdvance(AutoAdvancePageID) then exit;
+  AdvanceWizard;
+end;
+
+procedure AcceptLicenseClick(Sender: TObject);
+begin
+  if (CurrentWizardPageID <> wpLicense) or not AcceptButton.Enabled then exit;
+  StopAutoAdvanceTimer;
+  { This click is the user's explicit license acceptance. Record it in Inno's
+    own license state, which is what enables its Next action. }
+  WizardForm.LicenseAcceptedRadio.Checked := True;
+  WizardForm.NextButton.Enabled := WizardForm.LicenseAcceptedRadio.Checked;
+  AdvanceWizard;
 end;
 
 procedure RetryPreparationClick(Sender: TObject);
@@ -313,18 +560,84 @@ procedure StartAutoAdvanceTimer(CurPageID: Integer);
 begin
   StopAutoAdvanceTimer;
   AutoAdvancePageID := CurPageID;
-  if WizardSilent or (CurPageID in [wpPreparing, wpInstalling, wpInfoAfter, wpFinished]) then exit;
+  { Hidden Welcome is skipped. A first license visit waits for the explicit
+    AcceptButton click; Retry returns there with acceptance already recorded
+    and re-enters the normal Next path. Silent runs use Inno's own flow. }
+  if WizardSilent or not MayAutoAdvance(CurPageID) then exit;
   AutoAdvanceActive := True;
   AutoAdvanceTimer := SetTimer(0, 0, 150, CreateCallback(@AutoAdvanceTimerProc));
   if AutoAdvanceTimer = 0 then
     ShowManualInstallFallback;
 end;
 
+procedure CreateBrandControls;
+begin
+  BrandIcon := TBitmapImage.Create(WizardForm);
+  BrandIcon.Parent := WizardForm.InnerPage;
+  BrandIcon.Width := ScaleX(BrandIconSize);
+  BrandIcon.Height := ScaleY(BrandIconSize);
+  try
+    ExtractTemporaryFile('aum.ico');
+    BrandIcon.Visible := InitializeBitmapImageFromIcon(BrandIcon,
+      ExpandConstant('{tmp}\aum.ico'), clNone, [32, 40, 48, 64]);
+  except
+    BrandIcon.Visible := False;
+  end;
+  if not BrandIcon.Visible then
+    Log('AUM icon could not be loaded for the Setup window; text-only branding is used.');
+
+  BrandTitle := TNewStaticText.Create(WizardForm);
+  BrandTitle.Parent := WizardForm.InnerPage;
+  BrandTitle.AutoSize := False;
+  BrandTitle.WordWrap := False;
+  BrandTitle.ShowAccelChar := False;
+  BrandTitle.Font.Name := WizardForm.PageNameLabel.Font.Name;
+  BrandTitle.Font.Size := WizardForm.Font.Size + 5;
+  BrandTitle.Font.Style := [fsBold];
+  BrandTitle.Caption := '{#AppName}';
+
+  BrandSubtitle := TNewStaticText.Create(WizardForm);
+  BrandSubtitle.Parent := WizardForm.InnerPage;
+  BrandSubtitle.AutoSize := False;
+  BrandSubtitle.WordWrap := True;
+  BrandSubtitle.ShowAccelChar := False;
+end;
+
+procedure CreateAcceptButton;
+var
+  Caption: String;
+  ButtonWidth: Integer;
+begin
+  Caption := CustomMessage('AcceptAndInstall');
+  ButtonWidth := WizardForm.CalculateButtonWidth([Caption]);
+  if ButtonWidth < WizardForm.NextButton.Width then
+    ButtonWidth := WizardForm.NextButton.Width;
+  AcceptButton := TNewButton.Create(WizardForm);
+  AcceptButton.Parent := WizardForm;
+  { Right-aligned where Next normally sits, beside Cancel. }
+  AcceptButton.SetBounds(
+    WizardForm.NextButton.Left + WizardForm.NextButton.Width - ButtonWidth,
+    WizardForm.NextButton.Top, ButtonWidth, WizardForm.NextButton.Height);
+  AcceptButton.Anchors := WizardForm.NextButton.Anchors;
+  AcceptButton.TabOrder := WizardForm.NextButton.TabOrder;
+  AcceptButton.Caption := Caption;
+  AcceptButton.Visible := False;
+  AcceptButton.Enabled := False;
+  AcceptButton.OnClick := @AcceptLicenseClick;
+end;
+
 procedure InitializeWizard;
 begin
-  WizardForm.Caption := '{#AppName} Setup';
+  WizardDefaultWidth := WizardForm.Width;
+  WizardDefaultHeight := WizardForm.Height;
+  WizardForm.Caption := '{#AppName} {#AppVersion}';
   WizardForm.BackButton.Visible := False;
   WizardForm.NextButton.Visible := False;
+  { The visually hidden label stays in place as the license viewer's
+    accessible name; replace Inno's generic radio-button instruction. }
+  WizardForm.LicenseLabel1.Caption := CustomMessage('LicenseViewerLabel');
+  CreateBrandControls;
+  CreateAcceptButton;
 
   RetryButton := TNewButton.Create(WizardForm);
   RetryButton.Parent := WizardForm;
@@ -347,6 +660,9 @@ begin
     runs have no wizard recovery UI and must never show the custom button. }
   if CurPageID = wpPreparing then begin
     CurrentWizardPageID := CurPageID;
+    AcceptButton.Visible := False;
+    AcceptButton.Enabled := False;
+    ApplyWizardLayout(CurPageID);
     if PrepareFailurePending and not WizardSilent then begin
       WizardForm.NextButton.Visible := False;
       RetryButton.Enabled := True;
@@ -361,8 +677,12 @@ begin
     PrepareFailurePending := False;
   CurrentWizardPageID := CurPageID;
 
+  ApplyWizardLayout(CurPageID);
+
   RetryButton.Visible := False;
   RetryButton.Enabled := False;
+  AcceptButton.Visible := False;
+  AcceptButton.Enabled := False;
 
   { Inno owns the Preparing/Finished controls. In particular, a restart-
     required preflight must retain its native Finish/restart action. }
@@ -373,8 +693,16 @@ begin
   WizardForm.NextButton.Visible := False;
   WizardForm.CancelButton.Visible := True;
 
-  if CurPageID = wpLicense then
-    WizardForm.PageDescriptionLabel.Caption := CustomMessage('InstallAfterLicense');
+  if CurPageID = wpLicense then begin
+    { One explicit, keyboard-reachable action accepts and installs. It is not
+      the default button, so Enter while reading never accepts. }
+    AcceptButton.Enabled := True;
+    AcceptButton.Visible := True;
+    if WizardForm.LicenseMemo.CanFocus then
+      WizardForm.ActiveControl := WizardForm.LicenseMemo;
+    { Last, after layout and focus: show the license from "MIT License". }
+    ResetLicenseViewToTop;
+  end;
 
   StartAutoAdvanceTimer(CurPageID);
 end;
@@ -545,11 +873,10 @@ begin
     { Pending/Done records with positive prior evidence authorize shortcut
       cleanup only. They never make legacy evidence eligible for migration. }
     if not HasMatchingOptInMarker(PreviousInstallPath + '\{#AppExe}', MarkerState) then exit;
-    if ShortcutEvidence(ExpandConstant('{autoprograms}\{#AppName}.lnk'),
+    if ShortcutEvidence(ExpandConstant('{autoprograms}\{#StartMenuGroup}.lnk'),
         PreviousInstallPath + '\{#AppExe}', HasBridgeFlag) and HasBridgeFlag then
       LegacyStartMenuOwned := True;
-    if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run',
-        'AgentUsageMonitor', Command) and
+    if RegQueryStringValue(HKCU, '{#RunKey}', '{#RunValueName}', Command) and
         RunCommandEvidence(Command, PreviousInstallPath + '\{#AppExe}') then
       LegacyRunOwned := True;
     exit;
@@ -561,7 +888,7 @@ begin
       LegacyEvidenceCaptured := True;
     end;
   end;
-  if ShortcutEvidence(ExpandConstant('{autoprograms}\{#AppName}.lnk'),
+  if ShortcutEvidence(ExpandConstant('{autoprograms}\{#StartMenuGroup}.lnk'),
       PreviousInstallPath + '\{#AppExe}', HasBridgeFlag) then begin
     LegacyStartMenuOwned := True;
     if HasBridgeFlag then begin
@@ -569,8 +896,7 @@ begin
       LegacyEvidenceCaptured := True;
     end;
   end;
-  if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run',
-      'AgentUsageMonitor', Command) and
+  if RegQueryStringValue(HKCU, '{#RunKey}', '{#RunValueName}', Command) and
       RunCommandEvidence(Command, PreviousInstallPath + '\{#AppExe}') then begin
     LegacyRunOwned := True;
     LegacyBridgeEnabled := True;
@@ -641,8 +967,8 @@ var
   Command: String;
 begin
   if PreviousInstallFound or MigrationMarkerExists then exit;
-  if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run',
-      'AgentUsageMonitor', Command) and IsPre030RunOptIn(Command, LegacyPortablePath) then begin
+  if RegQueryStringValue(HKCU, '{#RunKey}', '{#RunValueName}', Command) and
+      IsPre030RunOptIn(Command, LegacyPortablePath) then begin
     LegacyEvidenceCaptured := True;
     LegacyBridgeEnabled := True;
   end;
@@ -650,7 +976,7 @@ end;
 
 function ShouldCreateStartMenuShortcut(): Boolean;
 begin
-  Result := not FileExists(ExpandConstant('{autoprograms}\{#AppName}.lnk'));
+  Result := not FileExists(ExpandConstant('{autoprograms}\{#StartMenuGroup}.lnk'));
 end;
 
 function WriteMigrationMarker: Boolean;
@@ -718,7 +1044,7 @@ var
   LinkPath: String;
 begin
   if not LegacyStartMenuOwned then exit;
-  LinkPath := ExpandConstant('{autoprograms}\{#AppName}.lnk');
+  LinkPath := ExpandConstant('{autoprograms}\{#StartMenuGroup}.lnk');
   try
     Shell := CreateOleObject('WScript.Shell');
     Link := Shell.CreateShortcut(LinkPath);
@@ -737,8 +1063,7 @@ var
 begin
   if not (LegacyRunOwned and MigrationMarkerReady) then exit;
   Command := '"' + ExpandConstant('{app}\{#AppExe}') + '"';
-  if not RegWriteStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run',
-      'AgentUsageMonitor', Command) then
+  if not RegWriteStringValue(HKCU, '{#RunKey}', '{#RunValueName}', Command) then
     Log('Could not remove the migrated Claude bridge argument from the AUM Run value.');
 end;
 
@@ -881,6 +1206,89 @@ begin
   end;
 end;
 
+{ Compact uninstall window with the same brand row as Setup: icon, name and
+  version, then Inno's native status text and real progress bar. Inno's own
+  confirmation precedes this form; silent uninstall shows no form. }
+procedure InitializeUninstallProgressForm();
+var
+  Form: TUninstallProgressForm;
+  Icon: TBitmapImage;
+  Title, Subtitle: TNewStaticText;
+  CenterX, CenterY, BottomGap, TextLeft, TextWidth, ContentTop, ContentHeight, Spare: Integer;
+begin
+  if UninstallSilent then exit;
+  Form := UninstallProgressForm;
+  CenterX := Form.Left + Form.Width div 2;
+  CenterY := Form.Top + Form.Height div 2;
+  BottomGap := Form.InnerPage.ClientHeight -
+    (Form.InnerNotebook.Top + Form.InnerNotebook.Height);
+  if BottomGap < 0 then
+    BottomGap := 0;
+
+  Form.MainPanel.Visible := False;
+  Form.Bevel1.Visible := False;
+  Form.ClientWidth := ScaleX(CompactClientWidth);
+
+  Icon := TBitmapImage.Create(Form);
+  Icon.Parent := Form.InnerPage;
+  Icon.Width := ScaleX(BrandIconSize);
+  Icon.Height := ScaleY(BrandIconSize);
+  try
+    Icon.Visible := InitializeBitmapImageFromIcon(Icon,
+      ExpandConstant('{app}\aum.ico'), clNone, [32, 40, 48, 64]);
+  except
+    Icon.Visible := False;
+  end;
+  Icon.Left := Form.InnerNotebook.Left;
+  Icon.Top := ScaleY(BrandTop);
+  if Icon.Visible then
+    TextLeft := Icon.Left + Icon.Width + ScaleX(BrandTextGap)
+  else
+    TextLeft := Form.InnerNotebook.Left;
+  TextWidth := Form.InnerPage.ClientWidth - TextLeft - Form.InnerNotebook.Left;
+
+  Title := TNewStaticText.Create(Form);
+  Title.Parent := Form.InnerPage;
+  Title.AutoSize := False;
+  Title.WordWrap := False;
+  Title.ShowAccelChar := False;
+  Title.Font.Name := Form.PageNameLabel.Font.Name;
+  Title.Font.Size := Form.Font.Size + 5;
+  Title.Font.Style := [fsBold];
+  Title.Caption := '{#AppName}';
+  Title.SetBounds(TextLeft, Icon.Top, TextWidth, Title.Height);
+  Title.AdjustHeight;
+
+  Subtitle := TNewStaticText.Create(Form);
+  Subtitle.Parent := Form.InnerPage;
+  Subtitle.AutoSize := False;
+  Subtitle.WordWrap := True;
+  Subtitle.ShowAccelChar := False;
+  Subtitle.Caption := 'v{#AppVersion}';
+  Subtitle.SetBounds(TextLeft, Title.Top + Title.Height + ScaleY(2), TextWidth, Subtitle.Height);
+  Subtitle.AdjustHeight;
+
+  ContentTop := Subtitle.Top + Subtitle.Height;
+  if Icon.Visible and (Icon.Top + Icon.Height > ContentTop) then
+    ContentTop := Icon.Top + Icon.Height;
+  ContentTop := ContentTop + ScaleY(BrandContentGap);
+
+  Form.InnerNotebook.Top := ContentTop;
+  Form.InnerNotebook.Height := Form.InnerPage.ClientHeight - ContentTop - BottomGap;
+  Form.StatusLabel.SetBounds(0, 0, Form.InstallingPage.ClientWidth, Form.StatusLabel.Height);
+  Form.ProgressBar.SetBounds(0, Form.StatusLabel.Height + ScaleY(StatusGaugeGap),
+    Form.InstallingPage.ClientWidth, Form.ProgressBar.Height);
+  ContentHeight := Form.StatusLabel.Height + ScaleY(StatusGaugeGap) + Form.ProgressBar.Height;
+
+  { Shrink by exactly the unused page height, then keep the window centred. }
+  Spare := Form.InnerNotebook.Height - ContentHeight;
+  if Spare > 0 then
+    Form.Height := Form.Height - Spare;
+  Form.InnerNotebook.Height := Form.InnerPage.ClientHeight - ContentTop - BottomGap;
+  Form.Left := CenterX - Form.Width div 2;
+  Form.Top := CenterY - Form.Height div 2;
+end;
+
 function WriteCompletedMigrationMarker: Boolean;
 var
   ExePath: String;
@@ -905,6 +1313,7 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
+  LaunchParams: String;
 begin
   if CurStep = ssPostInstall then begin
     InstallCompleted := True;
@@ -921,34 +1330,127 @@ begin
       CloseHandle(AppMutexHandle);
       AppMutexHandle := 0;
     end;
+    { Minimal success state on the compact view; there is no Finished page
+      to click through unless Inno needs its native restart prompt. }
+    if not WizardSilent then begin
+      WizardForm.StatusLabel.Caption := CustomMessage('InstallComplete');
+      WizardForm.StatusLabel.Update;
+    end;
     exit;
   end;
   if (CurStep <> ssDone) or not InstallCompleted or WizardSilent or InstallLaunchAttempted then exit;
   { ssDone is emitted only after a successful install. There is no [Run]
     postinstall entry, so this is the sole interactive launch point. }
   InstallLaunchAttempted := True;
-  if not ExecAsOriginalUser(ExpandConstant('{app}\{#AppExe}'), '', ExpandConstant('{app}'),
+  LaunchParams := '';
+  if not ExecAsOriginalUser(ExpandConstant('{app}\{#AppExe}'), LaunchParams, ExpandConstant('{app}'),
       SW_SHOWNORMAL, ewNoWait, ResultCode) then
-    MsgBox(FmtMessage(CustomMessage('LaunchFailed'), [IntToStr(ResultCode)]), mbError, MB_OK);
+    MsgBox(FmtMessage(CustomMessage('LaunchFailed'), [IntToStr(ResultCode)]), mbError, MB_OK)
+  else
+    { AUM is already starting; keep the completed view briefly so Setup hands
+      over visibly instead of vanishing. Not a progress delay: install is done. }
+    Sleep(CompletionHoldMs);
+end;
+
+{ True when an AUM Run command starts ExpectedExe (any arguments), or is the
+  empty value older installers wrote. A command for another copy, such as a
+  portable AUM, is the user's own choice and is never treated as owned. }
+function RunValueOwnedByInstall(const Command, ExpectedExe: String): Boolean;
+var
+  QuoteEnd, I: Integer;
+  Target: String;
+begin
+  Result := False;
+  if Trim(Command) = '' then begin
+    Result := True;
+    exit;
+  end;
+  if Command[1] = '"' then begin
+    QuoteEnd := 0;
+    for I := 2 to Length(Command) do
+      if Command[I] = '"' then begin QuoteEnd := I; break; end;
+    if QuoteEnd = 0 then exit;
+    Target := Copy(Command, 2, QuoteEnd - 2);
+  end else
+    Target := Trim(Command);
+  Result := CompareText(ExpandFileName(Target), ExpandFileName(ExpectedExe)) = 0;
+end;
+
+{ Uninstall-only, after the running-instance guard and file removal: delete
+  the exact AUM Run value when it belongs to this installation. }
+procedure RemoveOwnedRunValue();
+var
+  Command: String;
+begin
+  if not RegValueExists(HKCU, '{#RunKey}', '{#RunValueName}') then exit;
+  if not RegQueryStringValue(HKCU, '{#RunKey}', '{#RunValueName}', Command) then exit;
+  if not RunValueOwnedByInstall(Command, ExpandConstant('{app}\{#AppExe}')) then exit;
+  if not RegDeleteValue(HKCU, '{#RunKey}', '{#RunValueName}') then
+    Log('Could not remove the AUM Run value.');
+end;
+
+var
+  ForeignRunValueSaved: Boolean;
+  ForeignRunValue: String;
+
+{ v0.1.0-v0.2.0 logged an unconditional uninsdeletevalue for this Run value.
+  Inno appends to the existing uninstall log on upgrade (UninstallLogMode
+  append) and that entry deletes the value whatever it holds. The log is not
+  edited: at usUninstall, before the log runs, keep a copy of a value that
+  starts another AUM copy, and put it back afterwards only if it was removed. }
+procedure SaveForeignRunValue();
+var
+  Command: String;
+begin
+  ForeignRunValueSaved := False;
+  if not RegQueryStringValue(HKCU, '{#RunKey}', '{#RunValueName}', Command) then exit;
+  if RunValueOwnedByInstall(Command, ExpandConstant('{app}\{#AppExe}')) then exit;
+  ForeignRunValue := Command;
+  ForeignRunValueSaved := True;
+end;
+
+procedure RestoreForeignRunValue();
+begin
+  if not ForeignRunValueSaved then exit;
+  ForeignRunValueSaved := False;
+  { A value present now was not removed by the log; never overwrite it. }
+  if RegValueExists(HKCU, '{#RunKey}', '{#RunValueName}') then exit;
+  if RegWriteStringValue(HKCU, '{#RunKey}', '{#RunValueName}', ForeignRunValue) then
+    Log('Restored the Run value of another AUM copy after the uninstall log removed it.')
+  else
+    Log('Could not restore the Run value of another AUM copy.');
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   DataDir: String;
 begin
+  if CurUninstallStep = usUninstall then begin
+    SaveForeignRunValue();
+    exit;
+  end;
   if CurUninstallStep <> usPostUninstall then
     exit;
-  DataDir := ExpandConstant('{userappdata}\Agent Usage Monitor');
+  RestoreForeignRunValue();
+  RemoveOwnedRunValue();
+  DataDir := ExpandConstant('{#AppDataDirectory}');
   if not DirExists(DataDir) then
     exit;
   { Ask at the end of uninstall; silent uninstalls preserve user data. }
   if UninstallSilent then
     exit;
-  if MsgBox(CustomMessage('RemoveSettings'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+  { CustomMessages are not constant-expanded; show the real folder path. }
+  if MsgBox(FmtMessage(CustomMessage('RemoveSettings'), [DataDir]), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
   begin
     DeleteFile(DataDir + '\settings.json');
     DeleteFile(DataDir + '\alert-state.json');
     { Remove only the AUM directory if empty; user files keep it present. }
     RemoveDir(DataDir);
   end;
+end;
+
+{ Always called, also when the uninstall log raised before usPostUninstall. }
+procedure DeinitializeUninstall();
+begin
+  RestoreForeignRunValue();
 end;

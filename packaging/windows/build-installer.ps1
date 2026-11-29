@@ -128,6 +128,10 @@ if (-not $Iscc) {
 } else {
     & $Iscc "/DAppVersion=$version" "/DStageDir=$stage" "/DOutputDir=$out" (Join-Path $PSScriptRoot 'AgentUsageMonitor.iss')
     if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
+    # Inno's OutputBaseFilename and this script must name the same artifact.
+    if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) { throw "ISCC did not produce the expected installer: $setup" }
+    $unexpectedSetup = @(Get-ChildItem -LiteralPath $out -Filter '*.exe' -File | Where-Object { $_.FullName -ne $setup })
+    if ($unexpectedSetup) { throw "Unexpected installer output: $($unexpectedSetup.Name -join ', ')" }
     $artifacts += $setup
 }
 

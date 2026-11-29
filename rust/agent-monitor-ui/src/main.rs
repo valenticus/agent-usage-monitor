@@ -141,6 +141,11 @@ fn about_display_distribution(
 }
 
 fn update_checks_allowed(qa_isolated: bool, distribution: Distribution) -> bool {
+    update_checker::APP_UPDATES_ENABLED && update_checks_permitted(qa_isolated, distribution)
+}
+
+/// Distribution rule for update checks once the feature is enabled.
+fn update_checks_permitted(qa_isolated: bool, distribution: Distribution) -> bool {
     !qa_isolated && distribution.can_offer_github_update()
 }
 
@@ -996,6 +1001,7 @@ fn main() -> Result<(), slint::PlatformError> {
     );
     settings_window
         .set_update_check_available(update_display_distribution.can_offer_github_update());
+    settings_window.set_updates_ui_visible(update_checker::APP_UPDATES_ENABLED);
     if update_display_distribution == Distribution::MicrosoftStore
         || update_display_distribution == Distribution::Unknown
     {
@@ -1324,6 +1330,15 @@ fn main() -> Result<(), slint::PlatformError> {
             if let Some(menu) = menu.upgrade() {
                 tray_menu::close(&menu);
             }
+        });
+        // A system close (for example Alt+F4) bypasses close(); the menu must
+        // still leave the TOPMOST band before it is hidden.
+        let menu = tray_menu.as_weak();
+        tray_menu.window().on_close_requested(move || {
+            if let Some(menu) = menu.upgrade() {
+                tray_menu::leave_topmost_band(&menu);
+            }
+            slint::CloseRequestResponse::HideWindow
         });
     }
 
@@ -3963,10 +3978,174 @@ mod tests {
     }
 
     #[test]
+    fn unreleased_app_updates_are_hidden_and_never_run() {
+        // No manual, startup or automatic check in any distribution, even if
+        // automatic checks were saved as enabled by a development build.
+        for distribution in [
+            Distribution::GitHubInstaller,
+            Distribution::GitHubPortable,
+            Distribution::MicrosoftStore,
+            Distribution::Unknown,
+        ] {
+            for qa_isolated in [false, true] {
+                assert!(!update_checks_allowed(qa_isolated, distribution));
+            }
+        }
+        const UI: &str = include_str!("../ui/main.slint");
+        assert!(UI.contains("in property <bool> updates-ui-visible: false;"));
+        for gated in [
+            "if root.updates-ui-visible && root.update-check-available: update-check-button",
+            "if root.updates-ui-visible && root.update-release-visible: SettingsButton",
+            "if root.updates-ui-visible && !root.store-build && root.update-check-available: Card",
+            "height: root.updates-ui-visible ? 32px : 0px;",
+        ] {
+            assert!(UI.contains(gated), "{gated}");
+        }
+        const MAIN: &str = include_str!("main.rs");
+        assert!(MAIN.contains(
+            "settings_window.set_updates_ui_visible(update_checker::APP_UPDATES_ENABLED);"
+        ));
+        // Version and distribution stay visible.
+        assert!(UI.contains("text: root.app-version;"));
+        assert!(UI.contains("text: root.update-distribution-label;"));
+    }
+
+    #[test]
+    fn hidden_update_block_takes_no_space_in_about() {
+        i_slint_backend_testing::init_no_event_loop();
+        for locale in [Locale::Uk, Locale::En, Locale::Pl, Locale::Ru] {
+            for distribution in [
+                Distribution::GitHubInstaller,
+                Distribution::GitHubPortable,
+                Distribution::MicrosoftStore,
+                Distribution::Unknown,
+            ] {
+                let window = SettingsWindow::new().unwrap();
+                update_settings_window(
+                    &window,
+                    &AppSettings::default(),
+                    locale,
+                    false,
+                    &adapter::UiSnapshot::unavailable(),
+                    now_unix(),
+                );
+                configure_about_update_ui(&window, distribution, locale, &UpdateStatus::Current);
+                assert!(!window.get_updates_ui_visible());
+                assert_eq!(window.get_update_status_slot_height(), 0.0);
+                assert_eq!(window.get_settings_about_status_layout_expansion(), 0.0);
+                assert_eq!(window.get_about_update_button_gap(), 0.0);
+                // The distribution caption itself stays.
+                assert!(window.get_settings_about_distribution_height() > 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn about_tray_feature_describes_limit_refresh_and_fits() {
+        i_slint_backend_testing::init_no_event_loop();
+        for (locale, expected) in [
+            (Locale::Uk, "Автоматично оновлює ліміти агентів у треї"),
+            (
+                Locale::Pl,
+                "Automatycznie odświeża limity agentów w zasobniku",
+            ),
+            (
+                Locale::En,
+                "Automatically refreshes agent limits in the tray",
+            ),
+            (Locale::Ru, "Автоматически обновляет лимиты агентов в трее"),
+        ] {
+            // It describes agent limits, not application updates (not in v0.3.0).
+            assert_eq!(locale.settings().feature_tray, expected);
+            let probe = SettingsWindow::new().unwrap();
+            // Minimum and standard Settings widths: one line, like the other
+            // two feature rows, so all three rows keep the same 40px height.
+            for width in [680.0, probe.get_default_width()] {
+                let window = SettingsWindow::new().unwrap();
+                window
+                    .window()
+                    .set_size(slint::LogicalSize::new(width, 748.0));
+                update_settings_window(
+                    &window,
+                    &AppSettings::default(),
+                    locale,
+                    false,
+                    &adapter::UiSnapshot::unavailable(),
+                    now_unix(),
+                );
+                window.invoke_select_settings_tab(2);
+                assert_eq!(window.get_about_feature_tray(), expected);
+                let text_width = window.get_settings_about_feature_tray_text_width();
+                let slot_width = window.get_settings_about_feature_tray_slot_width();
+                eprintln!(
+                    "ABOUT_FEATURE {locale:?} window={width} slot={slot_width} text={text_width}"
+                );
+                assert!(
+                    text_width <= slot_width,
+                    "{locale:?} at {width}: text {text_width} exceeds {slot_width}"
+                );
+                assert_eq!(
+                    window.get_settings_about_feature_tray_text_height(),
+                    window.get_settings_about_feature_local_text_height(),
+                    "{locale:?} at {width}: expected a single line"
+                );
+                for (height, overflow) in [
+                    (
+                        window.get_settings_about_feature_tray_height(),
+                        window.get_settings_about_feature_tray_overflow(),
+                    ),
+                    (
+                        window.get_settings_about_feature_local_height(),
+                        window.get_settings_about_feature_local_overflow(),
+                    ),
+                    (
+                        window.get_settings_about_feature_agents_height(),
+                        window.get_settings_about_feature_agents_overflow(),
+                    ),
+                ] {
+                    assert_eq!((height, overflow), (40.0, 0.0), "{locale:?} at {width}");
+                }
+            }
+        }
+
+        // A future text that is too long still wraps fully (never elided) and
+        // the About page reserves the taller row.
+        let window = SettingsWindow::new().unwrap();
+        window
+            .window()
+            .set_size(slint::LogicalSize::new(680.0, 748.0));
+        update_settings_window(
+            &window,
+            &AppSettings::default(),
+            Locale::En,
+            false,
+            &adapter::UiSnapshot::unavailable(),
+            now_unix(),
+        );
+        window.invoke_select_settings_tab(2);
+        let single_line_page = window.get_about_page_required_height();
+        window.set_about_feature_tray(
+            "Runs in the system tray and automatically refreshes agent usage limits".into(),
+        );
+        window.invoke_select_settings_tab(2);
+        let row_height = window.get_settings_about_feature_tray_height();
+        assert_eq!(window.get_settings_about_feature_tray_overflow(), 0.0);
+        assert!(row_height > 40.0);
+        assert!(
+            (window.get_about_page_required_height() - single_line_page - (row_height - 40.0))
+                .abs()
+                < 0.1
+        );
+    }
+
+    #[test]
     fn isolated_qa_blocks_update_network_actions() {
-        assert!(!update_checks_allowed(true, Distribution::GitHubPortable));
-        assert!(update_checks_allowed(false, Distribution::GitHubPortable));
-        assert!(!update_checks_allowed(false, Distribution::MicrosoftStore));
+        assert!(!update_checks_permitted(true, Distribution::GitHubPortable));
+        assert!(update_checks_permitted(false, Distribution::GitHubPortable));
+        assert!(!update_checks_permitted(
+            false,
+            Distribution::MicrosoftStore
+        ));
 
         let preview = AboutPreview::from_args(&[
             "aum".into(),
@@ -4181,6 +4360,8 @@ mod tests {
     fn second_common_measurement_fits_content_that_grows_after_initial_layout() {
         i_slint_backend_testing::init_no_event_loop();
         let window = SettingsWindow::new().unwrap();
+        // Exercise the update layout kept for a later release (hidden in v0.3.0).
+        window.set_updates_ui_visible(true);
         update_settings_window(
             &window,
             &AppSettings::default(),
@@ -4254,6 +4435,14 @@ mod tests {
             let labels = locale.settings();
             for distribution in distributions {
                 let window = SettingsWindow::new().unwrap();
+                // Measure at the real Settings width, as
+                // prepare_settings_content_measurement does, so wrapped text
+                // (for example the About tray feature row) has its real height.
+                window
+                    .window()
+                    .set_size(slint::LogicalSize::new(window.get_default_width(), 748.0));
+                // Exercise the update layout kept for a later release (hidden in v0.3.0).
+                window.set_updates_ui_visible(true);
                 update_settings_window(
                     &window,
                     &AppSettings::default(),
@@ -4522,6 +4711,8 @@ mod tests {
         i_slint_backend_testing::init_no_event_loop();
         for locale in [Locale::Uk, Locale::En, Locale::Pl, Locale::Ru] {
             let window = SettingsWindow::new().unwrap();
+            // Exercise the update layout kept for a later release (hidden in v0.3.0).
+            window.set_updates_ui_visible(true);
             window
                 .window()
                 .set_size(slint::LogicalSize::new(420.0, 360.0));
@@ -4587,6 +4778,8 @@ mod tests {
     fn slint_keeps_inactive_settings_pages_measurable_at_their_actual_widths() {
         i_slint_backend_testing::init_no_event_loop();
         let window = SettingsWindow::new().unwrap();
+        // Exercise the update layout kept for a later release (hidden in v0.3.0).
+        window.set_updates_ui_visible(true);
         window.set_storage_warning("storage warning ".repeat(18).into());
         window.set_alerts_description("notification description ".repeat(12).into());
         window.set_legal_note("legal note ".repeat(120).into());
