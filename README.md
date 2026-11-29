@@ -8,13 +8,13 @@
 
 A small Windows tray app that shows remaining quota, reset countdowns and low-limit alerts for your AI coding assistants.
 
-[![Release preparation: v0.3.0](https://img.shields.io/badge/Release-v0.3.0%20preparation-15243D?style=flat-square)](https://github.com/valenticus/agent-usage-monitor/releases/latest)
+[![Latest release: v0.3.0](https://img.shields.io/badge/Release-v0.3.0-15243D?style=flat-square)](https://github.com/valenticus/agent-usage-monitor/releases/tag/v0.3.0)
 [![License: MIT](https://img.shields.io/badge/License-MIT-15243D?style=flat-square)](LICENSE)
 ![Platform: Windows](https://img.shields.io/badge/Platform-Windows%2010%2B%20x64-15243D?style=flat-square)
 ![Rust](https://img.shields.io/badge/Rust-Slint-15243D?style=flat-square)
 ![Languages](https://img.shields.io/badge/UI-UA%20·%20EN%20·%20PL%20·%20RU-15243D?style=flat-square)
 
-**[Latest published release: v0.2.0](https://github.com/valenticus/agent-usage-monitor/releases/latest)** · **v0.3.0 is in preparation and is not published yet.** · [All releases](https://github.com/valenticus/agent-usage-monitor/releases) · [Microsoft Store](https://apps.microsoft.com/detail/9N20DHG8SSS1) · [Report an issue](https://github.com/valenticus/agent-usage-monitor/issues)
+**[Latest release: v0.3.0](https://github.com/valenticus/agent-usage-monitor/releases/tag/v0.3.0)** · [All releases](https://github.com/valenticus/agent-usage-monitor/releases) · [Microsoft Store](https://apps.microsoft.com/detail/9N20DHG8SSS1) · [Report an issue](https://github.com/valenticus/agent-usage-monitor/issues)
 
 <a href="https://get.microsoft.com/installer/download/9N20DHG8SSS1?referrer=appbadge">
   <img src="https://get.microsoft.com/images/en-us%20dark.svg" alt="Download Agent Usage Monitor from Microsoft Store" width="200">
@@ -41,7 +41,7 @@ AUM is built with **Rust** and **Slint**. It is an independent community project
 - **Themes:** Graphite, Bluish Dark and Light.
 - **Languages:** Ukrainian, English, Polish and Russian.
 - **Launch at sign-in:** optional start in the tray when you sign in to Windows.
-- **Update checks (v0.3.0):** manually check public GitHub release metadata from About, or enable automatic checks (off by default, at most once per 24 hours). Checks do not download or install updates; MSIX updates remain managed by Microsoft Store. See [update checker privacy and limitations](docs/update-checker.md).
+- **Update checks:** in Settings → About, manually check public GitHub release metadata or opt in to automatic checks (off by default, at most once per 24 hours). For installer and portable builds, this identifies newer releases without downloading or installing them; Microsoft Store continues to manage MSIX updates. See [update checker privacy and limitations](docs/update-checker.md).
 - **Local-first:** settings and alert state stay in your user profile. AUM does not store provider credentials and does not change your agent settings.
 
 ## Screenshots
@@ -98,15 +98,15 @@ Install via the **[Microsoft Store](https://apps.microsoft.com/detail/9N20DHG8SS
 
 ### Windows installer (recommended)
 
-The latest published installer is `AgentUsageMonitor-0.2.0-win-x64-setup.exe`. The v0.3.0 installer will be named `AgentUsageMonitor-0.3.0-win-x64-setup.exe` when that release is published. Run the setup wizard and launch **Agent Usage Monitor**. Installation is per-user; administrator access is not normally required. Installing over an earlier version upgrades it in place and keeps your settings.
+For the v0.3.0 release, the installer is named `AgentUsageMonitor-0.3.0-win-x64-setup.exe`. Run the setup wizard and launch **Agent Usage Monitor**. Installation is per-user; administrator access is not normally required. Installing over an earlier version upgrades it in place and keeps your settings.
 
 The installer can create Start Menu and optional desktop shortcuts. AUM can optionally start when you sign in to Windows. Uninstalling the application can preserve your settings for a future reinstall.
 
-The installer and the executables are not code-signed yet. Windows SmartScreen may therefore show "Windows protected your PC" for a newly downloaded file. Before running it, compare the file's SHA-256 checksum with the one on the release page (for example `Get-FileHash .\AgentUsageMonitor-0.2.0-win-x64-setup.exe` in PowerShell). If it matches, **More info → Run anyway** runs this one file; SmartScreen stays on for everything else.
+The installer and the executables are not code-signed yet. Windows SmartScreen may therefore show "Windows protected your PC" for a newly downloaded file. Before running it, compare the file's SHA-256 checksum with the one on the release page (for example `Get-FileHash .\AgentUsageMonitor-0.3.0-win-x64-setup.exe` in PowerShell). If it matches, **More info → Run anyway** runs this one file; SmartScreen stays on for everything else.
 
 ### Portable ZIP
 
-The latest published archive is `AgentUsageMonitor-0.2.0-win-x64-portable.zip`. The v0.3.0 archive will be named `AgentUsageMonitor-0.3.0-win-x64-portable.zip` when that release is published. Extract the archive and run `agent-usage-monitor.exe`.
+For the v0.3.0 release, the archive is named `AgentUsageMonitor-0.3.0-win-x64-portable.zip`. Extract the archive and run `agent-usage-monitor.exe`.
 
 The archive contains the main executable, the optional `agent-usage-monitor-claude-bridge.exe`, LICENSE, and documentation. The bridge executable does not need to be launched manually just to open AUM.
 
