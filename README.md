@@ -41,7 +41,7 @@ AUM is built with **Rust** and **Slint**. It is an independent community project
 - **Themes:** Graphite, Bluish Dark and Light.
 - **Languages:** Ukrainian, English, Polish and Russian.
 - **Launch at sign-in:** optional start in the tray when you sign in to Windows.
-- **Update checks:** in Settings → About, manually check public GitHub release metadata or opt in to automatic checks (off by default, at most once per 24 hours). For installer and portable builds, this identifies newer releases without downloading or installing them; Microsoft Store continues to manage MSIX updates. See [update checker privacy and limitations](docs/update-checker.md).
+- **App updates:** Microsoft Store manages updates to the MSIX edition. For installer and portable editions, download newer releases from [GitHub Releases](https://github.com/valenticus/agent-usage-monitor/releases). The in-app GitHub release checker is **not available in v0.3.0**: its controls and all automatic application-update checks are disabled. This does not affect automatic refresh of Codex and Claude usage limits.
 - **Local-first:** settings and alert state stay in your user profile. AUM does not store provider credentials and does not change your agent settings.
 
 ## Screenshots
@@ -123,9 +123,9 @@ For manual bridge setup, see [Claude status-line documentation](docs/claude-stat
 ## Notes and limitations
 
 - Usage information depends on what Codex and Claude Code expose locally. Providers may be unavailable or return incomplete or stale data.
-- Live updates through Claude Code's status line are optional and require one-time manual setup. Enabling Claude monitoring alone does not configure this integration. The in-app bridge toggle is available in the MSIX build; the installer and portable builds use the `--enable-claude-bridge` flag.
+- Live updates through Claude Code's status line are optional and require one-time manual setup. Enabling Claude monitoring alone does not configure this integration. Both the MSIX and EXE editions have a saved **Live updates from Claude Code** toggle in Settings (off by default); the EXE also accepts `--enable-claude-bridge` as a command-line override.
 - Notifications follow Windows notification settings and focus policies. The installed version integrates with Windows more completely than a portable launch.
-- Update-check requests contain no credentials or provider data; GitHub receives the request IP and standard HTTP metadata. Automatic checks are off by default and run at most once per 24 hours after a successful check while AUM is running. See [update checker privacy and limitations](docs/update-checker.md).
+- In-app application-update checking is disabled in v0.3.0, including startup and automatic requests. This is separate from background refresh of agent usage limits. Microsoft Store updates MSIX packages; GitHub installer and portable users can check [Releases](https://github.com/valenticus/agent-usage-monitor/releases) manually. The retained, currently inactive checker is described in [update checker privacy and limitations](docs/update-checker.md).
 - This is an independent community project, not an official product of OpenAI or Anthropic.
 - Claude and Codex are trademarks of their respective owners. The provider marks shown in the app identify each provider only; they are not covered by the MIT license (see [brand asset notes](docs/design/brand-assets.md)).
 
