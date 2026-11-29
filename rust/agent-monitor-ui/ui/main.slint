@@ -701,7 +701,16 @@ component ThresholdBar inherits Rectangle {
 component FeatureRow inherits Rectangle {
     in property <string> icon;
     in property <string> text;
-    height: 40px;
+    // One-line rows stay 40px; a longer localized text wraps to more lines
+    // and the row grows (same font, same 10px vertical padding) instead of
+    // eliding it.
+    out property <length> text-lines-height: feature-text.preferred-height;
+    // Unwrapped one-line text width and the width available to it.
+    out property <length> text-natural-width: feature-text.preferred-width;
+    out property <length> text-slot-width: feature-text.width;
+    out property <length> text-overflow: max(0px, feature-text.preferred-height - feature-text.height);
+    min-height: max(40px, feature-text.preferred-height + 20px);
+    preferred-height: self.min-height;
     Icon {
         x: 17px;
         y: (root.height - 16px) / 2;
@@ -710,7 +719,7 @@ component FeatureRow inherits Rectangle {
         commands: root.icon;
         tint: Theme.text-secondary;
     }
-    Text {
+    feature-text := Text {
         x: 45px;
         width: root.width - 61px;
         height: root.height;
@@ -718,7 +727,7 @@ component FeatureRow inherits Rectangle {
         font-size: 13px;
         color: Theme.text-primary;
         vertical-alignment: center;
-        overflow: elide;
+        wrap: word-wrap;
     }
 }
 
@@ -1220,8 +1229,10 @@ export component TrayMenu inherits Window {
     callback dismissed();
     out property <length> menu-width: 232px;
     out property <length> menu-height: 4px + 3 * 32px + 9px + 32px + 4px;
+    // Localized by Rust on every open; read by screen readers.
+    in property <string> menu-title: "AgentUsageMonitor";
 
-    title: "AgentUsageMonitor menu";
+    title: root.menu-title;
     width: root.menu-width;
     height: root.menu-height;
     no-frame: true;
@@ -1435,6 +1446,9 @@ export component SettingsWindow inherits Window {
     in property <bool> update-release-visible: false;
     in property <bool> update-check-available: true;
     in property <bool> automatic-update-checks-enabled: false;
+    // Application update controls are not released yet (Rust sets this from
+    // update_checker::APP_UPDATES_ENABLED); false collapses the whole block.
+    in property <bool> updates-ui-visible: false;
     in property <string> update-auto-label: "";
     in property <string> update-auto-description: "";
     in property <length> settings-window-height: 480px;
@@ -1467,6 +1481,13 @@ export component SettingsWindow inherits Window {
     out property <length> settings-about-hero-height: about-hero.height;
     out property <length> settings-about-features-height: about-features.preferred-height;
     out property <length> settings-about-feature-tray-height: about-feature-tray.preferred-height;
+    out property <length> settings-about-feature-tray-overflow: about-feature-tray.text-overflow;
+    out property <length> settings-about-feature-tray-text-height: about-feature-tray.text-lines-height;
+    out property <length> settings-about-feature-tray-text-width: about-feature-tray.text-natural-width;
+    out property <length> settings-about-feature-tray-slot-width: about-feature-tray.text-slot-width;
+    out property <length> settings-about-feature-local-text-height: about-feature-local.text-lines-height;
+    out property <length> settings-about-feature-local-overflow: about-feature-local.text-overflow;
+    out property <length> settings-about-feature-agents-overflow: about-feature-agents.text-overflow;
     out property <length> settings-about-feature-local-height: about-feature-local.preferred-height;
     out property <length> settings-about-feature-agents-height: about-feature-agents.preferred-height;
     out property <length> settings-about-connections-title-height: about-connections-title.preferred-height;
@@ -1484,7 +1505,7 @@ export component SettingsWindow inherits Window {
     out property <length> settings-about-top-padding: about-page.padding-top;
     out property <length> settings-about-bottom-padding: about-page.padding-bottom;
     out property <length> settings-about-status-layout-expansion: update-status-container.height
-        + (root.update-status == "" ? 0px : 8px);
+        + (!root.updates-ui-visible || root.update-status == "" ? 0px : 8px);
     out property <length> settings-about-gap-after-update-actions: 16px
         - min(root.settings-about-status-layout-expansion, 8px);
     out property <length> settings-about-gap-after-links: 16px
@@ -2061,29 +2082,31 @@ export component SettingsWindow inherits Window {
                     color: Theme.text-muted;
                     wrap: word-wrap;
                 }
-                Rectangle { height: 12px; }
+                // Spacing before the update actions; none while they are hidden.
+                Rectangle { height: root.updates-ui-visible ? 12px : 0px; }
                 update-actions := VerticalLayout {
                     HorizontalLayout {
-                        height: 32px;
+                        height: root.updates-ui-visible ? 32px : 0px;
                         spacing: 8px;
-                        if root.update-check-available: update-check-button := SettingsButton {
+                        if root.updates-ui-visible && root.update-check-available: update-check-button := SettingsButton {
                             text: root.update-check-label;
                             enabled: !root.update-checking;
                             clicked => { root.check-for-updates(); }
                         }
-                        if root.update-release-visible: SettingsButton {
+                        if root.updates-ui-visible && root.update-release-visible: SettingsButton {
                             text: root.update-release-label;
                             external: true;
                             clicked => { root.open-update-release(); }
                         }
                     }
-                    Rectangle { height: 8px; }
+                    Rectangle { height: root.updates-ui-visible ? 8px : 0px; }
                     update-status-container := Rectangle {
                         width: parent.width;
+                        visible: root.updates-ui-visible;
                         // Idle version information is already shown in the
                         // product header's version chip. Collapse only this
                         // status row while idle; the update button stays above.
-                        height: root.update-status == "" ? 0px : update-status-label.preferred-height;
+                        height: !root.updates-ui-visible || root.update-status == "" ? 0px : update-status-label.preferred-height;
                         update-status-label := Text {
                             width: parent.width;
                             text: root.update-status;
@@ -2092,8 +2115,8 @@ export component SettingsWindow inherits Window {
                             wrap: word-wrap;
                         }
                     }
-                    Rectangle { height: root.update-status == "" ? 0px : 8px; }
-                    if !root.store-build && root.update-check-available: Card {
+                    Rectangle { height: !root.updates-ui-visible || root.update-status == "" ? 0px : 8px; }
+                    if root.updates-ui-visible && !root.store-build && root.update-check-available: Card {
                         SettingsRow {
                             title: root.update-auto-label;
                             description: root.update-auto-description;

@@ -625,10 +625,43 @@ mod tests {
         let setup = source_between(INSTALLER_SCRIPT, "[Setup]", "[Languages]");
         assert!(setup.contains("DisableWelcomePage=yes"));
         assert!(setup.contains("DisableReadyPage=yes"));
+        // A successful interactive install closes Setup without a Done click;
+        // Inno still shows its native Finished page when a restart is needed.
         assert!(setup.contains("DisableFinishedPage=yes"));
+        assert!(setup.contains("ShowLanguageDialog=yes"));
+        assert!(setup.contains("WizardSizePercent=125"));
+        assert!(setup.contains("WizardSmallImageFile=\n"));
+        assert!(!setup.contains("aum.png"));
+        assert!(setup.contains("WizardStyle=modern dynamic windows11 hidebevels"));
         assert!(setup.contains("DisableDirPage=yes"));
         assert!(setup.contains("UsePreviousAppDir=yes"));
-        assert!(INSTALLER_SCRIPT.contains("LicenseFile=..\\..\\LICENSE"));
+        assert!(INSTALLER_SCRIPT.contains("LicenseFile={#StageDir}\\LICENSE"));
+        let files = source_between(INSTALLER_SCRIPT, "[Files]", "[Icons]");
+        assert!(files.contains("Source: \"{#StageDir}\\aum.ico\"; Flags: dontcopy"));
+
+        let compact_page = source_between(
+            INSTALLER_SCRIPT,
+            "function IsCompactPage",
+            "procedure CaptureLayoutMetrics",
+        );
+        assert!(compact_page.contains("PageID = wpInstalling"));
+        assert!(compact_page.contains("not PrepareFailurePending"));
+        assert!(compact_page.contains("not WizardForm.PreparingYesRadio.Visible"));
+        assert!(!compact_page.contains("wpLicense"));
+        assert!(!compact_page.contains("wpFinished"));
+        let layout = source_between(
+            INSTALLER_SCRIPT,
+            "procedure LayoutLicensePage",
+            "procedure StopAutoAdvanceTimer",
+        );
+        assert!(layout.contains("WizardForm.LicenseMemo.SetBounds"));
+        assert!(layout.contains("WizardForm.LicenseAcceptedRadio.Visible := False"));
+        assert!(layout.contains("WizardForm.ProgressGauge.SetBounds"));
+        assert!(layout.contains("WizardForm.StatusLabel.SetBounds"));
+        assert!(layout.contains("WizardForm.Width := WizardDefaultWidth"));
+        assert!(layout.contains("WizardForm.ClientWidth := ScaleX(CompactClientWidth)"));
+        assert!(INSTALLER_SCRIPT.contains("InitializeBitmapImageFromIcon(BrandIcon"));
+        assert!(INSTALLER_SCRIPT.contains("WizardForm.CancelButton.Visible := True"));
         assert!(!INSTALLER_SCRIPT.contains("\n[Run]\n"));
         assert!(PHASE_B_DOC.contains("`/DIR`"));
         assert!(PHASE_B_DOC.contains("UsePreviousAppDir=yes"));
@@ -636,16 +669,37 @@ mod tests {
 
         let transition = source_between(
             INSTALLER_SCRIPT,
-            "procedure AutoAdvanceTimerProc",
+            "procedure AdvanceWizard",
             "procedure RetryPreparationClick",
         );
+        assert!(transition.contains("if not MayAutoAdvance(CurrentWizardPageID) then exit"));
         assert!(transition.contains("WizardForm.NextButton.Visible := True"));
         assert!(transition.contains("WizardForm.NextButton.CanFocus"));
         assert!(transition.contains("SendMessageW(WizardForm.NextButton.Handle, BM_CLICK"));
         assert!(transition.contains("CurrentWizardPageID = PreviousPageID"));
-        assert!(transition.contains("WizardForm.LicenseAcceptedRadio.Checked"));
         assert!(transition.contains("StopAutoAdvanceTimer"));
         assert!(!transition.contains("PostMessageW"));
+
+        // Acceptance is a single explicit user action, never automatic.
+        let accept = source_between(
+            INSTALLER_SCRIPT,
+            "procedure AcceptLicenseClick",
+            "procedure RetryPreparationClick",
+        );
+        assert!(accept.contains("CurrentWizardPageID <> wpLicense"));
+        assert!(accept.contains("WizardForm.LicenseAcceptedRadio.Checked := True"));
+        assert_eq!(
+            INSTALLER_SCRIPT
+                .matches("LicenseAcceptedRadio.Checked := True")
+                .count(),
+            1
+        );
+        assert!(INSTALLER_SCRIPT.contains("AcceptButton.OnClick := @AcceptLicenseClick"));
+        assert!(!INSTALLER_SCRIPT.contains("AcceptButton.Default := True"));
+        for language in ["ukrainian", "english", "polish", "russian"] {
+            assert!(INSTALLER_SCRIPT.contains(&format!("{language}.AcceptAndInstall=")));
+            assert!(INSTALLER_SCRIPT.contains(&format!("{language}.InstallComplete=")));
+        }
 
         for language in ["ukrainian", "english", "polish", "russian"] {
             assert!(INSTALLER_SCRIPT.contains(&format!("{language}.RetryPreparation=")));
@@ -659,6 +713,180 @@ mod tests {
             "procedure InitializeWizard",
         );
         assert!(scheduler.contains("SetTimer(0, 0, 150"));
+        assert!(scheduler.contains("if WizardSilent or not MayAutoAdvance(CurPageID) then exit"));
+    }
+
+    /// Native QA: the license opened scrolled to the end (Inno 6.7.3's
+    /// styled recolour selects all text), hiding "MIT License".
+    #[test]
+    fn license_view_starts_at_top_with_aum_accessible_label() {
+        let reset = source_between(
+            INSTALLER_SCRIPT,
+            "procedure ResetLicenseViewToTop",
+            "function InstallingContentHeight",
+        );
+        assert!(reset.contains("SendMessageW(WizardForm.LicenseMemo.Handle, EM_SETSEL, 0, 0)"));
+        assert!(
+            reset.contains("SendMessageW(WizardForm.LicenseMemo.Handle, WM_VSCROLL, SB_TOP, 0)")
+        );
+        // No delays or timers: a direct native reset only.
+        assert!(!reset.contains("Sleep") && !reset.contains("SetTimer"));
+        assert!(INSTALLER_SCRIPT.contains("EM_SETSEL = $00B1;"));
+        assert!(INSTALLER_SCRIPT.contains("WM_VSCROLL = $0115;"));
+        assert!(INSTALLER_SCRIPT.contains("SB_TOP = 6;"));
+
+        // The reset runs on the license page after layout and focus.
+        let page_change = source_between(
+            INSTALLER_SCRIPT,
+            "procedure CurPageChanged(CurPageID: Integer)",
+            "procedure DeinitializeSetup",
+        );
+        let layout = page_change
+            .find("ApplyWizardLayout(CurPageID);\n\n  RetryButton")
+            .unwrap();
+        let focus = page_change
+            .find("WizardForm.ActiveControl := WizardForm.LicenseMemo;")
+            .unwrap();
+        let reset_call = page_change.find("ResetLicenseViewToTop;").unwrap();
+        assert!(layout < focus && focus < reset_call);
+        assert!(page_change[reset_call..].contains("StartAutoAdvanceTimer(CurPageID)"));
+        // One call site (the other match is the procedure declaration).
+        assert_eq!(
+            INSTALLER_SCRIPT.matches("ResetLicenseViewToTop;").count(),
+            2
+        );
+        assert_eq!(
+            INSTALLER_SCRIPT
+                .matches("procedure ResetLicenseViewToTop;")
+                .count(),
+            1
+        );
+
+        // The license text itself is never altered by the script.
+        assert!(!INSTALLER_SCRIPT.contains("LicenseMemo.Text :="));
+        assert!(!INSTALLER_SCRIPT.contains("LicenseMemo.Lines"));
+        assert!(!INSTALLER_SCRIPT.contains("LicenseMemo.RTFText"));
+
+        // The hidden label remains the viewer's accessible name, with AUM's
+        // instruction in all four languages for both builds.
+        assert!(
+            INSTALLER_SCRIPT.contains(
+                "WizardForm.LicenseLabel1.Caption := CustomMessage('LicenseViewerLabel');"
+            )
+        );
+        for language in ["ukrainian", "english", "polish", "russian"] {
+            let lines: Vec<_> = INSTALLER_SCRIPT
+                .lines()
+                .filter(|line| line.starts_with(&format!("{language}.LicenseViewerLabel=")))
+                .collect();
+            assert_eq!(lines.len(), 1, "{language}: one production message");
+            assert!(lines.iter().all(|line| line.contains("MIT")));
+        }
+    }
+
+    /// The language list is always offered interactively, preselecting the
+    /// Windows UI language (not a previous install's) with English fallback.
+    #[test]
+    fn language_dialog_always_shown_with_windows_default_and_english_fallback() {
+        let setup = source_between(INSTALLER_SCRIPT, "[Setup]", "[Languages]");
+        assert!(setup.contains("\nShowLanguageDialog=yes\n"));
+        assert!(setup.contains("\nUsePreviousLanguage=no\n"));
+        assert!(!setup.contains("LanguageDetectionMethod="));
+        let languages = source_between(INSTALLER_SCRIPT, "[Languages]", "[CustomMessages]");
+        let names: Vec<_> = languages
+            .lines()
+            .filter_map(|line| line.strip_prefix("Name: \""))
+            .map(|rest| rest.split('"').next().unwrap())
+            .collect();
+        assert_eq!(names, ["english", "ukrainian", "polish", "russian"]);
+    }
+
+    /// Regression for the native QA dead end: with Next hidden, Inno does
+    /// not skip the disabled Welcome page by itself, so the timer must.
+    #[test]
+    fn hidden_welcome_advances_but_license_needs_explicit_acceptance() {
+        let gate = source_between(
+            INSTALLER_SCRIPT,
+            "function MayAutoAdvance",
+            "procedure ShowManualInstallFallback",
+        );
+        // No-automation pages are exactly Inno-driven ones; Welcome is not
+        // among them, so Welcome -> License always proceeds.
+        assert!(
+            gate.contains("if PageID in [wpPreparing, wpInstalling, wpInfoAfter, wpFinished] then")
+        );
+        assert!(!gate.contains("wpWelcome"));
+        // The license may advance only on recorded acceptance.
+        assert!(gate.contains(
+            "else if PageID = wpLicense then\n    Result := WizardForm.LicenseAcceptedRadio.Checked"
+        ));
+        assert!(gate.contains("else\n    Result := True;"));
+
+        // Every automatic and programmatic Next path uses that gate.
+        let timer = source_between(
+            INSTALLER_SCRIPT,
+            "procedure AutoAdvanceTimerProc",
+            "procedure AcceptLicenseClick",
+        );
+        assert!(timer.contains("not MayAutoAdvance(AutoAdvancePageID) then exit"));
+        assert!(timer.contains("AutoAdvancePageID <> CurrentWizardPageID"));
+        assert!(!timer.contains("LicenseAcceptedRadio.Checked :="));
+        let advance = source_between(
+            INSTALLER_SCRIPT,
+            "procedure AdvanceWizard",
+            "procedure AutoAdvanceTimerProc",
+        );
+        assert!(advance.starts_with(
+            "procedure AdvanceWizard;\nvar\n  PreviousPageID: Integer;\nbegin\n  if not MayAutoAdvance(CurrentWizardPageID) then exit;"
+        ));
+        assert_eq!(
+            INSTALLER_SCRIPT
+                .matches("SendMessageW(WizardForm.NextButton.Handle, BM_CLICK")
+                .count(),
+            1,
+            "the gated AdvanceWizard is the only Next click"
+        );
+
+        // No automatic acceptance: the only write is the explicit click, and
+        // the radios stay hidden so no keyboard path reaches them.
+        let accept = source_between(
+            INSTALLER_SCRIPT,
+            "procedure AcceptLicenseClick",
+            "procedure RetryPreparationClick",
+        );
+        let checked = accept
+            .find("WizardForm.LicenseAcceptedRadio.Checked := True")
+            .expect("explicit acceptance");
+        // Explicit acceptance -> installation via the gated Next path.
+        let advance_call = accept
+            .find("AdvanceWizard;")
+            .expect("advance after acceptance");
+        assert!(checked < advance_call);
+        assert!(INSTALLER_SCRIPT.contains("WizardForm.LicenseAcceptedRadio.Visible := False"));
+        assert!(INSTALLER_SCRIPT.contains("WizardForm.LicenseNotAcceptedRadio.Visible := False"));
+
+        // No hidden-page dead ends: every interactive page that hides Next
+        // either starts the gated timer or shows AcceptButton (license);
+        // Inno owns Preparing/Installing/Finished navigation.
+        let page_change = source_between(
+            INSTALLER_SCRIPT,
+            "procedure CurPageChanged(CurPageID: Integer)",
+            "procedure DeinitializeSetup",
+        );
+        let hide_next = page_change
+            .rfind("WizardForm.NextButton.Visible := False;")
+            .expect("generic Next hide");
+        let tail = &page_change[hide_next..];
+        assert!(tail.contains("AcceptButton.Visible := True"));
+        assert!(tail.contains("StartAutoAdvanceTimer(CurPageID)"));
+        let welcome_layout = source_between(
+            INSTALLER_SCRIPT,
+            "procedure ApplyWizardLayout",
+            "procedure StopAutoAdvanceTimer",
+        );
+        assert!(
+            welcome_layout.contains("if (PageID = wpWelcome) or (PageID = wpFinished) then begin")
+        );
     }
 
     #[test]
@@ -832,6 +1060,283 @@ mod tests {
         assert!(
             preparation.find("PrepareFailurePending := False;").unwrap()
                 < preparation.find("FailPreparation(").unwrap()
+        );
+    }
+
+    #[test]
+    fn compact_uninstaller_keeps_native_progress_and_data_consent() {
+        let form = source_between(
+            INSTALLER_SCRIPT,
+            "procedure InitializeUninstallProgressForm",
+            "function WriteCompletedMigrationMarker",
+        );
+        // Silent uninstall shows no form; interactive uses the brand row and
+        // Inno's own status text and real progress bar.
+        assert!(form.contains("if UninstallSilent then exit;"));
+        assert!(form.contains("Form.MainPanel.Visible := False"));
+        assert!(form.contains("ExpandConstant('{app}\\aum.ico')"));
+        assert!(form.contains("Form.StatusLabel.SetBounds"));
+        assert!(form.contains("Form.ProgressBar.SetBounds"));
+        assert!(!form.contains("CancelButton.Visible := False"));
+        // It never deletes, waits on mutexes or touches registry itself.
+        for forbidden in [
+            "DeleteFile",
+            "RemoveDir",
+            "RegDelete",
+            "RegWrite",
+            "Mutex",
+            "MsgBox",
+        ] {
+            assert!(!form.contains(forbidden), "{forbidden}");
+        }
+        let files = source_between(INSTALLER_SCRIPT, "[Files]", "[Icons]");
+        assert!(files.contains(
+            "Source: \"{#StageDir}\\aum.ico\"; DestDir: \"{app}\"; Flags: ignoreversion"
+        ));
+
+        // Data stays by default: the prompt is interactive-only and defaults to No.
+        let data = source_between(
+            INSTALLER_SCRIPT,
+            "procedure CurUninstallStepChanged",
+            "\nend;\n",
+        );
+        assert!(data.contains("if UninstallSilent then"));
+        assert!(data.contains("MB_YESNO or MB_DEFBUTTON2"));
+        assert!(INSTALLER_SCRIPT.contains("WaitForAumReservation(not UninstallSilent, True"));
+    }
+
+    #[test]
+    fn uninstall_data_prompt_shows_the_expanded_data_path() {
+        // CustomMessages are not constant-expanded by Inno, so a literal
+        // {userappdata} would reach the dialog. The path comes in as %1.
+        let messages: Vec<&str> = INSTALLER_SCRIPT
+            .lines()
+            .filter(|line| line.contains(".RemoveSettings="))
+            .collect();
+        assert_eq!(messages.len(), 4, "one production message per language");
+        for line in &messages {
+            assert!(!line.contains('{'), "unexpanded constant: {line}");
+        }
+        for language in ["ukrainian", "english", "polish", "russian"] {
+            let prefix = format!("{language}.RemoveSettings=");
+            assert!(
+                messages.iter().any(|line| line.starts_with(&prefix)),
+                "{language} prompt"
+            );
+        }
+        let data = source_between(
+            INSTALLER_SCRIPT,
+            "procedure CurUninstallStepChanged",
+            "\nend;\n",
+        );
+        assert!(data.contains("DataDir := ExpandConstant('{#AppDataDirectory}');"));
+        assert!(data.contains(
+            "MsgBox(FmtMessage(CustomMessage('RemoveSettings'), [DataDir]), mbConfirmation, MB_YESNO or MB_DEFBUTTON2)"
+        ));
+    }
+
+    #[test]
+    fn production_setup_filename_is_generated_not_literal() {
+        const PRODUCTION_BUILDER: &str =
+            include_str!("../../../packaging/windows/build-installer.ps1");
+        // ISPP does not expand {#...} inside a #define string literal.
+        for line in INSTALLER_SCRIPT.lines() {
+            let line = line.trim_start();
+            if line.starts_with("#define") {
+                assert!(!line.contains("{#"), "unexpanded ISPP placeholder: {line}");
+            }
+        }
+        assert!(INSTALLER_SCRIPT.contains(
+            "#define OutputBaseFilename \"AgentUsageMonitor-\" + AppVersion + \"-win-x64-setup\""
+        ));
+        let setup = source_between(INSTALLER_SCRIPT, "[Setup]", "[Languages]");
+        assert!(setup.contains("OutputBaseFilename={#OutputBaseFilename}"));
+        assert!(setup.contains("OutputDir={#OutputDir}"));
+        // The production builder expects exactly the name Inno generates.
+        assert!(
+            PRODUCTION_BUILDER.contains(
+                "$setup = Join-Path $out \"AgentUsageMonitor-$version-win-x64-setup.exe\""
+            )
+        );
+        assert!(
+            PRODUCTION_BUILDER
+                .contains("\"/DAppVersion=$version\" \"/DStageDir=$stage\" \"/DOutputDir=$out\"")
+        );
+        assert!(PRODUCTION_BUILDER.contains("ISCC did not produce the expected installer"));
+    }
+
+    #[test]
+    fn setup_never_overwrites_autostart_and_uninstall_removes_only_owned_value() {
+        // A [Registry] value entry is written on every install (dontcreatekey
+        // only skips a missing key), which replaced an existing Run command.
+        let registry = source_between(INSTALLER_SCRIPT, "[Registry]", "[UninstallDelete]");
+        let active: Vec<&str> = registry
+            .lines()
+            .map(str::trim)
+            .skip(1)
+            .filter(|line| !line.is_empty() && !line.starts_with(';'))
+            .collect();
+        assert_eq!(active.len(), 2, "{active:?}");
+        for line in &active {
+            assert!(
+                !line.contains("{#RunKey}") && !line.contains("{#RunValueName}"),
+                "{line}"
+            );
+            assert!(!line.contains("CurrentVersion\\Run"), "{line}");
+            assert!(!line.contains("ValueType: string"), "{line}");
+        }
+        // Setup writes the Run value only to drop a migrated legacy bridge
+        // flag from a command it already proved belongs to the old install;
+        // the only other write restores another copy's value at uninstall.
+        assert_eq!(
+            INSTALLER_SCRIPT
+                .matches("RegWriteStringValue(HKCU, '{#RunKey}'")
+                .count(),
+            2
+        );
+        assert!(INSTALLER_SCRIPT.contains(
+            "if RegWriteStringValue(HKCU, '{#RunKey}', '{#RunValueName}', ForeignRunValue) then"
+        ));
+        let migrated = source_between(
+            INSTALLER_SCRIPT,
+            "procedure RemoveMigratedRunFlag",
+            "\nend;\n",
+        );
+        assert!(migrated.contains("if not (LegacyRunOwned and MigrationMarkerReady) then exit;"));
+        // Uninstall deletes only a value that starts this installation (or the
+        // empty value older installers wrote); another copy's value stays.
+        let owned = source_between(
+            INSTALLER_SCRIPT,
+            "function RunValueOwnedByInstall",
+            "\nend;\n",
+        );
+        assert!(owned.contains("if Trim(Command) = '' then begin"));
+        assert!(owned.contains(
+            "Result := CompareText(ExpandFileName(Target), ExpandFileName(ExpectedExe)) = 0;"
+        ));
+        let remove = source_between(
+            INSTALLER_SCRIPT,
+            "procedure RemoveOwnedRunValue",
+            "\nend;\n",
+        );
+        assert!(remove.contains(
+            "if not RunValueOwnedByInstall(Command, ExpandConstant('{app}\\{#AppExe}')) then exit;"
+        ));
+        assert!(remove.contains("RegDeleteValue(HKCU, '{#RunKey}', '{#RunValueName}')"));
+        assert_eq!(
+            INSTALLER_SCRIPT
+                .matches("\n  RemoveOwnedRunValue();\n")
+                .count(),
+            1
+        );
+        let step = source_between(
+            INSTALLER_SCRIPT,
+            "procedure CurUninstallStepChanged",
+            "\nend;\n",
+        );
+        let call = step
+            .find("RemoveOwnedRunValue();")
+            .expect("uninstall-only call");
+        assert!(
+            call > step
+                .find("if CurUninstallStep <> usPostUninstall then")
+                .unwrap()
+        );
+        assert!(call < step.find("if UninstallSilent then").unwrap());
+        // The running-instance guard precedes every uninstall step.
+        assert!(
+            INSTALLER_SCRIPT
+                .contains("Result := WaitForAumReservation(not UninstallSilent, True, ErrorText);")
+        );
+    }
+
+    #[test]
+    fn legacy_uninstall_log_cannot_delete_another_copys_run_value() {
+        // v0.1.0-v0.2.0 logged an unconditional uninsdeletevalue for the Run
+        // value; Inno appends to that log on upgrade and runs it between
+        // usUninstall and usPostUninstall. The log itself is never edited.
+        assert!(
+            !INSTALLER_SCRIPT
+                .lines()
+                .any(|line| line.trim_start().starts_with("UninstallLogMode=")),
+            "keep Inno's default append log mode"
+        );
+        let save = source_between(
+            INSTALLER_SCRIPT,
+            "procedure SaveForeignRunValue",
+            "\nend;\n",
+        );
+        assert!(save.contains("ForeignRunValueSaved := False;"));
+        let owned = save
+            .find(
+                "if RunValueOwnedByInstall(Command, ExpandConstant('{app}\\{#AppExe}')) then exit;",
+            )
+            .expect("owned values are not kept");
+        assert!(owned < save.find("ForeignRunValueSaved := True;").unwrap());
+        for forbidden in ["RegWrite", "RegDelete"] {
+            assert!(!save.contains(forbidden), "{forbidden}");
+        }
+        let restore = source_between(
+            INSTALLER_SCRIPT,
+            "procedure RestoreForeignRunValue",
+            "\nend;\n",
+        );
+        let once = restore
+            .find("ForeignRunValueSaved := False;")
+            .expect("restore at most once");
+        let present = restore
+            .find("if RegValueExists(HKCU, '{#RunKey}', '{#RunValueName}') then exit;")
+            .expect("an existing value is never overwritten");
+        let write = restore
+            .find("RegWriteStringValue(HKCU, '{#RunKey}', '{#RunValueName}', ForeignRunValue)")
+            .expect("restore writes the saved command");
+        assert!(once < present && present < write);
+        assert!(!restore.contains("RegDelete"));
+
+        let step = source_between(
+            INSTALLER_SCRIPT,
+            "procedure CurUninstallStepChanged",
+            "\nend;\n",
+        );
+        let snapshot = step
+            .find("if CurUninstallStep = usUninstall then begin\n    SaveForeignRunValue();\n    exit;\n  end;")
+            .expect("snapshot at usUninstall, before the log runs");
+        let post = step
+            .find("if CurUninstallStep <> usPostUninstall then")
+            .unwrap();
+        let restored = step.find("  RestoreForeignRunValue();").expect("restore");
+        let removed = step.find("  RemoveOwnedRunValue();").expect("remove owned");
+        assert!(snapshot < post && post < restored && restored < removed);
+        assert!(restored < step.find("if UninstallSilent then").unwrap());
+        let fallback = source_between(
+            INSTALLER_SCRIPT,
+            "procedure DeinitializeUninstall",
+            "\nend;\n",
+        );
+        assert!(fallback.contains("RestoreForeignRunValue();"));
+    }
+
+    #[test]
+    fn production_script_carries_no_isolated_qa_identity() {
+        // The isolated QA installer variant is not part of the production
+        // script: no QA build switch, identity, launch arguments or keys.
+        for forbidden in [
+            "AumQaBuild",
+            "AumInstallerQA",
+            "AUM Installer QA",
+            "AUM-Installer-QA",
+            "--qa-isolated",
+            "--qa-data-dir",
+            "RemoveEmptyQaRegistryKeys",
+            "QaPathsAreIsolated",
+        ] {
+            assert!(!INSTALLER_SCRIPT.contains(forbidden), "{forbidden}");
+        }
+        let setup = source_between(INSTALLER_SCRIPT, "[Setup]", "[Languages]");
+        assert!(setup.contains("AppId={#AppIdValue}"));
+        assert!(
+            INSTALLER_SCRIPT
+                .contains("#define AppIdValue \"{{11666F0A-E4E2-413E-B875-2472A4EFDB84}\"")
         );
     }
 

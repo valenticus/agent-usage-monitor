@@ -2,6 +2,13 @@
 
 use std::time::Duration;
 
+/// Application update checks are not released in v0.3.0. While false, the
+/// Settings update controls are hidden and no manual, startup or automatic
+/// check runs, whatever the saved settings say. The checker, its settings
+/// fields and strings stay for a later release. Microsoft Store updates and
+/// installer upgrades do not depend on this module.
+pub const APP_UPDATES_ENABLED: bool = false;
+
 pub const AUTOMATIC_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const CLOCK_SKEW_TOLERANCE_SECONDS: i64 = 5 * 60;
 
