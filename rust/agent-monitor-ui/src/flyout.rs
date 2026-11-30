@@ -954,24 +954,20 @@ fn read_no_activate(_window: &MainWindow) -> Option<bool> {
 
 /// Explicit tray activation brings the flyout forward using ordinary Windows
 /// foreground rules; it does not establish a topmost Z-order band.
+#[cfg(windows)]
 fn activate_window(window: &MainWindow) {
-    #[cfg(windows)]
-    {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        use windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
-        let handle = window.window().window_handle();
-        let Ok(handle) = handle.window_handle() else {
-            return;
-        };
-        let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-            return;
-        };
-        unsafe {
-            let _ = SetForegroundWindow(handle.hwnd.get() as _);
-        }
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+    let handle = window.window().window_handle();
+    let Ok(handle) = handle.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return;
+    };
+    unsafe {
+        let _ = SetForegroundWindow(handle.hwnd.get() as _);
     }
-    #[cfg(not(windows))]
-    let _ = window;
 }
 
 #[cfg(not(windows))]

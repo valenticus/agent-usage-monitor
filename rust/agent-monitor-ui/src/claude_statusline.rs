@@ -480,6 +480,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 
+    #[cfg(windows)]
     #[test]
     fn suggested_command_has_one_fixed_quoted_shape() {
         assert_eq!(
@@ -510,6 +511,7 @@ mod tests {
     /// Accepted: embedded spaces, `( )`, `+ , @`, non-ASCII letters; each one
     /// stays a single quoted literal word with no shell-active character.
     /// Refused: `& ; $ % ! ^` and the other shell metacharacters.
+    #[cfg(windows)]
     #[test]
     fn bridge_paths_with_shell_metacharacters_are_refused_not_escaped() {
         for accepted in [
@@ -555,10 +557,13 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn snippet_is_valid_json_and_recognised_as_aum() {
         for directory in [r"C:\Users\me\AUM", r"C:\Program Files (x86)\AUM"] {
             let command = suggested_command(false, Some(Path::new(directory))).unwrap();
+            assert!(command.starts_with("C':/"));
+            assert!(command.ends_with(".exe'"));
             let snippet = setting_snippet(&command);
             let parsed: Value = serde_json::from_str(&format!("{{{snippet}}}")).unwrap();
             assert_eq!(parsed["statusLine"]["type"], "command");
@@ -568,6 +573,29 @@ mod tests {
                 StatusLineState::ConfiguredForAum
             );
         }
+    }
+
+    #[test]
+    fn generated_alias_snippet_round_trips_on_any_platform() {
+        let command = suggested_command(true, None).unwrap();
+        let snippet = setting_snippet(&command);
+        let document = format!("{{{snippet}}}");
+        let parsed: Value = serde_json::from_str(&document).unwrap();
+        assert_eq!(parsed["statusLine"]["type"], "command");
+        assert_eq!(parsed["statusLine"]["command"], command.as_str());
+        assert_eq!(
+            classify(document.as_bytes()),
+            StatusLineState::ConfiguredForAum
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unpackaged_bridge_command_rejects_unix_executable_directory() {
+        assert_eq!(
+            suggested_command(false, Some(Path::new("/opt/Agent Usage Monitor"))),
+            Err(CommandError::UnsupportedLocation)
+        );
     }
 
     /// The generated command actually runs, with stdin passed through, in
@@ -673,6 +701,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn user_settings_path_honours_an_absolute_config_dir_only() {
         // Reads the real environment only to build a path; nothing is opened.

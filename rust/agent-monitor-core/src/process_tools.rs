@@ -37,6 +37,7 @@ pub fn system_tool_path(relative: &str) -> Result<PathBuf, String> {
     ))
 }
 
+#[cfg(any(windows, test))]
 fn join_tool(directory: &Path, relative: &str) -> Result<PathBuf, String> {
     let tool = Path::new(relative);
     if relative.is_empty()
@@ -55,6 +56,7 @@ fn join_tool(directory: &Path, relative: &str) -> Result<PathBuf, String> {
 /// the required size including the NUL when it is too small, and 0 on error.
 /// Grows the buffer as needed (long paths included) and requires an absolute
 /// result.
+#[cfg(any(windows, test))]
 fn read_system_directory(mut query: impl FnMut(&mut [u16]) -> u32) -> Result<PathBuf, String> {
     let mut buffer: Vec<u16> = vec![0; 260];
     for _ in 0..4 {
@@ -88,6 +90,7 @@ fn read_system_directory(mut query: impl FnMut(&mut [u16]) -> u32) -> Result<Pat
 /// expanded inside quotes and `"` cannot be quoted, so paths containing them
 /// (or control characters) are refused. Arguments must be plain tokens
 /// (letters, digits, `-`, `/`, `:`, `.`, `_`).
+#[cfg(windows)]
 pub fn cmd_shim_command_line(path: &Path, arguments: &[&str]) -> Result<String, String> {
     if !path.is_absolute() {
         return Err(format!("shim path is not absolute: {}", path.display()));
@@ -194,9 +197,35 @@ mod tests {
             .is_err()
         );
         assert!(read_system_directory(|_| 70_000).is_err());
-        assert!(join_tool(Path::new(r"C:\Windows\System32"), "").is_err());
-        assert!(join_tool(Path::new(r"C:\Windows\System32"), r"..\cmd.exe").is_err());
-        assert!(join_tool(Path::new(r"C:\Windows\System32"), r"C:\cmd.exe").is_err());
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn system_tool_paths_require_plain_relative_components() {
+        #[cfg(windows)]
+        let (directory, tool, traversal, absolute) = (
+            r"C:\Windows\System32",
+            "cmd.exe",
+            r"..\cmd.exe",
+            r"C:\cmd.exe",
+        );
+        #[cfg(unix)]
+        let (directory, tool, traversal, absolute) = ("/usr/bin", "sh", "../sh", "/bin/sh");
+
+        let directory = Path::new(directory);
+        assert_eq!(join_tool(directory, tool).unwrap(), directory.join(tool));
+        for invalid in ["", traversal, absolute] {
+            assert!(join_tool(directory, invalid).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_system_utilities_are_unavailable() {
+        assert_eq!(
+            system_tool_path("cmd.exe").unwrap_err(),
+            "cmd.exe: Windows system utilities are unavailable"
+        );
     }
 
     #[cfg(windows)]

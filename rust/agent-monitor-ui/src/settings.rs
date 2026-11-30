@@ -711,9 +711,10 @@ mod tests {
 
     #[test]
     fn store_and_exe_builds_use_separate_data_folders() {
-        let unpackaged = Path::new(r"C:\Users\u\AppData\Roaming\Agent Usage Monitor");
-        let local_state =
-            PathBuf::from(r"C:\Users\u\AppData\Local\Packages\Pfn_sfbqfhxtgjc58\LocalState");
+        let root = std::path::absolute("test-settings").unwrap();
+        let unpackaged = root.join("Roaming").join(UNPACKAGED_FOLDER);
+        let unpackaged = unpackaged.as_path();
+        let local_state = root.join("Packages").join("LocalState");
         // EXE builds: the existing path, exactly.
         assert_eq!(
             resolve_data_directory(PackageState::Unpackaged, unpackaged, || None),
@@ -767,10 +768,18 @@ mod tests {
 
     #[test]
     fn only_confirmed_unpackaged_processes_write_the_exe_settings() {
-        let unpackaged = Path::new(r"C:\Roaming\Agent Usage Monitor");
+        let root = std::path::absolute("test-settings").unwrap();
+        let roaming = root.join("Roaming");
+        let unpackaged = roaming.join(UNPACKAGED_FOLDER);
+        let unpackaged = unpackaged.as_path();
         let exe_file = unpackaged.join("settings.json");
-        let exe_file_other_case = Path::new(r"c:\roaming\agent usage monitor\SETTINGS.json");
-        let store_file = Path::new(r"C:\Local\Packages\Pfn\LocalState\settings.json");
+        let exe_file_other_case = roaming
+            .join(UNPACKAGED_FOLDER.to_ascii_lowercase())
+            .join("SETTINGS.json");
+        let store_file = root
+            .join("Packages")
+            .join("LocalState")
+            .join("settings.json");
         assert!(write_allowed_for(
             PackageState::Unpackaged,
             &exe_file,
@@ -778,13 +787,15 @@ mod tests {
         ));
         for state in [PackageState::Packaged, PackageState::Unknown] {
             assert!(!write_allowed_for(state, &exe_file, unpackaged));
-            assert!(!write_allowed_for(state, exe_file_other_case, unpackaged));
-            assert!(write_allowed_for(state, store_file, unpackaged));
+            assert!(!write_allowed_for(state, &exe_file_other_case, unpackaged));
+            assert!(write_allowed_for(state, &store_file, unpackaged));
         }
         // A sibling folder with a longer name is not "inside".
         assert!(write_allowed_for(
             PackageState::Packaged,
-            Path::new(r"C:\Roaming\Agent Usage Monitor 2\settings.json"),
+            &roaming
+                .join(format!("{UNPACKAGED_FOLDER} 2"))
+                .join("settings.json"),
             unpackaged
         ));
     }

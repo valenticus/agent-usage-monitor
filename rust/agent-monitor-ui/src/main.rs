@@ -24,6 +24,7 @@ slint::include_modules!();
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1415,29 +1416,33 @@ fn main() -> Result<(), slint::PlatformError> {
         },
     );
 
-    let tray_display_notifier = native_tray.notifier();
-    let tray_display_snapshot = current.clone();
-    let tray_display_config = config.clone();
-    let tray_icon_timer = slint::Timer::default();
-    tray_icon_timer.start(
-        slint::TimerMode::Repeated,
-        Duration::from_secs(1),
-        move || {
-            if let Ok(snapshot) = tray_display_snapshot.lock() {
-                let settings = lock_settings(&tray_display_config);
-                tray_display_notifier.update_icon(
-                    snapshot.tray_values(
-                        settings.codex_enabled,
-                        settings.claude_enabled,
-                        now_unix(),
-                    ),
-                    !system_light(&settings),
-                    settings.warning_threshold,
-                    settings.critical_threshold,
-                );
-            }
-        },
-    );
+    #[cfg(windows)]
+    let _tray_icon_timer = {
+        let tray_display_notifier = native_tray.notifier();
+        let tray_display_snapshot = current.clone();
+        let tray_display_config = config.clone();
+        let tray_icon_timer = slint::Timer::default();
+        tray_icon_timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_secs(1),
+            move || {
+                if let Ok(snapshot) = tray_display_snapshot.lock() {
+                    let settings = lock_settings(&tray_display_config);
+                    tray_display_notifier.update_icon(
+                        snapshot.tray_values(
+                            settings.codex_enabled,
+                            settings.claude_enabled,
+                            now_unix(),
+                        ),
+                        !system_light(&settings),
+                        settings.warning_threshold,
+                        settings.critical_threshold,
+                    );
+                }
+            },
+        );
+        tray_icon_timer
+    };
 
     let theme_window = window.as_weak();
     let theme_preview = preview_window.as_weak();
@@ -1543,6 +1548,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
     // The flyout starts hidden: run the loop without showing any window
     // (ComponentHandle::run() would show the flyout).
+    #[cfg(windows)]
     let settings_layout_timer = {
         let panel = settings_window.as_weak();
         let timer = slint::Timer::default();
@@ -1553,7 +1559,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 if let Some(panel) = panel.upgrade() {
                     if panel.window().is_visible() {
                         refresh_settings_layout_if_screen_changed(&panel);
-                        #[cfg(all(windows, debug_assertions))]
+                        #[cfg(debug_assertions)]
                         if QA_GEOMETRY.load(Ordering::Acquire) {
                             log_settings_native_geometry(&panel);
                         }
@@ -1565,6 +1571,7 @@ fn main() -> Result<(), slint::PlatformError> {
     };
 
     let result = slint::run_event_loop_until_quit();
+    #[cfg(windows)]
     drop(settings_layout_timer);
     cancellation.cancel();
     if let Some(worker) = worker {
@@ -4356,8 +4363,22 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn second_common_measurement_fits_content_that_grows_after_initial_layout() {
+        // Model the About note wrapping after its final text lands.
+        assert_second_common_measurement_fits("native text reflow ".repeat(18));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_second_common_measurement_fits_multiline_content() {
+        // Make the content height independent of test-backend font widths.
+        assert_second_common_measurement_fits("Final legal note with more content.\n".repeat(24));
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn assert_second_common_measurement_fits(legal_note: String) {
         i_slint_backend_testing::init_no_event_loop();
         let window = SettingsWindow::new().unwrap();
         // Exercise the update layout kept for a later release (hidden in v0.3.0).
@@ -4377,9 +4398,7 @@ mod tests {
             .window()
             .set_size(slint::LogicalSize::new(720.0, first_measurement));
 
-        // Model text metrics settling after the first measurement: the About
-        // legal note wraps to additional lines only after its final text lands.
-        window.set_legal_note("native text reflow ".repeat(18).into());
+        window.set_legal_note(legal_note.into());
         let settled_required = window.get_required_settings_height();
         assert!(settled_required > first_measurement);
         let (width, common_height) = settings_open_size(720.0, settled_required, None);
@@ -4398,8 +4417,29 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn about_distribution_and_status_layout_is_shared_and_stable() {
+        assert_about_distribution_and_status_layout(apply_about_preview_status);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_about_layout_handles_multiline_status_and_scrolling() {
+        assert_about_distribution_and_status_layout(|window, locale, status| {
+            apply_about_preview_status(window, locale, status);
+            if matches!(status, AboutPreviewStatus::Long) {
+                // Force overflow independently of test-backend font widths.
+                let text = window.get_update_status();
+                window.set_update_status(format!("{text}\n{text}\n{text}\n{text}").into());
+            }
+        });
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn assert_about_distribution_and_status_layout(
+        apply_status: impl Fn(&SettingsWindow, Locale, AboutPreviewStatus),
+    ) {
         i_slint_backend_testing::init_no_event_loop();
         let locales = [Locale::Uk, Locale::En, Locale::Pl, Locale::Ru];
         let distributions = [
@@ -4465,7 +4505,7 @@ mod tests {
                 for status in statuses {
                     configure_about_update_ui(&window, distribution, locale, &UpdateStatus::Idle);
                     if !store {
-                        apply_about_preview_status(&window, locale, status);
+                        apply_status(&window, locale, status);
                     }
                     if store {
                         assert!(!window.get_update_check_available());
