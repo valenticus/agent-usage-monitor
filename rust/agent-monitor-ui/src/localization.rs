@@ -295,6 +295,10 @@ impl Locale {
                 macos_storage_unavailable: "Сховище налаштувань недоступне. У цьому сеансі зміни не можна зберегти.",
                 #[cfg(target_os = "macos")]
                 macos_settings_save_failed: "Не вдалося зберегти зміну. Попередні налаштування збережено. Спробуйте ще раз після відновлення доступу до сховища.",
+                #[cfg(target_os = "macos")]
+                macos_appearance_system: "Системна",
+                #[cfg(target_os = "macos")]
+                macos_appearance_dark: "Темна",
                 about_tagline: "Ліміти Codex і Claude завжди перед очима.",
                 update_check: "Перевірити оновлення",
                 update_checking: "Перевірка оновлень…",
@@ -397,6 +401,10 @@ impl Locale {
                 macos_storage_unavailable: "Settings storage is unavailable. Changes cannot be saved during this session.",
                 #[cfg(target_os = "macos")]
                 macos_settings_save_failed: "The change could not be saved. Your previous settings were preserved. Try again when storage is writable.",
+                #[cfg(target_os = "macos")]
+                macos_appearance_system: "System",
+                #[cfg(target_os = "macos")]
+                macos_appearance_dark: "Dark",
                 about_tagline: "Codex and Claude limits always in sight.",
                 update_check: "Check for updates",
                 update_checking: "Checking for updates…",
@@ -499,6 +507,10 @@ impl Locale {
                 macos_storage_unavailable: "Magazyn ustawień jest niedostępny. W tej sesji nie można zapisać zmian.",
                 #[cfg(target_os = "macos")]
                 macos_settings_save_failed: "Nie udało się zapisać zmiany. Poprzednie ustawienia zachowano. Spróbuj ponownie, gdy zapis będzie możliwy.",
+                #[cfg(target_os = "macos")]
+                macos_appearance_system: "Systemowy",
+                #[cfg(target_os = "macos")]
+                macos_appearance_dark: "Ciemny",
                 about_tagline: "Limity Codex i Claude zawsze na widoku.",
                 update_check: "Sprawdź aktualizacje",
                 update_checking: "Sprawdzanie aktualizacji…",
@@ -601,6 +613,10 @@ impl Locale {
                 macos_storage_unavailable: "Хранилище настроек недоступно. В этом сеансе нельзя сохранить изменения.",
                 #[cfg(target_os = "macos")]
                 macos_settings_save_failed: "Не удалось сохранить изменение. Прежние настройки сохранены. Повторите попытку, когда запись станет доступна.",
+                #[cfg(target_os = "macos")]
+                macos_appearance_system: "Системная",
+                #[cfg(target_os = "macos")]
+                macos_appearance_dark: "Тёмная",
                 about_tagline: "Лимиты Codex и Claude всегда перед глазами.",
                 update_check: "Проверить обновления",
                 update_checking: "Проверка обновлений…",
@@ -726,6 +742,10 @@ pub struct SettingsStrings {
     pub macos_storage_unavailable: &'static str,
     #[cfg(target_os = "macos")]
     pub macos_settings_save_failed: &'static str,
+    #[cfg(target_os = "macos")]
+    pub macos_appearance_system: &'static str,
+    #[cfg(target_os = "macos")]
+    pub macos_appearance_dark: &'static str,
     pub startup_windows_controlled: &'static str,
     pub startup_policy_controlled: &'static str,
     pub about_tagline: &'static str,
@@ -853,6 +873,10 @@ mod tests {
                 strings.macos_storage_unavailable,
                 #[cfg(target_os = "macos")]
                 strings.macos_settings_save_failed,
+                #[cfg(target_os = "macos")]
+                strings.macos_appearance_system,
+                #[cfg(target_os = "macos")]
+                strings.macos_appearance_dark,
                 strings.technologies,
             ] {
                 assert!(!value.is_empty());

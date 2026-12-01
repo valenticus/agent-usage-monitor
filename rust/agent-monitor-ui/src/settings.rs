@@ -18,6 +18,35 @@ pub enum ThemeMode {
     Light,
 }
 
+/// macOS appearance preference. `System` follows the system appearance and is
+/// an automatic preference, not a third visual theme: macOS has exactly two
+/// appearances, native Light and native Dark. Stored in a separate optional
+/// field so the Windows `theme_mode` values and serialization are untouched.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MacosAppearance {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl MacosAppearance {
+    /// The macOS preference for a settings file. An explicit macOS choice
+    /// wins. Otherwise a legacy `theme_mode` is migrated in memory only: the
+    /// default Graphite value (which cannot be told apart from an untouched
+    /// profile) follows the system, an explicit Light stays Light, and the
+    /// explicit Bluish Dark choice stays Dark. Nothing is rewritten until the
+    /// user picks an appearance.
+    pub fn resolve(explicit: Option<Self>, legacy: ThemeMode) -> Self {
+        explicit.unwrap_or(match legacy {
+            ThemeMode::Graphite => Self::System,
+            ThemeMode::Light => Self::Light,
+            ThemeMode::BluishDark => Self::Dark,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Language {
@@ -34,6 +63,9 @@ pub enum Language {
 pub struct AppSettings {
     pub schema_version: u32,
     pub theme_mode: ThemeMode,
+    /// macOS only; never written by other platforms.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub macos_appearance: Option<MacosAppearance>,
     pub language: Language,
     pub codex_enabled: bool,
     pub claude_enabled: bool,
@@ -63,6 +95,7 @@ impl Default for AppSettings {
         Self {
             schema_version: 1,
             theme_mode: ThemeMode::Graphite,
+            macos_appearance: None,
             language: Language::Ukrainian,
             codex_enabled: true,
             claude_enabled: true,
@@ -336,6 +369,7 @@ pub fn sanitize_import(source: &AppSettings) -> AppSettings {
     AppSettings {
         schema_version: 1,
         theme_mode: source.theme_mode,
+        macos_appearance: None,
         language: source.language,
         codex_enabled: source.codex_enabled,
         claude_enabled: source.claude_enabled,
@@ -573,6 +607,37 @@ fn read_bounded(path: &Path, maximum_bytes: u64) -> Result<Vec<u8>, SettingsErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_theme_values_migrate_to_the_two_macos_appearances() {
+        use MacosAppearance::*;
+        assert_eq!(MacosAppearance::resolve(None, ThemeMode::Graphite), System);
+        assert_eq!(MacosAppearance::resolve(None, ThemeMode::Light), Light);
+        assert_eq!(MacosAppearance::resolve(None, ThemeMode::BluishDark), Dark);
+        // An explicit macOS choice always wins over the legacy value.
+        assert_eq!(MacosAppearance::resolve(Some(Dark), ThemeMode::Light), Dark);
+        assert_eq!(
+            MacosAppearance::resolve(Some(System), ThemeMode::BluishDark),
+            System
+        );
+    }
+
+    #[test]
+    fn macos_appearance_is_optional_and_never_serialized_for_windows_profiles() {
+        let defaults = serde_json::to_string(&AppSettings::default()).unwrap();
+        assert!(!defaults.contains("macos_appearance"), "{defaults}");
+        // Files written before the field existed still load unchanged.
+        let loaded: AppSettings = serde_json::from_str(r#"{"theme_mode":"light"}"#).unwrap();
+        assert_eq!(loaded.macos_appearance, None);
+        assert_eq!(loaded.theme_mode, ThemeMode::Light);
+        let chosen = AppSettings {
+            macos_appearance: Some(MacosAppearance::Dark),
+            ..AppSettings::default()
+        };
+        let text = serde_json::to_string(&chosen).unwrap();
+        assert!(text.contains(r#""macos_appearance":"dark""#), "{text}");
+        assert_eq!(serde_json::from_str::<AppSettings>(&text).unwrap(), chosen);
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

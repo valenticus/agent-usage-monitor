@@ -11,6 +11,8 @@ mod flyout;
 mod installer_migration;
 mod localization;
 #[cfg(target_os = "macos")]
+mod macos_appearance;
+#[cfg(target_os = "macos")]
 mod macos_shutdown;
 mod notifications;
 mod packaged;
@@ -26,7 +28,7 @@ slint::include_modules!();
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -514,6 +516,154 @@ fn load_macos_settings(path: PathBuf) -> (AppSettings, PathBuf, MacosSettingsSto
     }
 }
 
+/// Debug-only: renders the Usage window with several Typography families and
+/// logs a hash of each rendering. Equal hashes mean Slint resolved the same
+/// face; this is how the font resolution is verified at runtime.
+/// Enabled with `--qa-font-probe` together with `--qa-snapshot`.
+#[cfg(all(debug_assertions, target_os = "macos"))]
+fn qa_font_probe() {
+    use std::hash::{Hash, Hasher};
+    let windows = MACOS_THEME_WINDOWS.with(|windows| windows.borrow().clone());
+    let Some((main, _, _)) = windows else {
+        return;
+    };
+    let Some(main) = main.upgrade() else {
+        return;
+    };
+    for family in [
+        "",
+        "System Font",
+        ".AppleSystemUIFont",
+        "Nonexistent Family XYZ",
+        "Helvetica",
+        "Helvetica Neue",
+    ] {
+        main.global::<Typography>().set_family(family.into());
+        let Ok(buffer) = main.window().take_snapshot() else {
+            continue;
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        buffer.as_bytes().hash(&mut hasher);
+        eprintln!("QA_FONT: family={family:?} hash={:016x}", hasher.finish());
+    }
+    main.global::<Typography>().set_family("".into());
+}
+
+/// Debug-only macOS QA aid: renders the real Usage and Settings windows with
+/// Slint's own renderer into `<directory>/<name>-<appearance>.png`. It captures
+/// the Slint content (not the native title bar) and needs no Screen Recording
+/// permission. Enabled with `--qa-snapshot=<directory>`.
+#[cfg(all(debug_assertions, target_os = "macos"))]
+fn qa_snapshot_windows(directory: &Path, appearance: &str) {
+    let windows = MACOS_THEME_WINDOWS.with(|windows| windows.borrow().clone());
+    let Some((main, _, panel)) = windows else {
+        return;
+    };
+    let write = |name: &str, window: &slint::Window| {
+        let Ok(buffer) = window.take_snapshot() else {
+            eprintln!("QA_SNAPSHOT: {name} could not be rendered");
+            return;
+        };
+        let path = directory.join(format!("{name}-{appearance}.png"));
+        let Ok(file) = std::fs::File::create(&path) else {
+            return;
+        };
+        let mut encoder = png::Encoder::new(file, buffer.width(), buffer.height());
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        if let Ok(mut writer) = encoder.write_header() {
+            let _ = writer.write_image_data(buffer.as_bytes());
+        }
+        eprintln!("QA_SNAPSHOT: wrote {}", path.display());
+    };
+    if let Some(main) = main.upgrade() {
+        write("usage", main.window());
+    }
+    if let Some(panel) = panel.upgrade() {
+        write("settings", panel.window());
+    }
+}
+
+#[cfg(target_os = "macos")]
+static MACOS_NATIVE_LIGHT: AtomicBool = AtomicBool::new(false);
+#[cfg(all(debug_assertions, target_os = "macos"))]
+static QA_SNAPSHOT_DIRECTORY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    /// Windows that receive the native palette (UI thread only).
+    static MACOS_THEME_WINDOWS: RefCell<
+        Option<(slint::Weak<MainWindow>, slint::Weak<MainWindow>, slint::Weak<SettingsWindow>)>,
+    > = const { RefCell::new(None) };
+    /// The preference last applied to `NSApp` (see `macos_sync_appearance`).
+    static MACOS_APPLIED_PREFERENCE: std::cell::Cell<Option<settings::MacosAppearance>> =
+        const { std::cell::Cell::new(None) };
+    /// What was last pushed, so a duplicate system notification repaints nothing.
+    static MACOS_LAST_RESOLVED: RefCell<Option<macos_appearance::Resolved>> =
+        const { RefCell::new(None) };
+}
+
+/// Pushes one resolved appearance to the Usage, preview and Settings windows.
+#[cfg(target_os = "macos")]
+fn macos_push_native(resolved: &macos_appearance::Resolved, kind: i32) {
+    let palette = resolved.palette();
+    MACOS_THEME_WINDOWS.with(|windows| {
+        let windows = windows.borrow();
+        let Some((main, preview, panel)) = windows.as_ref() else {
+            return;
+        };
+        for window in [main, preview].into_iter().filter_map(slint::Weak::upgrade) {
+            window.set_native_appearance(true);
+            window.set_native_palette(palette.clone());
+            window.set_theme_kind(kind);
+            window.invoke_apply_theme_palette();
+        }
+        if let Some(panel) = panel.upgrade() {
+            panel.set_native_appearance(true);
+            panel.set_native_palette(palette.clone());
+            panel.set_theme_kind(kind);
+            panel.invoke_apply_theme_palette();
+        }
+    });
+}
+
+/// Applies the user's preference to AppKit, resolves the native colours for the
+/// effective appearance and pushes them to every window. Returns `true` when
+/// the resolved appearance or any system colour changed. UI thread only.
+#[cfg(target_os = "macos")]
+fn macos_sync_appearance(settings: &AppSettings) -> bool {
+    let Some(mtm) = objc2_foundation::MainThreadMarker::new() else {
+        return false;
+    };
+    // Only touch NSApp when the preference actually changed: assigning an
+    // appearance, even an equal one, makes `effectiveAppearance` notify, and
+    // the observer calls this function again.
+    let preference =
+        settings::MacosAppearance::resolve(settings.macos_appearance, settings.theme_mode);
+    if MACOS_APPLIED_PREFERENCE.with(|applied| applied.get() != Some(preference)) {
+        macos_appearance::apply_preference(mtm, preference);
+        MACOS_APPLIED_PREFERENCE.with(|applied| applied.set(Some(preference)));
+    }
+    let Some(resolved) = macos_appearance::resolve(mtm) else {
+        eprintln!("APPEARANCE: AppKit colours could not be resolved");
+        return false;
+    };
+    if MACOS_LAST_RESOLVED.with(|last| last.borrow().as_ref() == Some(&resolved)) {
+        return false;
+    }
+    MACOS_NATIVE_LIGHT.store(resolved.light, Ordering::Release);
+    macos_push_native(
+        &resolved,
+        adapter::theme_kind(settings.theme_mode, resolved.light),
+    );
+    eprintln!(
+        "APPEARANCE: resolved {} from AppKit",
+        if resolved.light { "Light" } else { "Dark" }
+    );
+    MACOS_LAST_RESOLVED.with(|last| *last.borrow_mut() = Some(resolved));
+    true
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     let args: Vec<String> = std::env::args().collect();
     #[cfg(debug_assertions)]
@@ -708,6 +858,25 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         settings_window.set_startup_supported(false);
         settings_window.set_claude_bridge_supported(false);
+        MACOS_THEME_WINDOWS.with(|windows| {
+            *windows.borrow_mut() = Some((
+                window.as_weak(),
+                preview_window.as_weak(),
+                settings_window.as_weak(),
+            ));
+        });
+        // Native system typography: no family is named, so Slint falls back to
+        // its generic system UI family, which fontique maps to the CoreText
+        // "System Font" (San Francisco). AppKit's private family name
+        // (".AppleSystemUIFont") is not resolvable by Slint and is not used.
+        for family_global in [
+            window.global::<Typography>(),
+            preview_window.global::<Typography>(),
+            settings_window.global::<Typography>(),
+        ] {
+            family_global.set_family("".into());
+        }
+        macos_sync_appearance(&lock_settings(&config));
     }
     window.set_refresh_enabled(use_live);
     preview_window.set_refresh_enabled(use_live);
@@ -1462,9 +1631,102 @@ fn main() -> Result<(), slint::PlatformError> {
     let _ = request_refresh;
 
     let cancellation = CancellationToken::new();
+    // System appearance, accent and accessibility changes repaint every window.
+    // Every trigger re-resolves immediately and once more after a short settle
+    // delay (AppKit can publish dependent colours a moment after the change);
+    // an unchanged result repaints nothing. No polling.
+    #[cfg(target_os = "macos")]
+    let _appearance_observation = {
+        let weak_window = window.as_weak();
+        let weak_panel = settings_window.as_weak();
+        let config = config.clone();
+        let locale = locale.clone();
+        let current = current.clone();
+        let refresh: Rc<dyn Fn()> = Rc::new(move || {
+            let settings = lock_settings(&config);
+            if !macos_sync_appearance(&settings) {
+                return;
+            }
+            apply_latest_to_window(&weak_window, &current, &config, &locale);
+            #[cfg(debug_assertions)]
+            if let Some(directory) = QA_SNAPSHOT_DIRECTORY.get() {
+                let light = MACOS_NATIVE_LIGHT.load(Ordering::Acquire);
+                let directory = directory.clone();
+                slint::Timer::single_shot(Duration::from_millis(400), move || {
+                    qa_snapshot_windows(&directory, if light { "light" } else { "dark" });
+                });
+            }
+            if let (Some(panel), Ok(snapshot)) = (weak_panel.upgrade(), current.lock()) {
+                update_settings_window(
+                    &panel,
+                    &settings,
+                    lock_locale(&locale),
+                    system_light(&settings),
+                    &snapshot,
+                    now_unix(),
+                );
+            }
+        });
+        let immediate = Rc::new(slint::Timer::default());
+        let settle = Rc::new(slint::Timer::default());
+        let mtm = objc2_foundation::MainThreadMarker::new()
+            .expect("the UI thread is the macOS main thread");
+        macos_appearance::observe_changes(mtm, move || {
+            eprintln!("APPEARANCE: change signal");
+            for (timer, delay) in [(&immediate, 0), (&settle, 400)] {
+                let refresh = refresh.clone();
+                timer.start(
+                    slint::TimerMode::SingleShot,
+                    Duration::from_millis(delay),
+                    move || refresh(),
+                );
+            }
+        })
+    };
     #[cfg(target_os = "macos")]
     if macos_standalone {
         show_macos_main_window(&window)?;
+        #[cfg(debug_assertions)]
+        if let Some(directory) = args
+            .iter()
+            .find_map(|arg| arg.strip_prefix("--qa-snapshot="))
+        {
+            let directory = PathBuf::from(directory);
+            let _ = std::fs::create_dir_all(&directory);
+            let _ = QA_SNAPSHOT_DIRECTORY.set(directory.clone());
+            show_settings_centered(&settings_window);
+            let probe_fonts = args.iter().any(|arg| arg == "--qa-font-probe");
+            let focus_panel = settings_window.as_weak();
+            slint::Timer::single_shot(Duration::from_millis(1500), move || {
+                let light = MACOS_NATIVE_LIGHT.load(Ordering::Acquire);
+                let appearance = if light { "light" } else { "dark" };
+                qa_snapshot_windows(&directory, appearance);
+                if probe_fonts {
+                    qa_font_probe();
+                }
+                // Keyboard focus: Tab onto the third control and capture it.
+                if let Some(panel) = focus_panel.upgrade() {
+                    use slint::platform::{Key, WindowEvent};
+                    for _ in 0..3 {
+                        let text: slint::SharedString = Key::Tab.into();
+                        panel
+                            .window()
+                            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+                        panel
+                            .window()
+                            .dispatch_event(WindowEvent::KeyReleased { text });
+                    }
+                    eprintln!(
+                        "QA_FOCUS: owner={}",
+                        panel.global::<KeyboardFocus>().get_owner()
+                    );
+                    let directory = directory.clone();
+                    slint::Timer::single_shot(Duration::from_millis(300), move || {
+                        qa_snapshot_windows(&directory, &format!("{appearance}-focus"));
+                    });
+                }
+            });
+        }
     }
     #[cfg(target_os = "macos")]
     let signal_listener = macos_shutdown::watch_termination_signals(&cancellation)
@@ -1551,10 +1813,17 @@ fn main() -> Result<(), slint::PlatformError> {
         tray_icon_timer
     };
 
+    // Windows-only: reads the DWM accent colour. macOS takes its accent from
+    // NSColor through the appearance backend and never polls.
+    #[cfg(windows)]
     let theme_window = window.as_weak();
+    #[cfg(windows)]
     let theme_preview = preview_window.as_weak();
+    #[cfg(windows)]
     let theme_panel = settings_window.as_weak();
+    #[cfg(windows)]
     let theme_timer = slint::Timer::default();
+    #[cfg(windows)]
     theme_timer.start(
         slint::TimerMode::Repeated,
         Duration::from_secs(2),
@@ -2353,6 +2622,10 @@ fn reconcile_autostart(config: &SharedSettings, path: &Path) {
 
 fn publish_settings(context: &CallbackContext, updated: AppSettings) {
     let (config, _path, locale, sender, window, panel, snapshot) = context;
+    // A changed appearance preference re-resolves the native colours first, so
+    // the content below is rendered with the new light/dark state.
+    #[cfg(target_os = "macos")]
+    macos_sync_appearance(&updated);
     if let Ok(mut current) = config.lock() {
         *current = updated.clone();
     }
@@ -2855,19 +3128,42 @@ fn update_settings_window(
     window.set_theme_kind(adapter::theme_kind(settings.theme_mode, light));
     window.invoke_apply_theme_palette();
     theme::apply_title_bar(window.window(), settings.theme_mode);
-    window.set_theme_options(
-        [
-            SharedString::from(labels.graphite),
-            SharedString::from(labels.navy),
-            SharedString::from(labels.light),
-        ]
-        .into(),
-    );
-    window.set_theme_index(match settings.theme_mode {
-        ThemeMode::Graphite => 0,
-        ThemeMode::BluishDark => 1,
-        ThemeMode::Light => 2,
-    });
+    #[cfg(target_os = "macos")]
+    {
+        // Two native appearances; "System" is an automatic preference.
+        window.set_theme_options(
+            [
+                SharedString::from(labels.macos_appearance_system),
+                SharedString::from(labels.light),
+                SharedString::from(labels.macos_appearance_dark),
+            ]
+            .into(),
+        );
+        window.set_theme_index(
+            match settings::MacosAppearance::resolve(settings.macos_appearance, settings.theme_mode)
+            {
+                settings::MacosAppearance::System => 0,
+                settings::MacosAppearance::Light => 1,
+                settings::MacosAppearance::Dark => 2,
+            },
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        window.set_theme_options(
+            [
+                SharedString::from(labels.graphite),
+                SharedString::from(labels.navy),
+                SharedString::from(labels.light),
+            ]
+            .into(),
+        );
+        window.set_theme_index(match settings.theme_mode {
+            ThemeMode::Graphite => 0,
+            ThemeMode::BluishDark => 1,
+            ThemeMode::Light => 2,
+        });
+    }
     window.set_language_options(
         [
             "Українська".into(),
@@ -4021,6 +4317,12 @@ fn apply_popup_taskbar_style(window: &MainWindow) -> bool {
 }
 
 fn system_light(settings: &AppSettings) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = settings;
+        return MACOS_NATIVE_LIGHT.load(Ordering::Acquire);
+    }
+    #[cfg(not(target_os = "macos"))]
     match settings.theme_mode {
         ThemeMode::Graphite | ThemeMode::BluishDark => false,
         ThemeMode::Light => true,
@@ -4043,6 +4345,19 @@ fn valid_settings_tab(tab: i32) -> bool {
     (0..=2).contains(&tab)
 }
 
+#[cfg(target_os = "macos")]
+fn set_theme(settings: &mut AppSettings, value: &str, locale: Locale) {
+    let labels = locale.settings();
+    // The legacy `theme_mode` is left untouched; the explicit macOS choice wins.
+    settings.macos_appearance = Some(if value == labels.light {
+        settings::MacosAppearance::Light
+    } else if value == labels.macos_appearance_dark {
+        settings::MacosAppearance::Dark
+    } else {
+        settings::MacosAppearance::System
+    });
+}
+#[cfg(not(target_os = "macos"))]
 fn set_theme(settings: &mut AppSettings, value: &str, locale: Locale) {
     let labels = locale.settings();
     settings.theme_mode = if value == labels.graphite {
@@ -4510,6 +4825,423 @@ mod tests {
                 geometry.height < 0.8 * 1032.0,
                 "normal {locale:?} content should not nearly fill the 1080p work area: {geometry:?}"
             );
+        }
+    }
+
+    /// The Windows palette is the original one: nothing in the native-theme
+    /// plumbing changes a window that never receives a native palette.
+    #[test]
+    fn windows_theme_colours_and_metrics_are_unchanged_without_a_native_palette() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = MainWindow::new().unwrap();
+        for (kind, window_bg, text) in [
+            (0, (0x20, 0x20, 0x20), (0xf3, 0xf3, 0xf3)),
+            (1, (0x12, 0x19, 0x23), (0xea, 0xf0, 0xf6)),
+            (2, (0xf3, 0xf3, 0xf3), (0x17, 0x17, 0x17)),
+        ] {
+            window.set_theme_kind(kind);
+            window.invoke_apply_theme_palette();
+            let theme = window.global::<Theme>();
+            assert_eq!(
+                theme.get_window_bg(),
+                slint::Color::from_rgb_u8(window_bg.0, window_bg.1, window_bg.2)
+            );
+            assert_eq!(
+                theme.get_text_primary(),
+                slint::Color::from_rgb_u8(text.0, text.1, text.2)
+            );
+            assert!(!theme.get_native_active());
+        }
+        let theme = window.global::<Theme>();
+        assert_eq!(theme.get_radius_card(), 12.0);
+        assert_eq!(theme.get_nav_height(), 40.0);
+        assert_eq!(theme.get_button_height(), 32.0);
+        assert_eq!(theme.get_dropdown_height(), 34.0);
+        let typography = window.global::<Typography>();
+        assert_eq!(typography.get_caption(), 12.0);
+        assert_eq!(typography.get_emphasis(), 14.0);
+        assert_eq!(typography.get_title(), 22.0);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn native_windows() -> (MainWindow, MainWindow, SettingsWindow) {
+        i_slint_backend_testing::init_no_event_loop();
+        let windows = (
+            MainWindow::new().unwrap(),
+            MainWindow::new().unwrap(),
+            SettingsWindow::new().unwrap(),
+        );
+        MACOS_THEME_WINDOWS.with(|state| {
+            *state.borrow_mut() = Some((
+                windows.0.as_weak(),
+                windows.1.as_weak(),
+                windows.2.as_weak(),
+            ));
+        });
+        windows
+    }
+
+    #[cfg(target_os = "macos")]
+    fn named_appearance(dark: bool) -> objc2::rc::Retained<objc2_app_kit::NSAppearance> {
+        // SAFETY: AppKit constants.
+        let name = unsafe {
+            if dark {
+                objc2_app_kit::NSAppearanceNameDarkAqua
+            } else {
+                objc2_app_kit::NSAppearanceNameAqua
+            }
+        };
+        objc2_app_kit::NSAppearance::appearanceNamed(name).unwrap()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_palette_reaches_every_window_and_follows_appearance_changes() {
+        let (main, preview, panel) = native_windows();
+        for dark in [false, true, false] {
+            let resolved = macos_appearance::resolve_in(&named_appearance(dark)).unwrap();
+            macos_push_native(
+                &resolved,
+                adapter::theme_kind(ThemeMode::Graphite, resolved.light),
+            );
+            let expected_bg = resolved.colors.window_background.to_slint();
+            let expected_text = resolved.colors.label.to_slint();
+            for theme_colours in [
+                (
+                    main.global::<Theme>().get_window_bg(),
+                    main.global::<Theme>().get_text_primary(),
+                ),
+                (
+                    preview.global::<Theme>().get_window_bg(),
+                    preview.global::<Theme>().get_text_primary(),
+                ),
+                (
+                    panel.global::<Theme>().get_window_bg(),
+                    panel.global::<Theme>().get_text_primary(),
+                ),
+            ] {
+                assert_eq!(theme_colours, (expected_bg, expected_text), "dark={dark}");
+            }
+            assert!(main.global::<Theme>().get_native_active());
+            assert_eq!(main.get_theme_kind(), if dark { 0 } else { 2 });
+            // Status levels come from the semantic system colours.
+            assert_eq!(
+                main.global::<Theme>().invoke_level_bar(0),
+                resolved.colors.success.to_slint()
+            );
+            assert_eq!(
+                panel.global::<Theme>().invoke_level_bar(2),
+                resolved.colors.error.to_slint()
+            );
+        }
+        // Native metrics replace the Windows ones only while native is active.
+        let theme = main.global::<Theme>();
+        assert_eq!(theme.get_radius_card(), 10.0);
+        assert_eq!(theme.get_dropdown_height(), 26.0);
+        assert_eq!(main.global::<Typography>().get_caption(), 11.0);
+        MACOS_THEME_WINDOWS.with(|state| *state.borrow_mut() = None);
+    }
+
+    /// Semantic `Theme` token resolution: with distinct sentinel colours for
+    /// each palette field, every colour token and level function of the
+    /// `Theme` global must return one of them, so a token that still resolves
+    /// to a Windows literal fails. This does not prove that every component
+    /// binds the right token or that every rendered pixel is native (for
+    /// example the brand mark and provider images are fixed); that part is
+    /// covered by the manual visual inspection.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn every_reachable_theme_token_comes_from_the_native_palette() {
+        use slint::Model;
+        i_slint_backend_testing::init_no_event_loop();
+        let window = MainWindow::new().unwrap();
+        let mut counter = 0u8;
+        let mut next = || {
+            counter += 1;
+            slint::Color::from_argb_u8(255, counter, 200, 100 + counter)
+        };
+        let mut palette = NativePalette::default();
+        macro_rules! sentinel {
+            ($($field:ident),* $(,)?) => { $(palette.$field = next();)* };
+        }
+        sentinel!(
+            window_bg,
+            sidebar_bg,
+            card_bg,
+            input_bg,
+            button_bg,
+            border,
+            input_border,
+            plan_border,
+            track,
+            flyout_divider,
+            hover,
+            pressed,
+            nav_active,
+            nav_active_text,
+            popup_shadow,
+            text_primary,
+            text_secondary,
+            text_muted,
+            text_disabled,
+            accent,
+            focus,
+            toggle_on_track,
+            toggle_on_track_hover,
+            toggle_off_track,
+            toggle_off_track_hover,
+            toggle_off_border,
+            toggle_knob,
+        );
+        let levels = |next: &mut dyn FnMut() -> slint::Color| {
+            slint::ModelRc::new(slint::VecModel::from(
+                (0..4).map(|_| next()).collect::<Vec<_>>(),
+            ))
+        };
+        palette.level_bar = levels(&mut next);
+        palette.level_text = levels(&mut next);
+        palette.level_chip = levels(&mut next);
+        let mut sentinels: Vec<slint::Color> = vec![
+            palette.window_bg,
+            palette.sidebar_bg,
+            palette.card_bg,
+            palette.input_bg,
+            palette.button_bg,
+            palette.border,
+            palette.input_border,
+            palette.plan_border,
+            palette.track,
+            palette.flyout_divider,
+            palette.hover,
+            palette.pressed,
+            palette.nav_active,
+            palette.nav_active_text,
+            palette.popup_shadow,
+            palette.text_primary,
+            palette.text_secondary,
+            palette.text_muted,
+            palette.text_disabled,
+            palette.accent,
+            palette.focus,
+            palette.toggle_on_track,
+            palette.toggle_on_track_hover,
+            palette.toggle_off_track,
+            palette.toggle_off_track_hover,
+            palette.toggle_off_border,
+            palette.toggle_knob,
+        ];
+        for model in [&palette.level_bar, &palette.level_text, &palette.level_chip] {
+            sentinels.extend(model.iter());
+        }
+        window.set_native_appearance(true);
+        window.set_native_palette(palette.clone());
+        window.invoke_apply_theme_palette();
+        let theme = window.global::<Theme>();
+        let mut tokens = vec![
+            ("window-bg", theme.get_window_bg()),
+            ("sidebar-bg", theme.get_sidebar_bg()),
+            ("card-bg", theme.get_card_bg()),
+            ("input-bg", theme.get_input_bg()),
+            ("button-bg", theme.get_button_bg()),
+            ("border", theme.get_border()),
+            ("input-border", theme.get_input_border()),
+            ("plan-border", theme.get_plan_border()),
+            ("track", theme.get_track()),
+            ("flyout-divider", theme.get_flyout_divider()),
+            ("hover", theme.get_hover()),
+            ("pressed", theme.get_pressed()),
+            ("nav-active", theme.get_nav_active()),
+            ("nav-active-text", theme.get_nav_active_text()),
+            ("popup-shadow", theme.get_popup_shadow()),
+            ("text-primary", theme.get_text_primary()),
+            ("text-secondary", theme.get_text_secondary()),
+            ("text-muted", theme.get_text_muted()),
+            ("text-disabled", theme.get_text_disabled()),
+            ("accent", theme.get_accent()),
+            ("focus-ring", theme.get_focus_ring()),
+            ("option-hover", theme.get_option_hover()),
+            ("option-hover-text", theme.get_option_hover_text()),
+            ("option-current", theme.get_option_current()),
+            ("toggle-on-track", theme.get_toggle_on_track()),
+            ("toggle-on-track-hover", theme.get_toggle_on_track_hover()),
+            ("toggle-off-track", theme.get_toggle_off_track()),
+            ("toggle-off-track-hover", theme.get_toggle_off_track_hover()),
+            ("toggle-off-border", theme.get_toggle_off_border()),
+            ("toggle-knob", theme.get_toggle_knob()),
+        ];
+        for level in 0..4 {
+            tokens.push(("level-bar", theme.invoke_level_bar(level)));
+            tokens.push(("level-text", theme.invoke_level_text(level)));
+            tokens.push(("level-chip", theme.invoke_level_chip(level)));
+            tokens.push(("legend-dot", theme.invoke_legend_dot(level)));
+        }
+        for (name, colour) in tokens {
+            assert!(
+                sentinels.contains(&colour),
+                "{name} shows a colour that is not part of the native palette: {colour:?}"
+            );
+        }
+        // Menu tokens belong to the Windows-only tray menu, which is never
+        // created on macOS (`TrayMenu::new` is behind `cfg(windows)`).
+    }
+
+    /// Keyboard focus: with native appearance every interactive control is
+    /// reachable with Tab and reports itself; without it (Windows) the focus
+    /// tree is untouched.
+    #[test]
+    fn native_keyboard_focus_is_reachable_only_with_native_appearance() {
+        use slint::platform::{Key, WindowEvent};
+        i_slint_backend_testing::init_no_event_loop();
+        let tab = |window: &SettingsWindow| {
+            let text: slint::SharedString = Key::Tab.into();
+            window
+                .window()
+                .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            window
+                .window()
+                .dispatch_event(WindowEvent::KeyReleased { text });
+        };
+        for native in [false, true] {
+            let panel = SettingsWindow::new().unwrap();
+            panel.set_native_appearance(native);
+            panel.invoke_apply_theme_palette();
+            panel.show().unwrap();
+            let focus = panel.global::<KeyboardFocus>();
+            let mut owners = Vec::new();
+            for _ in 0..8 {
+                tab(&panel);
+                owners.push(focus.get_owner().to_string());
+            }
+            if native {
+                assert!(
+                    owners.iter().any(|owner| owner.starts_with("navigation:")),
+                    "{owners:?}"
+                );
+                assert!(owners.iter().any(|owner| owner == "dropdown"), "{owners:?}");
+                assert!(owners.iter().any(|owner| owner == "switch"), "{owners:?}");
+            } else {
+                assert!(
+                    owners.iter().all(String::is_empty),
+                    "Windows focus tree changed: {owners:?}"
+                );
+            }
+            panel.hide().unwrap();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_offers_exactly_two_appearances_plus_an_automatic_preference() {
+        i_slint_backend_testing::init_no_event_loop();
+        let panel = SettingsWindow::new().unwrap();
+        for locale in [Locale::Uk, Locale::En, Locale::Pl, Locale::Ru] {
+            let labels = locale.settings();
+            let defaults = AppSettings::default();
+            update_settings_window(
+                &panel,
+                &defaults,
+                locale,
+                false,
+                &adapter::UiSnapshot::unavailable(),
+                now_unix(),
+            );
+            use slint::Model;
+            let options: Vec<String> = panel
+                .get_theme_options()
+                .iter()
+                .map(|option| option.to_string())
+                .collect();
+            assert_eq!(
+                options,
+                [
+                    labels.macos_appearance_system,
+                    labels.light,
+                    labels.macos_appearance_dark
+                ]
+            );
+            assert!(
+                !options
+                    .iter()
+                    .any(|option| option == labels.graphite || option == labels.navy)
+            );
+            assert_eq!(
+                panel.get_theme_index(),
+                0,
+                "an untouched profile follows the system"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn selecting_an_appearance_stores_only_the_macos_preference() {
+        let labels = Locale::En.settings();
+        let mut settings = AppSettings::default();
+        for (label, expected) in [
+            (labels.light, settings::MacosAppearance::Light),
+            (
+                labels.macos_appearance_dark,
+                settings::MacosAppearance::Dark,
+            ),
+            (
+                labels.macos_appearance_system,
+                settings::MacosAppearance::System,
+            ),
+            // Legacy Windows labels are not macOS choices and fall back to System.
+            (labels.graphite, settings::MacosAppearance::System),
+        ] {
+            set_theme(&mut settings, label, Locale::En);
+            assert_eq!(settings.macos_appearance, Some(expected), "{label}");
+            // The Windows theme value and its default are never rewritten.
+            assert_eq!(settings.theme_mode, ThemeMode::Graphite);
+        }
+        // Legacy values reach the selector as the matching macOS choice.
+        i_slint_backend_testing::init_no_event_loop();
+        let panel = SettingsWindow::new().unwrap();
+        for (mode, index) in [
+            (ThemeMode::Graphite, 0),
+            (ThemeMode::Light, 1),
+            (ThemeMode::BluishDark, 2),
+        ] {
+            let legacy = AppSettings {
+                theme_mode: mode,
+                ..AppSettings::default()
+            };
+            update_settings_window(
+                &panel,
+                &legacy,
+                Locale::En,
+                false,
+                &adapter::UiSnapshot::unavailable(),
+                now_unix(),
+            );
+            assert_eq!(panel.get_theme_index(), index, "{mode:?}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_preference_pins_or_follows_the_native_appearance() {
+        // A forced preference must resolve to its own appearance regardless of
+        // the system; only `System` leaves the decision to macOS. The
+        // application object is main-thread only, so this checks the mapping
+        // the backend applies.
+        use settings::MacosAppearance::*;
+        for (explicit, legacy, pinned) in [
+            (None, ThemeMode::Graphite, None),
+            (None, ThemeMode::Light, Some(false)),
+            (None, ThemeMode::BluishDark, Some(true)),
+            (Some(Dark), ThemeMode::Light, Some(true)),
+            (Some(Light), ThemeMode::BluishDark, Some(false)),
+            (Some(System), ThemeMode::Light, None),
+        ] {
+            let resolved = settings::MacosAppearance::resolve(explicit, legacy);
+            let dark = match resolved {
+                System => None,
+                Light => Some(false),
+                Dark => Some(true),
+            };
+            assert_eq!(dark, pinned, "{explicit:?} {legacy:?}");
         }
     }
 
@@ -6090,6 +6822,23 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_light_state_follows_the_native_appearance_not_the_legacy_theme() {
+        for light in [true, false] {
+            MACOS_NATIVE_LIGHT.store(light, Ordering::Release);
+            for mode in [ThemeMode::Graphite, ThemeMode::BluishDark, ThemeMode::Light] {
+                let settings = AppSettings {
+                    theme_mode: mode,
+                    ..Default::default()
+                };
+                assert_eq!(system_light(&settings), light, "{mode:?}");
+            }
+        }
+        MACOS_NATIVE_LIGHT.store(false, Ordering::Release);
+    }
+
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn explicit_theme_modes_resolve_without_system_theme_ambiguity() {
         assert!(!system_light(&AppSettings {
@@ -6118,12 +6867,17 @@ mod tests {
     #[test]
     fn appearance_combos_select_persistable_theme_and_language_values() {
         let mut settings = AppSettings::default();
-        set_theme(&mut settings, "Графітова", Locale::Uk);
-        assert_eq!(settings.theme_mode, ThemeMode::Graphite);
-        set_theme(&mut settings, "Синювата темна", Locale::Uk);
-        assert_eq!(settings.theme_mode, ThemeMode::BluishDark);
-        set_theme(&mut settings, "Світла", Locale::Uk);
-        assert_eq!(settings.theme_mode, ThemeMode::Light);
+        // The three Windows themes; macOS has its own two-appearance selector
+        // (see `selecting_an_appearance_stores_only_the_macos_preference`).
+        #[cfg(not(target_os = "macos"))]
+        {
+            set_theme(&mut settings, "Графітова", Locale::Uk);
+            assert_eq!(settings.theme_mode, ThemeMode::Graphite);
+            set_theme(&mut settings, "Синювата темна", Locale::Uk);
+            assert_eq!(settings.theme_mode, ThemeMode::BluishDark);
+            set_theme(&mut settings, "Світла", Locale::Uk);
+            assert_eq!(settings.theme_mode, ThemeMode::Light);
+        }
 
         set_language(&mut settings, "Українська", Locale::En);
         assert_eq!(settings.language, Language::Ukrainian);
