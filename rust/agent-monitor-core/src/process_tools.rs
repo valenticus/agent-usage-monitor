@@ -11,6 +11,65 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+/// Observe an owned child exiting without reaping its process-group leader.
+#[cfg(target_os = "macos")]
+pub async fn observe_macos_child_exit(child: &mut tokio::process::Child) -> std::io::Result<()> {
+    let id = child
+        .id()
+        .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ECHILD))?;
+    while !macos_child_has_exited(id)? {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_child_has_exited(id: u32) -> std::io::Result<bool> {
+    loop {
+        // SAFETY: the kernel writes a siginfo_t into the provided buffer.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: waitid only observes our children, and info is writable.
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                id,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            // SAFETY: info is initialized. A zero PID means no exit is ready.
+            return Ok(unsafe { info.si_pid() } != 0);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+/// Signal an owned group before reaping its leader. The command must have
+/// been spawned with process_group(0), and no other code may wait on the child.
+#[cfg(target_os = "macos")]
+pub async fn finish_macos_process_group(
+    child: &mut tokio::process::Child,
+) -> std::io::Result<std::process::ExitStatus> {
+    if let Some(id) = child.id() {
+        let exited = macos_child_has_exited(id)?;
+        // SAFETY: the unreaped child reserves this PID. Its dedicated group
+        // was created at spawn, and nobody else can reap the leader here.
+        let result = unsafe { libc::kill(-(id as libc::pid_t), libc::SIGKILL) };
+        if result != 0 {
+            let error = std::io::Error::last_os_error();
+            if !exited || error.raw_os_error() != Some(libc::ESRCH) {
+                eprintln!("PROCESS: could not signal provider group {id}: {error}");
+                child.start_kill()?;
+            }
+        }
+    }
+    child.wait().await
+}
+
 /// Absolute path of a Windows utility below the system directory (for example
 /// `cmd.exe` or `WindowsPowerShell\v1.0\powershell.exe`). In a 64-bit process
 /// this is the native `System32`. Errors when the system directory cannot be

@@ -27,6 +27,8 @@ pub use codex::{CodexAppServerClient, CodexClientConfig, CodexRateLimitProvider}
 pub use models::{
     ProviderError, ProviderSnapshot, ProviderStatus, RateLimitSnapshot, RateLimitWindow,
 };
+#[cfg(target_os = "macos")]
+pub use process_tools::{finish_macos_process_group, observe_macos_child_exit};
 pub use process_tools::{resolve_cli_executable, resolve_cli_in, system_tool_path};
 pub use provider::{ProviderState, RateLimitProvider};
 

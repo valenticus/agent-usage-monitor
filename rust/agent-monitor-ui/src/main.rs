@@ -10,6 +10,8 @@ mod claude_statusline;
 mod flyout;
 mod installer_migration;
 mod localization;
+#[cfg(target_os = "macos")]
+mod macos_shutdown;
 mod notifications;
 mod packaged;
 mod provider_icons;
@@ -444,6 +446,74 @@ struct WorkerUiContext {
     notifier: Option<tray::TrayNotifier>,
 }
 
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MacosSettingsStorage {
+    Ready,
+    Unreadable,
+    Unavailable,
+    SaveFailed,
+}
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    static MACOS_SETTINGS_STORAGE: std::cell::Cell<MacosSettingsStorage> =
+        const { std::cell::Cell::new(MacosSettingsStorage::Ready) };
+}
+
+#[cfg(target_os = "macos")]
+fn macos_storage_warning(labels: &localization::SettingsStrings) -> &'static str {
+    match MACOS_SETTINGS_STORAGE.get() {
+        MacosSettingsStorage::Ready => "",
+        MacosSettingsStorage::Unreadable => labels.macos_settings_unreadable,
+        MacosSettingsStorage::Unavailable => labels.macos_storage_unavailable,
+        MacosSettingsStorage::SaveFailed => labels.macos_settings_save_failed,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn quit_on_macos_window_close(window: &slint::Window) {
+    window.on_close_requested(|| {
+        let _ = slint::quit_event_loop();
+        slint::CloseRequestResponse::HideWindow
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn show_macos_main_window(window: &MainWindow) -> Result<(), slint::PlatformError> {
+    window.set_standalone(true);
+    quit_on_macos_window_close(window.window());
+    window.show()?;
+    activate_window(window.window());
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn load_macos_settings(path: PathBuf) -> (AppSettings, PathBuf, MacosSettingsStorage) {
+    if path.as_os_str().is_empty() {
+        return (
+            AppSettings::default(),
+            path,
+            MacosSettingsStorage::Unavailable,
+        );
+    }
+    match settings::load(&path) {
+        Ok(settings) => (settings, path, MacosSettingsStorage::Ready),
+        Err(error) => {
+            eprintln!(
+                "SETTINGS: {} could not be loaded: {error:#}; settings writes are disabled for this session",
+                path.display()
+            );
+            let storage = if path.symlink_metadata().is_ok() {
+                MacosSettingsStorage::Unreadable
+            } else {
+                MacosSettingsStorage::Unavailable
+            };
+            (AppSettings::default(), PathBuf::new(), storage)
+        }
+    }
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     let args: Vec<String> = std::env::args().collect();
     #[cfg(debug_assertions)]
@@ -451,6 +521,7 @@ fn main() -> Result<(), slint::PlatformError> {
     #[cfg(not(debug_assertions))]
     let qa_isolated = false;
     QA_ISOLATED.store(qa_isolated, Ordering::Release);
+    let macos_standalone = cfg!(target_os = "macos") && !qa_isolated;
     #[cfg(debug_assertions)]
     QA_GEOMETRY.store(
         qa_isolated && args.iter().any(|arg| arg == "--qa-geometry"),
@@ -512,18 +583,29 @@ fn main() -> Result<(), slint::PlatformError> {
     // Empty path = no persistent storage (Store data folder unavailable or
     // unknown identity): defaults in memory, every save refused and reported
     // in Settings. Never a %TEMP% or EXE-folder fallback.
-    let data_directory = settings::settings_directory();
-    let settings_path = settings::settings_path().unwrap_or_default();
+    let data_directory = if cfg!(target_os = "macos") && qa_isolated {
+        None
+    } else {
+        settings::settings_directory()
+    };
+    let settings_path = if data_directory.is_some() {
+        settings::settings_path().unwrap_or_default()
+    } else {
+        PathBuf::new()
+    };
     // The legacy "Agent Monitor" folder belongs to old EXE builds only. The
     // Store build never migrates automatically; it offers an explicit import.
-    if let Some(directory) = data_directory
-        .as_ref()
-        .filter(|_| packaged::is_confirmed_unpackaged())
+    if !cfg!(target_os = "macos")
+        && let Some(directory) = data_directory
+            .as_ref()
+            .filter(|_| packaged::is_confirmed_unpackaged())
         && settings::migrate_legacy_data(&settings::legacy_settings_directory(), directory).is_err()
     {
         eprintln!("Settings migration could not complete; existing data was retained.");
     }
-    if let Some(directory) = data_directory.as_ref().filter(|_| packaged::is_packaged()) {
+    if !cfg!(target_os = "macos")
+        && let Some(directory) = data_directory.as_ref().filter(|_| packaged::is_packaged())
+    {
         // Checked once (read-only) at launch; the row also disappears as soon
         // as the Store build has its own settings file.
         let _ = STORE_IMPORT_SOURCE_VALID.set(settings::import_available(
@@ -531,24 +613,36 @@ fn main() -> Result<(), slint::PlatformError> {
             directory,
         ));
     }
-    let loaded_settings_result = settings::load(&settings_path);
-    let migration_can_persist = loaded_settings_result.is_ok() || !settings_path.exists();
-    let mut loaded_settings = loaded_settings_result.unwrap_or_default();
-    let mut autostart_reconciliation_allowed = migration_can_persist;
-    if !qa_isolated && migration_can_persist && packaged::is_confirmed_unpackaged() {
-        match installer_migration::consume_pending(&mut loaded_settings, &settings_path) {
-            Ok(true) => eprintln!("INSTALLER_MIGRATION: completed legacy bridge opt-in migration"),
-            Ok(false) => {}
-            Err(error) => {
-                eprintln!("INSTALLER_MIGRATION: migration remains pending: {error}");
-                autostart_reconciliation_allowed = false;
+    #[cfg(target_os = "macos")]
+    let (config, settings_path) = {
+        let (loaded, path, storage) = load_macos_settings(settings_path);
+        MACOS_SETTINGS_STORAGE.set(storage);
+        (Arc::new(Mutex::new(loaded)), path)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let config: SharedSettings = {
+        let loaded_settings_result = settings::load(&settings_path);
+        let migration_can_persist = loaded_settings_result.is_ok() || !settings_path.exists();
+        let mut loaded_settings = loaded_settings_result.unwrap_or_default();
+        let mut autostart_reconciliation_allowed = migration_can_persist;
+        if !qa_isolated && migration_can_persist && packaged::is_confirmed_unpackaged() {
+            match installer_migration::consume_pending(&mut loaded_settings, &settings_path) {
+                Ok(true) => {
+                    eprintln!("INSTALLER_MIGRATION: completed legacy bridge opt-in migration")
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    eprintln!("INSTALLER_MIGRATION: migration remains pending: {error}");
+                    autostart_reconciliation_allowed = false;
+                }
             }
         }
-    }
-    let config: SharedSettings = Arc::new(Mutex::new(loaded_settings));
-    if !qa_isolated && autostart_reconciliation_allowed {
-        reconcile_autostart(&config, &settings_path);
-    }
+        let config: SharedSettings = Arc::new(Mutex::new(loaded_settings));
+        if !qa_isolated && autostart_reconciliation_allowed {
+            reconcile_autostart(&config, &settings_path);
+        }
+        config
+    };
     // Debug-only visual review aid: override the theme in memory (never saved).
     #[cfg(debug_assertions)]
     if let Some(theme) = args
@@ -596,8 +690,8 @@ fn main() -> Result<(), slint::PlatformError> {
     // Explicit tray Open and Settings actions activate their windows normally.
     // The tray menu (also frameless) needs keyboard focus.
     slint::BackendSelector::new()
-        .with_winit_window_attributes_hook(|attributes| {
-            if attributes.title == "AgentUsageMonitor" {
+        .with_winit_window_attributes_hook(move |attributes| {
+            if !macos_standalone && attributes.title == "AgentUsageMonitor" {
                 attributes.with_active(false)
             } else {
                 attributes
@@ -610,6 +704,11 @@ fn main() -> Result<(), slint::PlatformError> {
     preview_window.set_compact(true);
     PREVIEW_WINDOW.with(|preview| *preview.borrow_mut() = Some(preview_window.as_weak()));
     let settings_window = SettingsWindow::new()?;
+    #[cfg(target_os = "macos")]
+    {
+        settings_window.set_startup_supported(false);
+        settings_window.set_claude_bridge_supported(false);
+    }
     window.set_refresh_enabled(use_live);
     preview_window.set_refresh_enabled(use_live);
     settings_window.set_window_icon(theme::aum_icon_image(64));
@@ -854,7 +953,7 @@ fn main() -> Result<(), slint::PlatformError> {
             controller.submit(request);
         }
     }
-    if !qa_isolated {
+    if !qa_isolated && !cfg!(target_os = "macos") {
         settings_window.on_toggle_startup({
             let values = callback_context(
                 &config,
@@ -1218,11 +1317,11 @@ fn main() -> Result<(), slint::PlatformError> {
             slint::CloseRequestResponse::HideWindow
         }
     });
-    {
+    if !macos_standalone {
         let flyout = flyout.clone();
         slint::Timer::single_shot(Duration::from_millis(0), move || flyout.warm_up());
     }
-    {
+    if !macos_standalone {
         let hover_preview = hover_preview.clone();
         slint::Timer::single_shot(Duration::from_millis(0), move || hover_preview.warm_up());
     }
@@ -1363,6 +1462,14 @@ fn main() -> Result<(), slint::PlatformError> {
     let _ = request_refresh;
 
     let cancellation = CancellationToken::new();
+    #[cfg(target_os = "macos")]
+    if macos_standalone {
+        show_macos_main_window(&window)?;
+    }
+    #[cfg(target_os = "macos")]
+    let signal_listener = macos_shutdown::watch_termination_signals(&cancellation)
+        .map_err(|error| slint::PlatformError::OtherError(error.to_string().into()))?;
+
     let worker = if use_live {
         let provider =
             CodexRateLimitProvider::new(CodexAppServerClient::new(CodexClientConfig::default()));
@@ -1543,11 +1650,13 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     if qa_isolated {
+        #[cfg(target_os = "macos")]
+        quit_on_macos_window_close(settings_window.window());
         show_settings_centered(&settings_window);
     }
 
-    // The flyout starts hidden: run the loop without showing any window
-    // (ComponentHandle::run() would show the flyout).
+    // The Windows flyout starts hidden and is shown by the tray. On macOS
+    // the standalone main window is already visible.
     #[cfg(windows)]
     let settings_layout_timer = {
         let panel = settings_window.as_weak();
@@ -1570,14 +1679,39 @@ fn main() -> Result<(), slint::PlatformError> {
         timer
     };
 
+    #[cfg(target_os = "macos")]
+    let worker = Arc::new(Mutex::new(worker));
+    #[cfg(target_os = "macos")]
+    let unregister_quit = macos_shutdown::observe_native_quit(cancellation.clone(), worker.clone());
+
     let result = slint::run_event_loop_until_quit();
     #[cfg(windows)]
     drop(settings_layout_timer);
+    #[cfg(target_os = "macos")]
+    let worker = {
+        unregister_quit();
+        worker
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+    };
+    stop_live_worker(&cancellation, worker);
+    #[cfg(target_os = "macos")]
+    let _ = signal_listener.join();
+    result
+}
+
+fn stop_live_worker(cancellation: &CancellationToken, worker: Option<thread::JoinHandle<()>>) {
     cancellation.cancel();
     if let Some(worker) = worker {
-        let _ = worker.join();
+        // Provider operations observe cancellation and bound their child
+        // cleanup. Join rather than detaching a worker that still owns children.
+        let joined = worker.join();
+        #[cfg(target_os = "macos")]
+        eprintln!("SHUTDOWN: provider worker joined={}", joined.is_ok());
+        #[cfg(not(target_os = "macos"))]
+        let _ = joined;
     }
-    result
 }
 
 /// Debug-only QA trace that separates the native HWND rectangles from Slint's
@@ -1780,9 +1914,21 @@ fn save_setting_change(context: &CallbackContext, change: impl FnOnce(&mut AppSe
     let (config, path, ..) = context;
     let mut updated = lock_settings(config);
     change(&mut updated);
-    if settings::save(path, &updated).is_err() {
+    if let Err(error) = settings::save(path, &updated) {
+        #[cfg(not(target_os = "macos"))]
+        let _ = error;
+        #[cfg(target_os = "macos")]
+        {
+            eprintln!("SETTINGS: change was not saved: {error:#}");
+            if !path.as_os_str().is_empty() {
+                MACOS_SETTINGS_STORAGE.set(MacosSettingsStorage::SaveFailed);
+            }
+            refresh_settings_panel(context);
+        }
         return;
     }
+    #[cfg(target_os = "macos")]
+    MACOS_SETTINGS_STORAGE.set(MacosSettingsStorage::Ready);
     publish_settings(context, updated);
 }
 
@@ -1793,7 +1939,8 @@ fn save_setting_change(context: &CallbackContext, change: impl FnOnce(&mut AppSe
 /// `claude_bridge_listener_enabled` setting. Disabling Claude or the opt-in
 /// stops the listener; neither ever turns the other on.
 fn claude_bridge_wanted(bridge_argument: bool, settings: &AppSettings) -> bool {
-    claude_bridge_wanted_for(packaged::is_packaged(), bridge_argument, settings)
+    !cfg!(target_os = "macos")
+        && claude_bridge_wanted_for(packaged::is_packaged(), bridge_argument, settings)
 }
 
 fn claude_bridge_wanted_for(packaged: bool, bridge_argument: bool, settings: &AppSettings) -> bool {
@@ -2641,18 +2788,19 @@ fn update_settings_window(
     window.set_claude_bridge_cli_override(cli_override_active);
     window.set_store_import_available(store_import_available());
     // Visible, not silent: without persistent storage changes cannot be saved.
-    window.set_storage_warning(
-        if settings::storage_available() {
-            ""
-        } else {
-            labels.storage_unavailable
-        }
-        .into(),
-    );
+    #[cfg(target_os = "macos")]
+    let storage_warning = macos_storage_warning(&labels);
+    #[cfg(not(target_os = "macos"))]
+    let storage_warning = if settings::storage_available() {
+        ""
+    } else {
+        labels.storage_unavailable
+    };
+    window.set_storage_warning(storage_warning.into());
     // EXE: one synchronous HKCU `Run` read. MSIX: the StartupTask controller's
     // last result, never a WinRT call on this (UI) thread; a locked task
     // (Windows or policy) is shown with an explanation and is not operable.
-    let startup_row = if QA_ISOLATED.load(Ordering::Acquire) {
+    let startup_row = if cfg!(target_os = "macos") || QA_ISOLATED.load(Ordering::Acquire) {
         StartupRow {
             enabled: false,
             interactive: false,
@@ -3255,8 +3403,10 @@ fn show_settings_centered(window: &SettingsWindow) {
     if SETTINGS_OPEN_PENDING.swap(true, Ordering::AcqRel) {
         return;
     }
-    refresh_statusline_state();
-    apply_statusline_row(window);
+    if !cfg!(target_os = "macos") {
+        refresh_statusline_state();
+        apply_statusline_row(window);
+    }
     // MSIX: the user may have changed the startup task in Windows meanwhile;
     // re-read it off the UI thread (the toggle waits until the result is in).
     if packaged::is_packaged()
@@ -4361,6 +4511,101 @@ mod tests {
                 "normal {locale:?} content should not nearly fill the 1080p work area: {geometry:?}"
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_standalone_launch_shows_main_window_and_close_stops_worker() {
+        i_slint_backend_testing::init_integration_test_with_system_time();
+        let window = MainWindow::new().unwrap();
+        show_macos_main_window(&window).unwrap();
+        assert!(window.get_standalone());
+        assert!(window.window().is_visible());
+
+        let cancellation = CancellationToken::new();
+        let worker_token = cancellation.clone();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let worker_stopped = stopped.clone();
+        let worker = thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(worker_token.cancelled());
+            worker_stopped.store(true, Ordering::Release);
+        });
+
+        let weak = window.as_weak();
+        slint::Timer::single_shot(Duration::ZERO, move || {
+            weak.unwrap()
+                .window()
+                .dispatch_event(slint::platform::WindowEvent::CloseRequested);
+        });
+        let watchdog = slint::Timer::default();
+        watchdog.start(slint::TimerMode::SingleShot, Duration::from_secs(2), || {
+            let _ = slint::quit_event_loop();
+        });
+        let result = slint::run_event_loop_until_quit();
+        stop_live_worker(&cancellation, Some(worker));
+        result.unwrap();
+        assert!(
+            watchdog.running(),
+            "close must quit before the watchdog fires"
+        );
+        assert!(!window.window().is_visible());
+        assert!(stopped.load(Ordering::Acquire));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_unreadable_settings_are_not_replaced_by_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let invalid = b"{broken settings";
+        std::fs::write(&path, invalid).unwrap();
+
+        let (defaults, write_path, storage) = load_macos_settings(path.clone());
+        assert_eq!(storage, MacosSettingsStorage::Unreadable);
+        assert_eq!(defaults, AppSettings::default());
+        assert!(matches!(
+            settings::save(&write_path, &defaults),
+            Err(settings::SettingsError::StorageUnavailable)
+        ));
+        assert_eq!(std::fs::read(path).unwrap(), invalid);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_save_failure_is_shown_and_retained_until_a_retry_succeeds() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = MainWindow::new().unwrap();
+        let panel = SettingsWindow::new().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let parent = directory.path().join("blocked");
+        let path = parent.join("settings.json");
+        std::fs::write(&parent, b"not a directory").unwrap();
+        let settings = AppSettings {
+            language: Language::English,
+            ..Default::default()
+        };
+        let config = Arc::new(Mutex::new(settings.clone()));
+        let locale = Arc::new(Mutex::new(Locale::En));
+        let (sender, _receiver) = watch::channel(settings.clone());
+        let snapshot = Arc::new(Mutex::new(adapter::UiSnapshot::unavailable()));
+        let context =
+            callback_context(&config, &path, &locale, &sender, &window, &panel, &snapshot);
+
+        save_setting_change(&context, |settings| settings.theme_mode = ThemeMode::Light);
+        refresh_settings_panel(&context);
+        assert_eq!(lock_settings(&config), settings);
+        assert_eq!(
+            panel.get_storage_warning(),
+            Locale::En.settings().macos_settings_save_failed
+        );
+
+        std::fs::remove_file(parent).unwrap();
+        save_setting_change(&context, |settings| settings.theme_mode = ThemeMode::Light);
+        assert_eq!(settings::load(&path).unwrap().theme_mode, ThemeMode::Light);
+        assert!(panel.get_storage_warning().is_empty());
     }
 
     #[cfg(windows)]

@@ -138,6 +138,7 @@ version = "0.3.0"
 dependencies = [
  "chrono",
  "chrono-tz",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
@@ -152,8 +153,11 @@ name = "agent-usage-monitor-ui"
 version = "0.3.0"
 dependencies = [
  "agent-usage-monitor-core",
+ "block2 0.6.2",
  "chrono",
  "i-slint-backend-testing",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "png",
  "raw-window-handle",
  "resvg",

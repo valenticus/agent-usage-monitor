@@ -289,6 +289,12 @@ impl Locale {
                 import_description: "Одноразово скопіювати тему, мову, провайдерів, сповіщення та власні іконки з версії AgentUsageMonitor, встановленої не з Microsoft Store. Доступно, доки ви не змінили налаштування тут. Запуск під час входу, живі оновлення з Claude Code і фонове оновлення Claude залишаться вимкненими. Файли EXE-версії не змінюються.",
                 import_button: "Перенести",
                 storage_unavailable: "Не вдалося відкрити сховище налаштувань програми. Зміни не зберігаються; після перезапуску діятимуть типові налаштування.",
+                #[cfg(target_os = "macos")]
+                macos_settings_unreadable: "Не вдалося прочитати файл налаштувань. Файл збережено без змін. У цьому сеансі діють типові налаштування, а зміни не зберігаються.",
+                #[cfg(target_os = "macos")]
+                macos_storage_unavailable: "Сховище налаштувань недоступне. У цьому сеансі зміни не можна зберегти.",
+                #[cfg(target_os = "macos")]
+                macos_settings_save_failed: "Не вдалося зберегти зміну. Попередні налаштування збережено. Спробуйте ще раз після відновлення доступу до сховища.",
                 about_tagline: "Ліміти Codex і Claude завжди перед очима.",
                 update_check: "Перевірити оновлення",
                 update_checking: "Перевірка оновлень…",
@@ -385,6 +391,12 @@ impl Locale {
                 import_description: "Copy the theme, language, providers, alerts and custom icons once from AgentUsageMonitor installed outside the Microsoft Store. Available until you change settings here. Launch at sign-in, live updates from Claude Code and Claude background refresh stay off. The EXE version's files are not changed.",
                 import_button: "Import",
                 storage_unavailable: "The app's settings storage is unavailable. Changes are not saved; defaults apply after a restart.",
+                #[cfg(target_os = "macos")]
+                macos_settings_unreadable: "The existing settings file could not be read and was preserved. Defaults are in use, and changes cannot be saved during this session.",
+                #[cfg(target_os = "macos")]
+                macos_storage_unavailable: "Settings storage is unavailable. Changes cannot be saved during this session.",
+                #[cfg(target_os = "macos")]
+                macos_settings_save_failed: "The change could not be saved. Your previous settings were preserved. Try again when storage is writable.",
                 about_tagline: "Codex and Claude limits always in sight.",
                 update_check: "Check for updates",
                 update_checking: "Checking for updates…",
@@ -481,6 +493,12 @@ impl Locale {
                 import_description: "Jednorazowo skopiuj motyw, język, dostawców, powiadomienia i własne ikony z AgentUsageMonitor zainstalowanego spoza Microsoft Store. Dostępne, dopóki nie zmienisz tutaj ustawień. Uruchamianie przy logowaniu, aktualizacje na żywo z Claude Code i odświeżanie Claude w tle pozostaną wyłączone. Pliki wersji EXE nie są zmieniane.",
                 import_button: "Przenieś",
                 storage_unavailable: "Magazyn ustawień aplikacji jest niedostępny. Zmiany nie są zapisywane; po ponownym uruchomieniu obowiązują ustawienia domyślne.",
+                #[cfg(target_os = "macos")]
+                macos_settings_unreadable: "Nie można odczytać istniejącego pliku ustawień. Plik pozostał bez zmian. W tej sesji obowiązują ustawienia domyślne i nie można zapisać zmian.",
+                #[cfg(target_os = "macos")]
+                macos_storage_unavailable: "Magazyn ustawień jest niedostępny. W tej sesji nie można zapisać zmian.",
+                #[cfg(target_os = "macos")]
+                macos_settings_save_failed: "Nie udało się zapisać zmiany. Poprzednie ustawienia zachowano. Spróbuj ponownie, gdy zapis będzie możliwy.",
                 about_tagline: "Limity Codex i Claude zawsze na widoku.",
                 update_check: "Sprawdź aktualizacje",
                 update_checking: "Sprawdzanie aktualizacji…",
@@ -577,6 +595,12 @@ impl Locale {
                 import_description: "Однократно скопировать тему, язык, провайдеров, уведомления и собственные иконки из AgentUsageMonitor, установленного не из Microsoft Store. Доступно, пока вы не изменили настройки здесь. Запуск при входе, живые обновления из Claude Code и фоновое обновление Claude останутся выключенными. Файлы EXE-версии не изменяются.",
                 import_button: "Перенести",
                 storage_unavailable: "Хранилище настроек приложения недоступно. Изменения не сохраняются; после перезапуска действуют настройки по умолчанию.",
+                #[cfg(target_os = "macos")]
+                macos_settings_unreadable: "Не удалось прочитать существующий файл настроек. Файл сохранён без изменений. В этом сеансе действуют настройки по умолчанию, изменения сохранить нельзя.",
+                #[cfg(target_os = "macos")]
+                macos_storage_unavailable: "Хранилище настроек недоступно. В этом сеансе нельзя сохранить изменения.",
+                #[cfg(target_os = "macos")]
+                macos_settings_save_failed: "Не удалось сохранить изменение. Прежние настройки сохранены. Повторите попытку, когда запись станет доступна.",
                 about_tagline: "Лимиты Codex и Claude всегда перед глазами.",
                 update_check: "Проверить обновления",
                 update_checking: "Проверка обновлений…",
@@ -696,6 +720,12 @@ pub struct SettingsStrings {
     pub import_description: &'static str,
     pub import_button: &'static str,
     pub storage_unavailable: &'static str,
+    #[cfg(target_os = "macos")]
+    pub macos_settings_unreadable: &'static str,
+    #[cfg(target_os = "macos")]
+    pub macos_storage_unavailable: &'static str,
+    #[cfg(target_os = "macos")]
+    pub macos_settings_save_failed: &'static str,
     pub startup_windows_controlled: &'static str,
     pub startup_policy_controlled: &'static str,
     pub about_tagline: &'static str,
@@ -817,6 +847,12 @@ mod tests {
                 strings.import_description,
                 strings.import_button,
                 strings.storage_unavailable,
+                #[cfg(target_os = "macos")]
+                strings.macos_settings_unreadable,
+                #[cfg(target_os = "macos")]
+                strings.macos_storage_unavailable,
+                #[cfg(target_os = "macos")]
+                strings.macos_settings_save_failed,
                 strings.technologies,
             ] {
                 assert!(!value.is_empty());

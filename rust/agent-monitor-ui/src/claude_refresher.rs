@@ -179,10 +179,17 @@ async fn run_command(
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         command.as_std_mut().creation_flags(CREATE_NO_WINDOW);
     }
+    #[cfg(target_os = "macos")]
+    command.process_group(0);
+    #[cfg(target_os = "macos")]
+    if cancel.is_cancelled() {
+        return Err(ClaudeRefreshFailure::Cancelled);
+    }
     let cli_started = std::time::Instant::now();
     let mut child = command
         .spawn()
         .map_err(|_| ClaudeRefreshFailure::SpawnFailure)?;
+    #[cfg(not(target_os = "macos"))]
     let pid = child.id();
     let mut stdout = child
         .stdout
@@ -196,10 +203,17 @@ async fn run_command(
         let operation = async {
             let mut out = Vec::new();
             let mut err = Vec::new();
+            #[cfg(target_os = "macos")]
+            let exit = async {
+                agent_usage_monitor_core::observe_macos_child_exit(&mut child).await?;
+                agent_usage_monitor_core::finish_macos_process_group(&mut child).await
+            };
+            #[cfg(not(target_os = "macos"))]
+            let exit = child.wait();
             let (out_result, err_result, status) = tokio::join!(
                 stdout.read_to_end(&mut out),
                 stderr.read_to_end(&mut err),
-                child.wait()
+                exit
             );
             out_result?;
             err_result?;
@@ -211,12 +225,28 @@ async fn run_command(
             result = tokio::time::timeout(timeout, &mut operation) => Some(result),
         }
     };
+    #[cfg(target_os = "macos")]
+    if !matches!(&result, Some(Ok(Ok(_)))) {
+        // Preserve the refresh outcome if the subsequent cleanup also fails.
+        match tokio::time::timeout(
+            Duration::from_secs(2),
+            agent_usage_monitor_core::finish_macos_process_group(&mut child),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => eprintln!("CLAUDE_REFRESH: process cleanup failed: {error}"),
+            Err(_) => eprintln!("CLAUDE_REFRESH: process cleanup exceeded 2 seconds"),
+        }
+    }
     let (stdout, _stderr, status) = match result {
         None => {
+            #[cfg(not(target_os = "macos"))]
             terminate_tree(pid, &mut child).await;
             return Err(ClaudeRefreshFailure::Cancelled);
         }
         Some(Err(_)) => {
+            #[cfg(not(target_os = "macos"))]
             terminate_tree(pid, &mut child).await;
             return Err(ClaudeRefreshFailure::Timeout);
         }
@@ -308,7 +338,7 @@ async fn terminate_tree(pid: Option<u32>, child: &mut tokio::process::Child) {
     let _ = child.wait().await;
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 async fn terminate_tree(_pid: Option<u32>, child: &mut tokio::process::Child) {
     let _ = child.kill().await;
     let _ = child.wait().await;
@@ -561,6 +591,114 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(failure, ClaudeRefreshFailure::SpawnFailure);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn cancellation_stops_a_cli_descendant() {
+        let directory = tempfile::tempdir().unwrap();
+        let pids = directory.path().join("pids");
+        let mut command = Command::new("/bin/sh");
+        // The descendant does not depend on the leader. If the test panics,
+        // dropping the directory releases both processes even without a signal.
+        command.args([
+            "-c",
+            r#"(
+                for i in $(/usr/bin/jot 300); do
+                    [ -d "$1" ] || exit
+                    /bin/sleep 0.1
+                done
+            ) &
+            printf '%s %s\n' "$$" "$!" > "$1/pids"
+            wait"#,
+            "mock-claude",
+        ]);
+        command.arg(directory.path());
+
+        let cancellation = CancellationToken::new();
+        let _cancel_on_failure = cancellation.clone().drop_guard();
+        let worker_token = cancellation.clone();
+        let refresh = tokio::spawn(async move {
+            run_command(command, Duration::from_secs(15), &worker_token, None, 100).await
+        });
+        let (leader, descendant) = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(pids) = std::fs::read_to_string(&pids)
+                    && let Some((leader, descendant)) = pids.trim().split_once(' ')
+                    && let (Ok(leader), Ok(descendant)) =
+                        (leader.parse::<u32>(), descendant.parse::<u32>())
+                {
+                    break (leader, descendant);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("mock descendant did not start");
+        async fn exists(pid: u32) -> bool {
+            Command::new("/bin/kill")
+                .args(["-0", &pid.to_string()])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await
+                .expect("could not probe mock PID")
+                .success()
+        }
+        assert!(exists(leader).await);
+        assert!(exists(descendant).await);
+        cancellation.cancel();
+        assert_eq!(
+            refresh.await.unwrap().unwrap_err(),
+            ClaudeRefreshFailure::Cancelled
+        );
+        assert!(!exists(leader).await, "mock leader was not reaped");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while exists(descendant).await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("mock descendant survived cancellation");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn closing_output_early_does_not_kill_successful_cli() {
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "printf 'Current session: 8%% used\\n'; exec 1>&- 2>&-; /bin/sleep 0.1; exit 0",
+        ]);
+        let snapshot = run_command(
+            command,
+            Duration::from_secs(5),
+            &CancellationToken::new(),
+            None,
+            100,
+        )
+        .await
+        .unwrap();
+        assert_eq!(snapshot.five_hour.unwrap().used_percent, Some(8.0));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn successful_leader_exit_closes_descendant_output_pipes() {
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "printf 'Current session: 8%% used\n'; /bin/sleep 10 & exit 0",
+        ]);
+        let snapshot = run_command(
+            command,
+            Duration::from_secs(5),
+            &CancellationToken::new(),
+            None,
+            100,
+        )
+        .await
+        .unwrap();
+        assert_eq!(snapshot.five_hour.unwrap().used_percent, Some(8.0));
     }
 
     #[cfg(windows)]

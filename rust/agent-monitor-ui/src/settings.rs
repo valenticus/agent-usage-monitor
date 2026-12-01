@@ -116,6 +116,23 @@ pub fn load(path: &Path) -> Result<AppSettings, SettingsError> {
     if path.as_os_str().is_empty() {
         return Ok(AppSettings::default());
     }
+    #[cfg(target_os = "macos")]
+    match std::fs::metadata(path) {
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "settings path is not a regular file",
+            )
+            .into());
+        }
+        Ok(_) => {}
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound && path.symlink_metadata().is_err() =>
+        {
+            return Ok(AppSettings::default());
+        }
+        Err(error) => return Err(error.into()),
+    }
     let data = match read_bounded(path, SETTINGS_MIGRATION_LIMIT) {
         Ok(data) => data,
         Err(SettingsError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -134,11 +151,13 @@ pub fn save(path: &Path, settings: &AppSettings) -> Result<(), SettingsError> {
         // No persistent storage: never report a save that did not happen.
         return Err(SettingsError::StorageUnavailable);
     }
-    if !write_allowed_for(
-        crate::packaged::state(),
-        path,
-        &unpackaged_settings_directory(),
-    ) {
+    if !cfg!(target_os = "macos")
+        && !write_allowed_for(
+            crate::packaged::state(),
+            path,
+            &unpackaged_settings_directory(),
+        )
+    {
         eprintln!("SETTINGS: refused to write the EXE build's settings from this process");
         return Err(SettingsError::Invalid);
     }
@@ -168,6 +187,7 @@ pub fn settings_path() -> Option<PathBuf> {
 /// AUM's data folder for this process (settings, alert state, user provider
 /// icons, notification icon):
 ///
+/// * macOS: `~/Library/Application Support/Agent Usage Monitor`.
 /// * EXE builds: `%APPDATA%\Agent Usage Monitor`, unchanged.
 /// * Store build: the package's own `LocalState` folder
 ///   (`ApplicationData.Current.LocalFolder`). It is private to the package,
@@ -182,6 +202,9 @@ pub fn settings_directory() -> Option<PathBuf> {
     static DIRECTORY: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     DIRECTORY
         .get_or_init(|| {
+            #[cfg(target_os = "macos")]
+            let directory = macos_data_directory(std::env::home_dir().as_deref());
+            #[cfg(not(target_os = "macos"))]
             let directory = resolve_data_directory(
                 crate::packaged::state(),
                 &unpackaged_settings_directory(),
@@ -198,6 +221,7 @@ pub fn settings_directory() -> Option<PathBuf> {
 }
 
 /// Whether settings can be persisted in this process.
+#[cfg(not(target_os = "macos"))]
 pub fn storage_available() -> bool {
     settings_directory().is_some()
 }
@@ -218,6 +242,16 @@ fn data_root() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
+#[cfg(target_os = "macos")]
+fn macos_data_directory(home: Option<&Path>) -> Option<PathBuf> {
+    home.filter(|home| home.is_absolute()).map(|home| {
+        home.join("Library")
+            .join("Application Support")
+            .join(UNPACKAGED_FOLDER)
+    })
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
 fn resolve_data_directory(
     state: crate::packaged::PackageState,
     unpackaged: &Path,
@@ -259,7 +293,7 @@ fn package_local_folder() -> Option<PathBuf> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn package_local_folder() -> Option<PathBuf> {
     None
 }
@@ -539,6 +573,61 @@ fn read_bounded(path: &Path, maximum_bytes: u64) -> Result<Vec<u8>, SettingsErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_storage_requires_an_absolute_home_directory() {
+        assert_eq!(
+            macos_data_directory(Some(Path::new("/Users/example"))),
+            Some(PathBuf::from(
+                "/Users/example/Library/Application Support/Agent Usage Monitor"
+            ))
+        );
+        for home in [None, Some(Path::new("")), Some(Path::new("relative/home"))] {
+            assert!(macos_data_directory(home).is_none());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_settings_round_trip_in_a_new_data_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let path = macos_data_directory(Some(home.path()))
+            .unwrap()
+            .join(SETTINGS_FILE);
+        assert!(!path.parent().unwrap().exists());
+        assert_eq!(load(&path).unwrap(), AppSettings::default());
+        let chosen = AppSettings {
+            theme_mode: ThemeMode::Light,
+            codex_enabled: false,
+            claude_enabled: true,
+            claude_cli_refresh_enabled: false,
+            ..AppSettings::default()
+        };
+        save(&path, &chosen).unwrap();
+        assert_eq!(load(&path).unwrap(), chosen);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_storage_reports_unavailable_and_invalid_paths() {
+        assert!(matches!(
+            save(Path::new(""), &AppSettings::default()),
+            Err(SettingsError::StorageUnavailable)
+        ));
+        let home = tempfile::tempdir().unwrap();
+        let directory = macos_data_directory(Some(home.path())).unwrap();
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(SETTINGS_FILE);
+        std::fs::create_dir(&path).unwrap();
+        assert!(matches!(load(&path), Err(SettingsError::Io(_))));
+        assert!(matches!(
+            save(&path, &AppSettings::default()),
+            Err(SettingsError::Io(_))
+        ));
+        assert!(path.is_dir());
+    }
+
     use agent_usage_monitor_core::{
         AlertKey, AlertSeverity, AlertStateStore, AlertWindow, AlertWindowState,
     };

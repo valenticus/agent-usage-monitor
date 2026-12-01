@@ -959,6 +959,7 @@ component ProviderSection inherits Rectangle {
 }
 
 export component MainWindow inherits Window {
+    in property <bool> standalone: false;
     in property <bool> compact: false;
     in property <bool> demo-mode: false;
     in property <int> theme-kind: 0;
@@ -1039,7 +1040,7 @@ export component MainWindow inherits Window {
     title: "AgentUsageMonitor";
     width: root.flyout-width;
     height: root.flyout-height;
-    no-frame: true;
+    no-frame: !root.standalone;
     // Opaque: the software renderer presents through GDI without per-pixel
     // alpha, so "transparent" pixels would show as black. Windows 11 DWM
     // rounds and antialiases the corners (see flyout.rs apply_native_corners).
@@ -1066,8 +1067,8 @@ export component MainWindow inherits Window {
     // ── Actions (full flyout only): top right; icon glyphs end on the 16 px
     // content edge (28 px button, 16 px glyph, 6 px inner margin). ──
     property <length> actions-right: root.flyout-width - FlyoutGrid.side-pad + 6px;
-    property <length> actions-left: root.actions-right - 3 * 28px - 2 * 2px;
-    if !root.compact: TouchArea {
+    property <length> actions-left: root.actions-right - (root.standalone ? 2 * 28px + 2px : 3 * 28px + 2 * 2px);
+    if !root.compact && !root.standalone: TouchArea {
         // Drag region: the whole action row left of the buttons.
         x: 0px;
         y: 0px;
@@ -1094,7 +1095,7 @@ export component MainWindow inherits Window {
         tooltip: root.settings-label;
         clicked => { root.open-settings(); }
     }
-    if !root.compact: HeaderButton {
+    if !root.compact && !root.standalone: HeaderButton {
         x: root.actions-left + 60px;
         y: root.top-pad;
         icon: Icons.close;
@@ -1339,6 +1340,8 @@ export component TrayMenu inherits Window {
 // ─────────────────────────────── Settings ────────────────────────────────────
 
 export component SettingsWindow inherits Window {
+    in property <bool> startup-supported: true;
+    in property <bool> claude-bridge-supported: true;
     in property <int> theme-kind: 0;
     in property <color> accent-color: #6f87a8;
     in property <image> window-icon;
@@ -1727,8 +1730,8 @@ export component SettingsWindow inherits Window {
                         }
                     }
                 }
-                Rectangle { height: 8px; }
-                Card {
+                if root.startup-supported: Rectangle { height: 8px; }
+                if root.startup-supported: Card {
                     SettingsRow {
                         title: root.startup-label;
                         description: root.startup-description;
@@ -1792,8 +1795,8 @@ export component SettingsWindow inherits Window {
                                 toggled => { root.toggle-claude-cli-refresh(); }
                             }
                         }
-                        Divider { }
-                        SettingsRow {
+                        if root.claude-bridge-supported: Divider { }
+                        if root.claude-bridge-supported: SettingsRow {
                             title: root.claude-bridge-label;
                             description: root.claude-bridge-description;
                             ToggleSwitch {
@@ -1805,8 +1808,8 @@ export component SettingsWindow inherits Window {
                         // Claude Code statusLine state (read when Settings opens).
                         // "Copy" is offered only when the status line is free;
                         // a status line owned by another tool is never replaced.
-                        Divider { }
-                        SettingsRow {
+                        if root.claude-bridge-supported: Divider { }
+                        if root.claude-bridge-supported: SettingsRow {
                             title: root.statusline-label;
                             description: root.statusline-text;
                             error: root.statusline-error;
