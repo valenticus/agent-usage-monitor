@@ -516,6 +516,74 @@ fn load_macos_settings(path: PathBuf) -> (AppSettings, PathBuf, MacosSettingsSto
     }
 }
 
+/// Debug-only native probe for the window-surface sampler (it needs the main
+/// thread, so it cannot be an ordinary unit test). For Light and Dark and for
+/// several window colour spaces it runs the real sampler and checks that the
+/// sRGB result is the same whatever space the bitmap was rendered in, and that
+/// the default-space result equals what the app uses as its window colour.
+/// Per-window colour spaces only; no preference is changed.
+/// Enabled with `--qa-surface-probe` together with `--qa-snapshot`.
+#[cfg(all(debug_assertions, target_os = "macos"))]
+fn qa_surface_probe() {
+    use objc2_app_kit::{
+        NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSColorSpace,
+    };
+    let Some(mtm) = objc2_foundation::MainThreadMarker::new() else {
+        return;
+    };
+    let mut ok = true;
+    for (label, name) in [
+        ("light", unsafe { NSAppearanceNameAqua }),
+        ("dark", unsafe { NSAppearanceNameDarkAqua }),
+    ] {
+        let Some(appearance) = NSAppearance::appearanceNamed(name) else {
+            ok = false;
+            continue;
+        };
+        let spaces = [
+            ("default", None),
+            ("sRGB", Some(NSColorSpace::sRGBColorSpace())),
+            ("DisplayP3", Some(NSColorSpace::displayP3ColorSpace())),
+            ("AdobeRGB", Some(NSColorSpace::adobeRGB1998ColorSpace())),
+            ("GenericRGB", Some(NSColorSpace::genericRGBColorSpace())),
+            ("DeviceRGB", Some(NSColorSpace::deviceRGBColorSpace())),
+        ];
+        let mut reference: Option<[u8; 4]> = None;
+        for (space_name, space) in spaces {
+            match macos_appearance::sample_window_surface_in(mtm, &appearance, space.as_deref()) {
+                Ok(color) => {
+                    let bytes = color.to_bytes();
+                    let reference = *reference.get_or_insert(bytes);
+                    let agree = bytes[..3]
+                        .iter()
+                        .zip(&reference[..3])
+                        .all(|(a, b)| a.abs_diff(*b) <= 1);
+                    ok &= agree;
+                    eprintln!(
+                        "QA_SURFACE: {label} window-space={space_name} srgb={:?} agrees-with-default={agree}",
+                        &bytes[..3]
+                    );
+                }
+                Err(reason) => {
+                    ok = false;
+                    eprintln!("QA_SURFACE: {label} window-space={space_name} rejected: {reason}");
+                }
+            }
+        }
+        if let Some(resolved) = macos_appearance::resolve_in(&appearance).and_then(|r| {
+            macos_appearance::sample_window_surface(mtm, &appearance)
+                .ok()
+                .map(|s| r.with_surface(s))
+        }) {
+            eprintln!(
+                "QA_SURFACE: {label} palette window-background={:?}",
+                &resolved.colors.window_background.to_bytes()[..3]
+            );
+        }
+    }
+    eprintln!("QA_SURFACE_RESULT: {}", if ok { "ok" } else { "MISMATCH" });
+}
+
 /// Debug-only: renders the Usage window with several Typography families and
 /// logs a hash of each rendering. Equal hashes mean Slint resolved the same
 /// face; this is how the font resolution is verified at runtime.
@@ -580,7 +648,15 @@ fn qa_snapshot_windows(directory: &Path, appearance: &str) {
         write("usage", main.window());
     }
     if let Some(panel) = panel.upgrade() {
-        write("settings", panel.window());
+        // Every Settings page, in the same window, at the same size.
+        for (tab, name) in ["general", "notifications", "about"]
+            .into_iter()
+            .enumerate()
+        {
+            panel.invoke_select_settings_tab(tab as i32);
+            write(&format!("settings-{name}"), panel.window());
+        }
+        panel.invoke_select_settings_tab(0);
     }
 }
 
@@ -657,8 +733,9 @@ fn macos_sync_appearance(settings: &AppSettings) -> bool {
         adapter::theme_kind(settings.theme_mode, resolved.light),
     );
     eprintln!(
-        "APPEARANCE: resolved {} from AppKit",
-        if resolved.light { "Light" } else { "Dark" }
+        "APPEARANCE: resolved {} from AppKit, window surface {:?}",
+        if resolved.light { "Light" } else { "Dark" },
+        &resolved.colors.window_background.to_bytes()[..3]
     );
     MACOS_LAST_RESOLVED.with(|last| *last.borrow_mut() = Some(resolved));
     true
@@ -1696,6 +1773,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let _ = QA_SNAPSHOT_DIRECTORY.set(directory.clone());
             show_settings_centered(&settings_window);
             let probe_fonts = args.iter().any(|arg| arg == "--qa-font-probe");
+            let probe_surface = args.iter().any(|arg| arg == "--qa-surface-probe");
             let focus_panel = settings_window.as_weak();
             slint::Timer::single_shot(Duration::from_millis(1500), move || {
                 let light = MACOS_NATIVE_LIGHT.load(Ordering::Acquire);
@@ -1703,6 +1781,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 qa_snapshot_windows(&directory, appearance);
                 if probe_fonts {
                     qa_font_probe();
+                }
+                if probe_surface {
+                    qa_surface_probe();
                 }
                 // Keyboard focus: Tab onto the third control and capture it.
                 if let Some(panel) = focus_panel.upgrade() {
@@ -3237,7 +3318,14 @@ fn update_settings_window(
         now,
     ));
 
-    let section = |value: &str| SharedString::from(value.to_uppercase());
+    // Windows shows group headings in capitals; macOS keeps sentence case.
+    let section = |value: &str| {
+        if cfg!(target_os = "macos") {
+            SharedString::from(value)
+        } else {
+            SharedString::from(value.to_uppercase())
+        }
+    };
     window.set_title_label(if QA_ISOLATED.load(Ordering::Acquire) {
         format!("{} — QA", labels.title).into()
     } else {
@@ -3254,6 +3342,10 @@ fn update_settings_window(
     window.set_theme_name_label(labels.theme.into());
     window.set_language_name_label(labels.language.into());
     window.set_alerts_title(labels.alerts.into());
+    // The shared copy names the platform ("Windows notification").
+    #[cfg(target_os = "macos")]
+    window.set_alerts_description(labels.alerts_description.replace("Windows", "macOS").into());
+    #[cfg(not(target_os = "macos"))]
     window.set_alerts_description(labels.alerts_description.into());
     window.set_warning_name_label(labels.warning.into());
     window.set_warning_description(labels.warning_description.into());
@@ -4937,7 +5029,7 @@ mod tests {
         // Native metrics replace the Windows ones only while native is active.
         let theme = main.global::<Theme>();
         assert_eq!(theme.get_radius_card(), 10.0);
-        assert_eq!(theme.get_dropdown_height(), 26.0);
+        assert_eq!(theme.get_dropdown_height(), 24.0);
         assert_eq!(main.global::<Typography>().get_caption(), 11.0);
         MACOS_THEME_WINDOWS.with(|state| *state.borrow_mut() = None);
     }
@@ -4968,6 +5060,7 @@ mod tests {
             window_bg,
             sidebar_bg,
             card_bg,
+            popup_bg,
             input_bg,
             button_bg,
             border,
@@ -5005,6 +5098,7 @@ mod tests {
             palette.window_bg,
             palette.sidebar_bg,
             palette.card_bg,
+            palette.popup_bg,
             palette.input_bg,
             palette.button_bg,
             palette.border,
@@ -5041,6 +5135,7 @@ mod tests {
             ("window-bg", theme.get_window_bg()),
             ("sidebar-bg", theme.get_sidebar_bg()),
             ("card-bg", theme.get_card_bg()),
+            ("popup-bg", theme.get_popup_bg()),
             ("input-bg", theme.get_input_bg()),
             ("button-bg", theme.get_button_bg()),
             ("border", theme.get_border()),
@@ -5126,6 +5221,120 @@ mod tests {
                 );
             }
             panel.hide().unwrap();
+        }
+    }
+
+    /// Light and Dark are one design: nothing that affects geometry may depend
+    /// on the appearance. The same content must measure identically with the
+    /// Light and the Dark palette (Usage window and every Settings page).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn layout_is_identical_in_light_and_dark() {
+        i_slint_backend_testing::init_no_event_loop();
+        let measure = |dark: bool| {
+            let resolved = macos_appearance::resolve_in(&named_appearance(dark)).unwrap();
+            let usage = MainWindow::new().unwrap();
+            usage.set_standalone(true);
+            usage.set_native_appearance(true);
+            usage.set_native_palette(resolved.palette());
+            usage.invoke_apply_theme_palette();
+            let panel = SettingsWindow::new().unwrap();
+            panel.set_native_appearance(true);
+            panel.set_native_palette(resolved.palette());
+            panel.invoke_apply_theme_palette();
+            update_settings_window(
+                &panel,
+                &AppSettings::default(),
+                Locale::Uk,
+                !dark,
+                &adapter::UiSnapshot::unavailable(),
+                now_unix(),
+            );
+            (
+                usage.get_flyout_width(),
+                usage.get_flyout_height(),
+                panel.get_required_settings_height(),
+                panel.get_general_page_required_height(),
+                panel.get_about_page_required_height(),
+            )
+        };
+        assert_eq!(measure(false), measure(true));
+    }
+
+    /// The macOS Usage window is the original AUM flyout: same width, same
+    /// cardless layout and the same height for every provider combination
+    /// (a horizontal rectangle, wider than tall).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_usage_window_keeps_the_windows_flyout_proportions() {
+        i_slint_backend_testing::init_no_event_loop();
+        let windows = MainWindow::new().unwrap();
+        let native = MainWindow::new().unwrap();
+        native.set_standalone(true);
+        native.set_native_appearance(true);
+        for (codex, claude) in [(true, true), (true, false), (false, true), (false, false)] {
+            for window in [&windows, &native] {
+                window.set_codex_enabled(codex);
+                window.set_claude_enabled(claude);
+            }
+            assert_eq!(native.get_flyout_width(), 440.0);
+            assert_eq!(native.get_flyout_width(), windows.get_flyout_width());
+            assert_eq!(native.get_flyout_height(), windows.get_flyout_height());
+            assert!(native.get_flyout_width() > native.get_flyout_height());
+        }
+    }
+
+    /// Windows keeps the original flyout and Settings geometry: none of the
+    /// macOS layout tokens apply without native appearance.
+    #[test]
+    fn windows_geometry_tokens_are_unchanged() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = MainWindow::new().unwrap();
+        assert_eq!(window.get_flyout_width(), 440.0);
+        let theme = window.global::<Theme>();
+        assert_eq!(theme.get_settings_sidebar_width(), 200.0);
+        assert_eq!(theme.get_settings_default_width(), 720.0);
+        assert_eq!(theme.get_settings_min_width(), 680.0);
+        assert_eq!(theme.get_nav_top(), 78.0);
+        assert_eq!(theme.get_nav_pitch(), 44.0);
+        assert_eq!(theme.get_page_pad_top(), 28.0);
+        assert_eq!(theme.get_page_pad_side(), 32.0);
+        assert_eq!(theme.get_page_pad_bottom(), 24.0);
+        assert_eq!(theme.get_section_gap(), 20.0);
+        assert_eq!(theme.get_row_min_height(), 54.0);
+        assert_eq!(theme.get_row_tall_height(), 55.0);
+        assert_eq!(theme.get_card_border_width(), 1.0);
+        assert_eq!(theme.get_popup_bg(), theme.get_input_bg());
+    }
+
+    /// Long translated labels must fit in the compact macOS Settings window:
+    /// the page width is the same for every language, and every language
+    /// measures to a window height that still fits a laptop display.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn compact_settings_fit_every_language() {
+        i_slint_backend_testing::init_no_event_loop();
+        let resolved = macos_appearance::resolve_in(&named_appearance(false)).unwrap();
+        for locale in [Locale::Uk, Locale::En, Locale::Pl, Locale::Ru] {
+            let panel = SettingsWindow::new().unwrap();
+            panel.set_native_appearance(true);
+            panel.set_native_palette(resolved.palette());
+            panel.invoke_apply_theme_palette();
+            update_settings_window(
+                &panel,
+                &AppSettings::default(),
+                locale,
+                true,
+                &adapter::UiSnapshot::unavailable(),
+                now_unix(),
+            );
+            assert_eq!(panel.get_default_width(), 720.0);
+            let height = panel.get_required_settings_height();
+            assert!(height > 400.0 && height < 700.0, "{locale:?}: {height}");
+            assert!(
+                panel.get_default_width() > height,
+                "{locale:?}: not wider than tall"
+            );
         }
     }
 

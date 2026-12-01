@@ -114,6 +114,47 @@ Milestone 4 (structural redesign of Usage and Settings) remains with Claude Code
 - A compact, understated, professional macOS appearance, using macOS Sequoia native applications as the visual reference.
 - The existing Windows design is preserved completely.
 
+## Milestone 4 · Native Settings and Usage redesign (implemented, awaiting owner approval and Codex review)
+
+One Rust workspace, one Core, one Slint application; Windows layout, themes and geometry are unchanged (every macOS value is a `Theme`/`Typography` token whose non-native value is the original literal; a test pins the Windows values).
+
+### Surfaces (one design, two appearances)
+Measured against `windowBackgroundColor` (gray 236 Light, 50 Dark): `controlBackgroundColor` is +19 in Light and -20 in Dark, which is the recessed card the owner rejected. No single non-deprecated NSColor is raised in both appearances (`controlLightHighlightColor` was, but Apple deprecated it), so the card surface is `controlBackgroundColor` in Light and `systemFillColor` in Dark: +19 and +20, a step asserted by a test. Window and sidebar: `windowBackgroundColor`; fields and buttons: `secondarySystemFillColor` (a translucent fill over the card); popup lists: opaque `windowBackgroundColor`; separators `separatorColor`; cards have no border, radius 10. Settings keeps its grouped cards (as on Windows). Layout, hierarchy and dimensions do not depend on the appearance (test `layout_is_identical_in_light_and_dark`).
+
+### Settings (all three pages)
+Window width 720 and sidebar 200, as on Windows (minimum 560); compact 28 pt navigation rows; page padding 24/20; group gap 16; rows 40/44; 24 pt dropdowns, 22 pt buttons; sentence-case group headings in the body size; native window title is the page name; the About links stack full-width (long translations do not fit side by side); the notifications description names macOS instead of Windows. No setting was removed. Settings that exist but do nothing on macOS yet (notifications, launch at login, bridge) are unchanged from Milestone 2.
+
+### Usage (revised after owner feedback)
+### Native window surface (awaiting owner approval and Codex review)
+**Problem.** A native macOS window is not filled with the flat `windowBackgroundColor`; it shows the `windowBackground` material. Measured on this machine (macOS 15.8.1, built-in Color LCD display, Reduce Transparency on) with an own-process window capture: native window 246 (Light) / 40 (Dark); flat `windowBackgroundColor` 236 / 50. AUM was about 10 levels off in both appearances, and every translucent fill was composited over the wrong base.
+
+**Mechanism.** `sample_window_surface` renders an `NSVisualEffectView` (`.windowBackground`, behind-window, active) in an off-screen, never-ordered-in `NSWindow` with the resolved appearance, via the public `cacheDisplay`. `surface_from_bitmap` then converts the bitmap to sRGB with `bitmapImageRepByConvertingToColorSpace:renderingIntent:` and reads it. The result replaces the window, sidebar and popup colours; all other tokens are unchanged. No RGB value is hardcoded. It runs on the main thread inside `resolve` (startup, appearance, accessibility and system-colour notifications, the settle refresh); there is no polling. About 7 ms per run, one 16x16 bitmap.
+
+**Colour-space contract (verified).**
+1. The `cacheDisplay` bitmap is created in the sampling window's colour space (`NSWindow.colorSpace`, the display's space by default), reported by `NSBitmapImageRep.colorSpace`. Its bytes are numbers in that space, not sRGB. Same material, Dark: 40 in sRGB, Display P3 and the display space; 44 in Adobe RGB; 30 in Generic RGB. Light: 244 in Generic RGB, 246 elsewhere. Raw bytes are therefore not portable, and the first version of this change (raw bytes) was wrong in general.
+2. Slint's software renderer hands 8-bit values to softbuffer 0.4.8, which presents them as a `DeviceRGB` image (BGRX, alpha ignored; `softbuffer/src/backends/cg.rs`). AppKit treats DeviceRGB as sRGB: converting a bitmap to `NSColorSpace.deviceRGB` returns sRGB-tagged data, and on this display DeviceRGB- and sRGB-tagged images, grey and saturated (accent), are displayed identically. So the colour Slint needs is the sample in sRGB, which is what the explicit conversion produces (the same space as every other token).
+3. `NSBitmapImageRep.colorAtX:y:` is not used: it returns a Generic RGB colour, and converting that to sRGB gives 248 / 53 instead of 246 / 40 (a regression test pins this).
+4. Layout handling: 8-bit chunky RGB or RGBA, red-green-blue order, alpha first or last, premultiplied or not. Anything else (16-bit, float, planar, non-RGB colour model, inconsistent sizes), a translucent sample, a non-uniform sample (every pixel of every row is compared with the centre pixel, within 2 levels, alpha included; row padding is not read; stride and size arithmetic is overflow-checked), or a conversion that is not sRGB-tagged is rejected.
+
+**Verified.** Sampling window pinned to default, sRGB, Display P3, Adobe RGB, Generic RGB and Device RGB (per-window, no preference changed), Light and Dark: the sRGB result is 246 / 40 in every case and equals the native window capture (probe and `--qa-surface-probe`, result `ok`). A flat sRGB/DeviceRGB image of 246 / 40 captures identically to the native window. Visible result is unchanged from the approved appearance (246 / 40).
+
+**Supported assumptions.** DeviceRGB is displayed as sRGB (AppKit's own behaviour, verified on this display only). Window colour space is per-window and was varied only that way.
+
+**Fallback.** Any rejection keeps the semantic `windowBackgroundColor` for the three surfaces and logs `APPEARANCE: window surface sample rejected (reason)`. Fallback is covered by tests for every rejection reason.
+
+**Not verified.** Any display other than this built-in Color LCD (external sRGB, Display P3, HDR, other profiles): the conversion is profile-aware by construction but has no measured evidence here. Non-grey materials. Reduce Transparency disabled (the real window is then translucent and wallpaper-tinted; changing the setting was out of scope; the sample is accepted only if opaque and uniform).
+
+**No translucency, no tinting.** The result is a static opaque colour. AUM does not show wallpaper tinting or native translucency: the Slint software renderer is opaque (softbuffer discards alpha) and neither Slint nor softbuffer is patched. The sample is refreshed when appearance, system colours or accessibility options change.
+
+**Tests.** Unit tests build synthetic `NSBitmapImageRep`s and exercise the real extraction and conversion: channel order (distinct channels), alpha first/last, premultiplied/non-premultiplied, no-alpha, translucent rejection, 16-bit/float/planar rejection, grey and CMYK colour-model rejection, non-uniform rejection (a differing pixel at edges, corners and next to the centre, a translucent stray pixel, a within-tolerance difference accepted), row-stride and padding handling, conversion from sRGB, Display P3, Adobe RGB and Generic RGB checked against AppKit's own conversion, the `colorAtX:y:` regression, and semantic fallback for every rejection reason in both appearances. The AppKit-window part (main thread) is covered by the debug-only `--qa-surface-probe` run described above, which uses the real sampler.
+
+**Compositing.** Light cards (`controlBackgroundColor`, white) are +9 over the 246 base (was +19 over 236), as in native grouped content; Dark cards (`systemFillColor` over 40) stay raised. A test asserts both stay raised over a material-like base. Layout, dimensions and typography are unchanged.
+
+The first Milestone 4 design (one raised card per provider, a squarer 400 pt window) was rejected: too square, nested surfaces, lost identity. The Usage window is again the original AUM v0.3.0 flyout: the same cardless layout on one window surface, 440 pt wide with the same height formula (about 1.8:1), providers separated by one `separatorColor` line, the original header hierarchy (provider mark, name, status dot and text; two quota rows with label, bar, percentage and reset time). Only colours (AppKit), the system font and the focus ring differ. The 440 pt width and the height are asserted equal to the Windows values by a test. `ProviderSection` is the reusable block for the future Menu Bar flyout.
+
+### Verification and limits
+Verified: tests (278: 40 + 3 + 235), release build, keyboard focus order and appearance switching (Milestone 3 mechanisms unchanged), identical Light/Dark layouts, Light and Dark screenshots of the Usage window and all three pages. Not verified: native window frames and title bars in screenshots (Screen Recording permission), physical keyboard use, Windows rendering. The About page still defines the common window height, so General has empty space below its content. "In the tray" copy on the About page still describes Windows; it changes with the Menu Bar milestone.
+
 ## Approved macOS design direction
 
 - Exactly two visual appearances, native macOS Light and Dark; System is an automatic preference, not a third theme. Implemented in Milestone 3.

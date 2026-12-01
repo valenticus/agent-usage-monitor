@@ -12,6 +12,7 @@ struct NativePalette {
     window-bg: color,
     sidebar-bg: color,
     card-bg: color,
+    popup-bg: color,
     input-bg: color,
     button-bg: color,
     border: color,
@@ -101,13 +102,27 @@ export global Theme {
 
     // Shape and control metrics. The non-native values are the original
     // literals; macOS uses compact AppKit-style dimensions.
+    out property <color> popup-bg: native-active ? native.popup-bg : input-bg;
+    out property <length> card-border-width: native-active ? 0px : 1px;
+    // Settings layout. Windows keeps the original values.
+    out property <length> settings-sidebar-width: 200px;
+    out property <length> settings-default-width: 720px;
+    out property <length> settings-min-width: native-active ? 560px : 680px;
+    out property <length> nav-top: native-active ? 72px : 78px;
+    out property <length> nav-pitch: native-active ? 34px : 44px;
+    out property <length> page-pad-top: native-active ? 20px : 28px;
+    out property <length> page-pad-side: native-active ? 24px : 32px;
+    out property <length> page-pad-bottom: native-active ? 20px : 24px;
+    out property <length> section-gap: native-active ? 16px : 20px;
+    out property <length> row-min-height: native-active ? 40px : 54px;
+    out property <length> row-tall-height: native-active ? 44px : 55px;
     out property <length> radius-card: native-active ? 10px : 12px;
     out property <length> radius-nav: native-active ? 6px : 8px;
-    out property <length> nav-height: native-active ? 32px : 40px;
-    out property <length> button-height: native-active ? 24px : 32px;
-    out property <length> button-small-height: native-active ? 22px : 24px;
-    out property <length> dropdown-height: native-active ? 26px : 34px;
-    out property <length> dropdown-item-height: native-active ? 24px : 32px;
+    out property <length> nav-height: native-active ? 28px : 40px;
+    out property <length> button-height: native-active ? 22px : 32px;
+    out property <length> button-small-height: native-active ? 20px : 24px;
+    out property <length> dropdown-height: native-active ? 24px : 34px;
+    out property <length> dropdown-item-height: native-active ? 22px : 32px;
     out property <length> separator-width: 1px;
 
     // Semantic quota colours (v0.2.0, F-10): one family per state, used by
@@ -368,7 +383,7 @@ component Divider inherits Rectangle {
 component Card inherits Rectangle {
     background: Theme.card-bg;
     border-radius: Theme.radius-card;
-    border-width: 1px;
+    border-width: Theme.card-border-width;
     border-color: Theme.border;
     VerticalLayout {
         @children
@@ -377,9 +392,11 @@ component Card inherits Rectangle {
 
 component SectionLabel inherits Text {
     height: 24px;
-    font-size: Typography.caption;
+    // macOS: a sentence-case group heading in the body size; Windows keeps the
+    // small tracked capitals (the text is upper-cased on that platform).
+    font-size: Theme.native-active ? Typography.body : Typography.caption;
     font-weight: 600;
-    letter-spacing: 0.3px;
+    letter-spacing: Theme.native-active ? 0px : 0.3px;
     color: Theme.text-secondary;
     vertical-alignment: center;
 }
@@ -519,9 +536,12 @@ component SettingsButton inherits Rectangle {
         Text {
             text: root.text;
             font-size: Typography.body;
-            font-weight: 500;
+            font-weight: Theme.native-active ? 400 : 500;
             color: Theme.text-primary;
             vertical-alignment: center;
+            // macOS: long translated captions shrink with an ellipsis instead
+            // of overflowing the button. Windows keeps its original clipping.
+            overflow: Theme.native-active ? TextOverflow.elide : TextOverflow.clip;
         }
         if root.external: VerticalLayout {
             alignment: center;
@@ -635,7 +655,7 @@ component Dropdown inherits Rectangle {
             }
         }
         Rectangle {
-            background: Theme.input-bg;
+            background: Theme.popup-bg;
             border-radius: 8px;
             border-width: 1px;
             border-color: Theme.input-border;
@@ -681,7 +701,7 @@ component SettingsRow inherits Rectangle {
     // The description reports a problem (e.g. state could not be verified).
     in property <bool> error: false;
     in property <length> vertical-padding: 7px;
-    min-height: 54px;
+    min-height: Theme.row-min-height;
     HorizontalLayout {
         padding-left: 16px;
         padding-right: 16px;
@@ -1221,7 +1241,7 @@ export component MainWindow inherits Window {
         ? root.sections-top + 48px + root.bottom-pad
         : root.sections-top + root.section-count * root.section-height + (root.section-count - 1) * root.section-gap + root.bottom-pad;
 
-    title: "AgentUsageMonitor";
+    title: root.standalone ? "Agent Usage Monitor" : "AgentUsageMonitor";
     width: root.flyout-width;
     height: root.flyout-height;
     no-frame: !root.standalone;
@@ -1745,14 +1765,14 @@ export component SettingsWindow inherits Window {
     callback toggle-automatic-update-checks();
     callback close-settings();
 
-    title: "AgentUsageMonitor — " + root.title-label;
+    title: Theme.native-active ? root.title-label : "AgentUsageMonitor — " + root.title-label;
     icon: root.window-icon;
     // Rust measures every page while hidden and sets one shared window height
     // before showing it. This value is only the initial hidden-window fallback.
-    out property <length> default-width: 720px;
+    out property <length> default-width: Theme.settings-default-width;
     preferred-width: root.default-width;
     preferred-height: root.settings-window-height;
-    min-width: 680px;
+    min-width: Theme.settings-min-width;
     min-height: root.minimum-settings-window-height;
     default-font-family: Typography.family;
     default-font-size: Typography.emphasis;
@@ -1784,12 +1804,12 @@ export component SettingsWindow inherits Window {
     Rectangle {
         x: 0px;
         y: 0px;
-        width: 200px;
+        width: Theme.settings-sidebar-width;
         height: root.height;
         background: Theme.sidebar-bg;
     }
     Rectangle {
-        x: 200px;
+        x: Theme.settings-sidebar-width;
         y: 0px;
         width: 1px;
         height: root.height;
@@ -1824,8 +1844,8 @@ export component SettingsWindow inherits Window {
     }
     NavItem {
         x: 12px;
-        y: 78px;
-        width: 176px;
+        y: Theme.nav-top + 0 * Theme.nav-pitch;
+        width: Theme.settings-sidebar-width - 24px;
         text: root.general-label;
         icon: NavIcons.sliders;
         active: root.selected-tab == 0;
@@ -1833,8 +1853,8 @@ export component SettingsWindow inherits Window {
     }
     NavItem {
         x: 12px;
-        y: 122px;
-        width: 176px;
+        y: Theme.nav-top + 1 * Theme.nav-pitch;
+        width: Theme.settings-sidebar-width - 24px;
         text: root.notifications-label;
         icon: NavIcons.bell;
         active: root.selected-tab == 1;
@@ -1842,8 +1862,8 @@ export component SettingsWindow inherits Window {
     }
     NavItem {
         x: 12px;
-        y: 166px;
-        width: 176px;
+        y: Theme.nav-top + 2 * Theme.nav-pitch;
+        width: Theme.settings-sidebar-width - 24px;
         text: root.about-label;
         icon: NavIcons.info;
         active: root.selected-tab == 2;
@@ -1862,9 +1882,9 @@ export component SettingsWindow inherits Window {
 
     // Content: padding 28 / 32 / 24 / 32, sections 20 apart, label 24 + 4.
     content := Flickable {
-        x: 201px;
+        x: Theme.settings-sidebar-width + 1px;
         y: 0px;
-        width: root.width - 201px;
+        width: root.width - Theme.settings-sidebar-width - 1px;
         height: root.height;
         content-width: self.width;
         content-height: max(self.height, root.active-page-required-height);
@@ -1877,10 +1897,10 @@ export component SettingsWindow inherits Window {
             width: content.width;
             height: self.preferred-height;
             visible: root.selected-tab == 0;
-            padding-top: 28px;
-            padding-left: 32px;
-            padding-right: 32px;
-            padding-bottom: 24px;
+            padding-top: Theme.page-pad-top;
+            padding-left: Theme.page-pad-side;
+            padding-right: Theme.page-pad-side;
+            padding-bottom: Theme.page-pad-bottom;
             spacing: 0px;
             alignment: start;
 
@@ -1897,20 +1917,20 @@ export component SettingsWindow inherits Window {
             VerticalLayout {
                 spacing: 0px;
                 // Settings cannot be saved (no persistent storage).
-                if root.storage-warning != "": Rectangle { height: 20px; }
+                if root.storage-warning != "": Rectangle { height: Theme.section-gap; }
                 if root.storage-warning != "": Card {
                     SettingsRow {
                         title: root.storage-warning;
                         error: true;
                     }
                 }
-                Rectangle { height: 20px; }
+                Rectangle { height: Theme.section-gap; }
                 SectionLabel { text: root.appearance-label; }
                 Rectangle { height: 4px; }
                 Card {
                     VerticalLayout {
                         SettingsRow {
-                            min-height: 55px;
+                            min-height: Theme.row-tall-height;
                             title: root.theme-name-label;
                             Dropdown {
                                 width: 160px;
@@ -1921,7 +1941,7 @@ export component SettingsWindow inherits Window {
                         }
                         Divider { }
                         SettingsRow {
-                            min-height: 55px;
+                            min-height: Theme.row-tall-height;
                             title: root.language-name-label;
                             Dropdown {
                                 width: 160px;
@@ -1959,7 +1979,7 @@ export component SettingsWindow inherits Window {
                         }
                     }
                 }
-                Rectangle { height: 20px; }
+                Rectangle { height: Theme.section-gap; }
                 SectionLabel { text: root.providers-label; }
                 Rectangle { height: 4px; }
                 Card {
@@ -2059,10 +2079,10 @@ export component SettingsWindow inherits Window {
             width: content.width;
             height: self.preferred-height;
             visible: root.selected-tab == 1;
-            padding-top: 28px;
-            padding-left: 32px;
-            padding-right: 32px;
-            padding-bottom: 24px;
+            padding-top: Theme.page-pad-top;
+            padding-left: Theme.page-pad-side;
+            padding-right: Theme.page-pad-side;
+            padding-bottom: Theme.page-pad-bottom;
             spacing: 0px;
             alignment: start;
 
@@ -2078,7 +2098,7 @@ export component SettingsWindow inherits Window {
             // ── Notifications ──
             VerticalLayout {
                 spacing: 0px;
-                Rectangle { height: 20px; }
+                Rectangle { height: Theme.section-gap; }
                 Card {
                     SettingsRow {
                         min-height: 78px;
@@ -2092,7 +2112,7 @@ export component SettingsWindow inherits Window {
                         }
                     }
                 }
-                Rectangle { height: 20px; }
+                Rectangle { height: Theme.section-gap; }
                 SectionLabel { text: root.thresholds-label; }
                 Rectangle { height: 4px; }
                 Card {
@@ -2128,7 +2148,7 @@ export component SettingsWindow inherits Window {
                         }
                     }
                 }
-                Rectangle { height: 20px; }
+                Rectangle { height: Theme.section-gap; }
                 HorizontalLayout {
                     height: 24px;
                     SectionLabel {
@@ -2184,10 +2204,10 @@ export component SettingsWindow inherits Window {
             width: content.width;
             height: self.preferred-height;
             visible: root.selected-tab == 2;
-            padding-top: 28px;
-            padding-left: 32px;
-            padding-right: 32px;
-            padding-bottom: 24px;
+            padding-top: Theme.page-pad-top;
+            padding-left: Theme.page-pad-side;
+            padding-right: Theme.page-pad-side;
+            padding-bottom: Theme.page-pad-bottom;
             spacing: 0px;
             alignment: start;
 
@@ -2336,21 +2356,37 @@ export component SettingsWindow inherits Window {
                     height: root.settings-about-gap-after-update-actions;
                 }
                 // Two equal-width actions spanning the content column, 12 px apart.
+                // Windows: two half-width buttons. macOS: stacked full-width
+                // buttons, since long translated captions do not fit side by side
+                // in the narrower window.
                 about-links := Rectangle {
-                    height: 32px;
-                    SettingsButton {
+                    height: Theme.native-active ? 2 * Theme.button-height + 8px : 32px;
+                    if !Theme.native-active: SettingsButton {
                         x: 0px;
                         width: (parent.width - 12px) / 2;
                         text: root.about-repository;
                         external: true;
                         clicked => { root.open-repository(); }
                     }
-                    SettingsButton {
+                    if !Theme.native-active: SettingsButton {
                         x: (parent.width + 12px) / 2;
                         width: (parent.width - 12px) / 2;
                         text: root.about-report-issue;
                         external: true;
                         clicked => { root.open-issues(); }
+                    }
+                    if Theme.native-active: VerticalLayout {
+                        spacing: 8px;
+                        SettingsButton {
+                            text: root.about-repository;
+                            external: true;
+                            clicked => { root.open-repository(); }
+                        }
+                        SettingsButton {
+                            text: root.about-report-issue;
+                            external: true;
+                            clicked => { root.open-issues(); }
+                        }
                     }
                 }
                 Rectangle {
