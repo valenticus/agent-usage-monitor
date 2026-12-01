@@ -684,13 +684,14 @@ pub fn apply_config(
     );
 }
 
-pub(crate) fn theme_kind(mode: crate::settings::ThemeMode, system_light: bool) -> i32 {
+pub(crate) fn theme_kind(mode: crate::settings::ThemeMode, _system_light: bool) -> i32 {
     // macOS has exactly two appearances. The legacy mode is ignored there:
-    // `system_light` already reflects the resolved native appearance.
+    // `_system_light` already reflects the resolved native appearance. It is
+    // unused on the platforms with the three legacy themes.
     #[cfg(target_os = "macos")]
     {
         let _ = mode;
-        return if system_light { 2 } else { 0 };
+        return if _system_light { 2 } else { 0 };
     }
     #[cfg(not(target_os = "macos"))]
     match mode {

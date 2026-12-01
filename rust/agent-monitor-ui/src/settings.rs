@@ -38,6 +38,7 @@ impl MacosAppearance {
     /// profile) follows the system, an explicit Light stays Light, and the
     /// explicit Bluish Dark choice stays Dark. Nothing is rewritten until the
     /// user picks an appearance.
+    #[cfg(any(target_os = "macos", test))]
     pub fn resolve(explicit: Option<Self>, legacy: ThemeMode) -> Self {
         explicit.unwrap_or(match legacy {
             ThemeMode::Graphite => Self::System,
