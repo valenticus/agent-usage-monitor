@@ -62,13 +62,15 @@ struct Rect {
     height: i32,
 }
 
+type ScreenScaleProvider = Box<dyn Fn() -> Option<f32>>;
+
 pub struct Flyout {
     window: slint::Weak<MainWindow>,
     role: WindowRole,
     /// Read-only foreground eligibility check; preview operations never write here.
     main_window: Option<slint::Weak<MainWindow>>,
     icon_rect: Box<dyn Fn() -> Option<IconRect>>,
-    screen_scale: RefCell<Option<Box<dyn Fn() -> Option<f32>>>>,
+    screen_scale: RefCell<Option<ScreenScaleProvider>>,
     mode: Cell<Mode>,
     /// When the temporary preview should start hiding (cursor left it).
     hide_deadline: Cell<Option<Instant>>,
@@ -263,6 +265,7 @@ impl Flyout {
     }
 
     /// Supplies the native display scale used for a macOS status-item anchor.
+    #[cfg(target_os = "macos")]
     pub fn set_screen_scale_provider(&self, provider: impl Fn() -> Option<f32> + 'static) {
         *self.screen_scale.borrow_mut() = Some(Box::new(provider));
     }
@@ -413,6 +416,7 @@ impl Flyout {
     }
 
     /// Public read-only foreground query for the native macOS hover driver.
+    #[cfg(target_os = "macos")]
     pub fn main_is_foreground(&self) -> bool {
         self.main_window_is_foreground()
     }
