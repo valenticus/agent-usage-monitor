@@ -30,6 +30,8 @@ Agent Usage Monitor (AUM) sits in the Windows notification area and keeps the 5-
 
 AUM is built with **Rust** and **Slint**. It is an independent community project.
 
+**macOS version:** A native macOS version is currently in active testing. The first public release is planned soon.
+
 ## Features
 
 - **Codex monitoring:** 5-hour and weekly quota through the local `codex app-server`, with manual refresh and automatic background refresh.
