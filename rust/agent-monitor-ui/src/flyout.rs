@@ -9,7 +9,7 @@
 //! invalidates an older one, so an obsolete fade can never hide a window that
 //! was re-shown or pinned in the meantime.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -68,6 +68,7 @@ pub struct Flyout {
     /// Read-only foreground eligibility check; preview operations never write here.
     main_window: Option<slint::Weak<MainWindow>>,
     icon_rect: Box<dyn Fn() -> Option<IconRect>>,
+    screen_scale: RefCell<Option<Box<dyn Fn() -> Option<f32>>>>,
     mode: Cell<Mode>,
     /// When the temporary preview should start hiding (cursor left it).
     hide_deadline: Cell<Option<Instant>>,
@@ -147,10 +148,21 @@ struct NativeStyle {
 /// - the visible compact preview is TOPMOST; a fading-out one keeps the band
 ///   until it is actually hidden;
 /// - the main statistics window is a normal, activatable window, never TOPMOST.
-fn native_style(role: WindowRole, visible: bool) -> NativeStyle {
+fn native_style(role: WindowRole, mode: Mode, visible: bool) -> NativeStyle {
     let preview = role == WindowRole::Preview;
+    #[cfg(not(target_os = "macos"))]
+    let _ = mode;
+    #[cfg(windows)]
+    let topmost = visible && preview;
+    #[cfg(target_os = "macos")]
+    let topmost = visible && preview && mode == Mode::CompactTemporary;
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let topmost = false;
     NativeStyle {
-        topmost: visible && preview,
+        // The macOS preview host stays realized while hidden to keep Slint's
+        // event loop alive. Its actual presentation mode, not `is_visible`,
+        // determines whether it belongs at AppKit's status-bar level.
+        topmost,
         no_activate: preview,
     }
 }
@@ -231,6 +243,7 @@ impl Flyout {
             },
             main_window: main_window.map(MainWindow::as_weak),
             icon_rect: Box::new(icon_rect),
+            screen_scale: RefCell::new(None),
             mode: Cell::new(Mode::Hidden),
             hide_deadline: Cell::new(None),
             hold_until: Cell::new(None),
@@ -249,13 +262,18 @@ impl Flyout {
         })
     }
 
+    /// Supplies the native display scale used for a macOS status-item anchor.
+    pub fn set_screen_scale_provider(&self, provider: impl Fn() -> Option<f32> + 'static) {
+        *self.screen_scale.borrow_mut() = Some(Box::new(provider));
+    }
+
     /// The single place that changes the native window style. Called right
     /// after the presentation is chosen (before any show or activation), after
     /// every show/hide, and from `tick` as a safety net, so no path can leave
     /// the window TOPMOST or non-activatable in the wrong mode. A no-op unless
     /// the wanted state differs; never activates or moves the window.
     fn sync_native_style(&self, window: &MainWindow) {
-        let wanted = native_style(self.role, window.window().is_visible());
+        let wanted = native_style(self.role, self.mode.get(), window.window().is_visible());
         // Activation style first: it must be set before a compact show and
         // cleared before the full flyout is activated. Compare with the live
         // style: winit drops WS_EX_NOACTIVATE right after every ShowWindow,
@@ -278,11 +296,17 @@ impl Flyout {
                 "the style keeps being reset; not retrying until the next presentation",
             ),
         }
-        if wanted.topmost != self.topmost.get() {
+        #[cfg(target_os = "macos")]
+        let live_topmost = read_topmost(window).unwrap_or(self.topmost.get());
+        #[cfg(not(target_os = "macos"))]
+        let live_topmost = self.topmost.get();
+        if wanted.topmost != live_topmost {
             match set_topmost(window, wanted.topmost) {
                 Ok(()) => self.topmost.set(wanted.topmost),
                 Err(error) => self.log_style_error("topmost", wanted.topmost, &error),
             }
+        } else {
+            self.topmost.set(live_topmost);
         }
         if self.no_activate.get() == wanted.no_activate && self.topmost.get() == wanted.topmost {
             self.style_error_logged.set(false);
@@ -312,6 +336,26 @@ impl Flyout {
         install_caption_guard(&window);
         set_alpha(&window, 0);
         let _ = window.hide();
+    }
+
+    /// Realizes the macOS hover preview as an off-screen transparent window.
+    /// Keeping this component shown retains Slint's event loop in background
+    /// Menu Bar mode; the window is moved on-screen only when the flyout opens.
+    #[cfg(target_os = "macos")]
+    pub fn warm_up_for_background(&self) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        if self.mode.get() != Mode::Hidden || window.window().is_visible() {
+            return;
+        }
+        window
+            .window()
+            .set_position(slint::PhysicalPosition::new(-32000, -32000));
+        self.sync_native_style(&window);
+        let _ = window.show();
+        install_caption_guard(&window);
+        set_alpha(&window, 0);
     }
 
     /// Tray hover is accepted only by the preview controller.
@@ -366,6 +410,11 @@ impl Flyout {
                 .with_winit_window(|native| native.has_focus())
                 .unwrap_or(false)
         }
+    }
+
+    /// Public read-only foreground query for the native macOS hover driver.
+    pub fn main_is_foreground(&self) -> bool {
+        self.main_window_is_foreground()
     }
 
     /// Pointer movement over the tray icon. The preview opens once the cursor
@@ -429,7 +478,7 @@ impl Flyout {
 
     /// Menu "Refresh". `request` triggers the real refresh and returns whether
     /// a completion will be reported through `refresh_finished`.
-    pub fn menu_refresh(self: &Rc<Self>, request: impl FnOnce() -> bool) {
+    pub fn menu_refresh(self: &Rc<Self>, request: impl FnOnce() -> bool) -> bool {
         let will_complete = request();
         if self.role != WindowRole::Preview
             || self.mode.get() == Mode::FullPinned
@@ -439,7 +488,7 @@ impl Flyout {
                 .and_then(slint::Weak::upgrade)
                 .is_some_and(|main| main.window().is_visible())
         {
-            return;
+            return will_complete;
         }
         if self.mode.get() == Mode::Hidden || self.hiding.get() {
             self.mode.set(Mode::CompactTemporary);
@@ -453,6 +502,7 @@ impl Flyout {
             self.refresh_started.set(None);
             self.hold_until.set(Some(Instant::now() + REFRESH_HOLD));
         }
+        will_complete
     }
 
     /// A requested refresh completed: keep the temporary preview 5 more seconds.
@@ -580,7 +630,10 @@ impl Flyout {
     }
 
     fn physical_size(window: &MainWindow) -> (i32, i32) {
-        let scale = window.window().scale_factor();
+        Self::logical_size_at(window, window.window().scale_factor())
+    }
+
+    fn logical_size_at(window: &MainWindow, scale: f32) -> (i32, i32) {
         (
             (window.get_flyout_width() * scale).round() as i32,
             (window.get_flyout_height() * scale).round() as i32,
@@ -597,16 +650,41 @@ impl Flyout {
         window.set_compact(compact);
         // Each presentation gets a fresh write budget for activation style.
         self.no_activate_writes.set(0);
-        let (width, height) = Self::physical_size(&window);
-        let scale = window.window().scale_factor();
+        let fallback_scale = window.window().scale_factor();
+        let native_scale = self
+            .screen_scale
+            .borrow()
+            .as_ref()
+            .and_then(|provider| provider());
+        let scale = if self.role == WindowRole::Preview || self.pinned_position.get().is_none() {
+            native_scale.unwrap_or(fallback_scale)
+        } else {
+            fallback_scale
+        };
+        let (width, height) = Self::logical_size_at(&window, scale);
         let position = if !compact {
             self.pinned_position
                 .get()
-                .and_then(|position| restore_position(position, width, height))
+                .and_then(|position| restore_position(position, width, height, scale))
                 .unwrap_or_else(|| self.anchor(width, height, scale))
         } else {
             self.anchor(width, height, scale)
         };
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("AUM_TRACE_MENU_BAR").is_some() {
+            crate::macos_flyout::trace(&format!(
+                "flyout presentation role={:?} compact={} activate={} status_anchor={:?} scale={:.2} position_physical=({}, {}) size_physical={}x{}",
+                self.role,
+                compact,
+                activate,
+                (self.icon_rect)(),
+                scale,
+                position.x,
+                position.y,
+                width,
+                height,
+            ));
+        }
         self.target.set(Some(Rect {
             x: position.x,
             y: position.y,
@@ -720,8 +798,21 @@ impl Flyout {
                     this.animation.stop();
                     if !showing {
                         this.hiding.set(false);
-                        let _ = window.hide();
-                        window.window().set_position(target);
+                        #[cfg(target_os = "macos")]
+                        if this.role == WindowRole::Preview {
+                            window
+                                .window()
+                                .set_position(slint::PhysicalPosition::new(-32000, -32000));
+                            set_alpha(&window, 0);
+                        } else {
+                            let _ = window.hide();
+                            window.window().set_position(target);
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            let _ = window.hide();
+                            window.window().set_position(target);
+                        }
                         this.sync_native_style(&window);
                     }
                 }
@@ -758,11 +849,18 @@ impl Flyout {
     fn anchor(&self, width: i32, height: i32, scale: f32) -> slint::PhysicalPosition {
         let gap = (EDGE_GAP * scale).round() as i32;
         let icon = (self.icon_rect)();
+        #[cfg(target_os = "macos")]
+        let icon = icon.map(|rect| IconRect {
+            left: (rect.left as f32 * scale).round() as i32,
+            top: (rect.top as f32 * scale).round() as i32,
+            right: (rect.right as f32 * scale).round() as i32,
+            bottom: (rect.bottom as f32 * scale).round() as i32,
+        });
         let (ax, ay) = icon
             .map(|rect| ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2))
             .or_else(cursor_position)
             .unwrap_or((0, 0));
-        let Some(work) = work_area_at(ax, ay) else {
+        let Some(work) = work_area_at_scaled(ax, ay, scale) else {
             return slint::PhysicalPosition::new(ax - width / 2, ay - height - gap);
         };
         let clamp_x = |x: i32| x.clamp(work.left + gap, (work.right - width - gap).max(work.left));
@@ -789,6 +887,8 @@ impl Flyout {
     /// corner. A GDI window region is avoided: it clips to a jagged binary
     /// pixel boundary.
     fn apply_native_corners(&self, window: &MainWindow) {
+        #[cfg(target_os = "macos")]
+        crate::macos_flyout::apply_native_window_corners(window);
         #[cfg(windows)]
         {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -885,7 +985,75 @@ fn set_topmost(window: &MainWindow, topmost: bool) -> Result<(), String> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn set_topmost(window: &MainWindow, topmost: bool) -> Result<(), String> {
+    use objc2::rc::Retained;
+    use objc2_app_kit::{
+        NSNormalWindowLevel, NSStatusWindowLevel, NSView, NSWindowCollectionBehavior,
+    };
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let slint_window = window.window();
+    let native_handle = slint_window.window_handle();
+    let handle = native_handle
+        .window_handle()
+        .map_err(|error| format!("no native window handle: {error}"))?;
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return Err("not an AppKit window".into());
+    };
+    // SAFETY: the retained view and its window are owned by the live Slint
+    // component and this function runs synchronously on the AppKit thread.
+    let view = unsafe { Retained::retain(handle.ns_view.as_ptr().cast::<NSView>()) }
+        .ok_or_else(|| "could not retain the AppKit preview view".to_string())?;
+    let native = view
+        .window()
+        .ok_or_else(|| "the AppKit preview view has no NSWindow".to_string())?;
+    let wanted_level = if topmost {
+        NSStatusWindowLevel
+    } else {
+        NSNormalWindowLevel
+    };
+    native.setLevel(wanted_level);
+    native.setCollectionBehavior(if topmost {
+        NSWindowCollectionBehavior::FullScreenAuxiliary
+    } else {
+        NSWindowCollectionBehavior::Default
+    });
+    let actual_level = native.level();
+    crate::macos_flyout::trace(&format!(
+        "preview native level applied wanted={} actual={} visible={} collection={:?}",
+        wanted_level,
+        actual_level,
+        native.isVisible(),
+        native.collectionBehavior()
+    ));
+    if actual_level == wanted_level {
+        Ok(())
+    } else {
+        Err(format!(
+            "NSWindow level remained {actual_level}, expected {wanted_level}"
+        ))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_topmost(window: &MainWindow) -> Option<bool> {
+    use objc2::rc::Retained;
+    use objc2_app_kit::NSView;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let slint_window = window.window();
+    let native_handle = slint_window.window_handle();
+    let handle = native_handle.window_handle().ok()?;
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return None;
+    };
+    // SAFETY: borrowed only for this main-thread read while the Slint window lives.
+    let view = unsafe { Retained::retain(handle.ns_view.as_ptr().cast::<NSView>()) }?;
+    Some(view.window()?.level() == objc2_app_kit::NSStatusWindowLevel)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn set_topmost(_window: &MainWindow, _topmost: bool) -> Result<(), String> {
     Ok(())
 }
@@ -1025,7 +1193,10 @@ fn restore_position(
     position: slint::PhysicalPosition,
     width: i32,
     height: i32,
+    scale: f32,
 ) -> Option<slint::PhysicalPosition> {
+    #[cfg(windows)]
+    let _ = scale;
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::POINT;
@@ -1042,9 +1213,30 @@ fn restore_position(
     {
         restore_pinned_position(
             position,
-            work_area_at(position.x + width / 2, position.y + height / 2).is_some(),
+            work_area_at_scaled(position.x + width / 2, position.y + height / 2, scale).is_some(),
         )
     }
+}
+
+#[cfg(target_os = "macos")]
+fn work_area_at_scaled(x: i32, y: i32, scale: f32) -> Option<WorkArea> {
+    let mtm = objc2_foundation::MainThreadMarker::new()?;
+    let logical = crate::macos_flyout::work_area_at(
+        f64::from(x) / f64::from(scale.max(0.5)),
+        f64::from(y) / f64::from(scale.max(0.5)),
+        mtm,
+    )?;
+    Some(WorkArea {
+        left: (logical.left as f32 * scale).round() as i32,
+        top: (logical.top as f32 * scale).round() as i32,
+        right: (logical.right as f32 * scale).round() as i32,
+        bottom: (logical.bottom as f32 * scale).round() as i32,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn work_area_at_scaled(x: i32, y: i32, _scale: f32) -> Option<WorkArea> {
+    work_area_at(x, y)
 }
 
 fn restore_pinned_position(
@@ -1284,20 +1476,34 @@ mod tests {
 
     #[test]
     fn only_the_visible_compact_preview_is_topmost() {
-        assert!(native_style(WindowRole::Preview, true).topmost);
-        assert!(!native_style(WindowRole::Preview, false).topmost);
-        assert!(!native_style(WindowRole::Main, true).topmost);
-        assert!(!native_style(WindowRole::Main, false).topmost);
+        #[cfg(windows)]
+        {
+            // Windows retains TOPMOST while a visible preview is fading out,
+            // even after the controller has transitioned its mode to Hidden.
+            assert!(native_style(WindowRole::Preview, Mode::Hidden, true).topmost);
+            assert!(native_style(WindowRole::Preview, Mode::CompactTemporary, true).topmost);
+            assert!(!native_style(WindowRole::Preview, Mode::CompactTemporary, false).topmost);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // The realized, off-screen macOS preview host stays at normal level
+            // after its visible compact presentation has ended.
+            assert!(!native_style(WindowRole::Preview, Mode::Hidden, true).topmost);
+            assert!(native_style(WindowRole::Preview, Mode::CompactTemporary, true).topmost);
+            assert!(!native_style(WindowRole::Preview, Mode::CompactTemporary, false).topmost);
+        }
+        assert!(!native_style(WindowRole::Main, Mode::FullPinned, true).topmost);
+        assert!(!native_style(WindowRole::Main, Mode::FullPinned, false).topmost);
     }
 
     #[test]
     fn compact_preview_never_activates_and_full_flyout_always_can() {
         // Compact: non-activatable before it is shown (style must precede
         // winit's SW_SHOW), while shown, and while fading out.
-        assert!(native_style(WindowRole::Preview, false).no_activate);
-        assert!(native_style(WindowRole::Preview, true).no_activate);
-        assert!(!native_style(WindowRole::Main, false).no_activate);
-        assert!(!native_style(WindowRole::Main, true).no_activate);
+        assert!(native_style(WindowRole::Preview, Mode::Hidden, false).no_activate);
+        assert!(native_style(WindowRole::Preview, Mode::CompactTemporary, true).no_activate);
+        assert!(!native_style(WindowRole::Main, Mode::FullPinned, false).no_activate);
+        assert!(!native_style(WindowRole::Main, Mode::FullPinned, true).no_activate);
     }
 
     #[test]
@@ -1379,9 +1585,9 @@ mod tests {
         preview = Mode::CompactTemporary;
         assert_eq!(preview, Mode::CompactTemporary);
         assert_eq!(main, Mode::FullPinned);
-        assert!(!native_style(WindowRole::Main, true).topmost);
-        assert!(native_style(WindowRole::Preview, true).topmost);
-        assert!(native_style(WindowRole::Preview, true).no_activate);
+        assert!(!native_style(WindowRole::Main, Mode::FullPinned, true).topmost);
+        assert!(native_style(WindowRole::Preview, Mode::CompactTemporary, true).topmost);
+        assert!(native_style(WindowRole::Preview, Mode::CompactTemporary, true).no_activate);
 
         // Dismissal hides only the preview; main remains visible and pinned.
         preview = Mode::Hidden;
@@ -1390,7 +1596,7 @@ mod tests {
 
         // Explicit Open reuses/activates the existing main state.
         assert_eq!(main, Mode::FullPinned);
-        assert!(!native_style(WindowRole::Main, true).topmost);
+        assert!(!native_style(WindowRole::Main, Mode::FullPinned, true).topmost);
     }
 
     #[test]
@@ -1418,16 +1624,25 @@ mod tests {
         // Each HWND keeps one role for its entire lifetime, including show,
         // fade, dismissal, hide and reopen.
         let steps = [
-            ((WindowRole::Main, false), style(false, false)),
-            ((WindowRole::Main, true), style(false, false)),
-            ((WindowRole::Preview, false), style(false, true)),
-            ((WindowRole::Preview, true), style(true, true)),
+            ((WindowRole::Main, Mode::Hidden, false), style(false, false)),
+            (
+                (WindowRole::Main, Mode::FullPinned, true),
+                style(false, false),
+            ),
+            (
+                (WindowRole::Preview, Mode::Hidden, true),
+                style(false, true),
+            ),
+            (
+                (WindowRole::Preview, Mode::CompactTemporary, true),
+                style(true, true),
+            ),
         ];
-        for ((role, visible), expected) in steps {
+        for ((role, mode, visible), expected) in steps {
             assert_eq!(
-                native_style(role, visible),
+                native_style(role, mode, visible),
                 expected,
-                "{role:?} visible={visible}"
+                "{role:?} mode={mode:?} visible={visible}"
             );
         }
     }

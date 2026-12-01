@@ -1218,6 +1218,19 @@ mod tests {
                 c.window_background,
                 direct(NSColor::windowBackgroundColor())
             );
+            assert_eq!(c.popup_background, c.window_background);
+            assert_eq!(
+                c.card_background,
+                direct(if dark {
+                    NSColor::systemFillColor()
+                } else {
+                    NSColor::controlBackgroundColor()
+                })
+            );
+            assert_ne!(
+                c.popup_background, c.card_background,
+                "the dropdown popup surface stays distinct from raised Settings cards"
+            );
         }
     }
 

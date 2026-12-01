@@ -13,7 +13,17 @@ mod localization;
 #[cfg(target_os = "macos")]
 mod macos_appearance;
 #[cfg(target_os = "macos")]
+mod macos_flyout;
+#[cfg(target_os = "macos")]
+mod macos_hover;
+#[cfg(target_os = "macos")]
+mod macos_instance;
+#[cfg(target_os = "macos")]
+mod macos_menu_bar;
+#[cfg(target_os = "macos")]
 mod macos_shutdown;
+#[cfg(target_os = "macos")]
+mod macos_wake;
 mod notifications;
 mod packaged;
 mod provider_icons;
@@ -482,15 +492,6 @@ fn quit_on_macos_window_close(window: &slint::Window) {
 }
 
 #[cfg(target_os = "macos")]
-fn show_macos_main_window(window: &MainWindow) -> Result<(), slint::PlatformError> {
-    window.set_standalone(true);
-    quit_on_macos_window_close(window.window());
-    window.show()?;
-    activate_window(window.window());
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
 fn load_macos_settings(path: PathBuf) -> (AppSettings, PathBuf, MacosSettingsStorage) {
     if path.as_os_str().is_empty() {
         return (
@@ -748,7 +749,7 @@ fn main() -> Result<(), slint::PlatformError> {
     #[cfg(not(debug_assertions))]
     let qa_isolated = false;
     QA_ISOLATED.store(qa_isolated, Ordering::Release);
-    let macos_standalone = cfg!(target_os = "macos") && !qa_isolated;
+    let macos_background = cfg!(target_os = "macos") && !qa_isolated;
     #[cfg(debug_assertions)]
     QA_GEOMETRY.store(
         qa_isolated && args.iter().any(|arg| arg == "--qa-geometry"),
@@ -805,6 +806,25 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         eprintln!("Choose only one mode: --live, --demo, or --empty.");
         return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    let _macos_instance_guard = match macos_instance::InstanceGuard::acquire(qa_isolated) {
+        Ok(Some(guard)) => guard,
+        Ok(None) => {
+            eprintln!("INSTANCE: another AUM instance already owns this user session");
+            return Ok(());
+        }
+        Err(error) => {
+            eprintln!("INSTANCE: could not establish the per-user lock: {error}");
+            return Ok(());
+        }
+    };
+    #[cfg(target_os = "macos")]
+    if !qa_isolated {
+        let mtm = objc2_foundation::MainThreadMarker::new()
+            .expect("application startup must run on the main thread");
+        macos_menu_bar::MacosMenuBar::set_accessory_policy(mtm)
+            .map_err(|error| slint::PlatformError::OtherError(error.into()))?;
     }
     let use_live = live_mode || (!demo_mode && !empty_mode);
     // Empty path = no persistent storage (Store data folder unavailable or
@@ -918,7 +938,7 @@ fn main() -> Result<(), slint::PlatformError> {
     // The tray menu (also frameless) needs keyboard focus.
     slint::BackendSelector::new()
         .with_winit_window_attributes_hook(move |attributes| {
-            if !macos_standalone && attributes.title == "AgentUsageMonitor" {
+            if attributes.title == "AgentUsageMonitor" {
                 attributes.with_active(false)
             } else {
                 attributes
@@ -1521,6 +1541,11 @@ fn main() -> Result<(), slint::PlatformError> {
     #[cfg(not(windows))]
     let worker_notifier = None;
 
+    #[cfg(target_os = "macos")]
+    let macos_menu_slot = Rc::new(RefCell::new(
+        None::<std::rc::Weak<macos_menu_bar::MacosMenuBar>>,
+    ));
+
     // The main and hover-preview windows reuse the same Slint component and
     // shared snapshot, but their lifecycle controllers own different HWNDs.
     #[cfg(windows)]
@@ -1528,15 +1553,184 @@ fn main() -> Result<(), slint::PlatformError> {
         let notifier = native_tray.notifier();
         flyout::Flyout::new(&window, move || notifier.icon_rect())
     };
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let flyout = {
+        let slot = macos_menu_slot.clone();
+        flyout::Flyout::new(&window, move || {
+            slot.borrow()
+                .as_ref()
+                .and_then(std::rc::Weak::upgrade)
+                .and_then(|manager| manager.icon_rect())
+        })
+    };
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     let flyout = flyout::Flyout::new(&window, || None);
     #[cfg(windows)]
     let hover_preview = {
         let notifier = native_tray.notifier();
         flyout::Flyout::new_with_main(&preview_window, Some(&window), move || notifier.icon_rect())
     };
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let hover_preview = {
+        let slot = macos_menu_slot.clone();
+        flyout::Flyout::new_with_main(&preview_window, Some(&window), move || {
+            slot.borrow()
+                .as_ref()
+                .and_then(std::rc::Weak::upgrade)
+                .and_then(|manager| manager.icon_rect())
+        })
+    };
+    #[cfg(target_os = "macos")]
+    {
+        for controller in [&flyout, &hover_preview] {
+            let slot = macos_menu_slot.clone();
+            controller.set_screen_scale_provider(move || {
+                slot.borrow()
+                    .as_ref()
+                    .and_then(std::rc::Weak::upgrade)
+                    .and_then(|manager| manager.icon_scale())
+            });
+        }
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     let hover_preview = flyout::Flyout::new_with_main(&preview_window, Some(&window), || None);
+    #[cfg(target_os = "macos")]
+    let macos_hover_slot = Rc::new(RefCell::new(None::<std::rc::Weak<macos_hover::MacosHover>>));
+
+    #[cfg(target_os = "macos")]
+    let macos_hover_controller = {
+        let snapshot = current.clone();
+        let config = config.clone();
+        let locale = locale.clone();
+        macos_hover::MacosHover::new(hover_preview.clone(), &window, move || {
+            apply_latest_to_preview(&snapshot, &config, &locale);
+        })
+    };
+    #[cfg(target_os = "macos")]
+    {
+        use slint::winit_030::WinitWindowAccessor;
+        let hover = std::rc::Rc::downgrade(&macos_hover_controller);
+        window
+            .window()
+            .on_winit_window_event(move |_window, event| {
+                if matches!(
+                    event,
+                    slint::winit_030::winit::event::WindowEvent::Focused(false)
+                ) && let Some(hover) = hover.upgrade()
+                {
+                    hover.main_became_inactive();
+                }
+                slint::winit_030::EventResult::Propagate
+            });
+    }
+    // AppKit tracking needs Slint's native NSView. A hidden Slint window has
+    // no native handle until realized, so create the preview off-screen and
+    // transparent before installing the status item. warm_up() hides it again
+    // before the event loop can display it.
+    #[cfg(target_os = "macos")]
+    if !qa_isolated {
+        hover_preview.warm_up();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        *macos_hover_slot.borrow_mut() = Some(Rc::downgrade(&macos_hover_controller));
+    }
+
+    #[cfg(target_os = "macos")]
+    let _macos_menu_bar = if !qa_isolated {
+        let hover = macos_hover_controller.clone();
+        let open_flyout = flyout.clone();
+        let open_window = window.as_weak();
+        let open_snapshot = current.clone();
+        let open_config = config.clone();
+        let open_locale = locale.clone();
+        let refresh_request = request_refresh.clone();
+        let settings = settings_window.as_weak();
+        let quit = Rc::new(|| {
+            let _ = slint::quit_event_loop();
+        });
+        let actions = macos_menu_bar::MenuActions {
+            open: Rc::new(move || {
+                apply_latest_to_window(&open_window, &open_snapshot, &open_config, &open_locale);
+                hover.open_full();
+                open_flyout.open_full();
+            }),
+            refresh: {
+                let hover = macos_hover_controller.clone();
+                Rc::new(move || {
+                    let request = refresh_request.clone();
+                    hover.refresh(move || request(RefreshOrigin::Manual));
+                })
+            },
+            settings: Rc::new(move || {
+                if let Some(settings) = settings.upgrade() {
+                    show_settings_centered(&settings);
+                }
+            }),
+            quit: quit.clone(),
+            icon_entered: {
+                let hover = macos_hover_controller.clone();
+                Rc::new(move || hover.icon_entered())
+            },
+            icon_exited: {
+                let hover = macos_hover_controller.clone();
+                Rc::new(move || hover.icon_exited())
+            },
+            preview_entered: {
+                let hover = macos_hover_controller.clone();
+                Rc::new(move || hover.preview_entered())
+            },
+            preview_exited: {
+                let hover = macos_hover_controller.clone();
+                Rc::new(move || hover.preview_exited())
+            },
+            menu_opened: {
+                let hover = macos_hover_controller.clone();
+                Rc::new(move || hover.menu_opened())
+            },
+            menu_closed: {
+                let hover = macos_hover_controller.clone();
+                Rc::new(move |pointer_over_icon| hover.menu_closed(pointer_over_icon))
+            },
+        };
+        let mtm = objc2_foundation::MainThreadMarker::new()
+            .expect("native menu-bar setup must run on the main thread");
+        match macos_menu_bar::MacosMenuBar::new(mtm, actions, lock_locale(&locale)) {
+            Ok(manager) => {
+                *macos_menu_slot.borrow_mut() = Some(Rc::downgrade(&manager));
+                manager.update_from_snapshot(&initial_snapshot, &lock_settings(&config));
+                let manager_weak = Rc::downgrade(&manager);
+                let preview_weak = preview_window.as_weak();
+                if let Err(error) = slint::spawn_local(async move {
+                    use slint::winit_030::WinitWindowAccessor;
+                    let (Some(manager), Some(preview)) =
+                        (manager_weak.upgrade(), preview_weak.upgrade())
+                    else {
+                        return;
+                    };
+                    // This future resolves only after Winit has created the
+                    // native window, which can require an event-loop turn.
+                    if let Err(error) = preview.window().winit_window().await {
+                        eprintln!("MENU_BAR: preview window unavailable: {error}");
+                        return;
+                    }
+                    if let Err(error) = manager.attach_preview_tracking(&preview) {
+                        eprintln!("MENU_BAR: preview tracking unavailable: {error}");
+                    }
+                }) {
+                    eprintln!("MENU_BAR: could not schedule preview tracking: {error}");
+                }
+                Some(manager)
+            }
+            Err(error) => {
+                eprintln!("MENU_BAR: initialization failed: {error}");
+                return Err(slint::PlatformError::OtherError(error.into()));
+            }
+        }
+    } else {
+        None
+    };
+
     window.on_close_flyout({
         let flyout = flyout.clone();
         move || flyout.close()
@@ -1547,7 +1741,20 @@ fn main() -> Result<(), slint::PlatformError> {
     });
     window.on_refresh_finished({
         let hover_preview = hover_preview.clone();
-        move || hover_preview.refresh_finished()
+        #[cfg(target_os = "macos")]
+        let macos_hover_slot = macos_hover_slot.clone();
+        move || {
+            #[cfg(target_os = "macos")]
+            if let Some(controller) = macos_hover_slot
+                .borrow()
+                .as_ref()
+                .and_then(std::rc::Weak::upgrade)
+            {
+                controller.refresh_finished();
+                return;
+            }
+            hover_preview.refresh_finished();
+        }
     });
     window.window().on_close_requested({
         let flyout = flyout.clone();
@@ -1558,16 +1765,37 @@ fn main() -> Result<(), slint::PlatformError> {
     });
     preview_window.window().on_close_requested({
         let hover_preview = hover_preview.clone();
+        #[cfg(target_os = "macos")]
+        let macos_hover_slot = macos_hover_slot.clone();
         move || {
+            #[cfg(target_os = "macos")]
+            if let Some(controller) = macos_hover_slot
+                .borrow()
+                .as_ref()
+                .and_then(std::rc::Weak::upgrade)
+            {
+                controller.close_preview();
+                return slint::CloseRequestResponse::KeepWindowShown;
+            }
             hover_preview.close();
             slint::CloseRequestResponse::HideWindow
         }
     });
-    if !macos_standalone {
+    #[cfg(target_os = "macos")]
+    if macos_background {
+        // Realize Winit's NSWindow from its event loop. The async handle waiter
+        // attaches AppKit tracking once the native view exists.
+        let hover_preview = hover_preview.clone();
+        slint::Timer::single_shot(Duration::ZERO, move || {
+            hover_preview.warm_up_for_background();
+        });
+    }
+    if !macos_background {
         let flyout = flyout.clone();
         slint::Timer::single_shot(Duration::from_millis(0), move || flyout.warm_up());
     }
-    if !macos_standalone {
+    #[cfg(not(target_os = "macos"))]
+    if !macos_background {
         let hover_preview = hover_preview.clone();
         slint::Timer::single_shot(Duration::from_millis(0), move || hover_preview.warm_up());
     }
@@ -1760,58 +1988,73 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         })
     };
-    #[cfg(target_os = "macos")]
-    if macos_standalone {
-        show_macos_main_window(&window)?;
-        #[cfg(debug_assertions)]
-        if let Some(directory) = args
-            .iter()
-            .find_map(|arg| arg.strip_prefix("--qa-snapshot="))
-        {
-            let directory = PathBuf::from(directory);
-            let _ = std::fs::create_dir_all(&directory);
-            let _ = QA_SNAPSHOT_DIRECTORY.set(directory.clone());
-            show_settings_centered(&settings_window);
-            let probe_fonts = args.iter().any(|arg| arg == "--qa-font-probe");
-            let probe_surface = args.iter().any(|arg| arg == "--qa-surface-probe");
-            let focus_panel = settings_window.as_weak();
-            slint::Timer::single_shot(Duration::from_millis(1500), move || {
-                let light = MACOS_NATIVE_LIGHT.load(Ordering::Acquire);
-                let appearance = if light { "light" } else { "dark" };
-                qa_snapshot_windows(&directory, appearance);
-                if probe_fonts {
-                    qa_font_probe();
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    if let Some(directory) = args
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--qa-snapshot="))
+    {
+        let directory = PathBuf::from(directory);
+        let _ = std::fs::create_dir_all(&directory);
+        let _ = QA_SNAPSHOT_DIRECTORY.set(directory.clone());
+        show_settings_centered(&settings_window);
+        let probe_fonts = args.iter().any(|arg| arg == "--qa-font-probe");
+        let probe_surface = args.iter().any(|arg| arg == "--qa-surface-probe");
+        let focus_panel = settings_window.as_weak();
+        slint::Timer::single_shot(Duration::from_millis(1500), move || {
+            let light = MACOS_NATIVE_LIGHT.load(Ordering::Acquire);
+            let appearance = if light { "light" } else { "dark" };
+            qa_snapshot_windows(&directory, appearance);
+            if probe_fonts {
+                qa_font_probe();
+            }
+            if probe_surface {
+                qa_surface_probe();
+            }
+            // Keyboard focus: Tab onto the third control and capture it.
+            if let Some(panel) = focus_panel.upgrade() {
+                use slint::platform::{Key, WindowEvent};
+                for _ in 0..3 {
+                    let text: slint::SharedString = Key::Tab.into();
+                    panel
+                        .window()
+                        .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+                    panel
+                        .window()
+                        .dispatch_event(WindowEvent::KeyReleased { text });
                 }
-                if probe_surface {
-                    qa_surface_probe();
-                }
-                // Keyboard focus: Tab onto the third control and capture it.
-                if let Some(panel) = focus_panel.upgrade() {
-                    use slint::platform::{Key, WindowEvent};
-                    for _ in 0..3 {
-                        let text: slint::SharedString = Key::Tab.into();
-                        panel
-                            .window()
-                            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
-                        panel
-                            .window()
-                            .dispatch_event(WindowEvent::KeyReleased { text });
-                    }
-                    eprintln!(
-                        "QA_FOCUS: owner={}",
-                        panel.global::<KeyboardFocus>().get_owner()
-                    );
-                    let directory = directory.clone();
-                    slint::Timer::single_shot(Duration::from_millis(300), move || {
-                        qa_snapshot_windows(&directory, &format!("{appearance}-focus"));
-                    });
-                }
-            });
-        }
+                eprintln!(
+                    "QA_FOCUS: owner={}",
+                    panel.global::<KeyboardFocus>().get_owner()
+                );
+                let directory = directory.clone();
+                slint::Timer::single_shot(Duration::from_millis(300), move || {
+                    qa_snapshot_windows(&directory, &format!("{appearance}-focus"));
+                });
+            }
+        });
     }
     #[cfg(target_os = "macos")]
     let signal_listener = macos_shutdown::watch_termination_signals(&cancellation)
         .map_err(|error| slint::PlatformError::OtherError(error.to_string().into()))?;
+
+    #[cfg(target_os = "macos")]
+    let _wake_observation = {
+        let refresh = request_refresh.clone();
+        let resume_timer = Rc::new(slint::Timer::default());
+        let mtm = objc2_foundation::MainThreadMarker::new()
+            .expect("wake observation must be registered on the main thread");
+        macos_wake::observe(mtm, move || {
+            let refresh = refresh.clone();
+            resume_timer.start(
+                slint::TimerMode::SingleShot,
+                Duration::from_secs(10),
+                move || {
+                    eprintln!("RESUME: refreshing quotas after system wake");
+                    let _ = refresh(RefreshOrigin::Resume);
+                },
+            );
+        })
+    };
 
     let worker = if use_live {
         let provider =
@@ -1862,6 +2105,11 @@ fn main() -> Result<(), slint::PlatformError> {
                 (countdown_window.upgrade(), countdown_snapshot.lock())
             {
                 apply_current_to_both(&window, &snapshot, &countdown_config, &countdown_locale);
+                #[cfg(target_os = "macos")]
+                macos_menu_bar::MacosMenuBar::update_installed_icon(
+                    &snapshot,
+                    &lock_settings(&countdown_config),
+                );
             }
         },
     );
@@ -2005,8 +2253,8 @@ fn main() -> Result<(), slint::PlatformError> {
         show_settings_centered(&settings_window);
     }
 
-    // The Windows flyout starts hidden and is shown by the tray. On macOS
-    // the standalone main window is already visible.
+    // Both platform presentations start hidden; Windows shows them from its
+    // tray dispatcher and macOS from the native status-item callbacks.
     #[cfg(windows)]
     let settings_layout_timer = {
         let panel = settings_window.as_weak();
@@ -2712,6 +2960,8 @@ fn publish_settings(context: &CallbackContext, updated: AppSettings) {
     }
     let resolved = resolve_locale(&updated);
     tray::set_locale(resolved);
+    #[cfg(target_os = "macos")]
+    macos_menu_bar::MacosMenuBar::installed_set_locale(resolved);
     if let Ok(mut current_locale) = locale.lock() {
         *current_locale = resolved;
     }
@@ -2723,6 +2973,8 @@ fn publish_settings(context: &CallbackContext, updated: AppSettings) {
             current.with_claude_bridge(claude_bridge_wanted(claude_bridge_argument(), &updated));
     }
     if let (Some(window), Ok(snapshot)) = (window.upgrade(), snapshot.lock()) {
+        #[cfg(target_os = "macos")]
+        macos_menu_bar::MacosMenuBar::update_installed_icon(&snapshot, &updated);
         if let Some(panel) = panel.upgrade() {
             update_settings_window(
                 &panel,
@@ -2735,6 +2987,8 @@ fn publish_settings(context: &CallbackContext, updated: AppSettings) {
         }
         apply_current_to_both(&window, &snapshot, config, locale);
     } else if let (Some(panel), Ok(snapshot)) = (panel.upgrade(), snapshot.lock()) {
+        #[cfg(target_os = "macos")]
+        macos_menu_bar::MacosMenuBar::update_installed_icon(&snapshot, &updated);
         update_settings_window(
             &panel,
             &updated,
@@ -3081,6 +3335,8 @@ fn queue_ui_snapshot_for_refresh(
         };
         let snapshot = snapshot.clone();
         apply_current_to_both(&window, &snapshot, &config, &locale);
+        #[cfg(target_os = "macos")]
+        macos_menu_bar::MacosMenuBar::update_installed_icon(&snapshot, &lock_settings(&config));
         if let Some(id) = refresh_id {
             eprintln!(
                 "CLAUDE_REFRESH: ui_updated request_id={id} propagation_ms={}",
@@ -4120,6 +4376,8 @@ fn recalculate_settings_layout(
     use_common_size: bool,
     center: bool,
 ) -> Option<(f32, f32)> {
+    #[cfg(not(windows))]
+    let _ = center;
     if use_common_size {
         prepare_settings_content_measurement(window);
     }
@@ -5456,11 +5714,18 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_standalone_launch_shows_main_window_and_close_stops_worker() {
+    fn macos_main_close_hides_without_quitting_or_stopping_worker() {
         i_slint_backend_testing::init_integration_test_with_system_time();
         let window = MainWindow::new().unwrap();
-        show_macos_main_window(&window).unwrap();
-        assert!(window.get_standalone());
+        window.show().unwrap();
+        let flyout = flyout::Flyout::new(&window, || None);
+        window.window().on_close_requested({
+            let flyout = flyout.clone();
+            move || {
+                flyout.closed_externally();
+                slint::CloseRequestResponse::HideWindow
+            }
+        });
         assert!(window.window().is_visible());
 
         let cancellation = CancellationToken::new();
@@ -5481,6 +5746,11 @@ mod tests {
                 .window()
                 .dispatch_event(slint::platform::WindowEvent::CloseRequested);
         });
+        let still_running = stopped.clone();
+        slint::Timer::single_shot(Duration::from_millis(100), move || {
+            assert!(!still_running.load(Ordering::Acquire));
+            let _ = slint::quit_event_loop();
+        });
         let watchdog = slint::Timer::default();
         watchdog.start(slint::TimerMode::SingleShot, Duration::from_secs(2), || {
             let _ = slint::quit_event_loop();
@@ -5490,7 +5760,7 @@ mod tests {
         result.unwrap();
         assert!(
             watchdog.running(),
-            "close must quit before the watchdog fires"
+            "close must not quit the background application"
         );
         assert!(!window.window().is_visible());
         assert!(stopped.load(Ordering::Acquire));

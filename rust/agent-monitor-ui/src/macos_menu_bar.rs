@@ -1,0 +1,831 @@
+//! Native macOS status item and context menu. All methods are main-thread only.
+
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
+
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
+use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
+use objc2_app_kit::{
+    NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventMask,
+    NSEventModifierFlags, NSImage, NSImageRep, NSMenu, NSMenuItem, NSStatusBar, NSStatusBarButton,
+    NSStatusItem, NSTrackingArea, NSTrackingAreaOptions, NSView,
+};
+use objc2_foundation::{MainThreadMarker, NSData, NSPoint, NSRect, NSSize, NSString};
+use slint::ComponentHandle;
+
+use crate::adapter::UiSnapshot;
+use crate::localization::Locale;
+use crate::settings::AppSettings;
+use crate::tray::{self, IconRect, QuotaValue};
+
+const DOUBLE_CLICK_COUNT: isize = 2;
+
+#[derive(Clone)]
+pub struct MenuActions {
+    pub open: Rc<dyn Fn()>,
+    pub refresh: Rc<dyn Fn()>,
+    pub settings: Rc<dyn Fn()>,
+    pub quit: Rc<dyn Fn()>,
+    pub icon_entered: Rc<dyn Fn()>,
+    pub icon_exited: Rc<dyn Fn()>,
+    pub preview_entered: Rc<dyn Fn()>,
+    pub preview_exited: Rc<dyn Fn()>,
+    pub menu_opened: Rc<dyn Fn()>,
+    pub menu_closed: Rc<dyn Fn(bool)>,
+}
+
+struct ActionIvars {
+    actions: MenuActions,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "AUMMenuBarActionTarget"]
+    #[ivars = ActionIvars]
+    struct MenuActionTarget;
+
+    impl MenuActionTarget {
+        #[unsafe(method(open:))]
+        fn open(&self, _sender: &AnyObject) {
+            trace_menu_event("Open menu action dispatched");
+            (self.ivars().actions.open)();
+        }
+
+        #[unsafe(method(refresh:))]
+        fn refresh(&self, _sender: &AnyObject) {
+            trace_menu_event("Refresh limits action dispatched");
+            (self.ivars().actions.refresh)();
+        }
+
+        #[unsafe(method(settings:))]
+        fn settings(&self, _sender: &AnyObject) {
+            trace_menu_event("Settings action dispatched");
+            (self.ivars().actions.settings)();
+        }
+
+        #[unsafe(method(quit:))]
+        fn quit(&self, _sender: &AnyObject) {
+            trace_menu_event("Exit action dispatched");
+            (self.ivars().actions.quit)();
+        }
+    }
+
+    unsafe impl NSObjectProtocol for MenuActionTarget {}
+);
+
+struct HoverIvars {
+    entered: Rc<dyn Fn(NSPoint)>,
+    exited: Rc<dyn Fn(NSPoint)>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "AUMMenuBarHoverTarget"]
+    #[ivars = HoverIvars]
+    struct HoverTarget;
+
+    impl HoverTarget {
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, event: &AnyObject) {
+            let event_location: NSPoint = unsafe { msg_send![event, locationInWindow] };
+            (self.ivars().entered)(event_location);
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, event: &AnyObject) {
+            let event_location: NSPoint = unsafe { msg_send![event, locationInWindow] };
+            (self.ivars().exited)(event_location);
+        }
+    }
+
+    unsafe impl NSObjectProtocol for HoverTarget {}
+);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IconKey {
+    values: [QuotaValue; 2],
+}
+
+pub struct MacosMenuBar {
+    status_bar: Retained<NSStatusBar>,
+    status_item: Retained<NSStatusItem>,
+    button: Retained<NSStatusBarButton>,
+    context_menu: Retained<NSMenu>,
+    menu_items: [Retained<NSMenuItem>; 4],
+    action_target: Retained<MenuActionTarget>,
+    _hover_target: Retained<HoverTarget>,
+    _preview_hover_target: Retained<HoverTarget>,
+    icon_tracking: Retained<NSTrackingArea>,
+    icon_tracking_view: Retained<NSView>,
+    preview_tracking: RefCell<Option<Retained<NSTrackingArea>>>,
+    preview_view: RefCell<Option<Retained<NSView>>>,
+    event_monitors: Vec<Retained<AnyObject>>,
+    last_icon_key: Cell<Option<IconKey>>,
+    last_render_error_key: Cell<Option<IconKey>>,
+    mtm: MainThreadMarker,
+}
+
+struct StatusItemGuard {
+    status_bar: Retained<NSStatusBar>,
+    status_item: Retained<NSStatusItem>,
+    armed: bool,
+}
+
+impl Drop for StatusItemGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.status_bar.removeStatusItem(&self.status_item);
+        }
+    }
+}
+
+thread_local! {
+    static MENU_BAR: RefCell<Option<Weak<MacosMenuBar>>> = const { RefCell::new(None) };
+}
+
+impl MacosMenuBar {
+    pub fn new(
+        mtm: MainThreadMarker,
+        actions: MenuActions,
+        locale: Locale,
+    ) -> Result<Rc<Self>, String> {
+        let status_bar = NSStatusBar::systemStatusBar();
+        let status_item = status_bar.statusItemWithLength(16.0);
+        let mut status_item_guard = StatusItemGuard {
+            status_bar: status_bar.clone(),
+            status_item: status_item.clone(),
+            armed: true,
+        };
+        status_item.setVisible(true);
+        let button = status_item
+            .button(mtm)
+            .ok_or_else(|| "AppKit did not create an NSStatusBarButton".to_string())?;
+        let label = NSString::from_str("Agent Usage Monitor");
+        button.setToolTip(None);
+        button.setAccessibilityLabel(Some(&label));
+        let action_target = MenuActionTarget::alloc(mtm).set_ivars(ActionIvars { actions });
+        let action_target: Retained<MenuActionTarget> =
+            unsafe { msg_send![super(action_target), init] };
+        let context_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(""));
+        let labels = tray::menu_labels(locale);
+        let menu_items = [
+            menu_item(mtm, labels[0], sel!(open:), &action_target),
+            menu_item(mtm, labels[1], sel!(refresh:), &action_target),
+            menu_item(mtm, labels[2], sel!(settings:), &action_target),
+            menu_item(mtm, labels[3], sel!(quit:), &action_target),
+        ];
+        menu_items[3].setKeyEquivalent(&NSString::from_str("q"));
+        menu_items[3].setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
+        for item in &menu_items {
+            context_menu.addItem(item);
+        }
+        // The native button's bounds omit AppKit's horizontal host padding.
+        // We therefore classify mouse-up events against the complete host
+        // content view instead of attaching a recognizer only to the 16 pt art.
+
+        let status_host_view = button
+            .window()
+            .and_then(|window| window.contentView())
+            .ok_or_else(|| "AppKit status item has no host content view".to_string())?;
+
+        let icon_enter_action = action_target.ivars().actions.icon_entered.clone();
+        let icon_enter_button = button.clone();
+        let icon_enter = Rc::new(move |event_location: NSPoint| {
+            trace_button_pointer(
+                "status-item mouseEntered dispatch",
+                &icon_enter_button,
+                event_location,
+            );
+            icon_enter_action();
+        });
+        let icon_exit_action = action_target.ivars().actions.icon_exited.clone();
+        let icon_exit_button = button.clone();
+        let icon_exit = Rc::new(move |event_location: NSPoint| {
+            trace_button_pointer(
+                "status-item mouseExited dispatch",
+                &icon_exit_button,
+                event_location,
+            );
+            icon_exit_action();
+        });
+        let hover_target = HoverTarget::alloc(mtm).set_ivars(HoverIvars {
+            entered: icon_enter,
+            exited: icon_exit,
+        });
+        let hover_target: Retained<HoverTarget> = unsafe { msg_send![super(hover_target), init] };
+        let icon_tracking = tracking_area(status_host_view.as_ref(), hover_target.as_ref(), true)?;
+
+        let preview_enter_action = action_target.ivars().actions.preview_entered.clone();
+        let preview_enter = Rc::new(move |_event_location: NSPoint| preview_enter_action());
+        let preview_exit_action = action_target.ivars().actions.preview_exited.clone();
+        let preview_exit = Rc::new(move |_event_location: NSPoint| preview_exit_action());
+        let preview_hover_target = HoverTarget::alloc(mtm).set_ivars(HoverIvars {
+            entered: preview_enter,
+            exited: preview_exit,
+        });
+        let preview_hover_target: Retained<HoverTarget> =
+            unsafe { msg_send![super(preview_hover_target), init] };
+        // Accessory applications do not reliably receive the normal app-menu
+        // Cmd+Q route. A local, event-driven monitor consumes only Command-Q
+        // and dispatches through the same graceful Slint shutdown callback.
+        let quit = action_target.ivars().actions.quit.clone();
+        let key_block = block2::RcBlock::new(move |event: std::ptr::NonNull<NSEvent>| {
+            let event_ref = unsafe { event.as_ref() };
+            let command = event_ref
+                .modifierFlags()
+                .contains(objc2_app_kit::NSEventModifierFlags::Command);
+            let is_q = event_ref
+                .charactersIgnoringModifiers()
+                .is_some_and(|characters| characters.to_string().eq_ignore_ascii_case("q"));
+            if command && is_q {
+                trace_menu_event("Command-Q");
+                quit();
+                std::ptr::null_mut()
+            } else {
+                event.as_ptr()
+            }
+        });
+        let key_monitor = unsafe {
+            NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &key_block)
+        };
+
+        let context_menu_for_monitor = context_menu.clone();
+        let button_for_monitor = button.clone();
+        let open = action_target.ivars().actions.open.clone();
+        let host_view_for_monitor = status_host_view.clone();
+        let menu_opened = action_target.ivars().actions.menu_opened.clone();
+        let menu_closed = action_target.ivars().actions.menu_closed.clone();
+        let menu_monitor = block2::RcBlock::new(move |event: std::ptr::NonNull<NSEvent>| {
+            let event_ref = unsafe { event.as_ref() };
+            let number = event_ref.buttonNumber();
+            let control = event_ref
+                .modifierFlags()
+                .contains(NSEventModifierFlags::Control);
+            let hit_button =
+                event_hits_status_host(event_ref, &button_for_monitor, &host_view_for_monitor, mtm);
+            trace_native_mouse(event_ref, &button_for_monitor, mtm, hit_button);
+            let action = classify_native_click(
+                event_ref.r#type() == objc2_app_kit::NSEventType::RightMouseUp,
+                number,
+                control,
+                event_ref.clickCount(),
+            );
+            if hit_button && action == NativeClickAction::ContextMenu {
+                trace_menu_event(if number == 1 {
+                    "right-click"
+                } else {
+                    "control-click"
+                });
+                trace_menu_event("context-menu presentation attempted");
+                menu_opened();
+                NSMenu::popUpContextMenu_withEvent_forView(
+                    &context_menu_for_monitor,
+                    event_ref,
+                    &*button_for_monitor,
+                );
+                trace_menu_event("context-menu presentation returned");
+                let pointer = NSEvent::mouseLocation();
+                let pointer_over_icon =
+                    crate::macos_flyout::pointer_inside_status_item(&button_for_monitor, pointer);
+                trace_menu_event(&format!(
+                    "context menu closed pointer_screen=({:.1},{:.1}) pointer_over_status_item={pointer_over_icon}",
+                    pointer.x, pointer.y
+                ));
+                menu_closed(pointer_over_icon);
+                std::ptr::null_mut()
+            } else if hit_button && action == NativeClickAction::Open {
+                trace_menu_event("double-click action dispatched");
+                open();
+                std::ptr::null_mut()
+            } else {
+                event.as_ptr()
+            }
+        });
+        let menu_monitor = unsafe {
+            NSEvent::addLocalMonitorForEventsMatchingMask_handler(
+                NSEventMask::RightMouseUp | NSEventMask::LeftMouseUp,
+                &menu_monitor,
+            )
+        };
+
+        let manager = Rc::new(Self {
+            status_bar,
+            status_item,
+            button,
+            context_menu,
+            menu_items,
+            action_target,
+            _hover_target: hover_target,
+            _preview_hover_target: preview_hover_target,
+            icon_tracking,
+            icon_tracking_view: status_host_view,
+            preview_tracking: RefCell::new(None),
+            preview_view: RefCell::new(None),
+            event_monitors: key_monitor.into_iter().chain(menu_monitor).collect(),
+            last_icon_key: Cell::new(None),
+            last_render_error_key: Cell::new(None),
+            mtm,
+        });
+        status_item_guard.armed = false;
+        MENU_BAR.with(|slot| *slot.borrow_mut() = Some(Rc::downgrade(&manager)));
+        Ok(manager)
+    }
+
+    /// Attach hover-exit tracking after Slint has completed its first native
+    /// event-loop turn. Winit does not expose a raw AppKit handle immediately
+    /// after `show()`; attempting to acquire it during startup returns
+    /// `HandleError::Unavailable`/`NotSupported`.
+    pub fn attach_preview_tracking(&self, preview: &crate::MainWindow) -> Result<(), String> {
+        if self.preview_tracking.borrow().is_some() {
+            return Ok(());
+        }
+        let view = native_view(preview)?;
+        // AppKit maintains an InVisibleRect area as the Slint view grows or
+        // shrinks, so newly exposed preview content remains part of hover.
+        let area = tracking_area(view.as_ref(), self._preview_hover_target.as_ref(), true)?;
+        *self.preview_view.borrow_mut() = Some(view);
+        *self.preview_tracking.borrow_mut() = Some(area);
+        Ok(())
+    }
+
+    pub fn set_locale(&self, locale: Locale) {
+        for (item, title) in self.menu_items.iter().zip(tray::menu_labels(locale)) {
+            item.setTitle(&NSString::from_str(title));
+        }
+    }
+
+    pub fn update_icon(&self, values: [QuotaValue; 2]) {
+        let key = IconKey { values };
+        if !should_attempt_render(self.last_icon_key.get(), key) {
+            return;
+        }
+        let Some(image) = template_image(values) else {
+            if should_log_render_error(self.last_render_error_key.get(), key) {
+                eprintln!("TRAY_ICON: could not render monochrome AppKit template image");
+            }
+            // Do not cache failures: each later snapshot still retries. The
+            // diagnostic is deduplicated until the input changes or recovers.
+            self.last_render_error_key.set(Some(key));
+            return;
+        };
+        self.button.setImage(Some(&image));
+        self.last_icon_key.set(Some(key));
+        self.last_render_error_key.set(None);
+        trace_native_geometry(
+            &self.status_item,
+            &self.button,
+            &self.icon_tracking,
+            &image,
+            self.mtm,
+        );
+    }
+
+    pub fn update_from_snapshot(&self, snapshot: &UiSnapshot, settings: &AppSettings) {
+        self.update_icon(snapshot.tray_values(
+            settings.codex_enabled,
+            settings.claude_enabled,
+            crate::now_unix(),
+        ));
+    }
+
+    pub fn icon_rect(&self) -> Option<IconRect> {
+        crate::macos_flyout::status_item_rect(&self.button, self.mtm)
+    }
+
+    pub fn icon_scale(&self) -> Option<f32> {
+        crate::macos_flyout::status_item_scale(&self.button)
+    }
+
+    pub fn set_accessory_policy(mtm: MainThreadMarker) -> Result<(), String> {
+        let app = NSApplication::sharedApplication(mtm);
+        if !app.setActivationPolicy(NSApplicationActivationPolicy::Accessory) {
+            return Err("AppKit refused accessory activation policy".into());
+        }
+        Ok(())
+    }
+
+    pub fn update_installed_icon(snapshot: &UiSnapshot, settings: &AppSettings) {
+        MENU_BAR.with(|slot| {
+            if let Some(manager) = slot.borrow().as_ref().and_then(Weak::upgrade) {
+                manager.update_from_snapshot(snapshot, settings);
+            }
+        });
+    }
+
+    pub fn installed_set_locale(locale: Locale) {
+        MENU_BAR.with(|slot| {
+            if let Some(manager) = slot.borrow().as_ref().and_then(Weak::upgrade) {
+                manager.set_locale(locale);
+            }
+        });
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeClickAction {
+    Inert,
+    Open,
+    ContextMenu,
+}
+
+fn classify_native_click(
+    right_mouse_up: bool,
+    button_number: isize,
+    control: bool,
+    clicks: isize,
+) -> NativeClickAction {
+    if right_mouse_up || (button_number == 0 && control) {
+        NativeClickAction::ContextMenu
+    } else if button_number == 0 && clicks >= DOUBLE_CLICK_COUNT {
+        NativeClickAction::Open
+    } else {
+        NativeClickAction::Inert
+    }
+}
+
+impl Drop for MacosMenuBar {
+    fn drop(&mut self) {
+        MENU_BAR.with(|slot| *slot.borrow_mut() = None);
+        self.icon_tracking_view
+            .removeTrackingArea(&self.icon_tracking);
+        if let (Some(view), Some(area)) = (
+            self.preview_view.borrow_mut().take(),
+            self.preview_tracking.borrow_mut().take(),
+        ) {
+            view.removeTrackingArea(&area);
+        }
+        for monitor in &self.event_monitors {
+            unsafe { NSEvent::removeMonitor(monitor) };
+        }
+        self.status_bar.removeStatusItem(&self.status_item);
+        // Explicit reads make the native ownership graph clear: targets remain
+        // alive until the item, menu and tracking areas are detached above.
+        let _ = (
+            &self.context_menu,
+            &self.action_target,
+            &self._hover_target,
+            &self._preview_hover_target,
+        );
+    }
+}
+
+fn event_hits_status_host(
+    event: &NSEvent,
+    button: &NSStatusBarButton,
+    host_view: &NSView,
+    mtm: MainThreadMarker,
+) -> bool {
+    let Some(button_window) = button.window() else {
+        return false;
+    };
+    let Some(event_window) = event.window(mtm) else {
+        return false;
+    };
+    if !std::ptr::eq(&*event_window, &*button_window) {
+        return false;
+    }
+    let host_point = host_view.convertPoint_fromView(event.locationInWindow(), None);
+    point_in_rect(host_point, host_view.bounds())
+}
+
+fn point_in_rect(point: NSPoint, rect: NSRect) -> bool {
+    point.x >= rect.origin.x
+        && point.x < rect.origin.x + rect.size.width
+        && point.y >= rect.origin.y
+        && point.y < rect.origin.y + rect.size.height
+}
+
+fn rect_description(rect: NSRect) -> String {
+    format!(
+        "x={:.1} y={:.1} w={:.1} h={:.1}",
+        rect.origin.x, rect.origin.y, rect.size.width, rect.size.height
+    )
+}
+
+fn trace_native_geometry(
+    status_item: &NSStatusItem,
+    button: &NSStatusBarButton,
+    tracking: &NSTrackingArea,
+    image: &NSImage,
+    mtm: MainThreadMarker,
+) {
+    if std::env::var_os("AUM_TRACE_MENU_BAR").is_none() {
+        return;
+    }
+    let bounds = button.bounds();
+    let visible = button.visibleRect();
+    let image_size = image.size();
+    let reps = image.representations();
+    let rep_sizes: Vec<String> = (0..reps.count())
+        .map(|index| {
+            let rep: Retained<NSImageRep> = reps.objectAtIndex(index);
+            format!("{}x{}", rep.pixelsWide(), rep.pixelsHigh())
+        })
+        .collect();
+    let scale = button
+        .window()
+        .and_then(|window| window.screen())
+        .map(|screen| screen.backingScaleFactor());
+    let window_frame = button
+        .window()
+        .map(|window| rect_description(window.frame()))
+        .unwrap_or_else(|| "unavailable".into());
+    let screen_frame = button
+        .window()
+        .and_then(|window| window.screen())
+        .map(|screen| rect_description(screen.frame()))
+        .unwrap_or_else(|| "unavailable".into());
+    let pointer = NSEvent::mouseLocation();
+    let host_anchor = crate::macos_flyout::status_item_rect(button, mtm);
+    trace_menu_event(&format!(
+        "validated status host geometry status_item_length_pt={:.1} button_frame=({}) button_bounds=({}) visible_rect=({}) host_window_frame=({}) host_screen_frame=({}) host_anchor_winit={:?} pointer_screen=({:.1},{:.1}) backing_scale={:?} image_size_pt={:.1}x{:.1} bitmap_px={:?} image_position={:?} image_scaling={:?} tracking_rect=({}) tracking_options={:?}",
+        status_item.length(),
+        rect_description(button.frame()),
+        rect_description(bounds),
+        rect_description(visible),
+        window_frame,
+        screen_frame,
+        host_anchor,
+        pointer.x,
+        pointer.y,
+        scale,
+        image_size.width,
+        image_size.height,
+        rep_sizes,
+        button.imagePosition(),
+        button.imageScaling(),
+        rect_description(tracking.rect()),
+        tracking.options(),
+    ));
+}
+
+fn trace_button_pointer(label: &str, button: &NSStatusBarButton, event_location: NSPoint) {
+    if std::env::var_os("AUM_TRACE_MENU_BAR").is_none() {
+        return;
+    }
+    let screen = NSEvent::mouseLocation();
+    let local = button.convertPoint_fromView(event_location, None);
+    trace_menu_event(&format!(
+        "{label} event_location_window=({:.1},{:.1}) event_button_local=({:.1},{:.1}) pointer_screen=({:.1},{:.1}) button_bounds=({})",
+        event_location.x,
+        event_location.y,
+        local.x,
+        local.y,
+        screen.x,
+        screen.y,
+        rect_description(button.bounds()),
+    ));
+}
+
+fn trace_native_mouse(
+    event: &NSEvent,
+    button: &NSStatusBarButton,
+    mtm: MainThreadMarker,
+    hit_button: bool,
+) {
+    if std::env::var_os("AUM_TRACE_MENU_BAR").is_none() {
+        return;
+    }
+    let screen = NSEvent::mouseLocation();
+    let event_point = event.locationInWindow();
+    let local = button.convertPoint_fromView(event_point, None);
+    let same_window = event
+        .window(mtm)
+        .zip(button.window())
+        .is_some_and(|(event_window, button_window)| std::ptr::eq(&*event_window, &*button_window));
+    let host_geometry = button
+        .window()
+        .map(|window| rect_description(window.frame()));
+    trace_menu_event(&format!(
+        "native action callback type={:?} button_number={} click_count={} control={} event_location_window=({:.1},{:.1}) pointer_screen=({:.1},{:.1}) event_button_local=({:.1},{:.1}) hit_status_host={} same_native_window={} button_bounds=({}) host_window_frame={:?}",
+        event.r#type(),
+        event.buttonNumber(),
+        event.clickCount(),
+        event
+            .modifierFlags()
+            .contains(NSEventModifierFlags::Control),
+        event.locationInWindow().x,
+        event.locationInWindow().y,
+        screen.x,
+        screen.y,
+        local.x,
+        local.y,
+        hit_button,
+        same_window,
+        rect_description(button.bounds()),
+        host_geometry,
+    ));
+}
+
+fn trace_menu_event(event: &str) {
+    crate::macos_flyout::trace(event);
+}
+
+fn menu_item(
+    mtm: MainThreadMarker,
+    title: &str,
+    action: objc2::runtime::Sel,
+    target: &MenuActionTarget,
+) -> Retained<NSMenuItem> {
+    let item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &NSString::from_str(title),
+            Some(action),
+            &NSString::from_str(""),
+        )
+    };
+    unsafe {
+        item.setTarget(Some(target.as_ref()));
+    }
+    item
+}
+
+fn tracking_area(
+    view: &NSView,
+    owner: &HoverTarget,
+    use_visible_rect: bool,
+) -> Result<Retained<NSTrackingArea>, String> {
+    let (rect, options) = tracking_area_spec(view.bounds(), use_visible_rect);
+    let area = unsafe {
+        NSTrackingArea::initWithRect_options_owner_userInfo(
+            NSTrackingArea::alloc(),
+            rect,
+            options,
+            Some(owner.as_ref()),
+            None,
+        )
+    };
+    view.addTrackingArea(&area);
+    Ok(area)
+}
+
+fn tracking_area_spec(bounds: NSRect, use_visible_rect: bool) -> (NSRect, NSTrackingAreaOptions) {
+    let mut options =
+        NSTrackingAreaOptions::MouseEnteredAndExited | NSTrackingAreaOptions::ActiveAlways;
+    if use_visible_rect {
+        options |= NSTrackingAreaOptions::InVisibleRect;
+        (
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0)),
+            options,
+        )
+    } else {
+        (bounds, options)
+    }
+}
+
+fn native_view(window: &crate::MainWindow) -> Result<Retained<NSView>, String> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let slint_handle = window.window().window_handle();
+    let handle = slint_handle
+        .window_handle()
+        .map_err(|error| format!("could not get native preview handle: {error}"))?;
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return Err("Slint preview did not provide an AppKit view".into());
+    };
+    // SAFETY: Slint owns this NSView for the lifetime of MainWindow; the native
+    // manager is dropped before MainWindow, and retain extends the view through
+    // removal of its tracking area.
+    unsafe { Retained::retain(handle.ns_view.as_ptr().cast::<NSView>()) }
+        .ok_or_else(|| "AppKit preview view could not be retained".into())
+}
+
+fn template_image(values: [QuotaValue; 2]) -> Option<Retained<NSImage>> {
+    let size = 48;
+    let alpha = tray::render_macos_template_alpha(size, values)?;
+    let rgba: Vec<u8> = alpha.into_iter().flat_map(|a| [0, 0, 0, a]).collect();
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, size, size);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().ok()?;
+        writer.write_image_data(&rgba).ok()?;
+    }
+    // SAFETY: NSData copies the complete live buffer during this call.
+    let data = unsafe { NSData::dataWithBytes_length(png_bytes.as_ptr().cast(), png_bytes.len()) };
+    let image = NSImage::initWithData(NSImage::alloc(), &data)?;
+    image.setSize(NSSize::new(16.0, 16.0));
+    image.setTemplate(true);
+    Some(image)
+}
+
+fn should_log_render_error(previous: Option<IconKey>, next: IconKey) -> bool {
+    previous != Some(next)
+}
+
+fn should_attempt_render(last_success: Option<IconKey>, next: IconKey) -> bool {
+    last_success != Some(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tray::DataFreshness;
+
+    #[test]
+    fn renderer_errors_are_logged_once_per_input_and_still_retried() {
+        let value = QuotaValue {
+            remaining_percent: Some(50),
+            freshness: DataFreshness::Fresh,
+        };
+        let key = IconKey { values: [value; 2] };
+        let changed = IconKey {
+            values: [
+                value,
+                QuotaValue {
+                    remaining_percent: Some(49),
+                    freshness: DataFreshness::Fresh,
+                },
+            ],
+        };
+
+        assert!(should_attempt_render(None, key));
+        assert!(should_log_render_error(None, key));
+        // A failed render does not populate the successful cache, so the next
+        // update retries while suppressing an identical repeated diagnostic.
+        assert!(should_attempt_render(None, key));
+        assert!(!should_log_render_error(Some(key), key));
+        assert!(should_log_render_error(Some(key), changed));
+        assert!(!should_attempt_render(Some(key), key));
+        // A successful update clears the error key, allowing a later identical
+        // failure to produce a fresh diagnostic.
+        assert!(should_log_render_error(None, key));
+    }
+
+    #[test]
+    fn preview_tracking_area_tracks_the_dynamic_visible_rect() {
+        let bounds = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(320.0, 180.0));
+        let (rect, options) = tracking_area_spec(bounds, true);
+        assert_eq!(rect.size.width, 0.0);
+        assert_eq!(rect.size.height, 0.0);
+        assert!(options.contains(NSTrackingAreaOptions::InVisibleRect));
+        assert!(options.contains(NSTrackingAreaOptions::MouseEnteredAndExited));
+        assert!(options.contains(NSTrackingAreaOptions::ActiveAlways));
+    }
+
+    #[test]
+    fn fixed_tracking_area_keeps_the_requested_view_bounds() {
+        let bounds = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(32.0, 24.0));
+        let (rect, options) = tracking_area_spec(bounds, false);
+        assert_eq!(rect.size.width, 32.0);
+        assert_eq!(rect.size.height, 24.0);
+        assert!(!options.contains(NSTrackingAreaOptions::InVisibleRect));
+    }
+
+    #[test]
+    fn all_context_actions_have_expected_order_and_titles() {
+        assert_eq!(
+            tray::menu_labels(Locale::En),
+            ["Open", "Refresh limits", "Settings", "Exit"]
+        );
+        for locale in [Locale::Uk, Locale::En, Locale::Pl, Locale::Ru] {
+            let labels = tray::menu_labels(locale);
+            assert_eq!(labels.len(), 4);
+            assert!(labels.iter().all(|label| !label.is_empty()));
+        }
+    }
+
+    #[test]
+    fn native_click_dispatch_preserves_inert_single_click_and_menu_actions() {
+        assert_eq!(
+            classify_native_click(true, 1, false, 1),
+            NativeClickAction::ContextMenu
+        );
+        assert_eq!(
+            classify_native_click(false, 0, true, 1),
+            NativeClickAction::ContextMenu
+        );
+        assert_eq!(
+            classify_native_click(false, 0, false, 1),
+            NativeClickAction::Inert
+        );
+        assert_eq!(
+            classify_native_click(false, 0, false, 2),
+            NativeClickAction::Open
+        );
+        assert_eq!(
+            classify_native_click(false, 0, false, 3),
+            NativeClickAction::Open
+        );
+    }
+
+    #[test]
+    fn status_item_host_hit_test_covers_columns_gap_and_padding() {
+        let host = NSRect::new(NSPoint::new(100.0, 200.0), NSSize::new(32.0, 24.0));
+        for point in [
+            NSPoint::new(101.0, 212.0), // left native padding
+            NSPoint::new(108.0, 212.0), // left quota column
+            NSPoint::new(116.0, 212.0), // center gap
+            NSPoint::new(124.0, 212.0), // right quota column
+            NSPoint::new(130.5, 201.0), // right native padding
+        ] {
+            assert!(point_in_rect(point, host));
+        }
+        assert!(!point_in_rect(NSPoint::new(99.9, 212.0), host));
+        assert!(!point_in_rect(NSPoint::new(132.0, 212.0), host));
+    }
+}

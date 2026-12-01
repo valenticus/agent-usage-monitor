@@ -685,6 +685,138 @@ pub struct QuotaValue {
     pub freshness: DataFreshness,
 }
 
+/// Native 16 pt macOS status-item template mask (48×48 raster, 3×).
+#[cfg(target_os = "macos")]
+pub fn render_macos_template_alpha(size: u32, values: [QuotaValue; 2]) -> Option<Vec<u8>> {
+    if size != 48 {
+        return None;
+    }
+    let mut alpha = vec![0; (size * size) as usize];
+    const COLUMN_WIDTH: f32 = 14.0;
+    const COLUMN_GAP: f32 = 5.0;
+    const INSET: f32 = 9.0;
+    const CORNER_RADIUS: f32 = 3.0;
+    const EDGE_SAMPLES: u32 = 4;
+    let column_width = COLUMN_WIDTH;
+    let inset = INSET;
+    let radius = CORNER_RADIUS;
+    let bar_height = size as f32 - inset * 2.0;
+    let x_start = (size as f32 - (column_width * 2.0 + COLUMN_GAP)) / 2.0;
+    for (column, value) in values.into_iter().enumerate() {
+        let x = x_start + column as f32 * (column_width + COLUMN_GAP);
+        let track_alpha =
+            if value.remaining_percent.is_none() || value.freshness == DataFreshness::Unavailable {
+                116
+            } else {
+                76
+            };
+        paint_template_shape(
+            &mut alpha,
+            size,
+            x,
+            inset,
+            column_width,
+            bar_height,
+            radius,
+            track_alpha,
+            EDGE_SAMPLES,
+            false,
+        );
+        let Some(percent) = value.remaining_percent.map(u32::from).map(|p| p.min(100)) else {
+            continue;
+        };
+        let fill_height = (bar_height * percent as f32 / 100.0).max(1.0);
+        let fill_alpha = if value.freshness == DataFreshness::Stale {
+            166
+        } else {
+            255
+        };
+        paint_template_shape(
+            &mut alpha,
+            size,
+            x,
+            size as f32 - inset - fill_height,
+            column_width,
+            fill_height,
+            radius.min(fill_height / 2.0),
+            fill_alpha,
+            EDGE_SAMPLES,
+            percent == 100,
+        );
+    }
+    Some(alpha)
+}
+
+#[cfg(target_os = "macos")]
+fn paint_template_shape(
+    alpha: &mut [u8],
+    size: u32,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    radius: f32,
+    value: u8,
+    edge_samples: u32,
+    replace_coverage: bool,
+) {
+    let left = x.floor().max(0.0) as u32;
+    let top = y.floor().max(0.0) as u32;
+    let right = (x + width).ceil().min(size as f32) as u32;
+    let bottom = (y + height).ceil().min(size as f32) as u32;
+    for py in top..bottom {
+        for px in left..right {
+            let mut inside = 0;
+            for sy in 0..edge_samples {
+                for sx in 0..edge_samples {
+                    let sample_x = px as f32 + (sx as f32 + 0.5) / edge_samples as f32;
+                    let sample_y = py as f32 + (sy as f32 + 0.5) / edge_samples as f32;
+                    if rounded_rect_contains(sample_x, sample_y, x, y, width, height, radius) {
+                        inside += 1;
+                    }
+                }
+            }
+            let coverage = inside as f32 / (edge_samples * edge_samples) as f32;
+            if coverage == 0.0 {
+                continue;
+            }
+            let index = (py * size + px) as usize;
+            if replace_coverage {
+                alpha[index] = (f32::from(value) * coverage).round() as u8;
+            } else {
+                let previous = f32::from(alpha[index]);
+                alpha[index] =
+                    (f32::from(value) * coverage + previous * (1.0 - coverage)).round() as u8;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn rounded_rect_contains(
+    px: f32,
+    py: f32,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    radius: f32,
+) -> bool {
+    if px < x || px >= x + width || py < y || py >= y + height {
+        return false;
+    }
+    let radius = radius.min(width / 2.0).min(height / 2.0);
+    let left_center = x + radius;
+    let right_center = (x + width - radius).max(left_center);
+    let top_center = y + radius;
+    let bottom_center = (y + height - radius).max(top_center);
+    let cx = px.clamp(left_center, right_center);
+    let cy = py.clamp(top_center, bottom_center);
+    let dx = px - cx;
+    let dy = py - cy;
+    dx * dx + dy * dy <= radius * radius
+}
+
 /// Tray bar colours (RGBA): mid-tone shades of the same green / amber / red
 /// families as the flyout (`Theme.level-bar`), one palette that stays visible
 /// on both dark and light taskbars at 16 px. Warning is amber #F59E0B (v0.2.0,
@@ -906,6 +1038,87 @@ fn create_icon_from_rgba(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn menu_bar_icon_uses_approved_b2_geometry_and_states() {
+        let fresh = QuotaValue {
+            remaining_percent: Some(50),
+            freshness: DataFreshness::Fresh,
+        };
+        let stale = QuotaValue {
+            remaining_percent: Some(50),
+            freshness: DataFreshness::Stale,
+        };
+        let unavailable = QuotaValue {
+            remaining_percent: None,
+            freshness: DataFreshness::Unavailable,
+        };
+        let alpha = render_macos_template_alpha(48, [fresh; 2]).unwrap();
+        let occupied: Vec<_> = alpha
+            .iter()
+            .enumerate()
+            .filter(|(_, value)| **value != 0)
+            .map(|(index, _)| (index as u32 % 48, index as u32 / 48))
+            .collect();
+        let min_x = occupied.iter().map(|(x, _)| x).min().unwrap();
+        let max_x = occupied.iter().map(|(x, _)| x).max().unwrap();
+        let min_y = occupied.iter().map(|(_, y)| y).min().unwrap();
+        let max_y = occupied.iter().map(|(_, y)| y).max().unwrap();
+        assert_eq!((*max_x - *min_x + 1, *max_y - *min_y + 1), (34, 30));
+        assert_eq!((*min_x, *max_x, *min_y, *max_y), (7, 40, 9, 38));
+        assert!(alpha.contains(&76));
+        assert!(alpha.contains(&255));
+        assert!(alpha.iter().take(48 * 9).all(|value| *value == 0));
+        assert!(alpha.iter().skip(48 * 39).all(|value| *value == 0));
+        assert!(alpha.iter().any(|value| *value > 0 && *value < 255));
+
+        let mixed = render_macos_template_alpha(48, [stale, unavailable]).unwrap();
+        assert!(mixed.contains(&166));
+        assert!(mixed.contains(&116));
+        assert!(!mixed.contains(&255));
+        assert!(render_macos_template_alpha(32, [fresh; 2]).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rounded_menu_bar_columns_keep_zero_and_low_quota_readable_and_transparent() {
+        let value = |percent| QuotaValue {
+            remaining_percent: Some(percent),
+            freshness: DataFreshness::Fresh,
+        };
+        let zero = render_macos_template_alpha(48, [value(0), value(0)]).unwrap();
+        let one = render_macos_template_alpha(48, [value(1), value(1)]).unwrap();
+        let full = render_macos_template_alpha(48, [value(100), value(100)]).unwrap();
+
+        assert!(zero.contains(&76), "zero quota retains the dim track");
+        assert!(
+            zero.contains(&255),
+            "zero quota retains the established exhausted marker"
+        );
+        assert!(one.contains(&255), "one-percent quota remains visible");
+        assert!(
+            one.contains(&76),
+            "low quota leaves most of the track visible"
+        );
+        assert!(full.contains(&255));
+        assert!(full.iter().take(3 * 48).all(|pixel| *pixel == 0));
+        assert!(full.iter().skip(45 * 48).all(|pixel| *pixel == 0));
+        assert!(
+            full.iter().any(|pixel| *pixel > 0 && *pixel < 255),
+            "rounded edges are antialiased"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rounded_rect_tolerates_fractional_one_pixel_caps() {
+        // Floating-point rounding can invert equal half-height clamp bounds
+        // by a few ULPs. Low quota fills must remain safe at these dimensions.
+        assert!(rounded_rect_contains(
+            20.0, 36.6, 15.0, 36.100002, 14.0, 1.0, 0.5
+        ));
+    }
 
     #[test]
     fn only_resume_power_notifications_trigger_recovery() {
