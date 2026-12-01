@@ -1627,6 +1627,10 @@ mod tests {
     fn native_styles_are_fixed_by_independent_window_role() {
         // Each HWND keeps one role for its entire lifetime, including show,
         // fade, dismissal, hide and reopen.
+        #[cfg(windows)]
+        let hidden_visible_preview = style(true, true);
+        #[cfg(not(windows))]
+        let hidden_visible_preview = style(false, true);
         let steps = [
             ((WindowRole::Main, Mode::Hidden, false), style(false, false)),
             (
@@ -1635,6 +1639,10 @@ mod tests {
             ),
             (
                 (WindowRole::Preview, Mode::Hidden, true),
+                hidden_visible_preview,
+            ),
+            (
+                (WindowRole::Preview, Mode::Hidden, false),
                 style(false, true),
             ),
             (
