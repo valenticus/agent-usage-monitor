@@ -1476,6 +1476,12 @@ mod tests {
     #[test]
     fn claude_refresh_categories_survive_adapter_and_localize_separately_from_bridge_errors() {
         let failures = [
+            ClaudeRefreshFailure::InvalidOverride,
+            ClaudeRefreshFailure::PermissionDenied,
+            ClaudeRefreshFailure::UntrustedExecutable,
+            ClaudeRefreshFailure::UnsupportedExecutable,
+            ClaudeRefreshFailure::IncompatibleCli,
+            ClaudeRefreshFailure::DiscoveryFailure,
             ClaudeRefreshFailure::SpawnFailure,
             ClaudeRefreshFailure::NonzeroExit,
             ClaudeRefreshFailure::Timeout,

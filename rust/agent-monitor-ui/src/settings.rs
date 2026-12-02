@@ -72,6 +72,11 @@ pub struct AppSettings {
     #[cfg(target_os = "macos")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub macos_codex_executable_override: Option<String>,
+    /// Optional absolute macOS Claude CLI path. `None` uses secure discovery.
+    /// This is deliberately not exposed in the Settings UI.
+    #[cfg(target_os = "macos")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub macos_claude_executable_override: Option<String>,
     pub language: Language,
     pub codex_enabled: bool,
     pub claude_enabled: bool,
@@ -104,6 +109,8 @@ impl Default for AppSettings {
             macos_appearance: None,
             #[cfg(target_os = "macos")]
             macos_codex_executable_override: None,
+            #[cfg(target_os = "macos")]
+            macos_claude_executable_override: None,
             language: Language::Ukrainian,
             codex_enabled: true,
             claude_enabled: true,
@@ -380,6 +387,8 @@ pub fn sanitize_import(source: &AppSettings) -> AppSettings {
         macos_appearance: None,
         #[cfg(target_os = "macos")]
         macos_codex_executable_override: None,
+        #[cfg(target_os = "macos")]
+        macos_claude_executable_override: None,
         language: source.language,
         codex_enabled: source.codex_enabled,
         claude_enabled: source.claude_enabled,
@@ -654,12 +663,15 @@ mod tests {
     fn optional_codex_cli_override_is_absent_by_default_and_round_trips() {
         let defaults = serde_json::to_string(&AppSettings::default()).unwrap();
         assert!(!defaults.contains("macos_codex_executable_override"));
+        assert!(!defaults.contains("macos_claude_executable_override"));
         let configured = AppSettings {
             macos_codex_executable_override: Some("/Applications/Codex CLI/bin/codex".to_owned()),
+            macos_claude_executable_override: Some("/Users/example/.local/bin/claude".to_owned()),
             ..AppSettings::default()
         };
         let text = serde_json::to_string(&configured).unwrap();
         assert!(text.contains("macos_codex_executable_override"));
+        assert!(text.contains("macos_claude_executable_override"));
         assert_eq!(
             serde_json::from_str::<AppSettings>(&text).unwrap(),
             configured

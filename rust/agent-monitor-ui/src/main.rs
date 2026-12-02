@@ -13,7 +13,11 @@ mod localization;
 #[cfg(target_os = "macos")]
 mod macos_appearance;
 #[cfg(target_os = "macos")]
+mod macos_claude;
+#[cfg(target_os = "macos")]
 mod macos_codex;
+#[cfg(target_os = "macos")]
+mod macos_discovery;
 #[cfg(target_os = "macos")]
 mod macos_flyout;
 #[cfg(target_os = "macos")]
@@ -747,6 +751,35 @@ fn macos_sync_appearance(settings: &AppSettings) -> bool {
 
 fn main() -> Result<(), slint::PlatformError> {
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    if args.iter().any(|arg| arg == "--qa-claude-discovery") {
+        let discovery = macos_claude::MacosClaudeDiscovery::new(None);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| slint::PlatformError::OtherError(error.to_string().into()))?;
+        return match runtime.block_on(discovery.diagnose(CancellationToken::new())) {
+            Ok(result) => {
+                eprintln!(
+                    "CLAUDE_QA_DISCOVERY: selected source={} version={} architecture={} discovery_ms={} cache_reused={} cache_ms={}",
+                    result.source,
+                    result.version.as_deref().unwrap_or("not-reported"),
+                    result.architecture,
+                    result.discovery_ms,
+                    result.cache_reused,
+                    result.cache_ms,
+                );
+                Ok(())
+            }
+            Err(failure) => {
+                eprintln!(
+                    "CLAUDE_QA_DISCOVERY: result=failed category={}",
+                    failure.category()
+                );
+                std::process::exit(2);
+            }
+        };
+    }
     #[cfg(all(target_os = "macos", debug_assertions))]
     if args.iter().any(|arg| arg == "--qa-codex-discovery") {
         let provider = macos_codex::MacosCodexRateLimitProvider::new(None);

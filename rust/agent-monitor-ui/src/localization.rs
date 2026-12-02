@@ -24,6 +24,30 @@ impl Locale {
         failure: ClaudeRefreshFailure,
     ) -> Option<(&'static str, &'static str)> {
         let copy = match (self, failure) {
+            (Self::Uk, ClaudeRefreshFailure::InvalidOverride) => (
+                "Некоректний шлях Claude CLI",
+                "Перевірте абсолютний шлях до вибраного виконуваного файлу Claude.",
+            ),
+            (Self::Uk, ClaudeRefreshFailure::PermissionDenied) => (
+                "Немає доступу до Claude CLI",
+                "AUM не має дозволу перевірити або запустити вибраний файл Claude.",
+            ),
+            (Self::Uk, ClaudeRefreshFailure::UntrustedExecutable) => (
+                "Claude CLI не пройшов перевірку",
+                "AUM відхилив виконуваний файл Claude через небезпечний шлях, підпис або дані розширення.",
+            ),
+            (Self::Uk, ClaudeRefreshFailure::UnsupportedExecutable) => (
+                "Непідтримуваний файл Claude CLI",
+                "Формат або архітектура виконуваного файлу Claude не підтримується цим Mac.",
+            ),
+            (Self::Uk, ClaudeRefreshFailure::IncompatibleCli) => (
+                "Несумісний Claude CLI",
+                "Claude CLI не підтримує необхідні команди версії та довідки.",
+            ),
+            (Self::Uk, ClaudeRefreshFailure::DiscoveryFailure) => (
+                "Не вдалося перевірити Claude CLI",
+                "AUM не зміг завершити безпечний пошук і перевірку Claude CLI.",
+            ),
             (Self::Uk, ClaudeRefreshFailure::SpawnFailure) => (
                 "Не вдалося запустити Claude CLI",
                 "AUM не зміг запустити процес Claude CLI.",
@@ -34,7 +58,7 @@ impl Locale {
             ),
             (Self::Uk, ClaudeRefreshFailure::Timeout) => (
                 "Час очікування Claude CLI минув",
-                "Claude CLI не завершив роботу за 90 секунд.",
+                "Перевірка або команда Claude CLI перевищила обмежений час очікування.",
             ),
             (Self::Uk, ClaudeRefreshFailure::EmptyOutput) => (
                 "Claude CLI повернув порожню відповідь",
@@ -52,6 +76,30 @@ impl Locale {
                 "Не вдалося прочитати вивід Claude CLI",
                 "AUM не зміг прочитати вивід процесу Claude CLI.",
             ),
+            (Self::En, ClaudeRefreshFailure::InvalidOverride) => (
+                "Claude CLI path is invalid",
+                "Check the absolute path configured for the Claude executable.",
+            ),
+            (Self::En, ClaudeRefreshFailure::PermissionDenied) => (
+                "Claude CLI access was denied",
+                "AUM could not inspect or run the selected Claude executable because access was denied.",
+            ),
+            (Self::En, ClaudeRefreshFailure::UntrustedExecutable) => (
+                "Claude CLI did not pass verification",
+                "AUM rejected the Claude executable because its path, signature, or extension metadata was unsafe.",
+            ),
+            (Self::En, ClaudeRefreshFailure::UnsupportedExecutable) => (
+                "Claude executable is unsupported",
+                "The Claude executable format or architecture is not supported on this Mac.",
+            ),
+            (Self::En, ClaudeRefreshFailure::IncompatibleCli) => (
+                "Claude CLI is incompatible",
+                "Claude CLI does not support the required version and help commands.",
+            ),
+            (Self::En, ClaudeRefreshFailure::DiscoveryFailure) => (
+                "Could not verify Claude CLI",
+                "AUM could not complete secure Claude CLI discovery and verification.",
+            ),
             (Self::En, ClaudeRefreshFailure::SpawnFailure) => (
                 "Could not start Claude CLI",
                 "AUM could not start the Claude CLI process.",
@@ -62,7 +110,7 @@ impl Locale {
             ),
             (Self::En, ClaudeRefreshFailure::Timeout) => (
                 "Claude CLI timed out",
-                "Claude CLI did not finish within 90 seconds.",
+                "Claude discovery or a Claude CLI command exceeded its bounded time limit.",
             ),
             (Self::En, ClaudeRefreshFailure::EmptyOutput) => (
                 "Claude CLI returned no output",
@@ -80,6 +128,30 @@ impl Locale {
                 "Could not read Claude CLI output",
                 "AUM could not read the Claude CLI process output.",
             ),
+            (Self::Pl, ClaudeRefreshFailure::InvalidOverride) => (
+                "Nieprawidłowa ścieżka Claude CLI",
+                "Sprawdź bezwzględną ścieżkę skonfigurowanego pliku Claude.",
+            ),
+            (Self::Pl, ClaudeRefreshFailure::PermissionDenied) => (
+                "Brak dostępu do Claude CLI",
+                "AUM nie może sprawdzić ani uruchomić wybranego pliku Claude z powodu braku uprawnień.",
+            ),
+            (Self::Pl, ClaudeRefreshFailure::UntrustedExecutable) => (
+                "Claude CLI nie przeszedł weryfikacji",
+                "AUM odrzucił plik Claude z powodu niezaufanej ścieżki, podpisu lub metadanych rozszerzenia.",
+            ),
+            (Self::Pl, ClaudeRefreshFailure::UnsupportedExecutable) => (
+                "Nieobsługiwany plik Claude CLI",
+                "Format lub architektura pliku Claude nie jest obsługiwana na tym Macu.",
+            ),
+            (Self::Pl, ClaudeRefreshFailure::IncompatibleCli) => (
+                "Niezgodny Claude CLI",
+                "Claude CLI nie obsługuje wymaganych poleceń wersji i pomocy.",
+            ),
+            (Self::Pl, ClaudeRefreshFailure::DiscoveryFailure) => (
+                "Nie udało się sprawdzić Claude CLI",
+                "AUM nie mógł dokończyć bezpiecznego wyszukiwania i weryfikacji Claude CLI.",
+            ),
             (Self::Pl, ClaudeRefreshFailure::SpawnFailure) => (
                 "Nie udało się uruchomić Claude CLI",
                 "AUM nie mógł uruchomić procesu Claude CLI.",
@@ -90,7 +162,7 @@ impl Locale {
             ),
             (Self::Pl, ClaudeRefreshFailure::Timeout) => (
                 "Upłynął limit czasu Claude CLI",
-                "Claude CLI nie zakończył pracy w ciągu 90 sekund.",
+                "Wyszukiwanie lub polecenie Claude CLI przekroczyło ograniczony czas oczekiwania.",
             ),
             (Self::Pl, ClaudeRefreshFailure::EmptyOutput) => (
                 "Claude CLI zwrócił pustą odpowiedź",
@@ -108,6 +180,30 @@ impl Locale {
                 "Nie udało się odczytać danych Claude CLI",
                 "AUM nie mógł odczytać danych wyjściowych procesu Claude CLI.",
             ),
+            (Self::Ru, ClaudeRefreshFailure::InvalidOverride) => (
+                "Неверный путь к Claude CLI",
+                "Проверьте абсолютный путь к выбранному исполняемому файлу Claude.",
+            ),
+            (Self::Ru, ClaudeRefreshFailure::PermissionDenied) => (
+                "Нет доступа к Claude CLI",
+                "AUM не удалось проверить или запустить выбранный файл Claude из-за отсутствия прав.",
+            ),
+            (Self::Ru, ClaudeRefreshFailure::UntrustedExecutable) => (
+                "Claude CLI не прошел проверку",
+                "AUM отклонил исполняемый файл Claude из-за небезопасного пути, подписи или метаданных расширения.",
+            ),
+            (Self::Ru, ClaudeRefreshFailure::UnsupportedExecutable) => (
+                "Файл Claude CLI не поддерживается",
+                "Формат или архитектура исполняемого файла Claude не поддерживается этим Mac.",
+            ),
+            (Self::Ru, ClaudeRefreshFailure::IncompatibleCli) => (
+                "Несовместимый Claude CLI",
+                "Claude CLI не поддерживает необходимые команды версии и справки.",
+            ),
+            (Self::Ru, ClaudeRefreshFailure::DiscoveryFailure) => (
+                "Не удалось проверить Claude CLI",
+                "AUM не удалось завершить безопасный поиск и проверку Claude CLI.",
+            ),
             (Self::Ru, ClaudeRefreshFailure::SpawnFailure) => (
                 "Не удалось запустить Claude CLI",
                 "AUM не удалось запустить процесс Claude CLI.",
@@ -118,7 +214,7 @@ impl Locale {
             ),
             (Self::Ru, ClaudeRefreshFailure::Timeout) => (
                 "Истекло время ожидания Claude CLI",
-                "Claude CLI не завершил работу за 90 секунд.",
+                "Поиск или команда Claude CLI превысили ограниченное время ожидания.",
             ),
             (Self::Ru, ClaudeRefreshFailure::EmptyOutput) => (
                 "Claude CLI вернул пустой ответ",

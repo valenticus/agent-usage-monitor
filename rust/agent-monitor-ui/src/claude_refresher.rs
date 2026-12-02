@@ -31,6 +31,12 @@ pub(crate) enum ClaudeRefreshEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClaudeRefreshFailure {
     CliMissing,
+    InvalidOverride,
+    PermissionDenied,
+    UntrustedExecutable,
+    UnsupportedExecutable,
+    IncompatibleCli,
+    DiscoveryFailure,
     SpawnFailure,
     NonzeroExit,
     Timeout,
@@ -45,6 +51,12 @@ impl ClaudeRefreshFailure {
     pub(crate) fn category(self) -> &'static str {
         match self {
             Self::CliMissing => "cli_missing",
+            Self::InvalidOverride => "invalid_override",
+            Self::PermissionDenied => "permission_denied",
+            Self::UntrustedExecutable => "untrusted_executable",
+            Self::UnsupportedExecutable => "unsupported_executable",
+            Self::IncompatibleCli => "incompatible_cli",
+            Self::DiscoveryFailure => "discovery_failure",
             Self::SpawnFailure => "spawn_failure",
             Self::NonzeroExit => "nonzero_exit",
             Self::Timeout => "timeout",
@@ -58,6 +70,12 @@ impl ClaudeRefreshFailure {
 
     pub(crate) fn from_category(category: &str) -> Option<Self> {
         Some(match category {
+            "untrusted_executable" => Self::UntrustedExecutable,
+            "invalid_override" => Self::InvalidOverride,
+            "permission_denied" => Self::PermissionDenied,
+            "unsupported_executable" => Self::UnsupportedExecutable,
+            "incompatible_cli" => Self::IncompatibleCli,
+            "discovery_failure" => Self::DiscoveryFailure,
             "spawn_failure" => Self::SpawnFailure,
             "nonzero_exit" => Self::NonzeroExit,
             "timeout" => Self::Timeout,
@@ -65,6 +83,7 @@ impl ClaudeRefreshFailure {
             "unrecognized_format" => Self::UnrecognizedFormat,
             "no_quota_values" => Self::NoQuotaValues,
             "process_io_failure" => Self::ProcessIoFailure,
+            "cancelled" => Self::Cancelled,
             _ => return None,
         })
     }
@@ -73,6 +92,7 @@ impl ClaudeRefreshFailure {
 /// Error text when no Claude CLI is resolved (the refresh fails closed).
 const CLI_NOT_FOUND: &str = "Claude CLI not found on PATH";
 
+#[cfg(not(target_os = "macos"))]
 pub async fn refresh_once(
     cancel: &CancellationToken,
     request_id: Option<u64>,
@@ -90,6 +110,19 @@ pub async fn refresh_once(
     run_command(command, TIMEOUT, cancel, request_id, observed_at).await
 }
 
+#[cfg(target_os = "macos")]
+async fn refresh_once_with_discovery(
+    discovery: &crate::macos_claude::MacosClaudeDiscovery,
+    cancel: &CancellationToken,
+    request_id: Option<u64>,
+    observed_at: i64,
+) -> Result<ClaudeUsageSnapshot, ClaudeRefreshFailure> {
+    let executable = discovery.resolve(cancel.clone()).await?;
+    let command =
+        claude_command(Some(executable)).map_err(|_| ClaudeRefreshFailure::IncompatibleCli)?;
+    run_command(command, TIMEOUT, cancel, request_id, observed_at).await
+}
+
 /// Arguments of the only Claude CLI command AUM runs. Constant, and free of
 /// characters that `cmd.exe` would interpret.
 const CLAUDE_ARGUMENTS: [&str; 3] = ["-p", "--no-session-persistence", "/usage"];
@@ -103,38 +136,53 @@ const CLAUDE_ARGUMENTS: [&str; 3] = ["-p", "--no-session-persistence", "/usage"]
 /// * Nothing found, another file type, or no verified `cmd.exe`: an error, and
 ///   no process is started.
 fn claude_command(resolved: Option<std::path::PathBuf>) -> Result<Command, String> {
-    if !cfg!(windows) {
+    #[cfg(target_os = "macos")]
+    {
+        let executable = resolved.ok_or(CLI_NOT_FOUND)?;
+        if !executable.is_absolute() {
+            return Err("Claude CLI path is not absolute".into());
+        }
+        let mut command = Command::new(executable);
+        command.args(CLAUDE_ARGUMENTS);
+        return Ok(command);
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
         let mut command = Command::new("claude");
         command.args(CLAUDE_ARGUMENTS);
         return Ok(command);
     }
-    let executable = resolved.ok_or(CLI_NOT_FOUND)?;
-    if !executable.is_absolute() {
-        return Err("Claude CLI path is not absolute".into());
-    }
-    let extension = executable
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(str::to_ascii_lowercase);
-    match extension.as_deref() {
-        Some("exe") => {
-            let mut command = Command::new(executable);
-            command.args(CLAUDE_ARGUMENTS);
-            Ok(command)
+    #[cfg(windows)]
+    {
+        let executable = resolved.ok_or(CLI_NOT_FOUND)?;
+        if !executable.is_absolute() {
+            return Err("Claude CLI path is not absolute".into());
         }
-        #[cfg(windows)]
-        Some("cmd") => {
-            use std::os::windows::process::CommandExt;
-            let line = cmd_shim_command_line(&executable)?;
-            let mut command = Command::new(agent_usage_monitor_core::system_tool_path("cmd.exe")?);
-            // Passed verbatim: Rust's argument quoting is not cmd.exe's.
-            command.as_std_mut().raw_arg(line);
-            Ok(command)
+        let extension = executable
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase);
+        match extension.as_deref() {
+            Some("exe") => {
+                let mut command = Command::new(executable);
+                command.args(CLAUDE_ARGUMENTS);
+                Ok(command)
+            }
+            #[cfg(windows)]
+            Some("cmd") => {
+                use std::os::windows::process::CommandExt;
+                let line = cmd_shim_command_line(&executable)?;
+                let mut command =
+                    Command::new(agent_usage_monitor_core::system_tool_path("cmd.exe")?);
+                // Passed verbatim: Rust's argument quoting is not cmd.exe's.
+                command.as_std_mut().raw_arg(line);
+                Ok(command)
+            }
+            _ => Err(format!(
+                "unsupported Claude CLI file type: {}",
+                executable.display()
+            )),
         }
-        _ => Err(format!(
-            "unsupported Claude CLI file type: {}",
-            executable.display()
-        )),
     }
 }
 
@@ -350,18 +398,43 @@ pub async fn run(
     refresh_requests: tokio::sync::mpsc::Receiver<ManualRefreshRequest>,
     cancellation: CancellationToken,
 ) {
-    run_with_intervals(
-        settings,
-        sender,
-        refresh_requests,
-        cancellation,
-        REFRESH_INTERVAL,
-        FAILURE_COOLDOWN,
-        |cancel, request_id, observed_at| {
-            Box::pin(async move { refresh_once(&cancel, request_id, observed_at).await })
-        },
-    )
-    .await;
+    #[cfg(target_os = "macos")]
+    {
+        let discovery = std::sync::Arc::new(crate::macos_claude::MacosClaudeDiscovery::new(
+            settings.borrow().macos_claude_executable_override.clone(),
+        ));
+        run_with_intervals(
+            settings,
+            sender,
+            refresh_requests,
+            cancellation,
+            REFRESH_INTERVAL,
+            FAILURE_COOLDOWN,
+            move |cancel, request_id, observed_at| {
+                let discovery = discovery.clone();
+                Box::pin(async move {
+                    refresh_once_with_discovery(&discovery, &cancel, request_id, observed_at).await
+                })
+            },
+        )
+        .await;
+        return;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        run_with_intervals(
+            settings,
+            sender,
+            refresh_requests,
+            cancellation,
+            REFRESH_INTERVAL,
+            FAILURE_COOLDOWN,
+            |cancel, request_id, observed_at| {
+                Box::pin(async move { refresh_once(&cancel, request_id, observed_at).await })
+            },
+        )
+        .await;
+    }
 }
 
 type RefreshFuture =

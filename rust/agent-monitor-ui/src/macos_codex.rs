@@ -3,24 +3,30 @@
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::ExitStatus;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::macos_discovery::{
+    FileIdentity, current_architecture, macho_architectures,
+    run_bounded_command as run_discovery_command, trusted_directory,
+};
 use agent_usage_monitor_core::{
     CodexAppServerClient, CodexClientConfig, ProviderError, RateLimitProvider, RateLimitSnapshot,
 };
+#[cfg(test)]
+use std::process::Command;
 use tokio_util::sync::CancellationToken;
 
 const OPENAI_TEAM_ID: &str = "2DC432GLL2";
 const EXTENSION_PUBLISHER: &str = "openai";
 const EXTENSION_NAME: &str = "chatgpt";
-const DISCOVERY_DEADLINE: Duration = Duration::from_secs(30);
+const DISCOVERY_DEADLINE: Duration = Duration::from_secs(120);
 const DISCOVERY_CLEANUP_GRACE: Duration = Duration::from_secs(2);
 const FAILURE_RETRY_DELAY: Duration = Duration::from_secs(30);
-const CODESIGN_DEADLINE: Duration = Duration::from_secs(20);
+const CODESIGN_DEADLINE: Duration = Duration::from_secs(90);
 const COMPATIBILITY_DEADLINE: Duration = Duration::from_secs(5);
 const PATH_ENTRY_LIMIT: usize = 128;
 const EXTENSION_ENTRY_LIMIT: usize = 1024;
@@ -37,30 +43,6 @@ impl From<DiscoveryError> for ProviderError {
             code: error.code.to_owned(),
             message: error.message.to_owned(),
         }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FileIdentity {
-    device: u64,
-    inode: u64,
-    size: u64,
-    modified_seconds: i64,
-    modified_nanoseconds: i64,
-    mode: u32,
-}
-
-impl FileIdentity {
-    fn read(path: &Path) -> Option<Self> {
-        let metadata = fs::metadata(path).ok()?;
-        Some(Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            size: metadata.len(),
-            modified_seconds: metadata.mtime(),
-            modified_nanoseconds: metadata.mtime_nsec(),
-            mode: metadata.mode(),
-        })
     }
 }
 
@@ -159,22 +141,32 @@ trait ExecutableVerifier: Send + Sync + 'static {
     ) -> Result<(), DiscoveryError>;
 }
 
-struct SystemExecutableVerifier;
+struct SystemExecutableVerifier {
+    trace_timings: bool,
+    invocations: AtomicUsize,
+}
 impl ExecutableVerifier for SystemExecutableVerifier {
     fn verify_signature(
         &self,
         executable: &Path,
         control: &DiscoveryControl,
     ) -> Result<(), DiscoveryError> {
+        self.invocations.fetch_add(1, Ordering::Relaxed);
         let requirement = openai_signature_requirement();
         let args = signature_arguments(executable, &requirement);
-        let valid = run_bounded_command(
+        let started = Instant::now();
+        let result = run_bounded_command(
             Path::new("/usr/bin/codesign"),
             &args,
             control,
             CODESIGN_DEADLINE,
-        )
-        .map_err(|failure| match failure.code {
+        );
+        self.trace_stage(
+            "signature",
+            started,
+            result.as_ref().is_ok_and(|status| status.success()),
+        );
+        let valid = result.map_err(|failure| match failure.code {
             "codex_verification_timeout" | "codex_discovery_timeout" | "codex_cancelled" => failure,
             _ => error(
                 "codex_signature_invalid",
@@ -196,8 +188,16 @@ impl ExecutableVerifier for SystemExecutableVerifier {
         executable: &Path,
         control: &DiscoveryControl,
     ) -> Result<(), DiscoveryError> {
+        self.invocations.fetch_add(1, Ordering::Relaxed);
         let args = [OsString::from("app-server"), OsString::from("--help")];
-        match run_bounded_command(executable, &args, control, COMPATIBILITY_DEADLINE) {
+        let started = Instant::now();
+        let result = run_bounded_command(executable, &args, control, COMPATIBILITY_DEADLINE);
+        self.trace_stage(
+            "app-server-help",
+            started,
+            result.as_ref().is_ok_and(|status| status.success()),
+        );
+        match result {
             Ok(status) if status.success() => Ok(()),
             Ok(_) => Err(error(
                 "codex_protocol_incompatible",
@@ -208,6 +208,18 @@ impl ExecutableVerifier for SystemExecutableVerifier {
                 "Codex app-server availability check timed out.",
             )),
             Err(failure) => Err(failure),
+        }
+    }
+}
+
+impl SystemExecutableVerifier {
+    fn trace_stage(&self, stage: &str, started: Instant, success: bool) {
+        if self.trace_timings {
+            eprintln!(
+                "CODEX_DISCOVERY: stage={stage} duration_ms={} result={}",
+                started.elapsed().as_millis(),
+                if success { "success" } else { "failed" }
+            );
         }
     }
 }
@@ -237,96 +249,31 @@ fn run_bounded_command(
     control: &DiscoveryControl,
     command_deadline: Duration,
 ) -> Result<ExitStatus, DiscoveryError> {
-    control.check()?;
-    let mut command = Command::new(program);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0);
-    let mut child = command.spawn().map_err(|_| {
-        error(
+    run_discovery_command(
+        program,
+        args,
+        &control.cancellation,
+        control.deadline,
+        command_deadline,
+    )
+    .map_err(|failure| match failure {
+        crate::macos_discovery::BoundedCommandFailure::Cancelled => {
+            error("codex_cancelled", "Codex discovery was cancelled.")
+        }
+        crate::macos_discovery::BoundedCommandFailure::DiscoveryDeadline => {
+            error("codex_discovery_timeout", "Codex discovery timed out.")
+        }
+        crate::macos_discovery::BoundedCommandFailure::CommandDeadline => error(
+            "codex_verification_timeout",
+            "Codex executable verification timed out.",
+        ),
+        crate::macos_discovery::BoundedCommandFailure::Spawn
+        | crate::macos_discovery::BoundedCommandFailure::ProcessState
+        | crate::macos_discovery::BoundedCommandFailure::Reap => error(
             "codex_verification_failed",
-            "Codex executable verification could not start.",
-        )
-    })?;
-    let pid = child.id();
-    let deadline = Instant::now()
-        .checked_add(command_deadline)
-        .unwrap_or(control.deadline)
-        .min(control.deadline);
-    loop {
-        if child_has_exited_unreaped(pid).map_err(|_| {
-            terminate_verifier_group(&mut child, pid);
-            error(
-                "codex_verification_failed",
-                "Verifier process state is unavailable.",
-            )
-        })? {
-            // SAFETY: the exited direct child is deliberately unreaped, which
-            // reserves its PID and its dedicated process-group identity.
-            unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
-            return child.wait().map_err(|_| {
-                error(
-                    "codex_verification_failed",
-                    "Verifier process could not be reaped.",
-                )
-            });
-        }
-        if control.cancellation.is_cancelled() {
-            terminate_verifier_group(&mut child, pid);
-            return Err(error("codex_cancelled", "Codex discovery was cancelled."));
-        }
-        if Instant::now() >= deadline {
-            terminate_verifier_group(&mut child, pid);
-            return Err(if Instant::now() >= control.deadline {
-                error("codex_discovery_timeout", "Codex discovery timed out.")
-            } else {
-                error(
-                    "codex_verification_timeout",
-                    "Codex executable verification timed out.",
-                )
-            });
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-fn child_has_exited_unreaped(pid: u32) -> std::io::Result<bool> {
-    loop {
-        // SAFETY: waitid observes this process's child without reaping it.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        let result = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid,
-                &mut info,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
-        };
-        if result == 0 {
-            // SAFETY: waitid initialized the siginfo value.
-            return Ok(unsafe { info.si_pid() } != 0);
-        }
-        let failure = std::io::Error::last_os_error();
-        if failure.kind() != std::io::ErrorKind::Interrupted {
-            return Err(failure);
-        }
-    }
-}
-
-fn terminate_verifier_group(child: &mut std::process::Child, pid: u32) {
-    // SAFETY: this child was spawned with process_group(0), and no wait has
-    // reaped its leader, so the negative PID still names its dedicated group.
-    let result = unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
-    if result != 0 {
-        let failure = std::io::Error::last_os_error();
-        if failure.raw_os_error() != Some(libc::ESRCH) {
-            let _ = child.kill();
-        }
-    }
-    let _ = child.wait();
+            "Codex executable verification could not complete.",
+        ),
+    })
 }
 
 struct CacheState {
@@ -360,7 +307,10 @@ impl DiscoveryCache {
             override_path,
             cancellation,
             SearchContext::from_environment(),
-            Arc::new(SystemExecutableVerifier),
+            Arc::new(SystemExecutableVerifier {
+                trace_timings: false,
+                invocations: AtomicUsize::new(0),
+            }),
             Instant::now(),
         )
         .await
@@ -465,10 +415,45 @@ impl MacosCodexRateLimitProvider {
         &self,
         cancellation: CancellationToken,
     ) -> Result<(&'static str, &'static str), DiscoveryError> {
-        self.cache
-            .resolve(self.override_path.clone(), cancellation)
-            .await
-            .map(|found| (found.source, found.architecture))
+        let context = SearchContext::from_environment();
+        let verifier = Arc::new(SystemExecutableVerifier {
+            trace_timings: true,
+            invocations: AtomicUsize::new(0),
+        });
+        let started = Instant::now();
+        let first = self
+            .cache
+            .resolve_using(
+                self.override_path.clone(),
+                cancellation.clone(),
+                context.clone(),
+                verifier.clone(),
+                Instant::now(),
+            )
+            .await?;
+        let discovery_ms = started.elapsed().as_millis();
+        let invocations = verifier.invocations.load(Ordering::Relaxed);
+        let cache_started = Instant::now();
+        let second = self
+            .cache
+            .resolve_using(
+                self.override_path.clone(),
+                cancellation,
+                context,
+                verifier.clone(),
+                Instant::now(),
+            )
+            .await?;
+        let cache_ms = cache_started.elapsed().as_millis();
+        eprintln!(
+            "CODEX_QA_DISCOVERY: selected source={} architecture={} discovery_ms={} cache_reused={} cache_ms={}",
+            first.source,
+            first.architecture,
+            discovery_ms,
+            first == second && verifier.invocations.load(Ordering::Relaxed) == invocations,
+            cache_ms,
+        );
+        Ok((first.source, first.architecture))
     }
 }
 
@@ -692,11 +677,7 @@ fn validate_candidate(
             "Codex CLI is not a supported macOS executable.",
         )
     })?;
-    let current_arch = if cfg!(target_arch = "x86_64") {
-        "x86_64"
-    } else {
-        "arm64"
-    };
+    let current_arch = current_architecture();
     if !architectures.contains(&current_arch) {
         return Err(error(
             "codex_incompatible",
@@ -729,25 +710,6 @@ fn validate_candidate(
         extension_catalog_root: None,
         extension_catalog_identity: None,
     })
-}
-
-fn trusted_directory(directory: &Path) -> bool {
-    let Ok(canonical) = fs::canonicalize(directory) else {
-        return false;
-    };
-    let uid = unsafe { libc::geteuid() };
-    let mut current = Some(canonical.as_path());
-    while let Some(path) = current {
-        let Ok(metadata) = fs::symlink_metadata(path) else {
-            return false;
-        };
-        let mode = metadata.mode();
-        if (metadata.uid() != uid && metadata.uid() != 0) || mode & 0o022 != 0 {
-            return false;
-        }
-        current = path.parent();
-    }
-    true
 }
 
 fn extension_candidate(
@@ -909,69 +871,6 @@ fn extension_arch_paths_for(architecture: &str) -> Option<(&'static str, &'stati
 
 fn extension_executable_path(directory: &Path, inner_arch: &str) -> PathBuf {
     directory.join("bin").join(inner_arch).join("codex")
-}
-
-fn macho_architectures(path: &Path) -> std::io::Result<Vec<&'static str>> {
-    use std::io::Read;
-    let mut file = fs::File::open(path)?;
-    let mut bytes = vec![0u8; 8 + 32 * 32];
-    let length = file.read(&mut bytes)?;
-    bytes.truncate(length);
-    if bytes.len() < 8 {
-        return Ok(Vec::new());
-    }
-    let le = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
-    let be = u32::from_be_bytes(bytes[0..4].try_into().unwrap());
-    let mut result = Vec::new();
-    if matches!(le, 0xfeedface | 0xfeedfacf) {
-        add_arch(
-            &mut result,
-            i32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-        );
-    } else if matches!(be, 0xfeedface | 0xfeedfacf) {
-        add_arch(
-            &mut result,
-            i32::from_be_bytes(bytes[4..8].try_into().unwrap()),
-        );
-    } else if matches!(be, 0xcafebabe | 0xcafebabf) {
-        let count = u32::from_be_bytes(bytes[4..8].try_into().unwrap()).min(32) as usize;
-        let stride = if be == 0xcafebabf { 32 } else { 20 };
-        for index in 0..count {
-            let offset = 8 + index * stride;
-            if offset + 4 > bytes.len() {
-                break;
-            }
-            add_arch(
-                &mut result,
-                i32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()),
-            );
-        }
-    } else if matches!(le, 0xbebafeca | 0xbfbafeca) {
-        let count = u32::from_le_bytes(bytes[4..8].try_into().unwrap()).min(32) as usize;
-        let stride = if le == 0xbfbafeca { 32 } else { 20 };
-        for index in 0..count {
-            let offset = 8 + index * stride;
-            if offset + 4 > bytes.len() {
-                break;
-            }
-            add_arch(
-                &mut result,
-                i32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()),
-            );
-        }
-    }
-    Ok(result)
-}
-
-fn add_arch(result: &mut Vec<&'static str>, cpu: i32) {
-    let architecture = match cpu {
-        0x01000007 => "x86_64",
-        0x0100000c => "arm64",
-        _ => return,
-    };
-    if !result.contains(&architecture) {
-        result.push(architecture);
-    }
 }
 
 fn error(code: &'static str, message: &'static str) -> DiscoveryError {
