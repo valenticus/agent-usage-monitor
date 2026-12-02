@@ -13,6 +13,8 @@ mod localization;
 #[cfg(target_os = "macos")]
 mod macos_appearance;
 #[cfg(target_os = "macos")]
+mod macos_codex;
+#[cfg(target_os = "macos")]
 mod macos_flyout;
 #[cfg(target_os = "macos")]
 mod macos_hover;
@@ -47,9 +49,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_usage_monitor_core::{
     AlertEngine, AlertEvent, AlertSettings, AlertStateStore, AlertWindow, ClaudeStatusLineSnapshot,
-    CodexAppServerClient, CodexClientConfig, CodexRateLimitProvider, ProviderError, ProviderState,
-    ProviderStatus, RateLimitProvider, run_claude_status_pipe,
+    ProviderError, ProviderState, ProviderStatus, RateLimitProvider, run_claude_status_pipe,
 };
+#[cfg(not(target_os = "macos"))]
+use agent_usage_monitor_core::{CodexAppServerClient, CodexClientConfig, CodexRateLimitProvider};
 use localization::Locale;
 use settings::{AppSettings, Language, ThemeMode};
 use tokio::sync::{mpsc, watch};
@@ -744,6 +747,40 @@ fn macos_sync_appearance(settings: &AppSettings) -> bool {
 
 fn main() -> Result<(), slint::PlatformError> {
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    if args.iter().any(|arg| arg == "--qa-codex-discovery") {
+        let provider = macos_codex::MacosCodexRateLimitProvider::new(None);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| slint::PlatformError::OtherError(error.to_string().into()))?;
+        return match runtime.block_on(provider.discover_only(CancellationToken::new())) {
+            Ok((source, architecture)) => {
+                eprintln!(
+                    "CODEX_QA_DISCOVERY: selected source={} architecture={}",
+                    source, architecture
+                );
+                Ok(())
+            }
+            Err(error) => {
+                eprintln!("CODEX_QA_DISCOVERY: {}", error.code);
+                std::process::exit(2);
+            }
+        };
+    }
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    if args.iter().any(|arg| arg == "--qa-codex-once") {
+        return match run_one_shot_codex_qa() {
+            Ok(()) => {
+                eprintln!("CODEX_QA_ONE_SHOT: result=success");
+                Ok(())
+            }
+            Err(category) => {
+                eprintln!("CODEX_QA_ONE_SHOT: result=failed category={category}");
+                std::process::exit(1);
+            }
+        };
+    }
     #[cfg(debug_assertions)]
     let qa_isolated = args.iter().any(|arg| arg == "--qa-isolated");
     #[cfg(not(debug_assertions))]
@@ -2057,8 +2094,14 @@ fn main() -> Result<(), slint::PlatformError> {
     };
 
     let worker = if use_live {
-        let provider =
-            CodexRateLimitProvider::new(CodexAppServerClient::new(CodexClientConfig::default()));
+        #[cfg(target_os = "macos")]
+        let provider = macos_codex::MacosCodexRateLimitProvider::new(
+            lock_settings(&config).macos_codex_executable_override,
+        );
+        #[cfg(not(target_os = "macos"))]
+        let codex_config = CodexClientConfig::default();
+        #[cfg(not(target_os = "macos"))]
+        let provider = CodexRateLimitProvider::new(CodexAppServerClient::new(codex_config));
         let worker_snapshot = current.clone();
         let worker_config = config.clone();
         let worker_locale = locale.clone();
@@ -2297,6 +2340,63 @@ fn main() -> Result<(), slint::PlatformError> {
     #[cfg(target_os = "macos")]
     let _ = signal_listener.join();
     result
+}
+
+/// Explicit debug-only, single-request QA path. It creates no UI, worker loop,
+/// Claude listener, or periodic refresh; Core owns the one child lifecycle.
+#[cfg(all(target_os = "macos", debug_assertions))]
+fn run_one_shot_codex_qa() -> Result<(), &'static str> {
+    let _instance_guard = match macos_instance::InstanceGuard::acquire(false)
+        .map_err(|_| "instance_lock_unavailable")?
+    {
+        Some(guard) => guard,
+        None => return Err("aum_running"),
+    };
+    let settings = match settings::settings_path() {
+        Some(path) => settings::load(&path).map_err(|_| "settings_unavailable")?,
+        None => AppSettings::default(),
+    };
+    if !settings.codex_enabled {
+        return Err("codex_disabled");
+    }
+    let provider =
+        macos_codex::MacosCodexRateLimitProvider::new(settings.macos_codex_executable_override);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "runtime_unavailable")?;
+    runtime.block_on(async {
+        let cancellation = CancellationToken::new();
+        let request = provider.read_rate_limits(cancellation.clone());
+        tokio::pin!(request);
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .map_err(|_| "signal_unavailable")?;
+        let result = tokio::select! {
+            result = &mut request => result.map(|_| ()),
+            result = tokio::signal::ctrl_c() => {
+                result.map_err(|_| "signal_unavailable")?;
+                cancellation.cancel();
+                tokio::time::timeout(Duration::from_secs(8), &mut request)
+                    .await
+                    .map_err(|_| "cleanup_timeout")?
+                    .map(|_| ())
+            }
+            _ = sigterm.recv() => {
+                cancellation.cancel();
+                tokio::time::timeout(Duration::from_secs(8), &mut request)
+                    .await
+                    .map_err(|_| "cleanup_timeout")?
+                    .map(|_| ())
+            }
+        };
+        result.map_err(|error| match error.code.as_str() {
+            "codex_auth_unavailable" => "authentication_unavailable",
+            "codex_protocol_error" => "protocol_incompatible",
+            "codex_timeout" => "timeout",
+            "codex_provider_error" => "provider_error",
+            _ => "request_failed",
+        })
+    })
 }
 
 fn stop_live_worker(cancellation: &CancellationToken, worker: Option<thread::JoinHandle<()>>) {

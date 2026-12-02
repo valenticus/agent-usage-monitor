@@ -67,6 +67,11 @@ pub struct AppSettings {
     /// macOS only; never written by other platforms.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub macos_appearance: Option<MacosAppearance>,
+    /// Optional absolute macOS Codex CLI path. `None` uses secure discovery.
+    /// This is deliberately not exposed in the Settings UI.
+    #[cfg(target_os = "macos")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub macos_codex_executable_override: Option<String>,
     pub language: Language,
     pub codex_enabled: bool,
     pub claude_enabled: bool,
@@ -97,6 +102,8 @@ impl Default for AppSettings {
             schema_version: 1,
             theme_mode: ThemeMode::Graphite,
             macos_appearance: None,
+            #[cfg(target_os = "macos")]
+            macos_codex_executable_override: None,
             language: Language::Ukrainian,
             codex_enabled: true,
             claude_enabled: true,
@@ -371,6 +378,8 @@ pub fn sanitize_import(source: &AppSettings) -> AppSettings {
         schema_version: 1,
         theme_mode: source.theme_mode,
         macos_appearance: None,
+        #[cfg(target_os = "macos")]
+        macos_codex_executable_override: None,
         language: source.language,
         codex_enabled: source.codex_enabled,
         claude_enabled: source.claude_enabled,
@@ -638,6 +647,23 @@ mod tests {
         let text = serde_json::to_string(&chosen).unwrap();
         assert!(text.contains(r#""macos_appearance":"dark""#), "{text}");
         assert_eq!(serde_json::from_str::<AppSettings>(&text).unwrap(), chosen);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn optional_codex_cli_override_is_absent_by_default_and_round_trips() {
+        let defaults = serde_json::to_string(&AppSettings::default()).unwrap();
+        assert!(!defaults.contains("macos_codex_executable_override"));
+        let configured = AppSettings {
+            macos_codex_executable_override: Some("/Applications/Codex CLI/bin/codex".to_owned()),
+            ..AppSettings::default()
+        };
+        let text = serde_json::to_string(&configured).unwrap();
+        assert!(text.contains("macos_codex_executable_override"));
+        assert_eq!(
+            serde_json::from_str::<AppSettings>(&text).unwrap(),
+            configured
+        );
     }
 
     #[cfg(target_os = "macos")]

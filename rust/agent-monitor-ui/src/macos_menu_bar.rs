@@ -20,6 +20,8 @@ use crate::settings::AppSettings;
 use crate::tray::{self, IconRect, QuotaValue};
 
 const DOUBLE_CLICK_COUNT: isize = 2;
+const MENU_CLICK_EVENT_MASK: NSEventMask =
+    NSEventMask::LeftMouseDown.union(NSEventMask::RightMouseUp);
 
 #[derive(Clone)]
 pub struct MenuActions {
@@ -183,7 +185,7 @@ impl MacosMenuBar {
             context_menu.addItem(item);
         }
         // The native button's bounds omit AppKit's horizontal host padding.
-        // We therefore classify mouse-up events against the complete host
+        // We therefore classify mouse-down events against the complete host
         // content view instead of attaching a recognizer only to the 16 pt art.
 
         let status_host_view = button
@@ -258,55 +260,77 @@ impl MacosMenuBar {
         let host_view_for_monitor = status_host_view.clone();
         let menu_opened = action_target.ivars().actions.menu_opened.clone();
         let menu_closed = action_target.ivars().actions.menu_closed.clone();
+        let click_dispatch_state = Rc::new(RefCell::new(NativeClickDispatchState::default()));
+        let click_dispatch_for_monitor = click_dispatch_state.clone();
         let menu_monitor = block2::RcBlock::new(move |event: std::ptr::NonNull<NSEvent>| {
             let event_ref = unsafe { event.as_ref() };
+            let native_event = match event_ref.r#type() {
+                objc2_app_kit::NSEventType::LeftMouseDown => NativeMouseEvent::LeftMouseDown,
+                objc2_app_kit::NSEventType::LeftMouseUp => NativeMouseEvent::LeftMouseUp,
+                objc2_app_kit::NSEventType::RightMouseUp => NativeMouseEvent::RightMouseUp,
+                _ => return event.as_ptr(),
+            };
             let number = event_ref.buttonNumber();
             let control = event_ref
                 .modifierFlags()
                 .contains(NSEventModifierFlags::Control);
             let hit_button =
                 event_hits_status_host(event_ref, &button_for_monitor, &host_view_for_monitor, mtm);
-            trace_native_mouse(event_ref, &button_for_monitor, mtm, hit_button);
-            let action = classify_native_click(
-                event_ref.r#type() == objc2_app_kit::NSEventType::RightMouseUp,
+            let event_number = event_ref.eventNumber();
+            let dispatch = click_dispatch_for_monitor.borrow_mut().classify(
+                native_event,
                 number,
                 control,
                 event_ref.clickCount(),
+                hit_button,
+                event_number,
             );
-            if hit_button && action == NativeClickAction::ContextMenu {
-                trace_menu_event(if number == 1 {
-                    "right-click"
-                } else {
-                    "control-click"
-                });
-                trace_menu_event("context-menu presentation attempted");
-                menu_opened();
-                NSMenu::popUpContextMenu_withEvent_forView(
-                    &context_menu_for_monitor,
-                    event_ref,
-                    &*button_for_monitor,
-                );
-                trace_menu_event("context-menu presentation returned");
-                let pointer = NSEvent::mouseLocation();
-                let pointer_over_icon =
-                    crate::macos_flyout::pointer_inside_status_item(&button_for_monitor, pointer);
-                trace_menu_event(&format!(
-                    "context menu closed pointer_screen=({:.1},{:.1}) pointer_over_status_item={pointer_over_icon}",
-                    pointer.x, pointer.y
-                ));
-                menu_closed(pointer_over_icon);
-                std::ptr::null_mut()
-            } else if hit_button && action == NativeClickAction::Open {
-                trace_menu_event("double-click action dispatched");
-                open();
-                std::ptr::null_mut()
-            } else {
-                event.as_ptr()
+            trace_native_mouse(event_ref, &button_for_monitor, mtm, hit_button, dispatch);
+            match dispatch.action {
+                Some(NativeClickAction::ContextMenu) => {
+                    trace_menu_event(if native_event == NativeMouseEvent::RightMouseUp {
+                        "right-click"
+                    } else {
+                        "control-click"
+                    });
+                    trace_menu_event("context-menu presentation attempted");
+                    menu_opened();
+                    NSMenu::popUpContextMenu_withEvent_forView(
+                        &context_menu_for_monitor,
+                        event_ref,
+                        &*button_for_monitor,
+                    );
+                    trace_menu_event("context-menu presentation returned");
+                    let pointer = NSEvent::mouseLocation();
+                    let pointer_over_icon = crate::macos_flyout::pointer_inside_status_item(
+                        &button_for_monitor,
+                        pointer,
+                    );
+                    trace_menu_event(&format!(
+                        "context menu closed pointer_screen=({:.1},{:.1}) pointer_over_status_item={pointer_over_icon}",
+                        pointer.x, pointer.y
+                    ));
+                    menu_closed(pointer_over_icon);
+                    click_dispatch_for_monitor
+                        .borrow_mut()
+                        .context_menu_closed();
+                    std::ptr::null_mut()
+                }
+                Some(NativeClickAction::Open) => {
+                    trace_menu_event("double-click action dispatched");
+                    open();
+                    std::ptr::null_mut()
+                }
+                None if dispatch.consume => {
+                    trace_menu_event("duplicate native click event consumed");
+                    std::ptr::null_mut()
+                }
+                None => event.as_ptr(),
             }
         });
         let menu_monitor = unsafe {
             NSEvent::addLocalMonitorForEventsMatchingMask_handler(
-                NSEventMask::RightMouseUp | NSEventMask::LeftMouseUp,
+                MENU_CLICK_EVENT_MASK,
                 &menu_monitor,
             )
         };
@@ -425,25 +449,98 @@ impl MacosMenuBar {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeMouseEvent {
+    LeftMouseDown,
+    LeftMouseUp,
+    RightMouseUp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NativeClickAction {
-    Inert,
     Open,
     ContextMenu,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NativeClickDispatch {
+    action: Option<NativeClickAction>,
+    consume: bool,
+    duplicate: bool,
+}
+
+impl NativeClickDispatch {
+    const fn pass_through() -> Self {
+        Self {
+            action: None,
+            consume: false,
+            duplicate: false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct NativeClickDispatchState {
+    last_handled_event: Option<(isize, NativeClickAction)>,
+    context_menu_open: bool,
+}
+
+impl NativeClickDispatchState {
+    fn classify(
+        &mut self,
+        event: NativeMouseEvent,
+        button_number: isize,
+        control: bool,
+        clicks: isize,
+        hit_status_host: bool,
+        event_number: isize,
+    ) -> NativeClickDispatch {
+        if !hit_status_host {
+            return NativeClickDispatch::pass_through();
+        }
+        let Some(action) = classify_native_click(event, button_number, control, clicks) else {
+            return NativeClickDispatch::pass_through();
+        };
+        if self.last_handled_event == Some((event_number, action))
+            || (action == NativeClickAction::ContextMenu && self.context_menu_open)
+        {
+            return NativeClickDispatch {
+                action: None,
+                consume: true,
+                duplicate: true,
+            };
+        }
+        self.last_handled_event = Some((event_number, action));
+        if action == NativeClickAction::ContextMenu {
+            self.context_menu_open = true;
+        }
+        NativeClickDispatch {
+            action: Some(action),
+            consume: true,
+            duplicate: false,
+        }
+    }
+
+    fn context_menu_closed(&mut self) {
+        self.context_menu_open = false;
+    }
+}
+
 fn classify_native_click(
-    right_mouse_up: bool,
+    event: NativeMouseEvent,
     button_number: isize,
     control: bool,
     clicks: isize,
-) -> NativeClickAction {
-    if right_mouse_up || (button_number == 0 && control) {
-        NativeClickAction::ContextMenu
-    } else if button_number == 0 && clicks >= DOUBLE_CLICK_COUNT {
-        NativeClickAction::Open
-    } else {
-        NativeClickAction::Inert
+) -> Option<NativeClickAction> {
+    if event == NativeMouseEvent::RightMouseUp {
+        return Some(NativeClickAction::ContextMenu);
     }
+    if event != NativeMouseEvent::LeftMouseDown || button_number != 0 {
+        return None;
+    }
+    if control {
+        return Some(NativeClickAction::ContextMenu);
+    }
+    (clicks == DOUBLE_CLICK_COUNT).then_some(NativeClickAction::Open)
 }
 
 impl Drop for MacosMenuBar {
@@ -585,6 +682,7 @@ fn trace_native_mouse(
     button: &NSStatusBarButton,
     mtm: MainThreadMarker,
     hit_button: bool,
+    dispatch: NativeClickDispatch,
 ) {
     if std::env::var_os("AUM_TRACE_MENU_BAR").is_none() {
         return;
@@ -600,13 +698,17 @@ fn trace_native_mouse(
         .window()
         .map(|window| rect_description(window.frame()));
     trace_menu_event(&format!(
-        "native action callback type={:?} button_number={} click_count={} control={} event_location_window=({:.1},{:.1}) pointer_screen=({:.1},{:.1}) event_button_local=({:.1},{:.1}) hit_status_host={} same_native_window={} button_bounds=({}) host_window_frame={:?}",
+        "native event monitor type={:?} event_number={} button_number={} click_count={} control={} action={:?} consumed={} duplicate={} event_location_window=({:.1},{:.1}) pointer_screen=({:.1},{:.1}) event_button_local=({:.1},{:.1}) hit_status_host={} same_native_window={} button_bounds=({}) host_window_frame={:?}",
         event.r#type(),
+        event.eventNumber(),
         event.buttonNumber(),
         event.clickCount(),
         event
             .modifierFlags()
             .contains(NSEventModifierFlags::Control),
+        dispatch.action,
+        dispatch.consume,
+        dispatch.duplicate,
         event.locationInWindow().x,
         event.locationInWindow().y,
         screen.x,
@@ -790,27 +892,143 @@ mod tests {
     }
 
     #[test]
-    fn native_click_dispatch_preserves_inert_single_click_and_menu_actions() {
+    fn native_click_dispatch_is_single_click_inert_and_consumes_handled_actions() {
+        let mut state = NativeClickDispatchState::default();
+        let single = state.classify(NativeMouseEvent::LeftMouseDown, 0, false, 1, true, 1);
+        assert_eq!(single, NativeClickDispatch::pass_through());
+
+        let double = state.classify(NativeMouseEvent::LeftMouseDown, 0, false, 2, true, 2);
         assert_eq!(
-            classify_native_click(true, 1, false, 1),
-            NativeClickAction::ContextMenu
+            double,
+            NativeClickDispatch {
+                action: Some(NativeClickAction::Open),
+                consume: true,
+                duplicate: false,
+            }
+        );
+    }
+
+    #[test]
+    fn triple_click_does_not_dispatch_a_second_open() {
+        let mut state = NativeClickDispatchState::default();
+        let mut open_dispatches = 0;
+        for (click_count, event_number) in [(1, 10), (2, 11), (3, 12)] {
+            let dispatch = state.classify(
+                NativeMouseEvent::LeftMouseDown,
+                0,
+                false,
+                click_count,
+                true,
+                event_number,
+            );
+            if dispatch.action == Some(NativeClickAction::Open) {
+                open_dispatches += 1;
+            }
+            if click_count == 3 {
+                assert_eq!(dispatch, NativeClickDispatch::pass_through());
+            }
+        }
+        assert_eq!(open_dispatches, 1);
+    }
+
+    #[test]
+    fn left_mouse_up_never_dispatches_open_or_context_menu() {
+        assert!(MENU_CLICK_EVENT_MASK.contains(NSEventMask::LeftMouseDown));
+        assert!(MENU_CLICK_EVENT_MASK.contains(NSEventMask::RightMouseUp));
+        assert!(!MENU_CLICK_EVENT_MASK.contains(NSEventMask::LeftMouseUp));
+        assert_eq!(
+            classify_native_click(NativeMouseEvent::LeftMouseUp, 0, false, 2),
+            None
         );
         assert_eq!(
-            classify_native_click(false, 0, true, 1),
-            NativeClickAction::ContextMenu
+            classify_native_click(NativeMouseEvent::LeftMouseUp, 0, true, 2),
+            None
         );
+    }
+
+    #[test]
+    fn right_mouse_up_dispatches_and_consumes_context_menu() {
+        let mut state = NativeClickDispatchState::default();
+        let dispatch = state.classify(NativeMouseEvent::RightMouseUp, 1, false, 1, true, 20);
+        assert_eq!(dispatch.action, Some(NativeClickAction::ContextMenu));
+        assert!(dispatch.consume);
+        assert!(!dispatch.duplicate);
+    }
+
+    #[test]
+    fn control_left_mouse_down_dispatches_context_menu_before_double_open() {
+        let mut state = NativeClickDispatchState::default();
+        let dispatch = state.classify(NativeMouseEvent::LeftMouseDown, 0, true, 2, true, 30);
+        assert_eq!(dispatch.action, Some(NativeClickAction::ContextMenu));
+        assert!(dispatch.consume);
+        assert!(!dispatch.duplicate);
+    }
+
+    #[test]
+    fn alternate_control_click_event_path_does_not_open_context_menu_twice() {
+        let mut state = NativeClickDispatchState::default();
+        let down = state.classify(NativeMouseEvent::LeftMouseDown, 0, true, 1, true, 40);
+        assert_eq!(down.action, Some(NativeClickAction::ContextMenu));
+        assert!(down.consume);
+
+        state.context_menu_closed();
+        let alternate_path = state.classify(NativeMouseEvent::RightMouseUp, 1, true, 1, true, 40);
         assert_eq!(
-            classify_native_click(false, 0, false, 1),
-            NativeClickAction::Inert
+            alternate_path,
+            NativeClickDispatch {
+                action: None,
+                consume: true,
+                duplicate: true,
+            }
         );
+
+        let next_click = state.classify(NativeMouseEvent::RightMouseUp, 1, false, 1, true, 41);
+        assert_eq!(next_click.action, Some(NativeClickAction::ContextMenu));
+    }
+
+    #[test]
+    fn menu_reentrant_context_event_is_consumed_without_second_dispatch() {
+        let mut state = NativeClickDispatchState::default();
+        let first = state.classify(NativeMouseEvent::LeftMouseDown, 0, true, 1, true, 50);
+        assert_eq!(first.action, Some(NativeClickAction::ContextMenu));
+        let nested = state.classify(NativeMouseEvent::RightMouseUp, 1, false, 1, true, 51);
         assert_eq!(
-            classify_native_click(false, 0, false, 2),
-            NativeClickAction::Open
+            nested,
+            NativeClickDispatch {
+                action: None,
+                consume: true,
+                duplicate: true,
+            }
         );
+        state.context_menu_closed();
+        let later = state.classify(NativeMouseEvent::RightMouseUp, 1, false, 1, true, 52);
+        assert_eq!(later.action, Some(NativeClickAction::ContextMenu));
+    }
+
+    #[test]
+    fn duplicate_open_event_is_consumed_without_second_dispatch() {
+        let mut state = NativeClickDispatchState::default();
+        let first = state.classify(NativeMouseEvent::LeftMouseDown, 0, false, 2, true, 60);
+        assert_eq!(first.action, Some(NativeClickAction::Open));
+        let duplicate = state.classify(NativeMouseEvent::LeftMouseDown, 0, false, 2, true, 60);
         assert_eq!(
-            classify_native_click(false, 0, false, 3),
-            NativeClickAction::Open
+            duplicate,
+            NativeClickDispatch {
+                action: None,
+                consume: true,
+                duplicate: true,
+            }
         );
+    }
+
+    #[test]
+    fn events_outside_status_host_are_not_consumed_or_recorded() {
+        let mut state = NativeClickDispatchState::default();
+        let outside = state.classify(NativeMouseEvent::LeftMouseDown, 0, false, 2, false, 70);
+        assert_eq!(outside, NativeClickDispatch::pass_through());
+        let inside_same_event =
+            state.classify(NativeMouseEvent::LeftMouseDown, 0, false, 2, true, 70);
+        assert_eq!(inside_same_event.action, Some(NativeClickAction::Open));
     }
 
     #[test]

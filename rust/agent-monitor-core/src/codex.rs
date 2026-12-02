@@ -61,6 +61,12 @@ enum ClientError {
     Cleanup,
     #[error("Codex app-server returned an invalid response")]
     Protocol,
+    #[cfg(target_os = "macos")]
+    #[error("Codex authentication is unavailable")]
+    Authentication,
+    #[cfg(target_os = "macos")]
+    #[error("Codex app-server returned a provider error")]
+    Provider,
 }
 
 impl From<ClientError> for ProviderError {
@@ -77,6 +83,10 @@ impl From<ClientError> for ProviderError {
             ClientError::SpawnOsError(_) => "codex_spawn_os_error",
             ClientError::Cleanup => "codex_cleanup_error",
             ClientError::Protocol => "codex_protocol_error",
+            #[cfg(target_os = "macos")]
+            ClientError::Authentication => "codex_auth_unavailable",
+            #[cfg(target_os = "macos")]
+            ClientError::Provider => "codex_provider_error",
         };
         let code = match value {
             ClientError::SpawnOsError(code) => format!("codex_spawn_os_{code}"),
@@ -439,8 +449,29 @@ async fn read_response(
         if id.as_u64() != Some(expected_id) {
             return Err(ClientError::Protocol);
         }
-        if value.get("error").is_some() {
-            return Err(ClientError::Protocol);
+        if let Some(error) = value.get("error") {
+            #[cfg(target_os = "macos")]
+            let failure = {
+                let description = error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if ["auth", "login", "log in", "credential", "sign in"]
+                    .iter()
+                    .any(|needle| description.contains(needle))
+                {
+                    ClientError::Authentication
+                } else {
+                    ClientError::Provider
+                }
+            };
+            #[cfg(not(target_os = "macos"))]
+            let failure = {
+                let _ = error;
+                ClientError::Protocol
+            };
+            return Err(failure);
         }
         return value.get("result").cloned().ok_or(ClientError::Protocol);
     }
@@ -514,7 +545,7 @@ fn parse_snapshot(
 
 #[cfg(test)]
 mod tests {
-    use super::{CodexAppServerClient, CodexClientConfig, parse_codex_limits};
+    use super::{CodexAppServerClient, CodexClientConfig, ProviderError, parse_codex_limits};
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
 
@@ -701,6 +732,17 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code, "codex_unavailable");
+    }
+
+    #[tokio::test]
+    async fn server_authentication_errors_are_sanitized_and_classified() {
+        let input = r#"{"id":2,"error":{"code":"unauthorized","message":"Please log in with your account"}}"#;
+        let mut lines = tokio::io::BufReader::new(input.as_bytes());
+        let error = super::read_response(&mut lines, 2).await.unwrap_err();
+        #[cfg(target_os = "macos")]
+        assert_eq!(ProviderError::from(error).code, "codex_auth_unavailable");
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(ProviderError::from(error).code, "codex_protocol_error");
     }
 
     #[cfg(all(windows, target_arch = "x86_64"))]
