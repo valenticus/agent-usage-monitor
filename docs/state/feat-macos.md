@@ -628,3 +628,146 @@ Use one private, disposable home and temporary directory per run. Start from an 
 The hardened procedure rejected the invalid language before starting workers, accepted the explicit fixture profile through the production loader, and enforced both the exec allowlist and network policy. A sandboxed release run exchanged one synthetic RPC response with the fixture and exited cleanly on SIGTERM.
 
 All five requested checks passed on Intel macOS with the lockfile and offline mode enforced for check, test and build. The workspace passed **395 tests** (57 Core, 3 bridge helper and 335 UI), preserving all 393 independently accepted tests. The final all-target check emitted 62 app-target and 28 test-target warnings, and the release build emitted 62 warnings. The accepted 274-test Windows baseline remains the pre-push reference. The same Windows workflow gates finalization on formatting, Clippy, tests, build and static MSIX validation.
+
+## M6.6 · Comprehensive macOS integration QA
+
+QA ran on `feat/macos` at `540bb904a5e48b638e285114f65d681349d425b1` (clean tree, equal to `origin/feat/macos`). The Windows CI run for that commit passed: 54 + 3 + 1 + 216 = **274** tests plus formatting, Clippy, build and static MSIX validation. Only this file was changed by M6.6; no production code was modified. Status values: PASS, FAIL, BLOCKED, NOT TESTED. Intel macOS only.
+
+### Isolation (PASS, with recorded deviations)
+
+- Release app, isolated `HOME` and `TMPDIR` (separate single-instance lock), `env -i`, system-only `PATH`, explicit local Mach-O fixture as `macos_codex_executable_override`, Codex only.
+- The debug `--qa-validate-synthetic-settings` preflight returned `QA_SYNTHETIC_SETTINGS: valid` for the profile and `settings_invalid` (exit 2) for `"language":"en"`.
+- `sandbox-exec` policy `(allow default) (deny network*) (deny process-exec)` plus a literal allowlist of the release app and the fixture. Verified: fixture help check runs, `/usr/bin/false` and `curl` fail at exec, and a sandboxed Python TCP connect is denied.
+- Deviations: (1) the fixture had to live under the git-ignored `rust/target/` because discovery rejects any ancestor directory that is group/other writable, including `/private/tmp`; (2) scenarios needing Claude enabled or alerts enabled start from the preflighted profile and then edit the temporary settings file, because the preflight rejects those switches by design (containment there relied on the exec allowlist, restricted PATH and network denial, not the preflight); (3) a person physically used the isolated instance's windows at times (hardware-numbered events in the menu-bar trace), which toggled Claude and Background refresh in the temporary profile once. The sandbox contained it (`CLAUDE_REFRESH ... category=cli_missing`); no Claude executable ran. Pointer-driven steps were repeated or replaced by accessibility actions and restart-based checks.
+- The owner's own AUM (PID 26214, live Claude and Codex settings, live bridge socket) was running throughout and was not touched.
+- No real provider account was contacted and no notification permission prompt was possible (unbundled app: native notification service never initialised).
+
+### Confirmed defect
+
+**D1 — Activation policy reverted to Regular after startup (RESOLVED, originally High).** Baseline sampling showed Accessory at about 0.3 s and Regular with a Dock item by about 0.6 s. AUM now passes Accessory explicitly to winit's event-loop builder. See the [source diagnosis and native remediation evidence](#m66-remediation-follow-up) for the startup, window lifecycle, and extended idle checks.
+
+### Functional matrix
+
+| Area | Status | Evidence |
+| --- | --- | --- |
+| Safe QA environment and fail-closed preflight | PASS | See Isolation. |
+| Startup | PASS | Main window hidden off-screen at start; status item registered; first background refresh completes against the fixture. |
+| Single instance | PASS | Second launch with the same `TMPDIR` exits 0 with `INSTANCE: another AUM instance already owns this user session`. |
+| Menu Bar-only background operation | PASS | D1 resolved. See the [remediation QA matrix](#remediation-qa-matrix). |
+| B2 icon rendering across quota levels | NOT TESTED | Screen Recording is not granted, so pixels cannot be read. A 32x24 status-item window is present. Only unit tests cover icon rendering. |
+| Codex provider | PASS | Fixture 20%/40% used shows 80%/60% remaining; 55%/70% shows 45%/30%. |
+| Claude provider disabled | PASS | "Disabled" with provider-specific text. |
+| Claude provider enabled without data | PASS | Row shows Unavailable with em dashes, alongside live Codex values. |
+| Claude data delivery, both providers with data | BLOCKED | Needs the status-line bridge. The per-user socket path is fixed (`/private/tmp/aum-<uid>/claude.sock`) and is owned by the owner's running AUM; the bridge helper would deliver synthetic data into that real instance. |
+| Error and stale states | PASS | Fixture `exit` and `malformed` failures keep the last good 80%/60% and label them "Stale data"; recovery restores "just now" with new values. |
+| Transport hang and 15 s timeout | NOT TESTED | Hang mode was used only for disable-in-flight and shutdown. |
+| 900 s stale threshold | NOT TESTED | Covered by unit tests only. |
+| Manual refresh | PASS | Menu "Refresh limits" runs `id=N origin=Manual`; Claude skipped as disabled. |
+| Automatic refresh | PASS | Background refresh at start and after re-enable. The five-minute tick was not re-observed in M6.6 (observed in M6.5). |
+| Provider disable/enable | PASS | Disabling during a hung request removes the fixture and its descendant (0 processes); settings persist; re-enable runs exactly one refresh. |
+| Hover preview | PASS | Appears about 468 ms after entry (target 400 ms), hides about 2.05 s after exit, centred under the status item at y=37, frontmost app unchanged (Finder before, during, after). |
+| Single click / double-click / context menu | PASS | Single click inert; double-click opens Main Usage under the icon; right-click menu shows Open, Refresh limits, Settings, Exit; Esc dismisses; repeated opens work. Localized in all four languages. |
+| Main Usage and Settings lifecycle | PASS | 30 open/close cycles via accessibility actions; close buttons hide the windows. |
+| Theme | PASS | System, Light and Dark each persist; surface resolves to [246,246,246] Light and [40,40,40] Dark. |
+| Languages (restart-loaded) | PASS | Ukrainian, Polish, Russian and English each load from the profile and localize the Main window and context menu. |
+| Language switching in a running session | NOT TESTED | Interference from concurrent pointer input made the scripted attempt unreliable. |
+| Settings persistence and restart | PASS | Codex toggle, theme and language persist and reload. |
+| Notification candidates, dedup, reset | PASS (unit) | Covered by the 395-test suite. |
+| Notification runtime, unbundled | PASS | With alerts on and 15% remaining, Settings shows "macOS Notification Center is unavailable"; no native calls, no prompt. |
+| Notification delivery and authorization | NOT TESTED | Requires a bundled app (M7). |
+| Shutdown with active provider and descendant | PASS | SIGINT 0.047 s, SIGHUP 0.252 s, SIGTERM 0.112 s; exit code 0; log `SHUTDOWN: <signal>` and `provider worker joined=true`; fixture leader and descendant gone. |
+
+### Extended stability (PASS, no leak evidence)
+
+Same release binary, profile and fixture; each cycle = hover preview, leave, double-click Main, close, open Settings from the menu, close. Sampled with `ps`, `ps -M`, `pgrep -P`, `footprint` and `vmmap -summary`.
+
+| Point | CPU | RSS | Footprint | Threads | Children |
+| --- | --- | --- | --- | --- | --- |
+| Start | 3.7% | 82.8 MiB | 16 MB | 9 | 0 |
+| After first 2 cycles | 0.1% | 181.8 MiB | 76 MB | 8 | 0 |
+| After 10 / 20 / 30 further cycles | 0.1–0.5% | 157.9 / 158.8 / 131.5 MiB | 78 / 78 / 78 MB | 6 | 0 |
+| After 120 s idle | 0.0% | 193.8 MiB | 59 MB (peak 152.6 MB) | 6 | 0 |
+
+Footprint steps up on the first Settings use and then stays flat through 30 cycles; RSS moves in both directions. `vmmap` shows 101 MiB in MALLOC_LARGE_REUSABLE (85.7 MiB resident), which indicates allocator and renderer cache retention. A leak would show monotonic footprint growth, which was not observed. The M6.5 footprint (26.7 MiB) was measured under different conditions and is not directly comparable; one run per condition, no baseline-build comparison.
+
+### Outstanding verification matrix
+
+| Item | Classification |
+| --- | --- |
+| Real Claude reset-format evidence | NOT TESTED. Needs a real quota-bearing account; non-blocking for M7, document as a limitation. |
+| Real-session statusLine bridge delivery | BLOCKED here (owner instance holds the endpoint) and NOT TESTED with a real session. Must be verified in M7 on a machine where AUM can own the socket. |
+| VS Code graphical extension compatibility | NOT TESTED. Non-blocking limitation; discovery of the installed extension was verified in M6.5. |
+| Physical sleep/wake | NOT TESTED. M7 or a documented limitation. |
+| Multiple displays and mixed DPI | NOT TESTED. M7 (single built-in display only here). |
+| Fullscreen Spaces and auto-hidden Menu Bar | NOT TESTED. M7. |
+| Apple Silicon | NOT TESTED. M7 (release gate). |
+| Windows EXE/MSIX native runtime | NOT TESTED here. Latest evidence is the 274-test Windows CI run. |
+| Packaged-app notification delivery and authorization | NOT TESTED. M7 (release gate). |
+
+### Regression validation
+
+`cargo fmt --all -- --check`, `cargo check --workspace --all-targets --locked --offline` (62 app-target and 28 test-target warnings), `cargo test --workspace --locked --offline` (**395 passed**: 57 Core, 3 bridge helper, 335 UI), `cargo build --release -p agent-usage-monitor-ui --locked --offline` (62 warnings) and `git diff --check` all passed.
+
+### Remaining release blockers
+
+1. D1 resolved for the unbundled app. See the [native remediation evidence](#remediation-qa-matrix). Packaged-app verification remains in M7.
+2. Real-session Claude status-line bridge delivery (M7).
+3. Packaged-app notification delivery and permission flows (M7).
+4. Apple Silicon verification (M7).
+
+### M7 acceptance checklist
+
+- Menu Bar-only operation in the packaged app: no Dock icon or app-switcher entry for the whole session (`LSUIElement` and runtime policy).
+- Dismiss the native context menu with the physical Escape key.
+- Bundle identity, signing, notarization; delegate detach with pending native callbacks on shutdown.
+- Notification permission grant, denial and re-authorization; delivery in foreground and background; Settings Test; recovery of suppressed events without duplicates.
+- Real Claude status-line bridge delivery and reset-format capture on a machine where AUM owns the socket.
+- B2 icon at several quota levels, Light and Dark menu bars, visually.
+- Multiple displays with mixed DPI, fullscreen Spaces, auto-hidden Menu Bar, physical sleep/wake.
+- Apple Silicon discovery, signing checks and resource measurements.
+- Windows EXE and MSIX smoke tests on Windows hardware.
+
+### QA harness notes
+
+Synthetic mouse events carry `event_number=0`, which AUM's native click deduplication treats as duplicates, so the context menu opened only once per process until the harness assigned unique event numbers; this is a harness artifact, not an AUM defect. Accessibility `AXPress` works for menu items, Settings checkboxes and window buttons but does not switch Settings pages via the navigation radio buttons; those need a real click. The first accessibility query after a window opens can return no elements.
+
+### M6.6 remediation follow-up
+
+The remediation started on `feat/macos` at `540bb904a5e48b638e285114f65d681349d425b1`. The uncommitted QA report above was retained as the baseline record.
+
+**D1 source diagnosis.** AUM had applied AppKit's Accessory policy before creating the Slint backend. Slint 1.19 used winit 0.30.13's default event-loop builder, which had no explicit activation policy. In winit's macOS `applicationDidFinishLaunching` handler, that state selects Regular for an unbundled application. AUM now passes an explicit Accessory policy through Slint's winit event-loop builder for the macOS Menu Bar app. This retains the initial Accessory assignment and prevents the launch callback from replacing it. The explicit window-focus and hover-preview paths remain unchanged. The debug Settings-only QA mode retains its prior lifecycle. The release and interactive regression results are recorded below.
+
+**Bridge safety boundary.** The owner instance was identified by its executable path, UID and open descriptor on the per-user Claude socket. It will only be stopped with the owner's explicit authorization. A controlled synthetic launch can use a separate settings home and instance lock, an executable allowlist, and a deny-network policy with a narrow exception for the single local Unix socket. A disposable socket probe confirmed that the narrow exception permits local transport under the policy. AUM's production socket path is unchanged.
+
+**Authorized bridge QA.** The owner authorized temporary SIGTERM of PID 26214. The owner was reverified immediately before shutdown. The process exited and its socket disappeared. The owner settings file's SHA-256 matched before and after the test window. The owner’s live AUM instance was intentionally left stopped after the test window. It was not automatically restarted, to avoid initiating real account refreshes.
+
+The isolated release launched with loader-validated settings and used only a sandbox-allowlisted local Codex fixture. Claude Background refresh and alerts stayed off. The sender and receiver sandbox policies denied outbound network access, with an exception only for the bridge helper's connection to the exact local Unix socket. Before every send, the helper's harness verified the receiving process, socket ownership, and permissions. The private directory was mode `0700` and the socket mode `0600`.
+
+- With the bridge initially off, no socket was created. Enabling Claude and Live updates in Settings created the endpoint. The sandboxed helper delivered 87% and 57% remaining from a synthetic payload. Settings showed Connected, and accessibility inspection showed both values in Main Usage and hover preview alongside the synthetic Codex values. Finder stayed frontmost during the preview.
+- A second payload changed Claude to 66% and 35% remaining. The count of native B2 template installations increased from four to five following delivery. The status-item trace reported a 16 pt template image, a 48×48 bitmap and a 32×24 pt host. The trace verifies propagation to the native install path. Screen Recording access remains unavailable for visual pixel verification.
+- SIGTERM joined the worker and removed the socket. Restarting the isolated app with its app-written temporary settings recreated the listener and accepted a new 75% and 48% payload. Turning Live updates off at runtime removed the socket. Turning it back on recreated a mode-`0600` socket with a new inode. The second graceful shutdown joined the worker and removed the socket. No synthetic data was sent to the owner instance.
+
+#### Remediation QA matrix
+
+The rows below update the corresponding entries in the baseline matrix above.
+
+| Area | Status | Evidence |
+| --- | --- | --- |
+| Accessory policy, Dock and window focus | PASS | Native release app reported Accessory after launch, with hover shown and dismissed, with Main Usage focused after double-click, after Main Usage closed, and with Settings focused and closed. Dock accessibility showed no item for the QA app at startup, in Settings and after close. The background item remained available when both windows were closed. |
+| Hover focus | PASS | Finder remained frontmost through the native hover preview, including during bridge snapshot display. |
+| Context menu and explicit window actions | PASS | Right-click presented the native menu. Open and Settings took keyboard focus. Outside click dismissed the menu. Synthetic Escape dismissal was inconsistent. A test-harness artifact is the probable explanation. Physical Escape dismissal remains an M7 check. |
+| Claude socket lifecycle and restart | PASS | Local endpoint permissions, runtime disable and re-enable, cleanup on graceful shutdown, and persisted opt-in on restart were confirmed with the isolated release. |
+| Claude snapshot propagation | PASS | Helper delivery, Settings Connected state, Main Usage and hover preview values, and native B2 template installation were observed. On-screen icon pixels remain unverified. |
+| Runtime language switching | PASS | The same release process switched Settings from English to Polish and back via its real Language control, retaining window focus and Accessory policy. |
+| Stale snapshot expiration | PASS (unit) | Existing synthetic timestamps exercise last-known-good retention and stale classification at 901 seconds in the adapter and tray mapping. Native wall-clock expiration was not replayed. |
+| Provider timeout | PASS | Native manual refresh against a stalled local Codex fixture failed after 15.005 seconds. The fixture leader and its descendant were reaped. The next local refresh succeeded. |
+| B2 at different quota levels | PASS (native install and unit) | Native Main Usage showed 100%/100%, 1%/5%, and 0%/0%. Each update installed a B2 template. The renderer tests exercised B2 geometry and pixel invariants. Screen Recording is unavailable for on-screen pixel comparison. |
+| Extended idle and Quit | PASS | All 13 native samples at 10-second intervals over two minutes showed Accessory with only the status item visible. Dock accessibility still showed no QA app item. The native context menu's Exit action joined the provider worker and the release process exited 0. |
+
+#### Validation and remaining release gates
+
+All five requested commands passed on Intel macOS. The locked offline workspace suite preserved **395 passing tests** (57 Core, 3 bridge helper, 335 UI). The new interactive test, `app_stays_accessory_after_winit_finishes_launching`, is excluded from unattended runs and passed when invoked explicitly in the WindowServer session. It launches an isolated demo child, waits for AppKit's finished-launching state, verifies Accessory and checks clean shutdown. App-target and release warnings remain at 62, and test-target warnings remain at 28. Windows code paths retain the previous backend setup. The accepted 274-test Windows CI run remains the native baseline.
+
+Independent Claude review returned PASS WITH CONDITIONS and reported a passing WindowServer regression. The independent mutation test also passed by detecting the activation-policy regression when the correction was disabled. The production correction was retained.
+
+M7 still owns the bundled Accessory and Dock check, including the bundle's `LSUIElement`, plus actual notification authorization and delivery, real-session Claude bridge and reset-format verification, and the physical device and display checks in the baseline matrix. The synthetic bridge blocker for this Mac was resolved without modifying the owner's profile. Independent targeted review and coordinator approval remain pending.

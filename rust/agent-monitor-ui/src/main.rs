@@ -1328,15 +1328,28 @@ fn main() -> Result<(), slint::PlatformError> {
     // The flyout is shown without activation only for temporary tray previews.
     // Explicit tray Open and Settings actions activate their windows normally.
     // The tray menu (also frameless) needs keyboard focus.
-    slint::BackendSelector::new()
-        .with_winit_window_attributes_hook(move |attributes| {
+    let backend =
+        slint::BackendSelector::new().with_winit_window_attributes_hook(move |attributes| {
             if attributes.title == "AgentUsageMonitor" {
                 attributes.with_active(false)
             } else {
                 attributes
             }
-        })
-        .select()?;
+        });
+    #[cfg(target_os = "macos")]
+    let backend = if !qa_isolated {
+        use slint::winit_030::{SlintEvent, winit};
+
+        // An unbundled winit app defaults to Regular at applicationDidFinishLaunching.
+        // Match the Accessory policy already applied before backend initialization.
+        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+        let mut event_loop = winit::event_loop::EventLoop::<SlintEvent>::with_user_event();
+        event_loop.with_activation_policy(ActivationPolicy::Accessory);
+        backend.with_winit_event_loop_builder(event_loop)
+    } else {
+        backend
+    };
+    backend.select()?;
 
     #[cfg(target_os = "macos")]
     if !qa_isolated && !notifications::initialize_macos() {
