@@ -51,9 +51,13 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(not(target_os = "macos"))]
+use agent_usage_monitor_core::run_claude_status_pipe as run_claude_status_bridge;
+#[cfg(target_os = "macos")]
+use agent_usage_monitor_core::run_claude_status_socket as run_claude_status_bridge;
 use agent_usage_monitor_core::{
     AlertEngine, AlertEvent, AlertSettings, AlertStateStore, AlertWindow, ClaudeStatusLineSnapshot,
-    ProviderError, ProviderState, ProviderStatus, RateLimitProvider, run_claude_status_pipe,
+    ProviderError, ProviderState, ProviderStatus, RateLimitProvider,
 };
 #[cfg(not(target_os = "macos"))]
 use agent_usage_monitor_core::{CodexAppServerClient, CodexClientConfig, CodexRateLimitProvider};
@@ -1024,7 +1028,6 @@ fn main() -> Result<(), slint::PlatformError> {
     #[cfg(target_os = "macos")]
     {
         settings_window.set_startup_supported(false);
-        settings_window.set_claude_bridge_supported(false);
         MACOS_THEME_WINDOWS.with(|windows| {
             *windows.borrow_mut() = Some((
                 window.as_weak(),
@@ -2670,10 +2673,16 @@ fn save_setting_change(context: &CallbackContext, change: impl FnOnce(&mut AppSe
 /// `claude_bridge_listener_enabled` setting. Disabling Claude or the opt-in
 /// stops the listener; neither ever turns the other on.
 fn claude_bridge_wanted(bridge_argument: bool, settings: &AppSettings) -> bool {
-    !cfg!(target_os = "macos")
-        && claude_bridge_wanted_for(packaged::is_packaged(), bridge_argument, settings)
+    #[cfg(target_os = "macos")]
+    {
+        let _ = bridge_argument;
+        settings.claude_enabled && settings.macos_claude_bridge_enabled
+    }
+    #[cfg(not(target_os = "macos"))]
+    claude_bridge_wanted_for(packaged::is_packaged(), bridge_argument, settings)
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn claude_bridge_wanted_for(packaged: bool, bridge_argument: bool, settings: &AppSettings) -> bool {
     let opted_in = if packaged {
         settings.claude_bridge_listener_enabled
@@ -2683,10 +2692,12 @@ fn claude_bridge_wanted_for(packaged: bool, bridge_argument: bool, settings: &Ap
     settings.claude_enabled && opted_in
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn exe_bridge_cli_override_active(bridge_argument: bool, settings: &AppSettings) -> bool {
     bridge_argument && settings.exe_claude_bridge_enabled != Some(true)
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn exe_bridge_toggle_state(bridge_argument: bool, settings: &AppSettings) -> (bool, bool) {
     (
         bridge_argument || settings.exe_claude_bridge_enabled.unwrap_or(false),
@@ -2704,6 +2715,7 @@ fn claude_bridge_argument() -> bool {
 /// is session-only and is deliberately not persisted by the Settings control.
 fn toggle_claude_bridge_listener(context: &CallbackContext, bridge_argument: bool) {
     let _mutation = settings_mutation_guard();
+    #[cfg(not(target_os = "macos"))]
     if !packaged::is_packaged()
         && exe_bridge_cli_override_active(bridge_argument, &lock_settings(&context.0))
     {
@@ -2711,6 +2723,11 @@ fn toggle_claude_bridge_listener(context: &CallbackContext, bridge_argument: boo
     }
     let (config, path, _, _, _, _, snapshot) = context;
     let mut updated = lock_settings(config);
+    #[cfg(target_os = "macos")]
+    {
+        updated.macos_claude_bridge_enabled = !updated.macos_claude_bridge_enabled;
+    }
+    #[cfg(not(target_os = "macos"))]
     if packaged::is_packaged() {
         updated.claude_bridge_listener_enabled = !updated.claude_bridge_listener_enabled;
     } else {
@@ -3242,7 +3259,7 @@ async fn run_live_workers<P>(
         pipe_settings,
         move |settings: &AppSettings| claude_bridge_wanted(claude_bridge_enabled, settings),
         pipe_wait_cancellation,
-        move |listener| run_claude_status_pipe(sender.clone(), listener),
+        move |listener| run_claude_status_bridge(sender.clone(), listener),
         move || {
             if let Ok(mut current) = pipe_snapshot.lock() {
                 *current = current.replace_claude_bridge_error();
@@ -3522,6 +3539,10 @@ fn update_settings_window(
     // The QA preview substitutes About-only values. Preserve actual runtime
     // package identity for every Store-specific Settings control elsewhere.
     window.set_store_build(packaged::is_packaged());
+    #[cfg(target_os = "macos")]
+    let (bridge_toggle_enabled, cli_override_active) =
+        (settings.macos_claude_bridge_enabled, false);
+    #[cfg(not(target_os = "macos"))]
     let (bridge_toggle_enabled, cli_override_active) = if packaged::is_packaged() {
         (settings.claude_bridge_listener_enabled, false)
     } else {
@@ -4039,6 +4060,7 @@ fn set_update_status_text(
 
 /// Last read Claude Code statusLine state; read when Settings opens, never
 /// on every UI refresh. `None` until the first read.
+#[cfg(not(target_os = "macos"))]
 static STATUSLINE_STATE: std::sync::Mutex<Option<claude_statusline::StatusLineState>> =
     std::sync::Mutex::new(None);
 /// Locale and bridge opt-in used to render the statusLine row (kept from the
@@ -4046,6 +4068,7 @@ static STATUSLINE_STATE: std::sync::Mutex<Option<claude_statusline::StatusLineSt
 static STATUSLINE_CONTEXT: std::sync::Mutex<Option<(Locale, bool)>> = std::sync::Mutex::new(None);
 
 /// Re-reads the Claude Code statusLine setting (read-only, bounded).
+#[cfg(not(target_os = "macos"))]
 fn refresh_statusline_state() {
     let state = claude_statusline::user_settings_path()
         .map(|path| claude_statusline::inspect(&path))
@@ -4060,6 +4083,9 @@ fn bridge_command() -> Result<String, claude_statusline::CommandError> {
     let directory = std::env::current_exe()
         .ok()
         .and_then(|path| path.parent().map(Path::to_path_buf));
+    #[cfg(target_os = "macos")]
+    return claude_statusline::suggested_macos_command(directory.as_deref());
+    #[cfg(not(target_os = "macos"))]
     claude_statusline::suggested_command(packaged::is_packaged(), directory.as_deref())
 }
 
@@ -4070,6 +4096,7 @@ fn bridge_command() -> Result<String, claude_statusline::CommandError> {
 /// while EXE also retains the current-process `--enable-claude-bridge` flag.
 /// Another tool's status line is
 /// described generically; its program is never named in the UI.
+#[cfg(any(not(target_os = "macos"), test))]
 fn statusline_row(
     state: &claude_statusline::StatusLineState,
     labels: &localization::SettingsStrings,
@@ -4095,25 +4122,38 @@ fn statusline_row(
 }
 
 fn apply_statusline_row(window: &SettingsWindow) {
-    let Some((locale, bridge_wanted)) = STATUSLINE_CONTEXT.lock().ok().and_then(|c| *c) else {
+    let Some((locale, _bridge_wanted)) = STATUSLINE_CONTEXT.lock().ok().and_then(|c| *c) else {
         return;
     };
     let labels = locale.settings();
     window.set_statusline_label(labels.statusline_title.into());
     window.set_statusline_copy_label(labels.statusline_copy.into());
-    let state = STATUSLINE_STATE.lock().ok().and_then(|state| state.clone());
-    let Some(state) = state else {
-        window.set_statusline_text("".into());
-        window.set_statusline_can_copy(false);
-        return;
+    #[cfg(target_os = "macos")]
+    let (text, error, can_copy) = if bridge_command().is_ok() {
+        (locale.macos_statusline_setup_hint().to_owned(), false, true)
+    } else {
+        (
+            locale.macos_statusline_helper_unavailable().to_owned(),
+            true,
+            false,
+        )
     };
-    let (text, error, can_copy) = statusline_row(
-        &state,
-        &labels,
-        bridge_wanted,
-        bridge_command().is_ok(),
-        packaged::is_packaged(),
-    );
+    #[cfg(not(target_os = "macos"))]
+    let (text, error, can_copy) = {
+        let state = STATUSLINE_STATE.lock().ok().and_then(|state| state.clone());
+        let Some(state) = state else {
+            window.set_statusline_text("".into());
+            window.set_statusline_can_copy(false);
+            return;
+        };
+        statusline_row(
+            &state,
+            &labels,
+            _bridge_wanted,
+            bridge_command().is_ok(),
+            packaged::is_packaged(),
+        )
+    };
     window.set_statusline_text(text.into());
     window.set_statusline_error(error);
     window.set_statusline_can_copy(can_copy);
@@ -4180,7 +4220,8 @@ fn show_settings_centered(window: &SettingsWindow) {
     if SETTINGS_OPEN_PENDING.swap(true, Ordering::AcqRel) {
         return;
     }
-    if !cfg!(target_os = "macos") {
+    #[cfg(not(target_os = "macos"))]
+    {
         refresh_statusline_state();
         apply_statusline_row(window);
     }
@@ -6950,6 +6991,28 @@ mod tests {
             Some(now - 1),
             now
         ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_bridge_requires_its_own_opt_in_and_enabled_provider() {
+        for claude in [false, true] {
+            for cli in [false, true] {
+                for bridge in [false, true] {
+                    let settings = AppSettings {
+                        claude_enabled: claude,
+                        claude_cli_refresh_enabled: cli,
+                        macos_claude_bridge_enabled: bridge,
+                        claude_bridge_listener_enabled: true,
+                        exe_claude_bridge_enabled: Some(true),
+                        ..AppSettings::default()
+                    };
+                    assert_eq!(claude_bridge_wanted(false, &settings), claude && bridge);
+                    assert_eq!(claude_bridge_wanted(true, &settings), claude && bridge);
+                }
+            }
+        }
+        assert!(!claude_bridge_wanted(false, &AppSettings::default()));
     }
 
     #[test]

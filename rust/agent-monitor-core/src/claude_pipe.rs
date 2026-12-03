@@ -16,7 +16,7 @@ pub const CLAUDE_PIPE_OVERRIDE_ENV: &str = "AUM_CLAUDE_PIPE_NAME";
 /// Every accepted override must start with this prefix, so the override can
 /// never point the bridge at the production pipe or an unrelated pipe.
 pub const CLAUDE_TEST_PIPE_PREFIX: &str = r"\\.\pipe\AgentMonitor.ClaudeStatusLine.test-";
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub const MAX_PIPE_MESSAGE_BYTES: usize = 2_048;
 
 /// Pipe the bridge client connects to. No override → the production pipe.
@@ -45,7 +45,7 @@ const MAX_CLIENT_IO_TIME: Duration = Duration::from_secs(2);
 #[cfg(windows)]
 const CLIENT_CONNECT_TIME: Duration = Duration::from_millis(750);
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub fn parse_pipe_message(
     bytes: &[u8],
     now: i64,
@@ -239,7 +239,7 @@ pub async fn send_claude_status_snapshot(snapshot: &ClaudeStatusLineSnapshot) ->
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub async fn send_claude_status_snapshot(_snapshot: &ClaudeStatusLineSnapshot) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -350,8 +350,8 @@ impl Drop for LocalSecurityDescriptor {
     }
 }
 
-#[cfg(windows)]
-fn now_unix_seconds() -> i64 {
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn now_unix_seconds() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

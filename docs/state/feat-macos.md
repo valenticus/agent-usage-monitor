@@ -391,3 +391,37 @@ Preserve the protocol contract: a four-byte little-endian payload length, nonzer
 - Apple Silicon and Windows runtime behavior remain unverified for this milestone.
 
 **M6.3a status:** implementation and requested offline validation are complete; awaiting independent Claude review and coordinator approval. Do not start M6.3b until explicitly authorized.
+
+## Milestone 6.3b · Native macOS Claude Bridge
+
+The baseline working tree was clean at `393dd7e`, synchronized with `origin/feat/macos`. The [M6.3a Windows CI job](https://github.com/valenticus/agent-usage-monitor/actions/runs/46972208903) passed.
+
+Core now hosts the macOS Unix-domain socket listener and client. Both resolve `/private/tmp/aum-<effective uid>/claude.sock` and reuse the normalized snapshot parser and provider model. The macOS Settings preference `macos_claude_bridge_enabled` defaults off on new and existing profiles, and is separate from the EXE, MSIX, and CLI refresh preferences. The provider must also be enabled to run the listener. The existing watch-driven worker owns the listener lifetime under the application instance guard. Manual setup uses the existing bridge helper beside AUM and an explicit clipboard action in Settings.
+
+The listener verifies the root-owned sticky temporary directory and the private user-owned runtime directory (0700). It rejects extended ACLs on the directory chain and unsafe endpoint types and ownership. A runtime directory or socket path occupied by another UID causes a safe bridge startup failure. The socket is 0600. Both endpoints check the peer UID. The application instance lock coordinates cooperating AUM instances, and the directory lock serializes cooperating listeners even when their TMPDIR settings differ.
+
+`ECONNREFUSED` shows that the socket did not accept a connection at the time of inspection. The original process may still be alive. Stale cleanup requires that result and rechecks the socket ownership and device/inode before calling `unlinkat` relative to the verified directory descriptor. The identity check and unlink are separate operations. Cancellation closes the active connection and uses the same identity check for cleanup, leaving the private directory for restart.
+
+The four-byte little-endian length bounds the JSON payload to 2048 bytes. The socket serves one accepted stream at a time with finite connect and I/O deadlines. ACK 1 confirms validation and acceptance into the snapshot queue. UI rendering happens asynchronously afterward. The two-second service deadline applies to an accepted connection. Time waiting in the connection queue is additional.
+
+All nine focused socket tests passed on Intel macOS. The locked offline all-target workspace check passed with 79 app-target and 34 test-target warnings, all in existing platform-conditional code. The Windows named-pipe server, client, and ACL implementation were compared with the M6.3a baseline. The locked offline workspace suite passed **363 tests** (50 Core, 3 bridge helper, 310 Slint UI, 0 doc tests). The Windows-only bridge process integration target contributed zero tests on macOS. Formatting and `git diff --check` passed. The locked offline UI release build also passed with 79 existing platform-conditional warnings. No warnings were suppressed. The AppKit clipboard uses the existing objc2-app-kit dependency with its `NSPasteboard` feature enabled. Cargo.lock and dependency versions are unchanged. The separate locked offline bridge helper release build also passed without warnings.
+
+The protocol authenticates the effective local UID. Processes running as that UID share the user's trust boundary and can occupy the endpoint or submit locally valid synthetic snapshots. That trust boundary also applies to path changes between verification and cleanup. A stalled same-user client can use the full two-second service window. The listener fails closed if the runtime directory has unexpected permissions or ACLs. The Settings copy action requires the separately built helper beside AUM. AUM leaves the Claude Code setup to the user.
+
+
+### Native Intel macOS QA (2026-12-03)
+
+Ran the release AUM and release bridge helper through their normal entry points with a temporary home and settings profile. Codex, Claude CLI refresh, update checks, and alerts were disabled. Claude Code was never executed, and the owner's profiles were untouched.
+
+- With the macOS listener off, and separately with the listener opted in but the Claude provider off, the helper returned exit 3 and AUM created no IPC directory. The profile had both Windows opt-in fields set to confirm that neither activated the macOS listener.
+- With both the macOS opt-in and Claude provider on, checked ownership and modes 0700 / 0600 at the production endpoint. An oversized frame received ACK 0. Three sequential synthetic status-line messages passed through the release helper and reached the Slint event loop. The helper exited 0 on each valid delivery.
+- With a connection partway through a frame, SIGTERM closed the connection and joined the worker. AUM exited 0 in 0.324 s and removed the socket.
+- The next launch recovered a deliberately orphaned socket at the same endpoint, accepted a further synthetic status-line message, and published it to Slint. It exited cleanly in 0.126 s. The temporary profile and the empty QA-created runtime directory were removed.
+
+The Apple Silicon follow-up is the same locked validation and native IPC smoke test, including the Settings copy action. The macOS Settings helper command and preference are covered by automated tests; runtime switching through the native Settings control and the live clipboard action were not exercised. Windows risk is low by source comparison and the distribution-selection tests. Windows CI on the M6.3b changes and native EXE/MSIX named-pipe smoke testing remain outstanding. Run both distribution opt-in paths and check delivery, disablement, and shutdown under Windows.
+
+### Independent audit and remediation
+
+Independent Claude audit returned **PASS WITH CONDITIONS**. It passed all 363 tests and found no Critical, High, or Medium defects. Both Low findings were addressed. The macOS Settings hint offers optional manual setup in all four supported languages and asks users to preserve an existing `statusLine` command. The IPC documentation now states the limits of stale detection, cleanup, UID trust, queue acknowledgments, and connection deadlines.
+
+Final remediation validation passed on Intel macOS: formatting, locked offline workspace and all-target checking, locked offline workspace tests, locked offline UI release build, and the Git whitespace check. All 363 tests passed (50 Core, 3 helper, 310 Slint UI). The commit's Windows CI is the post-push gate. Apple Silicon QA, native Windows EXE/MSIX smoke tests, native Settings switching, and live clipboard verification remain outstanding.

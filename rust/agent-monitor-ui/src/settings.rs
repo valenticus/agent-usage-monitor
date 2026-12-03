@@ -77,6 +77,9 @@ pub struct AppSettings {
     #[cfg(target_os = "macos")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub macos_claude_executable_override: Option<String>,
+    /// Independent macOS status-line listener opt-in.
+    #[cfg(target_os = "macos")]
+    pub macos_claude_bridge_enabled: bool,
     pub language: Language,
     pub codex_enabled: bool,
     pub claude_enabled: bool,
@@ -111,6 +114,8 @@ impl Default for AppSettings {
             macos_codex_executable_override: None,
             #[cfg(target_os = "macos")]
             macos_claude_executable_override: None,
+            #[cfg(target_os = "macos")]
+            macos_claude_bridge_enabled: false,
             language: Language::Ukrainian,
             codex_enabled: true,
             claude_enabled: true,
@@ -389,6 +394,8 @@ pub fn sanitize_import(source: &AppSettings) -> AppSettings {
         macos_codex_executable_override: None,
         #[cfg(target_os = "macos")]
         macos_claude_executable_override: None,
+        #[cfg(target_os = "macos")]
+        macos_claude_bridge_enabled: false,
         language: source.language,
         codex_enabled: source.codex_enabled,
         claude_enabled: source.claude_enabled,
@@ -656,6 +663,20 @@ mod tests {
         let text = serde_json::to_string(&chosen).unwrap();
         assert!(text.contains(r#""macos_appearance":"dark""#), "{text}");
         assert_eq!(serde_json::from_str::<AppSettings>(&text).unwrap(), chosen);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_bridge_preference_round_trips_and_legacy_settings_stay_off() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        std::fs::write(&path, r#"{"claude_enabled":true,"claude_cli_refresh_enabled":true,"claude_bridge_listener_enabled":true,"exe_claude_bridge_enabled":true}"#).unwrap();
+        let mut settings = load(&path).unwrap();
+        assert!(!settings.macos_claude_bridge_enabled);
+        settings.macos_claude_bridge_enabled = true;
+        save(&path, &settings).unwrap();
+        assert_eq!(load(&path).unwrap(), settings);
+        assert!(!sanitize_import(&settings).macos_claude_bridge_enabled);
     }
 
     #[cfg(target_os = "macos")]

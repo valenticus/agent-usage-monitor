@@ -18,16 +18,23 @@
 //! * the suggested command has one fixed shape and only allow-listed path
 //!   characters (see [`suggested_command`]); anything else is refused.
 
+#[cfg(any(not(target_os = "macos"), test))]
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(not(target_os = "macos"))]
+use std::path::PathBuf;
 
+#[cfg(any(not(target_os = "macos"), test))]
 use serde_json::Value;
 
 /// The bridge executable (App Execution Alias in the Store build).
 pub const BRIDGE_EXE: &str = "agent-usage-monitor-claude-bridge.exe";
+#[cfg(any(not(target_os = "macos"), test))]
 const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
+#[cfg(any(not(target_os = "macos"), test))]
 const MAX_PROGRAM_CHARS: usize = 64;
 
+#[cfg(any(not(target_os = "macos"), test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StatusLineState {
     /// `statusLine` runs the AUM bridge.
@@ -47,6 +54,7 @@ pub enum StatusLineState {
 /// Claude Code's user settings file: `%CLAUDE_CONFIG_DIR%\settings.json` when
 /// that variable holds an absolute path, otherwise
 /// `%USERPROFILE%\.claude\settings.json`.
+#[cfg(not(target_os = "macos"))]
 pub fn user_settings_path() -> Option<PathBuf> {
     let directory = match std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from) {
         Some(directory) if directory.is_absolute() => directory,
@@ -58,6 +66,7 @@ pub fn user_settings_path() -> Option<PathBuf> {
 /// Inspects the settings file at `path` (read-only). Reads at most
 /// `MAX_SETTINGS_BYTES + 1` bytes from one open handle, so a file that grows
 /// between checks cannot make the read unbounded.
+#[cfg(any(not(target_os = "macos"), test))]
 pub fn inspect(path: &Path) -> StatusLineState {
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
@@ -77,6 +86,7 @@ pub fn inspect(path: &Path) -> StatusLineState {
 }
 
 /// Classifies settings JSON. Only `statusLine` is examined.
+#[cfg(any(not(target_os = "macos"), test))]
 pub fn classify(bytes: &[u8]) -> StatusLineState {
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     let Ok(Value::Object(mut settings)) = serde_json::from_slice::<Value>(bytes) else {
@@ -119,6 +129,7 @@ pub fn classify(bytes: &[u8]) -> StatusLineState {
 /// double-quoted segments (so `C':/A B/x.exe'`, `"C:/A B/x.exe"` and
 /// `'C:/A B/x.exe'` all give `x.exe`). A leading PowerShell call operator
 /// `&` is skipped. This is only for display and matching; nothing is run.
+#[cfg(any(not(target_os = "macos"), test))]
 fn program_name(command: &str) -> String {
     let mut words = shell_words(command);
     let mut first = words.next().unwrap_or_default();
@@ -133,6 +144,7 @@ fn program_name(command: &str) -> String {
 }
 
 /// Splits a command into its first few words (quote characters removed).
+#[cfg(any(not(target_os = "macos"), test))]
 fn shell_words(command: &str) -> impl Iterator<Item = String> + '_ {
     let mut characters = command.chars().peekable();
     std::iter::from_fn(move || {
@@ -154,6 +166,7 @@ fn shell_words(command: &str) -> impl Iterator<Item = String> + '_ {
     .take(2)
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn is_bridge(program: &str) -> bool {
     program.eq_ignore_ascii_case(BRIDGE_EXE)
         || program.eq_ignore_ascii_case(BRIDGE_EXE.trim_end_matches(".exe"))
@@ -166,6 +179,8 @@ pub enum CommandError {
     NoExecutableDirectory,
     /// The bridge is not on a drive-letter path (`X:/…`), e.g. a UNC share.
     UnsupportedLocation,
+    #[cfg(target_os = "macos")]
+    HelperUnavailable,
     /// The bridge path contains a character outside the allow-list.
     UnsupportedPathCharacter(char),
 }
@@ -202,6 +217,7 @@ const ALLOWED_PATH_PUNCTUATION: &str = " /:._-()+,@~";
 ///
 /// A path that is not on a drive letter, or that has any character outside
 /// the allow-list, is refused instead of being escaped.
+#[cfg(any(not(target_os = "macos"), test))]
 pub fn suggested_command(
     packaged: bool,
     executable_directory: Option<&Path>,
@@ -237,21 +253,48 @@ pub fn setting_snippet(command: &str) -> String {
     format!("\"statusLine\": {{\n  \"type\": \"command\",\n  \"command\": {command}\n}}")
 }
 
+#[cfg(target_os = "macos")]
+pub fn suggested_macos_command(directory: Option<&Path>) -> Result<String, CommandError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = directory
+        .filter(|path| path.is_absolute())
+        .ok_or(CommandError::NoExecutableDirectory)?;
+    let path = directory.join(BRIDGE_EXE.trim_end_matches(".exe"));
+    let text = path.to_str().ok_or(CommandError::UnsupportedLocation)?;
+    if let Some(bad) = text.chars().find(|character| {
+        !(character.is_alphanumeric() || ALLOWED_PATH_PUNCTUATION.contains(*character))
+    }) {
+        return Err(CommandError::UnsupportedPathCharacter(bad));
+    }
+    if !path
+        .metadata()
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    {
+        return Err(CommandError::HelperUnavailable);
+    }
+    Ok(format!("'{text}'"))
+}
+
 /// Why the clipboard was not updated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipboardError {
     /// No owner window was given; AUM never opens the clipboard without one.
+    #[cfg(windows)]
     NoOwnerWindow,
     /// The text could not be prepared in global memory (clipboard untouched).
+    #[cfg(windows)]
     Allocation,
     /// Another program kept the clipboard open (clipboard untouched).
+    #[cfg(windows)]
     Busy,
     /// `EmptyClipboard` failed (clipboard untouched).
+    #[cfg(windows)]
     Empty,
     /// The data was not accepted after the clipboard was emptied.
     SetData,
     /// Not supported on this platform.
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     Unsupported,
 }
 
@@ -324,7 +367,23 @@ pub fn copy_to_clipboard(owner: isize, text: &str) -> Result<(), ClipboardError>
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn copy_to_clipboard(_owner: isize, text: &str) -> Result<(), ClipboardError> {
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+    use objc2_foundation::NSString;
+
+    let text = NSString::from_str(text);
+    let pasteboard = NSPasteboard::generalPasteboard();
+    pasteboard.clearContents();
+    // SAFETY: AppKit provides this immutable pasteboard type constant.
+    if pasteboard.setString_forType(&text, unsafe { NSPasteboardTypeString }) {
+        Ok(())
+    } else {
+        Err(ClipboardError::SetData)
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn copy_to_clipboard(_owner: isize, _text: &str) -> Result<(), ClipboardError> {
     Err(ClipboardError::Unsupported)
 }
@@ -332,6 +391,31 @@ pub fn copy_to_clipboard(_owner: isize, _text: &str) -> Result<(), ClipboardErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_copy_command_quotes_a_sibling_executable_and_refuses_unsafe_paths() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("Agent Usage Monitor");
+        std::fs::create_dir(&directory).unwrap();
+        assert_eq!(
+            suggested_macos_command(Some(&directory)),
+            Err(CommandError::HelperUnavailable)
+        );
+        let helper = directory.join("agent-usage-monitor-claude-bridge");
+        std::fs::write(&helper, "").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            suggested_macos_command(Some(&directory)).unwrap(),
+            format!("'{}'", helper.display())
+        );
+        assert_eq!(
+            suggested_macos_command(Some(Path::new("/tmp/a'b"))),
+            Err(CommandError::UnsupportedPathCharacter('\''))
+        );
+    }
 
     #[test]
     fn missing_and_unconfigured_settings() {

@@ -239,6 +239,42 @@ impl Locale {
         Some(copy)
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn macos_statusline_setup_hint(self) -> &'static str {
+        match self {
+            Self::Uk => {
+                "Якщо хочете підключити AUM, скопіюйте параметр для ручного налаштування в ~/.claude/settings.json. Якщо команда statusLine вже є, збережіть її під час інтеграції AUM."
+            }
+            Self::En => {
+                "To connect AUM, copy the setting for manual setup in ~/.claude/settings.json. If you already have a statusLine command, preserve it when integrating AUM."
+            }
+            Self::Pl => {
+                "Aby połączyć AUM, skopiuj ustawienie do ręcznej konfiguracji w ~/.claude/settings.json. Jeśli masz już polecenie statusLine, zachowaj je przy integracji z AUM."
+            }
+            Self::Ru => {
+                "Чтобы подключить AUM, скопируйте параметр для ручной настройки в ~/.claude/settings.json. Если команда statusLine уже есть, сохраните её при интеграции AUM."
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn macos_statusline_helper_unavailable(self) -> &'static str {
+        match self {
+            Self::Uk => {
+                "Для ручного налаштування потрібна програма agent-usage-monitor-claude-bridge поруч із AUM у теці з підтримуваним шляхом."
+            }
+            Self::En => {
+                "Manual setup requires agent-usage-monitor-claude-bridge beside AUM in a supported path."
+            }
+            Self::Pl => {
+                "Ręczna konfiguracja wymaga programu agent-usage-monitor-claude-bridge obok AUM w obsługiwanej ścieżce."
+            }
+            Self::Ru => {
+                "Для ручной настройки нужна программа agent-usage-monitor-claude-bridge рядом с AUM в папке с поддерживаемым путём."
+            }
+        }
+    }
+
     pub fn claude_bridge_error(self) -> (&'static str, &'static str) {
         match self {
             Self::Uk => (

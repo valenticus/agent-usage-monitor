@@ -30,7 +30,7 @@ resvg = { version = "0.49", default-features = false }
 block2 = "0.6.2"
 libc = "0.2"
 objc2 = "0.6.5"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSAccessibility", "NSAccessibilityProtocols", "NSApplication", "NSAppearance", "NSBitmapImageRep", "NSButton", "NSClickGestureRecognizer", "NSColor", "NSColorSpace", "NSControl", "NSEvent", "NSGestureRecognizer", "NSImage", "NSImageRep", "NSMenu", "NSMenuItem", "NSRunningApplication", "NSScreen", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSTrackingArea", "NSView", "NSVisualEffectView", "NSWindow", "NSGraphics", "NSWorkspace", "objc2-core-foundation", "objc2-quartz-core", "block2"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSAccessibility", "NSAccessibilityProtocols", "NSApplication", "NSAppearance", "NSBitmapImageRep", "NSButton", "NSClickGestureRecognizer", "NSColor", "NSColorSpace", "NSControl", "NSEvent", "NSGestureRecognizer", "NSImage", "NSImageRep", "NSMenu", "NSMenuItem", "NSPasteboard", "NSRunningApplication", "NSScreen", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSTrackingArea", "NSView", "NSVisualEffectView", "NSWindow", "NSGraphics", "NSWorkspace", "objc2-core-foundation", "objc2-quartz-core", "block2"] }
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["CALayer"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSArray", "NSData", "NSDictionary", "NSDistributedNotificationCenter", "NSKeyValueObserving", "NSNotification", "NSObject", "NSOperation", "NSString", "block2"] }
 raw-window-handle.workspace = true
