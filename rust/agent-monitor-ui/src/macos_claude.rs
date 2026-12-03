@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use crate::claude_refresher::ClaudeRefreshFailure;
 use crate::macos_discovery::{
     BoundedCommandFailure, DirectoryTrustError, FileIdentity, current_architecture,
-    directory_trust, macho_architectures, run_bounded_command, run_bounded_command_with_options,
-    trusted_directory,
+    directory_trust, extension_metadata_matches, macho_architectures, read_extension_metadata,
+    run_bounded_command, run_bounded_command_with_options, trusted_directory,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -345,21 +345,15 @@ impl DiscoveredExecutable {
                 (None, None) => true,
                 _ => false,
             }
-            && match (&self.extension_catalog, &self.extension_registry_identity) {
-                (Some(root), Some(identity)) => {
-                    FileIdentity::read(&root.join("extensions.json")).as_ref() == Some(identity)
-                }
-                (None, None) => true,
-                _ => false,
-            }
-            && match (&self.extension_catalog, &self.obsolete_registry_identity) {
-                (Some(root), Some(identity)) => {
-                    FileIdentity::read(&root.join(".obsolete")).as_ref() == Some(identity)
-                }
-                (Some(root), None) => !root.join(".obsolete").exists(),
-                (None, None) => true,
-                _ => false,
-            }
+            && self.extension_catalog.as_ref().is_none_or(|root| {
+                extension_metadata_matches(
+                    &root.join("extensions.json"),
+                    self.extension_registry_identity.as_ref(),
+                ) && extension_metadata_matches(
+                    &root.join(".obsolete"),
+                    self.obsolete_registry_identity.as_ref(),
+                )
+            })
     }
 }
 
@@ -802,8 +796,8 @@ fn extension_candidate(
         Err(DirectoryTrustError::Untrusted) => return Err(DiscoveryError::UnsafeExecutable),
     }
     let registry_path = canonical_catalog.join("extensions.json");
-    let registry_bytes = match read_bounded_registry(&registry_path) {
-        Ok(bytes) => bytes,
+    let (registry_bytes, registry_identity) = match read_bounded_registry(&registry_path) {
+        Ok(document) => document,
         Err(DiscoveryError::Missing) => return Ok(None),
         Err(error) => return Err(error),
     };
@@ -815,7 +809,7 @@ fn extension_candidate(
     if entries.len() > EXTENSION_ENTRY_LIMIT {
         return Err(DiscoveryError::InvalidExtension);
     }
-    let obsolete = read_obsolete_registry(&canonical_catalog)?;
+    let (obsolete, obsolete_identity) = read_obsolete_registry(&canonical_catalog)?;
     let suffix = if cfg!(target_arch = "x86_64") {
         "darwin-x64"
     } else if cfg!(target_arch = "aarch64") {
@@ -894,14 +888,8 @@ fn extension_candidate(
     }
     control.check()?;
     let manifest_path = directory.join("package.json");
-    let metadata = fs::symlink_metadata(&manifest_path).map_err(map_candidate_io_error)?;
-    if !metadata.file_type().is_file() || metadata.len() > MAX_MANIFEST_BYTES {
-        return Err(DiscoveryError::InvalidExtension);
-    }
-    let bytes = fs::read(&manifest_path).map_err(map_candidate_io_error)?;
-    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
-        return Err(DiscoveryError::InvalidExtension);
-    }
+    let (bytes, manifest_identity) = read_extension_metadata(&manifest_path, MAX_MANIFEST_BYTES)
+        .map_err(map_extension_metadata_error)?;
     let manifest: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|_| DiscoveryError::InvalidExtension)?;
     if manifest.get("publisher").and_then(|value| value.as_str()) != Some(EXTENSION_PUBLISHER)
@@ -924,62 +912,47 @@ fn extension_candidate(
     found.extension_catalog = Some(canonical_catalog.clone());
     found.extension_catalog_identity =
         Some(FileIdentity::read(&canonical_catalog).ok_or(DiscoveryError::InvalidExtension)?);
-    found.extension_registry_identity = Some(
-        FileIdentity::read(&canonical_catalog.join("extensions.json"))
-            .ok_or(DiscoveryError::InvalidExtension)?,
-    );
-    found.obsolete_registry_identity = FileIdentity::read(&canonical_catalog.join(".obsolete"));
+    found.extension_manifest_identity = Some(manifest_identity);
+    found.extension_registry_identity = Some(registry_identity);
+    found.obsolete_registry_identity = obsolete_identity;
     verifier.verify_signature(&found.path, control)?;
     verifier.supports_usage_command(&found.path, control)?;
     Ok(Some(found))
 }
 
-fn read_bounded_registry(path: &Path) -> Result<Vec<u8>, DiscoveryError> {
-    let metadata = fs::symlink_metadata(path).map_err(map_candidate_io_error)?;
-    if !metadata.file_type().is_file()
-        || metadata.len() > MAX_EXTENSION_REGISTRY_BYTES
-        || metadata.mode() & 0o022 != 0
-        || (metadata.uid() != unsafe { libc::geteuid() } && metadata.uid() != 0)
-    {
-        return Err(DiscoveryError::InvalidExtension);
+fn map_extension_metadata_error(error: std::io::Error) -> DiscoveryError {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => DiscoveryError::Missing,
+        std::io::ErrorKind::PermissionDenied => DiscoveryError::PermissionDenied,
+        _ => DiscoveryError::InvalidExtension,
     }
-    let canonical = fs::canonicalize(path).map_err(map_candidate_io_error)?;
-    if !canonical.starts_with(path.parent().ok_or(DiscoveryError::InvalidExtension)?) {
-        return Err(DiscoveryError::InvalidExtension);
-    }
-    let bytes = fs::read(canonical).map_err(map_candidate_io_error)?;
-    if bytes.len() as u64 > MAX_EXTENSION_REGISTRY_BYTES {
-        return Err(DiscoveryError::InvalidExtension);
-    }
-    Ok(bytes)
+}
+
+fn read_bounded_registry(path: &Path) -> Result<(Vec<u8>, FileIdentity), DiscoveryError> {
+    read_extension_metadata(path, MAX_EXTENSION_REGISTRY_BYTES)
+        .map_err(map_extension_metadata_error)
 }
 
 fn read_obsolete_registry(
     catalog: &Path,
-) -> Result<std::collections::HashMap<String, bool>, DiscoveryError> {
-    let path = catalog.join(".obsolete");
-    let bytes = match read_bounded_registry(&path) {
-        Ok(bytes) => bytes,
-        Err(DiscoveryError::Missing) => return Ok(std::collections::HashMap::new()),
+) -> Result<
+    (
+        std::collections::HashMap<String, bool>,
+        Option<FileIdentity>,
+    ),
+    DiscoveryError,
+> {
+    let (bytes, identity) = match read_bounded_registry(&catalog.join(".obsolete")) {
+        Ok(document) => document,
+        Err(DiscoveryError::Missing) => return Ok(Default::default()),
         Err(error) => return Err(error),
     };
-    let entries: serde_json::Value =
+    let entries: std::collections::HashMap<String, bool> =
         serde_json::from_slice(&bytes).map_err(|_| DiscoveryError::InvalidExtension)?;
-    let entries = entries
-        .as_object()
-        .ok_or(DiscoveryError::InvalidExtension)?;
     if entries.len() > EXTENSION_ENTRY_LIMIT {
         return Err(DiscoveryError::InvalidExtension);
     }
-    entries
-        .iter()
-        .map(|(name, value)| {
-            value
-                .as_bool()
-                .map(|obsolete| (name.clone(), obsolete))
-                .ok_or(DiscoveryError::InvalidExtension)
-        })
-        .collect()
+    Ok((entries, Some(identity)))
 }
 
 fn version_precedence(left: &semver::Version, right: &semver::Version) -> std::cmp::Ordering {
@@ -1682,6 +1655,51 @@ mod tests {
             .unwrap();
         assert_eq!(second.version.as_deref(), Some("2.1.334"));
         assert_ne!(first.path, second.path);
+    }
+
+    #[tokio::test]
+    async fn registry_replaced_during_verification_is_not_cached() {
+        struct ReplaceRegistry(PathBuf);
+
+        impl ExecutableVerifier for ReplaceRegistry {
+            fn verify_signature(
+                &self,
+                _: &Path,
+                _: &DiscoveryControl,
+            ) -> Result<(), DiscoveryError> {
+                let replacement = self.0.with_extension("replacement");
+                fs::write(&replacement, "[]").unwrap();
+                fs::rename(replacement, &self.0).unwrap();
+                Ok(())
+            }
+
+            fn supports_usage_command(
+                &self,
+                _: &Path,
+                _: &DiscoveryControl,
+            ) -> Result<(), DiscoveryError> {
+                Ok(())
+            }
+        }
+
+        let temp = tempfile::Builder::new()
+            .prefix("aum-claude-test-")
+            .tempdir_in(std::env::var_os("HOME").unwrap())
+            .unwrap();
+        let context = context(Some(temp.path().into()), None, "/".into());
+        let catalog = context.extension_catalog.as_ref().unwrap();
+        extension(catalog, "2.1.334");
+        let validator = Arc::new(ReplaceRegistry(catalog.join("extensions.json")));
+        let result = DiscoveryCache::default()
+            .resolve_using(
+                None,
+                CancellationToken::new(),
+                context,
+                validator,
+                Instant::now(),
+            )
+            .await;
+        assert_eq!(result.unwrap_err(), DiscoveryError::UnsafeExecutable);
     }
 
     #[tokio::test]

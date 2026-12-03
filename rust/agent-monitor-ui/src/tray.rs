@@ -333,8 +333,10 @@ static TRAY_FAILURE_LOG: OnceLog = OnceLog::new();
 
 /// A latch that lets the first failure of an outage be logged and reports
 /// when the outage ended. Lock-free; safe from any thread.
+#[cfg(any(windows, test))]
 pub(crate) struct OnceLog(std::sync::atomic::AtomicBool);
 
+#[cfg(any(windows, test))]
 impl OnceLog {
     pub(crate) const fn new() -> Self {
         Self(std::sync::atomic::AtomicBool::new(false))
@@ -354,6 +356,7 @@ impl OnceLog {
 /// `WM_POWERBROADCAST` codes that mean the system has resumed. Windows sends
 /// `PBT_APMRESUMEAUTOMATIC` on every resume and `PBT_APMRESUMESUSPEND` as well
 /// when the resume was user-initiated; callers coalesce the two.
+#[cfg(any(windows, test))]
 pub(crate) fn is_resume_notification(code: usize) -> bool {
     const PBT_APMRESUMESUSPEND: usize = 0x0007;
     const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;

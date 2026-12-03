@@ -27,9 +27,13 @@ use objc2_user_notifications::{
     UNUserNotificationCenterDelegate,
 };
 
+#[cfg(windows)]
 pub const APP_USER_MODEL_ID: &str = "Valenticus.AgentUsageMonitor";
+#[cfg(windows)]
 pub const DISPLAY_NAME: &str = "AgentUsageMonitor";
+#[cfg(windows)]
 const ICON_FILE: &str = "notification-icon.png";
+#[cfg(windows)]
 const ICON_SIZE: u32 = 256;
 
 #[cfg(target_os = "macos")]
@@ -314,18 +318,22 @@ pub fn initialize_macos() -> bool {
     install_macos_notification_delegate(&UNUserNotificationCenter::currentNotificationCenter())
 }
 
-/// Detaches the weak system delegate before the Slint event loop exits, then
-/// releases AUM's strong main-thread ownership. Pending request completions
-/// own their Rust callbacks independently and remain safe to finish or drop.
+/// Detaches an installed delegate before releasing AUM's strong ownership.
 #[cfg(target_os = "macos")]
 pub fn shutdown_macos() {
-    use objc2_user_notifications::UNUserNotificationCenter;
-
     if objc2_foundation::MainThreadMarker::new().is_some() {
-        UNUserNotificationCenter::currentNotificationCenter().setDelegate(None);
-        MACOS_NOTIFICATION_DELEGATE.with(|slot| {
-            slot.borrow_mut().take();
+        clear_macos_notification_delegate(|| {
+            objc2_user_notifications::UNUserNotificationCenter::currentNotificationCenter()
+                .setDelegate(None);
         });
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn clear_macos_notification_delegate(detach: impl FnOnce()) {
+    let installed = MACOS_NOTIFICATION_DELEGATE.with(|slot| slot.borrow_mut().take());
+    if let Some(_delegate) = installed {
+        detach();
     }
 }
 
@@ -748,6 +756,7 @@ pub fn show(title: &str, message: &str, duration_seconds: u16, tag: &str) -> Res
 
 /// Stable short tag for a notification title (FNV-1a), so a repeated alert
 /// or Test replaces its previous toast rather than piling up.
+#[cfg(any(windows, test))]
 pub fn tag_for(title: &str) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in title.bytes() {
@@ -772,6 +781,13 @@ mod macos_tests {
     use objc2_user_notifications::{UNAlertStyle, UNAuthorizationStatus, UNNotificationSetting};
     use std::collections::HashSet;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn notification_shutdown_skips_native_service_when_startup_did_not_install_delegate() {
+        super::clear_macos_notification_delegate(|| {
+            panic!("shutdown must not look up the native service without an installed delegate");
+        });
+    }
 
     #[test]
     fn permission_prompt_is_available_only_from_an_explicit_test_action() {
@@ -1060,6 +1076,7 @@ mod macos_tests {
     }
 }
 
+#[cfg(any(windows, test))]
 fn escape_xml(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for character in value.chars() {

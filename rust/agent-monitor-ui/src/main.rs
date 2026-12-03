@@ -104,8 +104,11 @@ thread_local! {
     static PREVIEW_WINDOW: RefCell<Option<slint::Weak<MainWindow>>> = const { RefCell::new(None) };
 }
 
+#[cfg(any(windows, test))]
 const SETTINGS_MARGIN_LOGICAL: f32 = 16.0;
+#[cfg(any(windows, test))]
 const SETTINGS_CAPTION_LOGICAL: f32 = 32.0;
+#[cfg(any(windows, test))]
 const SETTINGS_MIN_HEIGHT_LOGICAL: f32 = 420.0;
 
 #[cfg(any(debug_assertions, test))]
@@ -205,6 +208,7 @@ struct SettingsScreenSignature {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct SettingsLayoutSnapshot {
+    #[cfg(windows)]
     screen: Option<SettingsScreenSignature>,
     size_ownership: SettingsSizeOwnership,
 }
@@ -212,6 +216,7 @@ struct SettingsLayoutSnapshot {
 impl SettingsLayoutSnapshot {
     const fn new() -> Self {
         Self {
+            #[cfg(windows)]
             screen: None,
             size_ownership: SettingsSizeOwnership::new(),
         }
@@ -279,12 +284,14 @@ impl SettingsSizeOwnership {
 /// on the monitor under the cursor; a visible window is fitted on the monitor
 /// that contains it, so a post-show remeasure cannot follow the mouse to
 /// another display.
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsMonitor {
     Cursor,
     Window,
 }
 
+#[cfg(any(windows, test))]
 fn settings_fit_monitor(window_visible: bool) -> SettingsMonitor {
     if window_visible {
         SettingsMonitor::Window
@@ -293,6 +300,7 @@ fn settings_fit_monitor(window_visible: bool) -> SettingsMonitor {
     }
 }
 
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct SettingsGeometry {
     width: f32,
@@ -1019,8 +1027,52 @@ fn macos_sync_appearance(settings: &AppSettings) -> bool {
     true
 }
 
+#[cfg(all(target_os = "macos", any(debug_assertions, test)))]
+fn validate_synthetic_settings(path: &Path, fixture: &Path) -> Result<(), &'static str> {
+    let settings = settings::load(path).map_err(|_| "settings_invalid")?;
+    if !fixture.is_absolute()
+        || !fixture.is_file()
+        || fixture.canonicalize().ok().as_deref() != Some(fixture)
+        || settings
+            .macos_codex_executable_override
+            .as_deref()
+            .map(Path::new)
+            != Some(fixture)
+    {
+        return Err("fixture_override_invalid");
+    }
+    if !settings.codex_enabled
+        || settings.claude_enabled
+        || settings.claude_cli_refresh_enabled
+        || settings.macos_claude_bridge_enabled
+        || settings.automatic_update_checks_enabled
+        || settings.alerts_enabled
+    {
+        return Err("synthetic_settings_required");
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    if let Some(fixture) = args
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--qa-validate-synthetic-settings="))
+    {
+        let result = settings::settings_path()
+            .ok_or("settings_unavailable")
+            .and_then(|path| validate_synthetic_settings(&path, Path::new(fixture)));
+        match result {
+            Ok(()) => eprintln!("QA_SYNTHETIC_SETTINGS: valid"),
+            Err(reason) => {
+                eprintln!("QA_SYNTHETIC_SETTINGS: {reason}");
+                std::process::exit(2);
+            }
+        }
+        return Ok(());
+    }
+
     #[cfg(all(target_os = "macos", debug_assertions))]
     if args.iter().any(|arg| arg == "--qa-claude-discovery") {
         let discovery = macos_claude::MacosClaudeDiscovery::new(None);
@@ -3372,10 +3424,12 @@ fn startup_text(labels: &localization::SettingsStrings, text: StartupText) -> &'
 /// Windows: at launch it is only read (asynchronously, see
 /// `launch_startup_request`), and it is enabled solely by the user's own
 /// toggle. Without confirmed package identity nothing is written either.
+#[cfg(any(not(target_os = "macos"), test))]
 fn launch_reconcile_writes_registration(state: packaged::PackageState) -> bool {
     state == packaged::PackageState::Unpackaged
 }
 
+#[cfg(not(target_os = "macos"))]
 fn reconcile_autostart(config: &SharedSettings, path: &Path) {
     let _mutation = settings_mutation_guard();
     if packaged::is_packaged() {
@@ -3635,11 +3689,21 @@ async fn refresh_loop<P>(
                 let next = updated_settings.codex_enabled;
                 if next && !enabled {
                     enabled = true;
-                    refresh_codex(&provider, &mut state, &context, &cancellation, None).await;
+                    refresh_codex(
+                        &provider, &mut state, &context, &cancellation, None,
+                        #[cfg(target_os = "macos")]
+                        (&mut enabled, settings.clone()),
+                    ).await;
+                    #[cfg(target_os = "macos")]
+                    interval.reset();
                 } else { enabled = next; }
             },
             _ = interval.tick(), if enabled => {
-                refresh_codex(&provider, &mut state, &context, &cancellation, None).await;
+                refresh_codex(
+                        &provider, &mut state, &context, &cancellation, None,
+                        #[cfg(target_os = "macos")]
+                        (&mut enabled, settings.clone()),
+                    ).await;
             }
             request = refresh_requests.recv() => {
                 if request.is_none() { break; }
@@ -3648,7 +3712,11 @@ async fn refresh_loop<P>(
                     if skip_redundant_resume_refresh(request.origin, state.snapshot().last_success_unix_seconds, now_unix()) {
                         eprintln!("REFRESH: skipped id={} provider=codex reason=already_refreshed_after_resume", request.id);
                     } else {
-                        refresh_codex(&provider, &mut state, &context, &cancellation, Some(request.id)).await;
+                        refresh_codex(
+                            &provider, &mut state, &context, &cancellation, Some(request.id),
+                            #[cfg(target_os = "macos")]
+                            (&mut enabled, settings.clone()),
+                        ).await;
                     }
                     // After sleep the 5-minute tick can be overdue and ready at the
                     // same moment; restarting it here keeps it from repeating the
@@ -3667,19 +3735,60 @@ async fn refresh_loop<P>(
     }
 }
 
+#[cfg(target_os = "macos")]
+async fn read_codex_while_enabled<P: RateLimitProvider>(
+    provider: &P,
+    cancellation: &CancellationToken,
+    mut settings: watch::Receiver<AppSettings>,
+) -> Option<
+    Result<
+        Vec<agent_usage_monitor_core::RateLimitSnapshot>,
+        agent_usage_monitor_core::ProviderError,
+    >,
+> {
+    if !settings.borrow_and_update().codex_enabled || cancellation.is_cancelled() {
+        return None;
+    }
+    let operation_cancel = cancellation.child_token();
+    let operation = provider.read_rate_limits(operation_cancel.clone());
+    tokio::pin!(operation);
+    loop {
+        tokio::select! {
+            result = &mut operation => {
+                return (settings.borrow().codex_enabled && !cancellation.is_cancelled())
+                    .then_some(result);
+            }
+            changed = settings.changed() => {
+                if changed.is_err() || !settings.borrow_and_update().codex_enabled {
+                    operation_cancel.cancel();
+                    let _ = operation.await;
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 async fn refresh_codex<P: RateLimitProvider>(
     provider: &P,
     state: &mut ProviderState,
     context: &WorkerUiContext,
     cancellation: &CancellationToken,
     request_id: Option<u64>,
+    #[cfg(target_os = "macos")] (enabled, settings): (&mut bool, watch::Receiver<AppSettings>),
 ) {
     eprintln!(
         "REFRESH: started id={} provider=codex",
         request_id.map_or_else(|| "background".into(), |id| id.to_string())
     );
     let provider_started = std::time::Instant::now();
+    #[cfg(not(target_os = "macos"))]
     let result = provider.read_rate_limits(cancellation.child_token()).await;
+    #[cfg(target_os = "macos")]
+    let Some(result) = read_codex_while_enabled(provider, cancellation, settings).await else {
+        *enabled = false;
+        return;
+    };
     eprintln!(
         "PROVIDER_LATENCY: codex response_ms={}",
         provider_started.elapsed().as_millis()
@@ -4840,6 +4949,7 @@ fn activate_window(window: &slint::Window) {
     }
 }
 
+#[cfg(any(windows, test))]
 fn settings_geometry(
     requested_width: f32,
     requested_height: f32,
@@ -5398,6 +5508,160 @@ mod tests {
         }
 
         assert!(runtime.refresh(&snapshot, &settings, 102).is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn synthetic_settings_preflight_rejects_bad_language_and_discovery_fallback() {
+        let directory = tempfile::tempdir().unwrap();
+        let fixture = directory.path().canonicalize().unwrap().join("mock-codex");
+        std::fs::write(&fixture, []).unwrap();
+        let path = directory.path().join("settings.json");
+        let mut settings = serde_json::json!({
+            "language": "english",
+            "codex_enabled": true,
+            "claude_enabled": false,
+            "alerts_enabled": false,
+            "macos_codex_executable_override": fixture,
+        });
+        let store = |value: &serde_json::Value| {
+            std::fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
+        };
+
+        store(&settings);
+        assert_eq!(super::validate_synthetic_settings(&path, &fixture), Ok(()));
+        settings["language"] = "en".into();
+        store(&settings);
+        assert_eq!(
+            super::validate_synthetic_settings(&path, &fixture),
+            Err("settings_invalid")
+        );
+        settings["language"] = "english".into();
+        settings["macos_codex_executable_override"] = serde_json::Value::Null;
+        store(&settings);
+        assert_eq!(
+            super::validate_synthetic_settings(&path, &fixture),
+            Err("fixture_override_invalid")
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    struct FixtureCodex {
+        calls: tokio::sync::mpsc::UnboundedSender<()>,
+        wait_for_cancellation: bool,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl agent_usage_monitor_core::RateLimitProvider for FixtureCodex {
+        fn id(&self) -> &'static str {
+            "codex"
+        }
+
+        async fn read_rate_limits(
+            &self,
+            cancellation: tokio_util::sync::CancellationToken,
+        ) -> Result<
+            Vec<agent_usage_monitor_core::RateLimitSnapshot>,
+            agent_usage_monitor_core::ProviderError,
+        > {
+            self.calls.send(()).unwrap();
+            if self.wait_for_cancellation {
+                cancellation.cancelled().await;
+            }
+            Ok(Vec::new())
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn disabling_codex_cancels_and_discards_an_in_flight_result() {
+        let (calls, mut started) = tokio::sync::mpsc::unbounded_channel();
+        let provider = FixtureCodex {
+            calls,
+            wait_for_cancellation: true,
+        };
+        let settings = super::AppSettings {
+            codex_enabled: true,
+            ..Default::default()
+        };
+        let (config, updates) = tokio::sync::watch::channel(settings.clone());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let task = tokio::spawn(async move {
+            super::read_codex_while_enabled(&provider, &cancel, updates).await
+        });
+
+        started.recv().await.unwrap();
+        config
+            .send(super::AppSettings {
+                codex_enabled: false,
+                ..settings
+            })
+            .unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("disable stops the operation")
+            .unwrap();
+        assert!(
+            result.is_none(),
+            "completion after cancellation must be discarded"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn enabling_codex_does_not_consume_an_overdue_interval_tick() {
+        let (calls, mut started) = tokio::sync::mpsc::unbounded_channel();
+        let provider = FixtureCodex {
+            calls,
+            wait_for_cancellation: false,
+        };
+        let settings = super::AppSettings {
+            codex_enabled: false,
+            ..Default::default()
+        };
+        let (config, updates) = tokio::sync::watch::channel(settings.clone());
+        let (_manual, requests) = tokio::sync::mpsc::channel(1);
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let context = super::WorkerUiContext {
+            window: Default::default(),
+            settings_window: Default::default(),
+            current: std::sync::Arc::new(std::sync::Mutex::new(
+                super::adapter::UiSnapshot::unavailable(),
+            )),
+            config: std::sync::Arc::new(std::sync::Mutex::new(settings.clone())),
+            locale: std::sync::Arc::new(std::sync::Mutex::new(super::Locale::En)),
+            alerts: std::sync::Arc::new(std::sync::Mutex::new(super::AlertRuntime::new(
+                &settings, None,
+            ))),
+            notifier: None,
+        };
+        let task = tokio::spawn(super::refresh_loop(
+            provider,
+            context,
+            cancellation.clone(),
+            updates,
+            requests,
+        ));
+        tokio::task::yield_now().await;
+        config
+            .send(super::AppSettings {
+                codex_enabled: true,
+                ..settings
+            })
+            .unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), started.recv())
+            .await
+            .expect("enabling refreshes immediately")
+            .unwrap();
+        let repeated =
+            tokio::time::timeout(std::time::Duration::from_millis(100), started.recv()).await;
+        cancellation.cancel();
+        task.await.unwrap();
+        assert!(
+            repeated.is_err(),
+            "enabling must reset the already-due interval tick"
+        );
     }
 
     #[test]

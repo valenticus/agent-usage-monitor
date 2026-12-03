@@ -543,3 +543,88 @@ The coordinator accepted the remediation. The pre-commit review on `feat/macos` 
 The first Windows CI run passed formatting and static MSIX validation, then stopped at Clippy before running tests. It flagged the macOS notification identifier as dead code in the Windows binary and the shared alert delivery signature for its argument count. The follow-up compiles the identifier only on macOS and in tests and documents the narrow Clippy allowance for the shared delivery entry point. The Windows alert refresh and delivery logic are unchanged. The follow-up push triggers the complete Windows CI gate again.
 
 M7 packaged-app acceptance remains mandatory for actual Notification Center delivery, foreground/background presentation, the Settings test action, permission grant/denial/subsequent authorization, suppressed-event recovery without duplicates, and shutdown while native callbacks are pending. These code-level tests do not claim those native runtime outcomes.
+
+## M6.5 · macOS reliability and performance hardening
+
+The working tree started clean on `feat/macos` at `77e40670e2fcc0791a76f6e8c399554f27a7c32d`, matching the upstream and the remote branch tip. The [accepted baseline Windows run](https://github.com/valenticus/agent-usage-monitor/actions/runs/47144326175) passed 274 tests, including all three M6.4 application runtime alert regressions, Clippy, and the Windows build.
+
+### Discovery and refresh reliability
+
+- Codex previously selected the newest matching directory, which could run an obsolete executable after a VS Code extension rollback. It now selects the sole active matching registration in `extensions.json`, excludes folders marked in `.obsolete`, and fails closed on multiple active candidates or invalid selected metadata. An absent registry leaves the VS Code fallback unavailable. Explicit override, standalone, and trusted PATH precedence remain as before. The extension candidate still checks executable ownership and mode, Mach-O architecture, canonical containment, strict Apple-chain OpenAI Team ID, and the bounded app-server help check.
+- Both providers bind bounded metadata reads to the file identity recorded from the same descriptor. The shared reader requires a regular trusted-owner file with no group/other write permission, rejects symlinks, and bounds the read even if the file grows. Codex rechecks the verified executable and extension identities before publishing a successful resolution. Claude retains its existing selection and verification policy, with its post-verification check now comparing the registry and manifest identities captured while reading. Cached identities include owner and change time. Cache hits reuse verification. Executable replacement, manifest or registry changes, and changes to `.obsolete` invalidate the relevant extension cache. Existing process-group cleanup, discovery deadlines and failure throttling remain in place.
+- On macOS, disabling Codex cancels the existing operation and awaits cleanup before discarding its result. Enabling Codex refreshes once immediately and resets the interval so the initial overdue tick cannot run a second request. The five-minute interval and Windows refresh code remain intact. Each provider has one worker with serialized requests. The existing timer/manual paths, one-slot queues, wake delay and recent-success suppression remain. Claude's CLI scheduler already cancels on provider or CLI opt-out and retains its failure cooldown. Stale data continues to come from the last successful observation, with the existing 900-second threshold.
+- Release shutdown testing reproduced an unbundled-app crash in both the accepted baseline and the M6.5 performance build. Crash reports identify `shutdown_macos` calling `UNUserNotificationCenter.currentNotificationCenter()` even though startup skipped notification setup for the missing bundle identity. Teardown now calls the native detach only when AUM holds a delegate installed at startup and retains that delegate through the detach. A regression verifies teardown leaves the native service untouched when no delegate was installed. Native delivery and authorization paths are unchanged.
+- Six synthetic regressions cover Codex registry rollback and obsolete-list invalidation, Codex executable replacement during verification, Claude registry replacement during verification, macOS Codex disable/cancel/discard, re-enable with an already-due interval tick, and notification teardown without an installed delegate. Existing tests cover timeout, process-group cancellation and reaping, resolver cache reuse and failure recovery, wake request suppression, provider-state retention and stale snapshots. No new parser, UI, timer cadence or notification behavior was introduced.
+
+The installed active registry entries on this Intel Mac were Codex extension `26.51123.101703` and Claude Code extension `2.1.335`. Both selected binaries were x86_64 Mach-O and independently passed their strict all-architecture Apple signature requirements (16.79 s and 19.88 s respectively). The installed binary checks invoked only the system signature and file inspection tools. The resolver cache tests exercised repeated calls with mock verifiers and confirmed that cache hits avoid repeated verification.
+
+### Deferred evidence and release gates
+
+| Classification | Items |
+| --- | --- |
+| Safe to resolve in M6.5 | Codex registry rollback and invalidation, metadata replacement during verification, prompt Codex runtime disable and single re-enable refresh, unbundled notification teardown, and safe platform gating. |
+| Requires real-account evidence | Exact rejected Claude weekly reset text, direct quota-bearing Claude status-line delivery from a real session, graphical VS Code-panel delivery, and current live CLI compatibility. Existing quota values and reset parser behavior stay as accepted. |
+| Requires M7 packaging | Stable bundle identity, signing/notarization, native foreground and background Notification Center delivery, Settings Test, permission transitions, suppressed-event recovery, and pending notification callback shutdown. |
+| Requires physical or platform QA | Apple Silicon discovery and resource measurements, Windows EXE/MSIX runtime smoke tests, native sleep/wake on the target systems, and multi-display placement. |
+
+The five-minute cadence, recent-success wake suppression, queue coalescing, timeout and cleanup paths were reviewed against the scheduler and shared process tests. The release QA fixture exercises the actual macOS Codex worker and models a transport interruption by terminating its local RPC stream. Accepted tests exercise Claude's separate opt-in scheduler, stale snapshot behavior, and preservation of one provider's data when the other fails. Simultaneous native live-provider operation and physical sleep/wake were outside the synthetic run.
+
+### Validation and measurement status
+
+The locked offline Intel macOS test run passed **393 tests** (57 Core, 3 bridge helper, 333 UI), preserving all 387 accepted tests. The locked offline all-target check passed with 62 app-target and 28 test-target warnings, down from 79 and 34 in the accepted baseline. Platform gates cover Windows Settings geometry, startup reconciliation, notification helpers and selected tray helpers. Test-only builds retain the previously accepted cross-platform tests. No global lint allowances were added. Formatting, locked offline release build and the Git whitespace check also passed.
+
+### Intel macOS release measurements
+
+The baseline and the M6.5 performance build, measured before the teardown guard, used separate temporary profiles and the same synthetic native Mach-O Codex executable. Claude and alerts were disabled. The fixture handled the production app-server RPC exchange locally and provided successful, interrupted and hanging responses. Samples use `ps` CPU and RSS, `ps -M` thread count, and direct child count. The baseline run used an outbound-network-denying launch profile. The corrected run used a validated fixture override, restricted PATH and an empty extension/install search in its isolated home so it could also exercise normal process group shutdown. Each build was measured once under these different launch conditions. There is no baseline physical-footprint measurement. The RSS difference cannot be confidently attributed to M6.5.
+
+| Activity | Baseline CPU / RSS / threads / children | M6.5 CPU / RSS / threads / children |
+| --- | --- | --- |
+| Menu Bar idle, before interaction | 0.0% / 81.3–81.4 MiB / 5–9 / 0 | 0.0% / 84.8–84.9 MiB / 5–8 / 0 |
+| Five hover previews | 0.2–0.4% / 82.0–82.9 MiB / 7–8 / 0 | 0.3–0.8% / 81.6–82.5 MiB / 6–8 / 0 |
+| Five Main Usage interactions | 0.1–0.4% / 85.8–86.8 MiB / 8 / 0 | 0.2–0.4% / 85.2–86.9 MiB / 8 / 0 |
+| Five Settings interactions | 0.0–0.3% / 114.4–115.0 MiB / 8 / 0 | 0.4–0.8% / 114.4–135.1 MiB / 9 / 0 |
+| Three manual synthetic refreshes in flight | 0.1–0.9% / 115.1 MiB / 7–8 / 1 | 1.1–3.3% / 135.2–135.3 MiB / 9 / 1 |
+| Extended idle after interactions | 0.0% / 115.0–115.2 MiB / 5–8 / 0 | 0.0% / 128.9–129.1 MiB / 5–9 / 0 |
+| SIGTERM with stalled provider and descendant, before the teardown fix | 1.9% / 115.1 MiB / 7 / 1 | 2.0% / 129.0 MiB / 7 / 1 |
+
+WindowServer confirmed all five Main Usage open/close cycles and all five Settings open/close cycles on the corrected release. Before interaction, both builds were within the historical 73–93 MiB RSS range. The corrected run showed a higher resident step during Settings, then leveled off. Two `vmmap` samples over four minutes apart recorded the same 26.7 MiB physical footprint and 16.6 MiB of default-zone allocations, with 37.7 MiB resident in reusable large-allocation regions. The observed plateau and allocator readings show no evidence of a leak in this run. They do not prove the absence of a leak. Source review found the shared one-minute countdown and freshness update, existing five-minute provider cadence, and event-driven hover timers. The Windows high-frequency presentation timers remain gated.
+
+Both performance runs completed successful manual refreshes, published a synthetic transport failure, recovered on the next manual refresh and returned to zero children. On M6.5, the automatic fixture execution began approximately 300 seconds after the final manual refresh completed. The shutdown samples include one direct helper and its separate descendant. Both pre-fix runs removed the provider processes (1.046 s baseline and 0.837 s M6.5) and then exited via SIGSEGV in notification teardown. The final release passed three isolated SIGTERM runs with the provider and its descendant blocked in startup RPC. The app exited with code 0 in 0.069–0.185 s and both fixture processes were gone in all three runs. Immediately before SIGTERM these fresh launches sampled 45.6–72.4% startup CPU, 79.1–86.7 MiB RSS, 8–9 threads, one direct child and one descendant. These startup samples are distinct from the warm shutdown row.
+
+Darwin reported `EPERM` while signaling already-exited provider leaders. A local process-group control reproduced the diagnostic for an exited `true` process and successfully signaled a live `sleep` group. The fixture logs and PID checks confirmed successful reaping. The existing provider cleanup code was retained.
+
+### Final audit remediation
+
+The independent audit passed with conditions and independently ran all 393 tests from the initial M6.5 work. F6 adds an application resolver regression that atomically replaces Codex's `extensions.json` during signature verification. Resolution rejects the old selection as untrusted, leaves the success cache empty, and then reports the extension unavailable when the replacement registry is read after the failure cooldown.
+
+#### Installed executable probes
+
+Both existing debug discovery-only entry points passed through the production resolver and its final identity check on Intel macOS. The probe environment was restricted to a temporary home and directory, a system-only PATH, and a link to the installed VS Code catalog. The sandbox denied networking. Only the existing signature, version and help diagnostics ran. Neither probe initiated a provider request or an account operation.
+
+| Provider | Sanitized source and architecture | First resolution | Second resolution |
+| --- | --- | --- | --- |
+| Codex | VS Code extension, x86_64 | 16,908 ms | 0 ms reported, verified cache reuse |
+| Claude Code 2.1.335 | VS Code extension, x86_64 | 23,435 ms | 0 ms reported, verified cache reuse |
+
+#### Fail-closed synthetic QA preflight
+
+The preliminary performance launch used `"language": "en"` instead of `"english"`. The production loader rejected it, and application startup used default settings with Codex enabled and settings writes disabled. With no fixture override loaded, the worker used automatic discovery and logged a failed refresh. The records cannot establish whether the installed CLI contacted a provider. The launch was stopped and excluded from measurements. Later benchmark refreshes used the local fixture only. Production fallback remains unchanged.
+
+Use one private, disposable home and temporary directory per run. Start from an empty extension catalog and use a fixture executable built from reviewed local source. Use its canonical absolute path as `macos_codex_executable_override`. Enable Codex only. Disable Claude, background CLI refresh, the macOS Claude bridge, alerts, and update checks in the temporary settings. Use `env -i` to supply only the isolated `HOME`, `TMPDIR`, a restricted system-only `PATH`, and the local fixture's inputs. Keep the environment identical across preflight and launch. Do not copy real extensions or provider configuration into this home.
+
+1. With that environment, run the debug app with `--qa-validate-synthetic-settings=<canonical fixture path>`. It calls the production settings loader against the same path the release app will read. Invalid settings, a missing or mismatched fixture override, or unsafe feature switches exit nonzero before any worker starts. Require exit 0 and `QA_SYNTHETIC_SETTINGS: valid`. Treat any other result as an aborted measurement.
+2. Before any release launch, enforce and test an OS sandbox policy that denies network access and denies executable launches except the canonical release app and local fixture. On the Intel QA host the `sandbox-exec` policy used `(version 1)`, `(allow default)`, `(deny network*)`, `(deny process-exec)`, and `(allow process-exec (literal "<release app>") (literal "<fixture>"))`. Use exact file paths, with proper escaping for sandbox string literals. Verify the fixture can run its local help check and that an unrelated executable such as `/usr/bin/false` fails at exec with an explicit sandbox denial. Confirm the override still names the allowed fixture. Abort if these checks fail. The allowlist keeps installed provider executables from launching even if settings become invalid after the preflight.
+3. Launch the release app under the verified policy with the same isolated environment. Verify that the recorded child is the intended fixture and that it exchanges only synthetic data. Label the launch policy in the measurements because sandboxing can affect comparisons and process diagnostics.
+
+#### Deferred audit findings
+
+- **F3:** Windows retains its existing scheduling. A disabled Codex interval can still be overdue when Windows re-enables it, which can run a periodic refresh soon after the immediate refresh. The macOS timer reset does not apply to Windows.
+- **F4:** Codex RPC has a 15-second request timeout and a five-second cleanup budget. Claude's CLI operation has a 90-second deadline, with a two-second macOS cleanup wait after cancellation, timeout, or process I/O failure. Discovery uses a 120-second deadline with individual verifier limits and a two-second cancellation cleanup wait. The discovery wait bounds how long the caller waits, and synchronous filesystem operations in the blocking task can outlive that wait. Process-group cleanup targets the group and reaps its leader. The provider worker join on application shutdown is separate from these budgets.
+- **F5:** M7 must verify that a bundled app detaches an installed notification delegate before releasing it, including shutdown with native callbacks in flight.
+- **F7:** Both VS Code fallbacks consult the default `~/.vscode/extensions` catalog. VS Code Insiders, alternate extension roots and profile-specific extension registrations require separate evidence and support.
+
+#### Final validation
+
+The hardened procedure rejected the invalid language before starting workers, accepted the explicit fixture profile through the production loader, and enforced both the exec allowlist and network policy. A sandboxed release run exchanged one synthetic RPC response with the fixture and exited cleanly on SIGTERM.
+
+All five requested checks passed on Intel macOS with the lockfile and offline mode enforced for check, test and build. The workspace passed **395 tests** (57 Core, 3 bridge helper and 335 UI), preserving all 393 independently accepted tests. The final all-target check emitted 62 app-target and 28 test-target warnings, and the release build emitted 62 warnings. The accepted 274-test Windows baseline remains the pre-push reference. The same Windows workflow gates finalization on formatting, Clippy, tests, build and static MSIX validation.

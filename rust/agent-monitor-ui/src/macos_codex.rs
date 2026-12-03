@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::macos_discovery::{
-    FileIdentity, current_architecture, macho_architectures,
-    run_bounded_command as run_discovery_command, trusted_directory,
+    FileIdentity, current_architecture, extension_metadata_matches, macho_architectures,
+    read_extension_metadata, run_bounded_command as run_discovery_command, trusted_directory,
 };
 use agent_usage_monitor_core::{
     CodexAppServerClient, CodexClientConfig, ProviderError, RateLimitProvider, RateLimitSnapshot,
@@ -30,6 +30,8 @@ const CODESIGN_DEADLINE: Duration = Duration::from_secs(90);
 const COMPATIBILITY_DEADLINE: Duration = Duration::from_secs(5);
 const PATH_ENTRY_LIMIT: usize = 128;
 const EXTENSION_ENTRY_LIMIT: usize = 1024;
+const MAX_REGISTRY_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct DiscoveryError {
@@ -58,6 +60,8 @@ struct DiscoveredExecutable {
     extension_manifest_identity: Option<FileIdentity>,
     extension_catalog_root: Option<PathBuf>,
     extension_catalog_identity: Option<FileIdentity>,
+    registry_identity: Option<FileIdentity>,
+    obsolete_identity: Option<FileIdentity>,
 }
 
 impl DiscoveredExecutable {
@@ -84,6 +88,15 @@ impl DiscoveredExecutable {
                 (None, None) => true,
                 _ => false,
             }
+            && self.extension_catalog_root.as_ref().is_none_or(|root| {
+                extension_metadata_matches(
+                    &root.join("extensions.json"),
+                    self.registry_identity.as_ref(),
+                ) && extension_metadata_matches(
+                    &root.join(".obsolete"),
+                    self.obsolete_identity.as_ref(),
+                )
+            })
     }
 }
 
@@ -377,6 +390,15 @@ impl DiscoveryCache {
             }
         };
 
+        let result = result.and_then(|executable| {
+            executable
+                .still_current()
+                .then_some(executable)
+                .ok_or(error(
+                    "codex_untrusted",
+                    "The Codex executable or extension metadata changed during discovery.",
+                ))
+        });
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match result {
             Ok(executable) => {
@@ -709,6 +731,8 @@ fn validate_candidate(
         extension_manifest_identity,
         extension_catalog_root: None,
         extension_catalog_identity: None,
+        registry_identity: None,
+        obsolete_identity: None,
     })
 }
 
@@ -717,74 +741,107 @@ fn extension_candidate(
     verifier: &dyn ExecutableVerifier,
     control: &DiscoveryControl,
 ) -> Result<Option<DiscoveredExecutable>, DiscoveryError> {
-    let entries = match fs::read_dir(root) {
-        Ok(entries) => entries,
-        Err(failure) if failure.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => {
-            return Err(error(
-                "codex_extension_metadata_invalid",
-                "Official Codex extension directory cannot be read.",
-            ));
-        }
+    let invalid = || {
+        error(
+            "codex_extension_metadata_invalid",
+            "Official Codex extension metadata is invalid or unreadable.",
+        )
     };
-    let (suffix, inner_arch) = extension_arch_paths();
-    let prefix = format!("{EXTENSION_PUBLISHER}.{EXTENSION_NAME}-");
-    let platform_suffix = format!("-{suffix}");
-    let mut candidates = Vec::new();
-    for (count, entry) in entries.enumerate() {
-        control.check()?;
-        if count >= EXTENSION_ENTRY_LIMIT {
-            return Err(error(
-                "codex_discovery_timeout",
-                "Codex extension directory contains too many entries.",
-            ));
-        }
-        let directory = entry
-            .map_err(|_| {
-                error(
-                    "codex_extension_metadata_invalid",
-                    "Official Codex extension directory cannot be read.",
-                )
-            })?
-            .path();
-        let Some(name) = directory.file_name().and_then(|name| name.to_str()) else {
-            continue;
+    let canonical_root = match fs::canonicalize(root) {
+        Ok(root) => root,
+        Err(failure) if failure.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(invalid()),
+    };
+    if !trusted_directory(&canonical_root) {
+        return Err(error(
+            "codex_untrusted",
+            "Official Codex extension is in an untrusted location.",
+        ));
+    }
+    let catalog_identity = FileIdentity::read(&canonical_root).ok_or_else(invalid)?;
+    let (registry, registry_identity) = match read_extension_metadata(
+        &canonical_root.join("extensions.json"),
+        MAX_REGISTRY_BYTES,
+    ) {
+        Ok(registry) => registry,
+        Err(failure) if failure.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(invalid()),
+    };
+    let entries: Vec<serde_json::Value> =
+        serde_json::from_slice(&registry).map_err(|_| invalid())?;
+    let (obsolete, obsolete_identity) =
+        match read_extension_metadata(&canonical_root.join(".obsolete"), MAX_REGISTRY_BYTES) {
+            Ok((bytes, identity)) => {
+                let entries: std::collections::HashMap<String, bool> =
+                    serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+                (entries, Some(identity))
+            }
+            Err(failure) if failure.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            Err(_) => return Err(invalid()),
         };
-        let Some(version_part) = name
-            .strip_prefix(&prefix)
-            .and_then(|rest| rest.strip_suffix(&platform_suffix))
+    if entries.len() > EXTENSION_ENTRY_LIMIT || obsolete.len() > EXTENSION_ENTRY_LIMIT {
+        return Err(invalid());
+    }
+    let (suffix, inner_arch) = extension_arch_paths();
+    let platform_suffix = format!("-{suffix}");
+    let mut selected = None;
+    for entry in entries {
+        control.check()?;
+        if !entry["identifier"]["id"]
+            .as_str()
+            .is_some_and(|id| id.eq_ignore_ascii_case("openai.chatgpt"))
+        {
+            continue;
+        }
+        let location = entry["relativeLocation"].as_str().ok_or_else(invalid)?;
+        let mut components = Path::new(location).components();
+        if !matches!(
+            (components.next(), components.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        ) {
+            return Err(invalid());
+        }
+        let Some(folder_version) = location
+            .strip_prefix("openai.chatgpt-")
+            .and_then(|part| part.strip_suffix(&platform_suffix))
         else {
             continue;
         };
-        let version = semver::Version::parse(version_part).map_err(|_| {
-            error(
-                "codex_extension_metadata_invalid",
-                "Official Codex extension version metadata is invalid.",
-            )
-        })?;
-        candidates.push((version, version_part.to_owned(), directory));
+        if obsolete.get(location) == Some(&true) {
+            continue;
+        }
+        let version = entry["version"].as_str().ok_or_else(invalid)?;
+        if version != folder_version || semver::Version::parse(version).is_err() {
+            return Err(invalid());
+        }
+        if selected
+            .replace((version.to_owned(), canonical_root.join(location)))
+            .is_some()
+        {
+            return Err(error(
+                "codex_extension_ambiguous",
+                "Multiple matching active Codex extensions are registered.",
+            ));
+        }
     }
-    candidates.sort_by(|a, b| compare_version_precedence(&b.0, &a.0));
-    let Some((version, version_text, directory)) = candidates.first() else {
+    let Some((version_text, directory)) = selected else {
         return Ok(None);
     };
-    if candidates
-        .get(1)
-        .is_some_and(|candidate| same_version_precedence(&candidate.0, version))
+    control.check()?;
+    let canonical_directory = fs::canonicalize(&directory).map_err(|_| invalid())?;
+    if canonical_directory.parent() != Some(canonical_root.as_path())
+        || !trusted_directory(&canonical_directory)
     {
         return Err(error(
-            "codex_extension_ambiguous",
-            "Multiple matching Codex extensions have the same version precedence.",
+            "codex_untrusted",
+            "Official Codex extension is in an untrusted location.",
         ));
     }
-    control.check()?;
-    let manifest_path = directory.join("package.json");
-    let manifest_data = fs::read(&manifest_path).map_err(|_| {
-        error(
-            "codex_extension_metadata_invalid",
-            "Selected official Codex extension manifest is missing or unreadable.",
-        )
-    })?;
+    let (manifest_data, manifest_identity) = read_extension_metadata(
+        &canonical_directory.join("package.json"),
+        MAX_MANIFEST_BYTES,
+    )
+    .map_err(|_| invalid())?;
     let manifest: serde_json::Value = serde_json::from_slice(&manifest_data).map_err(|_| {
         error(
             "codex_extension_metadata_invalid",
@@ -800,56 +857,22 @@ fn extension_candidate(
             "Selected extension identity does not match the official Codex extension.",
         ));
     }
-    let canonical_root = fs::canonicalize(root).map_err(|_| {
-        error(
-            "codex_extension_metadata_invalid",
-            "Official Codex extension root cannot be canonicalized.",
-        )
-    })?;
-    let canonical_directory = fs::canonicalize(directory).map_err(|_| {
-        error(
-            "codex_extension_metadata_invalid",
-            "Selected official Codex extension directory is missing.",
-        )
-    })?;
-    if !canonical_directory.starts_with(&canonical_root) || !trusted_directory(&canonical_directory)
-    {
-        return Err(error(
-            "codex_untrusted",
-            "Official Codex extension is in an untrusted location.",
-        ));
-    }
-    let executable = extension_executable_path(directory, inner_arch);
+    let executable = extension_executable_path(&directory, inner_arch);
     if !executable.is_file() {
         return Err(error(
             "codex_extension_executable_missing",
             "Selected official Codex extension executable is missing.",
         ));
     }
-    let mut found = validate_candidate(&executable, "vscode-extension", Some(directory), control)?;
-    found.extension_catalog_root = Some(canonical_root.clone());
-    found.extension_catalog_identity = Some(FileIdentity::read(&canonical_root).ok_or(error(
-        "codex_extension_metadata_invalid",
-        "Official Codex extension directory metadata is unavailable.",
-    ))?);
+    let mut found = validate_candidate(&executable, "vscode-extension", Some(&directory), control)?;
+    found.extension_manifest_identity = Some(manifest_identity);
+    found.extension_catalog_root = Some(canonical_root);
+    found.extension_catalog_identity = Some(catalog_identity);
+    found.registry_identity = Some(registry_identity);
+    found.obsolete_identity = obsolete_identity;
     verifier.verify_signature(&found.path, control)?;
     verifier.supports_app_server(&found.path, control)?;
     Ok(Some(found))
-}
-
-fn compare_version_precedence(
-    left: &semver::Version,
-    right: &semver::Version,
-) -> std::cmp::Ordering {
-    left.major
-        .cmp(&right.major)
-        .then_with(|| left.minor.cmp(&right.minor))
-        .then_with(|| left.patch.cmp(&right.patch))
-        .then_with(|| left.pre.cmp(&right.pre))
-}
-
-fn same_version_precedence(left: &semver::Version, right: &semver::Version) -> bool {
-    compare_version_precedence(left, right).is_eq()
 }
 
 fn extension_arch_paths() -> (&'static str, &'static str) {
@@ -957,6 +980,28 @@ mod tests {
         let mut permissions = fs::metadata(path).unwrap().permissions();
         permissions.set_mode(0o700);
         fs::set_permissions(path, permissions).unwrap();
+    }
+
+    fn extension_directory(root: &Path, version: &str) -> PathBuf {
+        root.join(format!(
+            "openai.chatgpt-{version}-{}",
+            extension_arch_paths().0
+        ))
+    }
+
+    fn register_extensions(root: &Path, versions: &[&str]) {
+        let entries: Vec<_> = versions.iter().map(|version| {
+            serde_json::json!({
+                "identifier": {"id": "openai.chatgpt"},
+                "version": version,
+                "relativeLocation": extension_directory(root, version).file_name().unwrap().to_str().unwrap(),
+            })
+        }).collect();
+        fs::write(
+            root.join("extensions.json"),
+            serde_json::to_vec(&entries).unwrap(),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1118,7 +1163,7 @@ mod tests {
 
         let temp = temporary_directory();
         let catalog = temp.path().join("extensions");
-        let selected = catalog.join("openai.chatgpt-2.0.0-darwin-x64");
+        let selected = extension_directory(&catalog, "2.0.0");
         fs::create_dir_all(&selected).unwrap();
         fs::write(
             selected.join("package.json"),
@@ -1131,6 +1176,7 @@ mod tests {
         let path_dir = temp.path().join("path-alias");
         fs::create_dir_all(&path_dir).unwrap();
         symlink(&extension_cli, path_dir.join("codex")).unwrap();
+        register_extensions(&catalog, &["2.0.0"]);
         let context = SearchContext {
             home: None,
             path: Some(path_dir.into_os_string()),
@@ -1147,7 +1193,7 @@ mod tests {
         let root = temp.path().join("extensions");
         for build in ["one", "two"] {
             let version = format!("1.2.3+{build}");
-            let directory = root.join(format!("openai.chatgpt-{version}-darwin-x64"));
+            let directory = extension_directory(&root, &version);
             fs::create_dir_all(&directory).unwrap();
             fs::write(
                 directory.join("package.json"),
@@ -1155,6 +1201,7 @@ mod tests {
             )
             .unwrap();
         }
+        register_extensions(&root, &["1.2.3+one", "1.2.3+two"]);
         let failure = extension_candidate(&root, &MockVerifier::new(), &control()).unwrap_err();
         assert_eq!(failure.code, "codex_extension_ambiguous");
     }
@@ -1225,17 +1272,18 @@ mod tests {
     fn newest_extension_metadata_failure_does_not_fall_back() {
         let temp = temporary_directory();
         let root = temp.path().join("extensions");
-        let older = root.join("openai.chatgpt-1.0.0-darwin-x64");
+        let older = extension_directory(&root, "1.0.0");
         fs::create_dir_all(&older).unwrap();
         fs::write(
             older.join("package.json"),
             r#"{"publisher":"openai","name":"chatgpt","version":"1.0.0"}"#,
         )
         .unwrap();
-        fake_macho(&older.join("bin/macos-x86_64/codex"));
-        let newest = root.join("openai.chatgpt-2.0.0-darwin-x64");
+        fake_macho(&extension_executable_path(&older, extension_arch_paths().1));
+        let newest = extension_directory(&root, "2.0.0");
         fs::create_dir_all(&newest).unwrap();
         fs::write(newest.join("package.json"), "not json").unwrap();
+        register_extensions(&root, &["2.0.0"]);
         let verifier = MockVerifier::new();
         let failure = extension_candidate(&root, &verifier, &control()).unwrap_err();
         assert_eq!(failure.code, "codex_extension_metadata_invalid");
@@ -1246,13 +1294,14 @@ mod tests {
     fn selected_extension_missing_cli_is_distinct_from_invalid_metadata() {
         let temp = temporary_directory();
         let root = temp.path().join("extensions");
-        let selected = root.join("openai.chatgpt-2.0.0-darwin-x64");
+        let selected = extension_directory(&root, "2.0.0");
         fs::create_dir_all(&selected).unwrap();
         fs::write(
             selected.join("package.json"),
             r#"{"publisher":"openai","name":"chatgpt","version":"2.0.0"}"#,
         )
         .unwrap();
+        register_extensions(&root, &["2.0.0"]);
         let failure = extension_candidate(&root, &MockVerifier::new(), &control()).unwrap_err();
         assert_eq!(failure.code, "codex_extension_executable_missing");
     }
@@ -1261,14 +1310,18 @@ mod tests {
     fn valid_extension_is_vendor_verified_and_checked_for_app_server() {
         let temp = temporary_directory();
         let root = temp.path().join("extensions");
-        let selected = root.join("openai.chatgpt-2.0.0-darwin-x64");
+        let selected = extension_directory(&root, "2.0.0");
         fs::create_dir_all(&selected).unwrap();
         fs::write(
             selected.join("package.json"),
             r#"{"publisher":"openai","name":"chatgpt","version":"2.0.0"}"#,
         )
         .unwrap();
-        fake_macho(&selected.join("bin/macos-x86_64/codex"));
+        fake_macho(&extension_executable_path(
+            &selected,
+            extension_arch_paths().1,
+        ));
+        register_extensions(&root, &["2.0.0"]);
         let verifier = MockVerifier::new();
         let found = extension_candidate(&root, &verifier, &control())
             .unwrap()
@@ -1282,14 +1335,18 @@ mod tests {
     fn extension_signature_rejection_fails_closed_before_compatibility_check() {
         let temp = temporary_directory();
         let root = temp.path().join("extensions");
-        let selected = root.join("openai.chatgpt-2.0.0-darwin-x64");
+        let selected = extension_directory(&root, "2.0.0");
         fs::create_dir_all(&selected).unwrap();
         fs::write(
             selected.join("package.json"),
             r#"{"publisher":"openai","name":"chatgpt","version":"2.0.0"}"#,
         )
         .unwrap();
-        fake_macho(&selected.join("bin/macos-x86_64/codex"));
+        fake_macho(&extension_executable_path(
+            &selected,
+            extension_arch_paths().1,
+        ));
+        register_extensions(&root, &["2.0.0"]);
         let failure = extension_candidate(&root, &RejectSignature, &control()).unwrap_err();
         assert_eq!(failure.code, "codex_signature_invalid");
     }
@@ -1383,14 +1440,18 @@ mod tests {
     async fn extension_root_update_invalidates_a_cached_selection() {
         let temp = temporary_directory();
         let root = temp.path().join("extensions");
-        let selected = root.join("openai.chatgpt-1.0.0-darwin-x64");
+        let selected = extension_directory(&root, "1.0.0");
         fs::create_dir_all(&selected).unwrap();
         fs::write(
             selected.join("package.json"),
             r#"{"publisher":"openai","name":"chatgpt","version":"1.0.0"}"#,
         )
         .unwrap();
-        fake_macho(&selected.join("bin/macos-x86_64/codex"));
+        fake_macho(&extension_executable_path(
+            &selected,
+            extension_arch_paths().1,
+        ));
+        register_extensions(&root, &["1.0.0"]);
         let cache = DiscoveryCache::default();
         let verifier = Arc::new(MockVerifier::new());
         let context = SearchContext {
@@ -1425,9 +1486,10 @@ mod tests {
         assert_eq!(cached.file_identity, first.file_identity);
         assert_eq!(verifier.0.load(Ordering::SeqCst), 1);
 
-        let newest = root.join("openai.chatgpt-2.0.0-darwin-x64");
+        let newest = extension_directory(&root, "2.0.0");
         fs::create_dir_all(&newest).unwrap();
         fs::write(newest.join("package.json"), "{}").unwrap();
+        register_extensions(&root, &["2.0.0"]);
         let failure = cache
             .resolve_using(
                 None,
@@ -1440,6 +1502,197 @@ mod tests {
             .unwrap_err();
         assert_eq!(failure.code, "codex_extension_metadata_invalid");
         assert_eq!(verifier.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn registry_rollback_revalidates_older_active_codex_without_scanning() {
+        let temp = temporary_directory();
+        let root = temp.path();
+        for version in ["1.0.0", "2.0.0", "3.0.0"] {
+            let directory = extension_directory(root, version);
+            fake_macho(&extension_executable_path(
+                &directory,
+                extension_arch_paths().1,
+            ));
+            fs::write(
+                directory.join("package.json"),
+                serde_json::json!({
+                    "publisher": "openai", "name": "chatgpt", "version": version,
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        let cache = DiscoveryCache::default();
+        let verifier = Arc::new(MockVerifier::new());
+        let context = SearchContext {
+            home: None,
+            path: None,
+            extensions: Some(root.into()),
+            cwd: "/".into(),
+        };
+        assert!(
+            extension_candidate(root, verifier.as_ref(), &control())
+                .unwrap()
+                .is_none()
+        );
+        register_extensions(root, &["2.0.0"]);
+        let resolve = || {
+            cache.resolve_using(
+                None,
+                CancellationToken::new(),
+                context.clone(),
+                verifier.clone(),
+                Instant::now(),
+            )
+        };
+        let first = resolve().await.unwrap();
+        assert_eq!(
+            first.extension_root.as_deref(),
+            Some(extension_directory(root, "2.0.0").as_path())
+        );
+        assert_eq!(resolve().await.unwrap(), first);
+        assert_eq!(verifier.0.load(Ordering::SeqCst), 1);
+
+        register_extensions(root, &["1.0.0", "2.0.0"]);
+        let obsolete = extension_directory(root, "2.0.0");
+        fs::write(
+            root.join(".obsolete"),
+            serde_json::json!({
+                obsolete.file_name().unwrap().to_str().unwrap(): true,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let rollback = resolve().await.unwrap();
+        assert_eq!(
+            rollback.extension_root.as_deref(),
+            Some(extension_directory(root, "1.0.0").as_path())
+        );
+        assert_eq!(verifier.0.load(Ordering::SeqCst), 2);
+        fs::write(root.join(".obsolete"), "{}").unwrap();
+        assert_eq!(
+            resolve().await.unwrap_err().code,
+            "codex_extension_ambiguous"
+        );
+        assert_eq!(verifier.0.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn executable_replaced_during_compatibility_check_is_not_returned() {
+        struct ReplaceExecutable;
+
+        impl ExecutableVerifier for ReplaceExecutable {
+            fn verify_signature(
+                &self,
+                _: &Path,
+                _: &DiscoveryControl,
+            ) -> Result<(), DiscoveryError> {
+                Ok(())
+            }
+
+            fn supports_app_server(
+                &self,
+                path: &Path,
+                _: &DiscoveryControl,
+            ) -> Result<(), DiscoveryError> {
+                let replacement = path.with_extension("replacement");
+                fake_macho(&replacement);
+                fs::rename(replacement, path).unwrap();
+                Ok(())
+            }
+        }
+
+        let temp = temporary_directory();
+        let executable = temp.path().join("codex");
+        fake_macho(&executable);
+        let failure = DiscoveryCache::default()
+            .resolve_using(
+                Some(executable.to_string_lossy().into_owned()),
+                CancellationToken::new(),
+                SearchContext {
+                    home: None,
+                    path: None,
+                    extensions: None,
+                    cwd: "/".into(),
+                },
+                Arc::new(ReplaceExecutable),
+                Instant::now(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(failure.code, "codex_untrusted");
+    }
+
+    #[tokio::test]
+    async fn registry_replaced_during_verification_is_not_cached() {
+        struct ReplaceRegistry(PathBuf);
+
+        impl ExecutableVerifier for ReplaceRegistry {
+            fn verify_signature(
+                &self,
+                _: &Path,
+                _: &DiscoveryControl,
+            ) -> Result<(), DiscoveryError> {
+                let replacement = self.0.with_extension("replacement");
+                fs::write(&replacement, "[]").unwrap();
+                fs::rename(replacement, &self.0).unwrap();
+                Ok(())
+            }
+
+            fn supports_app_server(
+                &self,
+                _: &Path,
+                _: &DiscoveryControl,
+            ) -> Result<(), DiscoveryError> {
+                Ok(())
+            }
+        }
+
+        let temp = temporary_directory();
+        let root = temp.path();
+        let directory = extension_directory(root, "1.0.0");
+        fake_macho(&extension_executable_path(
+            &directory,
+            extension_arch_paths().1,
+        ));
+        fs::write(
+            directory.join("package.json"),
+            r#"{"publisher":"openai","name":"chatgpt","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        register_extensions(root, &["1.0.0"]);
+        let context = SearchContext {
+            home: None,
+            path: None,
+            extensions: Some(root.into()),
+            cwd: "/".into(),
+        };
+        let cache = DiscoveryCache::default();
+        let before = cache
+            .resolve_using(
+                None,
+                CancellationToken::new(),
+                context.clone(),
+                Arc::new(ReplaceRegistry(root.join("extensions.json"))),
+                Instant::now(),
+            )
+            .await;
+        assert_eq!(before.unwrap_err().code, "codex_untrusted");
+        assert!(cache.state.lock().unwrap().executable.is_none());
+
+        let verifier = Arc::new(MockVerifier::new());
+        let next = cache
+            .resolve_using(
+                None,
+                CancellationToken::new(),
+                context,
+                verifier.clone(),
+                Instant::now() + FAILURE_RETRY_DELAY,
+            )
+            .await;
+        assert_eq!(next.unwrap_err().code, "codex_unavailable");
+        assert_eq!(verifier.0.load(Ordering::SeqCst), 0);
     }
 
     fn verifier_shell_fixture(pid_file: &Path) -> Vec<OsString> {

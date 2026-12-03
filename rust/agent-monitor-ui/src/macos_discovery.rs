@@ -5,7 +5,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
@@ -21,6 +21,9 @@ pub(super) struct FileIdentity {
     modified_seconds: i64,
     modified_nanoseconds: i64,
     mode: u32,
+    owner: u32,
+    changed_seconds: i64,
+    changed_nanoseconds: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,14 +35,64 @@ pub(super) enum DirectoryTrustError {
 impl FileIdentity {
     pub(super) fn read(path: &Path) -> Option<Self> {
         let metadata = fs::metadata(path).ok()?;
-        Some(Self {
+        Some(Self::from_metadata(&metadata))
+    }
+
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        Self {
             device: metadata.dev(),
             inode: metadata.ino(),
             size: metadata.len(),
             modified_seconds: metadata.mtime(),
             modified_nanoseconds: metadata.mtime_nsec(),
             mode: metadata.mode(),
-        })
+            owner: metadata.uid(),
+            changed_seconds: metadata.ctime(),
+            changed_nanoseconds: metadata.ctime_nsec(),
+        }
+    }
+}
+
+/// The identity comes from the same file descriptor as the bounded read.
+pub(super) fn read_extension_metadata(
+    path: &Path,
+    limit: u64,
+) -> std::io::Result<(Vec<u8>, FileIdentity)> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    let uid = unsafe { libc::geteuid() };
+    let invalid = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid extension metadata",
+        )
+    };
+    if !metadata.is_file()
+        || metadata.len() > limit
+        || metadata.mode() & 0o022 != 0
+        || (metadata.uid() != uid && metadata.uid() != 0)
+    {
+        return Err(invalid());
+    }
+    let identity = FileIdentity::from_metadata(&metadata);
+    let mut bytes = Vec::new();
+    (&file).take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit || FileIdentity::from_metadata(&file.metadata()?) != identity {
+        return Err(invalid());
+    }
+    Ok((bytes, identity))
+}
+
+pub(super) fn extension_metadata_matches(path: &Path, expected: Option<&FileIdentity>) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => {
+            expected == Some(&FileIdentity::from_metadata(&metadata))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => expected.is_none(),
+        _ => false,
     }
 }
 
