@@ -564,6 +564,10 @@ fn alert_notification_copy(event: &AlertEvent, locale: Locale) -> (String, Strin
     (format!("{provider} · {window} · {severity}"), message)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The shared entry point carries the Windows notifier and the macOS async recheck context"
+)]
 fn deliver_alerts(
     notifier: &Option<tray::TrayNotifier>,
     events: Vec<RuntimeAlert>,
@@ -655,6 +659,7 @@ fn deliver_alerts(
     );
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn mac_notification_identifier(event: &AlertEvent) -> String {
     let window = match event.key.window {
         AlertWindow::FiveHour => "five-hour",
