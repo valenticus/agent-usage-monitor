@@ -867,6 +867,7 @@ mod tests {
             AlertWindowState {
                 reset_at: Some(1_800_000_000),
                 highest_severity: Some(AlertSeverity::Critical),
+                cycle_generation: 0,
             },
         );
         AlertStateStore::save(&old.join("alert-state.json"), &alert_state).unwrap();

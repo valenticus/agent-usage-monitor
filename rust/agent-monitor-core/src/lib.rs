@@ -12,8 +12,8 @@ mod process_tools;
 mod provider;
 
 pub use alerts::{
-    AlertEngine, AlertEngineState, AlertEvent, AlertKey, AlertSettings, AlertSeverity,
-    AlertStateStore, AlertStateStoreError, AlertWindow, AlertWindowState,
+    AlertCandidate, AlertEngine, AlertEngineState, AlertEvent, AlertKey, AlertSettings,
+    AlertSeverity, AlertStateStore, AlertStateStoreError, AlertWindow, AlertWindowState,
     minimum_five_hour_remaining,
 };
 #[cfg(not(target_os = "macos"))]

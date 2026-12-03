@@ -117,10 +117,20 @@ pub struct AlertEvent {
     pub popup_duration_seconds: u16,
 }
 
+/// A threshold crossing that is eligible for delivery but has not yet been
+/// accepted by the platform notification service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertCandidate {
+    pub event: AlertEvent,
+    cycle_generation: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct AlertWindowState {
     pub reset_at: Option<i64>,
     pub highest_severity: Option<AlertSeverity>,
+    #[serde(default)]
+    pub cycle_generation: u64,
 }
 
 /// Serializable state; persist by atomically replacing the state file after a refresh.
@@ -202,11 +212,38 @@ impl AlertEngine {
         providers: &[ProviderSnapshot],
         now_unix_seconds: i64,
     ) -> Vec<AlertEvent> {
+        // Keep the accepted event ordering used by Windows. In particular,
+        // duplicate limits for one key may emit Warning then Critical when
+        // encountered in that order. macOS uses the coalesced candidate API.
+        let candidates = self.evaluate(providers, now_unix_seconds, false, true);
+        candidates
+            .into_iter()
+            .map(|candidate| candidate.event)
+            .collect()
+    }
+
+    /// Returns currently eligible events without recording them as sent.
+    /// Call `mark_accepted` only after the platform service accepts a request.
+    pub fn candidates(
+        &mut self,
+        providers: &[ProviderSnapshot],
+        now_unix_seconds: i64,
+    ) -> Vec<AlertCandidate> {
+        self.evaluate(providers, now_unix_seconds, true, false)
+    }
+
+    fn evaluate(
+        &mut self,
+        providers: &[ProviderSnapshot],
+        now_unix_seconds: i64,
+        coalesce: bool,
+        mark_immediately: bool,
+    ) -> Vec<AlertCandidate> {
         if !self.settings.enabled {
             return Vec::new();
         }
 
-        let mut events = Vec::new();
+        let mut events: Vec<AlertCandidate> = Vec::new();
         for provider in providers {
             if provider.status != ProviderStatus::Available
                 || provider.last_success_unix_seconds.is_none_or(|last| {
@@ -243,6 +280,7 @@ impl AlertEngine {
                     if let Some(reset) = window.resets_at {
                         if cycle.reset_at.is_some_and(|previous| reset > previous) {
                             cycle.highest_severity = None;
+                            cycle.cycle_generation = cycle.cycle_generation.saturating_add(1);
                         }
                         if cycle.reset_at.is_none_or(|previous| reset > previous) {
                             cycle.reset_at = Some(reset);
@@ -251,18 +289,63 @@ impl AlertEngine {
                     if cycle.highest_severity.is_some_and(|sent| severity <= sent) {
                         continue;
                     }
-                    cycle.highest_severity = Some(severity);
-                    events.push(AlertEvent {
-                        key,
-                        severity,
-                        remaining_percent: remaining,
-                        reset_at: window.resets_at,
-                        popup_duration_seconds: self.settings.popup_duration_seconds,
+                    let cycle_generation = cycle.cycle_generation;
+                    if coalesce {
+                        events.retain(|candidate| {
+                            candidate.event.key != key
+                                || candidate.cycle_generation == cycle_generation
+                        });
+                    }
+                    let previous_candidate_severity = events
+                        .iter()
+                        .filter(|candidate: &&AlertCandidate| {
+                            candidate.event.key == key
+                                && candidate.cycle_generation == cycle_generation
+                        })
+                        .map(|candidate| candidate.event.severity)
+                        .max();
+                    if previous_candidate_severity.is_some_and(|sent| severity <= sent) {
+                        continue;
+                    }
+                    if coalesce {
+                        events.retain(|candidate| candidate.event.key != key);
+                    }
+                    if mark_immediately {
+                        cycle.highest_severity = Some(severity);
+                    }
+                    events.push(AlertCandidate {
+                        cycle_generation,
+                        event: AlertEvent {
+                            key,
+                            severity,
+                            remaining_percent: remaining,
+                            reset_at: window.resets_at,
+                            popup_duration_seconds: self.settings.popup_duration_seconds,
+                        },
                     });
                 }
             }
         }
         events
+    }
+
+    /// Records a candidate only after successful acceptance by the native
+    /// notification service. Stale candidates from a previous known quota
+    /// cycle are ignored; learning a reset timestamp for a cycle that was
+    /// previously unknown does not invalidate its candidates.
+    pub fn mark_accepted(&mut self, candidate: &AlertCandidate) -> bool {
+        let Some(cycle) = self.state.windows.get_mut(&candidate.event.key) else {
+            return false;
+        };
+        if cycle.cycle_generation != candidate.cycle_generation
+            || cycle
+                .highest_severity
+                .is_some_and(|sent| candidate.event.severity <= sent)
+        {
+            return false;
+        }
+        cycle.highest_severity = Some(candidate.event.severity);
+        true
     }
 
     fn severity(&self, remaining: f64) -> Option<AlertSeverity> {
@@ -435,6 +518,121 @@ mod tests {
     }
 
     #[test]
+    fn a_recovered_reset_cycle_rearms_alerts_when_usage_later_falls() {
+        let mut engine = engine();
+        assert_eq!(
+            engine.refresh(
+                &[provider("codex", Some((100.0, Some(200))), None, Some(100))],
+                100
+            )[0]
+            .severity,
+            AlertSeverity::Exhausted
+        );
+        assert!(
+            engine
+                .refresh(
+                    &[provider("codex", Some((0.0, Some(300))), None, Some(101))],
+                    101
+                )
+                .is_empty()
+        );
+        assert_eq!(
+            engine.refresh(
+                &[provider("codex", Some((80.0, Some(300))), None, Some(102))],
+                102
+            )[0]
+            .severity,
+            AlertSeverity::Warning
+        );
+    }
+
+    #[test]
+    fn unaccepted_candidates_remain_eligible_until_native_acceptance() {
+        let mut engine = engine();
+        let snapshot = [provider("claude", Some((80.0, Some(200))), None, Some(100))];
+        let candidate = engine.candidates(&snapshot, 100).remove(0);
+        assert_eq!(candidate.event.severity, AlertSeverity::Warning);
+        assert_eq!(engine.candidates(&snapshot, 101).len(), 1);
+        assert!(engine.mark_accepted(&candidate));
+        assert!(engine.candidates(&snapshot, 102).is_empty());
+        assert!(!engine.mark_accepted(&candidate));
+    }
+
+    #[test]
+    fn old_pending_candidate_cannot_mark_a_new_reset_cycle_delivered() {
+        let mut engine = engine();
+        let old = engine
+            .candidates(
+                &[provider("codex", Some((100.0, Some(200))), None, Some(100))],
+                100,
+            )
+            .remove(0);
+        let current_snapshot = [provider("codex", Some((100.0, Some(300))), None, Some(101))];
+        let current = engine.candidates(&current_snapshot, 101).remove(0);
+        assert!(!engine.mark_accepted(&old));
+        assert!(engine.mark_accepted(&current));
+        assert!(engine.candidates(&current_snapshot, 102).is_empty());
+    }
+
+    #[test]
+    fn pending_candidate_survives_unknown_to_known_reset_enrichment() {
+        let mut engine = engine();
+        let unknown_reset = [provider("codex", Some((80.0, None)), None, Some(100))];
+        let candidate = engine.candidates(&unknown_reset, 100).remove(0);
+        let enriched = [provider("codex", Some((80.0, Some(200))), None, Some(101))];
+        assert_eq!(engine.candidates(&enriched, 101).len(), 1);
+        assert!(engine.mark_accepted(&candidate));
+        assert!(engine.candidates(&enriched, 102).is_empty());
+    }
+
+    #[test]
+    fn windows_refresh_preserves_duplicate_key_warning_then_critical_sequence() {
+        let mut windows_engine = engine();
+        let mut warning = provider("codex", Some((80.0, Some(200))), None, Some(100));
+        let critical = provider("codex", Some((95.0, Some(200))), None, Some(100));
+        warning.limits.extend(critical.limits);
+
+        let events = windows_engine.refresh(&[warning.clone()], 100);
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event.severity)
+                .collect::<Vec<_>>(),
+            [AlertSeverity::Warning, AlertSeverity::Critical]
+        );
+        let mut mac_engine = engine();
+        assert_eq!(
+            mac_engine.candidates(&[warning], 101)[0].event.severity,
+            AlertSeverity::Critical,
+            "the macOS async path coalesces the same snapshot to its highest severity"
+        );
+
+        let mut reset_engine = engine();
+        let mut before_reset = provider("claude", Some((95.0, Some(200))), None, Some(100));
+        let after_reset = provider("claude", Some((80.0, Some(300))), None, Some(101));
+        before_reset.limits.extend(after_reset.limits);
+        let events = reset_engine.refresh(&[before_reset], 101);
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event.severity)
+                .collect::<Vec<_>>(),
+            [AlertSeverity::Critical, AlertSeverity::Warning]
+        );
+    }
+
+    #[test]
+    fn candidate_deduplicates_same_key_within_one_snapshot_and_keeps_highest_severity() {
+        let mut engine = engine();
+        let mut first = provider("codex", Some((80.0, Some(200))), None, Some(100));
+        let second = provider("codex", Some((95.0, Some(200))), None, Some(100));
+        first.limits.extend(second.limits);
+        let candidates = engine.candidates(&[first], 100);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].event.severity, AlertSeverity::Critical);
+    }
+
+    #[test]
     fn ignores_missing_stale_invalid_and_future_data_without_zero_alerts() {
         let mut engine = engine();
         assert!(
@@ -517,6 +715,27 @@ mod tests {
             ..AlertSettings::default()
         };
         assert!(AlertEngine::new(settings, AlertEngineState::default()).is_err());
+    }
+
+    #[test]
+    fn disabled_notifications_suppress_events_and_runtime_enablement_takes_effect() {
+        let mut engine = AlertEngine::new(
+            AlertSettings {
+                enabled: false,
+                ..AlertSettings::default()
+            },
+            AlertEngineState::default(),
+        )
+        .unwrap();
+        let snapshot = [provider("claude", Some((80.0, Some(200))), None, Some(100))];
+        assert!(engine.refresh(&snapshot, 100).is_empty());
+        engine
+            .set_settings(AlertSettings {
+                enabled: true,
+                ..AlertSettings::default()
+            })
+            .unwrap();
+        assert_eq!(engine.refresh(&snapshot, 100).len(), 1);
     }
 
     #[test]

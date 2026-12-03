@@ -1580,6 +1580,8 @@ export component SettingsWindow inherits Window {
     // MSIX: a startup task request or read is in flight; the toggle waits.
     in property <bool> startup-busy: false;
     in property <bool> alerts-enabled: true;
+    in property <bool> alerts-error: false;
+    in property <bool> duration-setting-visible: true;
     in property <bool> exhausted-alerts-enabled: true;
     in property <bool> include-weekly: true;
     in property <int> warning-threshold: 25;
@@ -2106,6 +2108,7 @@ export component SettingsWindow inherits Window {
                         vertical-padding: 12px;
                         title: root.alerts-title;
                         description: root.alerts-description;
+                        error: root.alerts-error;
                         ToggleSwitch {
                             checked: root.alerts-enabled;
                             toggled => { root.toggle-alerts(); }
@@ -2182,7 +2185,7 @@ export component SettingsWindow inherits Window {
                             }
                         }
                         Divider { }
-                        SettingsRow {
+                        if root.duration-setting-visible: SettingsRow {
                             title: root.duration-name-label;
                             description: root.duration-description;
                             Dropdown {

@@ -84,6 +84,19 @@ static QA_ABOUT_PREVIEW: std::sync::Mutex<Option<AboutPreview>> = std::sync::Mut
 static QA_GEOMETRY: AtomicBool = AtomicBool::new(false);
 static SETTINGS_OPEN_PENDING: AtomicBool = AtomicBool::new(false);
 static UPDATE_STATUS: std::sync::Mutex<UpdateStatus> = std::sync::Mutex::new(UpdateStatus::Idle);
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+enum MacAuthorizationFeedback {
+    PermissionPending,
+    PermissionRequired,
+    Denied,
+    BannersDisabled,
+    PresentationDisabled,
+    Unavailable,
+}
+#[cfg(target_os = "macos")]
+static MACOS_NOTIFICATION_AUTH_STATUS: std::sync::Mutex<Option<MacAuthorizationFeedback>> =
+    std::sync::Mutex::new(None);
 static SETTINGS_MUTATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static SETTINGS_LAYOUT: std::sync::Mutex<SettingsLayoutSnapshot> =
     std::sync::Mutex::new(SettingsLayoutSnapshot::new());
@@ -323,6 +336,11 @@ pub(crate) fn skip_redundant_resume_refresh(
             .is_some_and(|last| last <= now && now.saturating_sub(last) < RESUME_COALESCE_SECONDS)
 }
 
+#[cfg(target_os = "macos")]
+type RuntimeAlert = agent_usage_monitor_core::AlertCandidate;
+#[cfg(not(target_os = "macos"))]
+type RuntimeAlert = AlertEvent;
+
 struct AlertRuntime {
     engine: AlertEngine,
     /// `None` without persistent storage: alert state stays in memory.
@@ -345,15 +363,152 @@ impl AlertRuntime {
         snapshot: &adapter::UiSnapshot,
         settings: &AppSettings,
         now: i64,
-    ) -> Vec<AlertEvent> {
+    ) -> Vec<RuntimeAlert> {
         let _ = self.engine.set_settings(alert_settings(settings));
         let providers = snapshot.alert_providers(settings.codex_enabled, settings.claude_enabled);
+        #[cfg(not(target_os = "macos"))]
         let events = self.engine.refresh(&providers, now);
+        #[cfg(target_os = "macos")]
+        let events = self.engine.candidates(&providers, now);
         if let Some(path) = &self.state_path {
             let _ = AlertStateStore::save(path, self.engine.state());
         }
         events
     }
+
+    #[cfg(target_os = "macos")]
+    fn mark_accepted(&mut self, candidate: &RuntimeAlert) -> bool {
+        let accepted = self.engine.mark_accepted(candidate);
+        if accepted && let Some(path) = &self.state_path {
+            let _ = AlertStateStore::save(path, self.engine.state());
+        }
+        accepted
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_notification_feedback(
+    status: notifications::MacNotificationStatus,
+    labels: &localization::SettingsStrings,
+) -> Option<(&'static str, bool)> {
+    use notifications::MacNotificationStatus as Status;
+    match status {
+        Status::PermissionPending => Some((labels.notification_permission_pending, false)),
+        Status::PermissionRequired => Some((labels.notification_permission_required, true)),
+        Status::Denied => Some((labels.notification_denied, true)),
+        Status::BannersDisabled => Some((labels.notification_banners_disabled, false)),
+        Status::PresentationDisabled => Some((labels.notification_presentation_disabled, true)),
+        Status::Unavailable => Some((labels.notification_unavailable, true)),
+        Status::Failed => Some((labels.notification_failed, true)),
+        Status::Accepted | Status::PermissionRequestRequired | Status::Duplicate => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_authorization_feedback(
+    status: notifications::MacNotificationStatus,
+) -> Option<MacAuthorizationFeedback> {
+    use notifications::MacNotificationStatus as Status;
+    match status {
+        Status::PermissionPending => Some(MacAuthorizationFeedback::PermissionPending),
+        Status::PermissionRequired => Some(MacAuthorizationFeedback::PermissionRequired),
+        Status::Denied => Some(MacAuthorizationFeedback::Denied),
+        Status::BannersDisabled => Some(MacAuthorizationFeedback::BannersDisabled),
+        Status::PresentationDisabled => Some(MacAuthorizationFeedback::PresentationDisabled),
+        Status::Unavailable => Some(MacAuthorizationFeedback::Unavailable),
+        Status::Accepted
+        | Status::PermissionRequestRequired
+        | Status::Failed
+        | Status::Duplicate => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_authorization_feedback_copy(
+    status: MacAuthorizationFeedback,
+    labels: &localization::SettingsStrings,
+) -> (&'static str, bool) {
+    match status {
+        MacAuthorizationFeedback::PermissionPending => {
+            (labels.notification_permission_pending, false)
+        }
+        MacAuthorizationFeedback::PermissionRequired => {
+            (labels.notification_permission_required, true)
+        }
+        MacAuthorizationFeedback::Denied => (labels.notification_denied, true),
+        MacAuthorizationFeedback::BannersDisabled => (labels.notification_banners_disabled, false),
+        MacAuthorizationFeedback::PresentationDisabled => {
+            (labels.notification_presentation_disabled, true)
+        }
+        MacAuthorizationFeedback::Unavailable => (labels.notification_unavailable, true),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn set_macos_notification_feedback(
+    window: slint::Weak<SettingsWindow>,
+    locale: SharedLocale,
+    status: notifications::MacNotificationStatus,
+) {
+    if status == notifications::MacNotificationStatus::Duplicate {
+        return;
+    }
+    if let Ok(mut current) = MACOS_NOTIFICATION_AUTH_STATUS.lock() {
+        if status == notifications::MacNotificationStatus::Accepted {
+            *current = None;
+        } else if let Some(feedback) = macos_authorization_feedback(status) {
+            *current = Some(feedback);
+        }
+    }
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(window) = window.upgrade() {
+            let labels = lock_locale(&locale).settings();
+            let feedback = if status == notifications::MacNotificationStatus::Accepted {
+                MACOS_NOTIFICATION_AUTH_STATUS
+                    .lock()
+                    .ok()
+                    .and_then(|current| *current)
+                    .map(|current| macos_authorization_feedback_copy(current, &labels))
+            } else {
+                macos_notification_feedback(status, &labels)
+            };
+            if let Some((text, error)) = feedback {
+                window.set_alerts_description(text.into());
+                window.set_alerts_error(error);
+            } else if status == notifications::MacNotificationStatus::Accepted {
+                window.set_alerts_description(labels.alerts_description.into());
+                window.set_alerts_error(false);
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn recheck_current_macos_alerts(
+    alerts: SharedAlerts,
+    snapshot: SharedSnapshot,
+    settings: SharedSettings,
+    locale: SharedLocale,
+    status_window: slint::Weak<SettingsWindow>,
+) {
+    let latest = match snapshot.lock() {
+        Ok(snapshot) => snapshot.clone(),
+        Err(_) => return,
+    };
+    let candidates = match alerts.lock() {
+        Ok(mut runtime) => runtime.refresh(&latest, &lock_settings(&settings), now_unix()),
+        Err(_) => return,
+    };
+    deliver_alerts(
+        &None,
+        candidates,
+        lock_locale(&locale),
+        alerts,
+        snapshot,
+        settings,
+        status_window,
+        locale,
+    );
 }
 
 fn alert_settings(settings: &AppSettings) -> AlertSettings {
@@ -409,14 +564,120 @@ fn alert_notification_copy(event: &AlertEvent, locale: Locale) -> (String, Strin
     (format!("{provider} · {window} · {severity}"), message)
 }
 
-fn deliver_alerts(notifier: &Option<tray::TrayNotifier>, events: Vec<AlertEvent>, locale: Locale) {
-    let Some(notifier) = notifier else {
-        return;
-    };
-    for event in events {
-        let (title, message) = alert_notification_copy(&event, locale);
-        notifier.notify(&title, &message, event.popup_duration_seconds);
+fn deliver_alerts(
+    notifier: &Option<tray::TrayNotifier>,
+    events: Vec<RuntimeAlert>,
+    locale: Locale,
+    alerts: SharedAlerts,
+    current_snapshot: SharedSnapshot,
+    settings: SharedSettings,
+    status_window: slint::Weak<SettingsWindow>,
+    status_locale: SharedLocale,
+) {
+    #[cfg(windows)]
+    {
+        let _ = (
+            alerts,
+            current_snapshot,
+            settings,
+            status_window,
+            status_locale,
+        );
+        let Some(notifier) = notifier else { return };
+        for event in events {
+            let (title, message) = alert_notification_copy(&event, locale);
+            notifier.notify(&title, &message, event.popup_duration_seconds);
+        }
     }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = notifier;
+        for candidate in events {
+            let alerts = alerts.clone();
+            let current_snapshot = current_snapshot.clone();
+            let settings = settings.clone();
+            let locale_for_retry = status_locale.clone();
+            let status_window = status_window.clone();
+            let status_locale = status_locale.clone();
+            let event = candidate.event.clone();
+            let (title, message) = alert_notification_copy(&event, locale);
+            let identifier = mac_notification_identifier(&event);
+            let scope = mac_notification_scope(&event);
+            if slint::invoke_from_event_loop(move || {
+                notifications::show_macos(title, message, identifier, scope, move |outcome| {
+                    if matches!(
+                        outcome,
+                        notifications::MacNotificationStatus::Accepted
+                            | notifications::MacNotificationStatus::BannersDisabled
+                    ) {
+                        set_macos_notification_feedback(
+                            status_window.clone(),
+                            status_locale.clone(),
+                            outcome,
+                        );
+                        let accepted = if let Ok(mut runtime) = alerts.lock() {
+                            runtime.mark_accepted(&candidate)
+                        } else {
+                            false
+                        };
+                        return accepted.then_some(move || {
+                            let _ = slint::invoke_from_event_loop(move || {
+                                recheck_current_macos_alerts(
+                                    alerts,
+                                    current_snapshot,
+                                    settings,
+                                    locale_for_retry,
+                                    status_window,
+                                );
+                            });
+                        });
+                    }
+                    set_macos_notification_feedback(status_window, status_locale, outcome);
+                    None
+                });
+            })
+            .is_err()
+            {
+                eprintln!("NOTIFY: macOS event loop unavailable; notification dropped");
+            }
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = (
+        notifier,
+        events,
+        locale,
+        alerts,
+        current_snapshot,
+        settings,
+        status_window,
+        status_locale,
+    );
+}
+
+fn mac_notification_identifier(event: &AlertEvent) -> String {
+    let window = match event.key.window {
+        AlertWindow::FiveHour => "five-hour",
+        AlertWindow::Weekly => "weekly",
+    };
+    let severity = match event.severity {
+        agent_usage_monitor_core::AlertSeverity::Warning => "warning",
+        agent_usage_monitor_core::AlertSeverity::Critical => "critical",
+        agent_usage_monitor_core::AlertSeverity::Exhausted => "exhausted",
+    };
+    format!("aum.{}.{}.{severity}", event.key.provider_id, window)
+}
+
+#[cfg(target_os = "macos")]
+fn mac_notification_scope(event: &AlertEvent) -> String {
+    format!(
+        "aum.{}.{}",
+        event.key.provider_id,
+        match event.key.window {
+            AlertWindow::FiveHour => "five-hour",
+            AlertWindow::Weekly => "weekly",
+        }
+    )
 }
 
 fn queue_manual_refresh(
@@ -1020,6 +1281,13 @@ fn main() -> Result<(), slint::PlatformError> {
         })
         .select()?;
 
+    #[cfg(target_os = "macos")]
+    if !qa_isolated && !notifications::initialize_macos() {
+        eprintln!(
+            "NOTIFY: macOS service unavailable (app bundle identity or main thread unavailable)"
+        );
+    }
+
     let window = MainWindow::new()?;
     let preview_window = MainWindow::new()?;
     preview_window.set_compact(true);
@@ -1609,6 +1877,52 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         });
     }
+    #[cfg(target_os = "macos")]
+    settings_window.on_show_test_notification({
+        let locale = locale.clone();
+        let current = current.clone();
+        let alerts = alerts.clone();
+        let config = config.clone();
+        let status_window = settings_window.as_weak();
+        move || {
+            let labels = lock_locale(&locale).settings();
+            let result_window = status_window.clone();
+            let result_locale = locale.clone();
+            let authorized_window = status_window.clone();
+            let authorized_locale = locale.clone();
+            let authorized_alerts = alerts.clone();
+            let authorized_snapshot = current.clone();
+            let authorized_settings = config.clone();
+            let pending_window = status_window.clone();
+            let pending_locale = locale.clone();
+            notifications::request_test_macos(
+                labels.test_title.into(),
+                labels.test_message.into(),
+                "aum.test".into(),
+                move |status| {
+                    set_macos_notification_feedback(result_window, result_locale, status);
+                },
+                move || {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        recheck_current_macos_alerts(
+                            authorized_alerts,
+                            authorized_snapshot,
+                            authorized_settings,
+                            authorized_locale,
+                            authorized_window,
+                        );
+                    });
+                },
+                move || {
+                    set_macos_notification_feedback(
+                        pending_window,
+                        pending_locale,
+                        notifications::MacNotificationStatus::PermissionPending,
+                    );
+                },
+            );
+        }
+    });
     #[cfg(windows)]
     let worker_notifier = Some(native_tray.notifier());
     #[cfg(not(windows))]
@@ -2364,6 +2678,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let result = slint::run_event_loop_until_quit();
     #[cfg(windows)]
     drop(settings_layout_timer);
+    #[cfg(target_os = "macos")]
+    notifications::shutdown_macos();
     #[cfg(target_os = "macos")]
     let worker = {
         unregister_quit();
@@ -3196,7 +3512,7 @@ async fn run_live_workers<P>(
                     if let Some(updated) = updated {
                         if let Ok(mut alert_runtime) = claude_alerts.lock() {
                             let events = alert_runtime.refresh(&updated, &lock_settings(&claude_config), now_unix());
-                            deliver_alerts(&claude_notifier, events, lock_locale(&claude_locale));
+                            deliver_alerts(&claude_notifier, events, lock_locale(&claude_locale), claude_alerts.clone(), claude_snapshot.clone(), claude_config.clone(), claude_settings_window.clone(), claude_locale.clone());
                         }
                         queue_ui_snapshot(claude_window.clone(), claude_settings_window.clone(), claude_snapshot.clone(), claude_config.clone(), claude_locale.clone());
                     }
@@ -3233,7 +3549,7 @@ async fn run_live_workers<P>(
                     if let Some(updated) = updated {
                         if let Ok(mut alert_runtime) = claude_alerts.lock() {
                             let events = alert_runtime.refresh(&updated, &lock_settings(&claude_config), now_unix());
-                            deliver_alerts(&claude_notifier, events, lock_locale(&claude_locale));
+                            deliver_alerts(&claude_notifier, events, lock_locale(&claude_locale), claude_alerts.clone(), claude_snapshot.clone(), claude_config.clone(), claude_settings_window.clone(), claude_locale.clone());
                         }
                         queue_ui_snapshot_for_refresh(
                             claude_window.clone(),
@@ -3384,7 +3700,16 @@ async fn refresh_codex<P: RateLimitProvider>(
         if let Ok(mut alert_runtime) = context.alerts.lock() {
             let events =
                 alert_runtime.refresh(&updated, &lock_settings(&context.config), now_unix());
-            deliver_alerts(&context.notifier, events, lock_locale(&context.locale));
+            deliver_alerts(
+                &context.notifier,
+                events,
+                lock_locale(&context.locale),
+                context.alerts.clone(),
+                context.current.clone(),
+                context.config.clone(),
+                context.settings_window.clone(),
+                context.locale.clone(),
+            );
         }
         queue_ui_snapshot(
             context.window.clone(),
@@ -3752,11 +4077,28 @@ fn update_settings_window(
     window.set_theme_name_label(labels.theme.into());
     window.set_language_name_label(labels.language.into());
     window.set_alerts_title(labels.alerts.into());
-    // The shared copy names the platform ("Windows notification").
     #[cfg(target_os = "macos")]
-    window.set_alerts_description(labels.alerts_description.replace("Windows", "macOS").into());
+    {
+        let feedback = MACOS_NOTIFICATION_AUTH_STATUS
+            .lock()
+            .ok()
+            .and_then(|status| *status)
+            .map(|status| macos_authorization_feedback_copy(status, &labels));
+        if let Some((text, error)) = feedback {
+            window.set_alerts_description(text.into());
+            window.set_alerts_error(error);
+        } else {
+            window.set_alerts_description(labels.alerts_description.into());
+            window.set_alerts_error(false);
+        }
+        window.set_duration_setting_visible(false);
+    }
     #[cfg(not(target_os = "macos"))]
-    window.set_alerts_description(labels.alerts_description.into());
+    {
+        window.set_alerts_description(labels.alerts_description.into());
+        window.set_alerts_error(false);
+        window.set_duration_setting_visible(true);
+    }
     window.set_warning_name_label(labels.warning.into());
     window.set_warning_description(labels.warning_description.into());
     window.set_critical_name_label(labels.critical.into());
@@ -4945,11 +5287,221 @@ fn now_unix() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    use agent_usage_monitor_core::{AlertKey, AlertSeverity, AlertWindow};
+
     use super::{
         AboutPreview, AboutPreviewStatus, Distribution, PhysicalWorkArea, SettingsScreenSignature,
-        UpdateStatus, about_display_distribution, apply_about_preview_status,
-        configure_about_update_ui, settings_geometry, update_checks_allowed,
+        UpdateStatus, about_display_distribution, alert_notification_copy,
+        apply_about_preview_status, configure_about_update_ui, settings_geometry,
+        update_checks_allowed,
     };
+
+    fn alert_runtime_snapshot(limits: &[(f64, i64)]) -> super::adapter::UiSnapshot {
+        use agent_usage_monitor_core::{
+            ProviderSnapshot, ProviderStatus, RateLimitSnapshot, RateLimitWindow,
+        };
+
+        super::adapter::UiSnapshot::unavailable().replace_codex(ProviderSnapshot {
+            provider_id: "codex".into(),
+            status: ProviderStatus::Available,
+            version: None,
+            limits: limits
+                .iter()
+                .map(|&(used_percent, reset)| RateLimitSnapshot {
+                    limit_id: None,
+                    limit_name: None,
+                    primary: Some(RateLimitWindow {
+                        used_percent,
+                        window_duration_mins: None,
+                        resets_at: Some(reset),
+                    }),
+                    secondary: None,
+                    plan_type: None,
+                    rate_limit_reached_type: None,
+                })
+                .collect(),
+            last_success_unix_seconds: Some(100),
+            error: None,
+        })
+    }
+
+    fn runtime_alert_severities(alerts: &[super::RuntimeAlert]) -> Vec<AlertSeverity> {
+        alerts
+            .iter()
+            .map(|alert| {
+                #[cfg(target_os = "macos")]
+                let alert = &alert.event;
+                alert.severity
+            })
+            .collect()
+    }
+
+    #[test]
+    fn alert_runtime_duplicate_key_within_one_cycle() {
+        let settings = super::AppSettings {
+            alerts_enabled: true,
+            codex_enabled: true,
+            ..Default::default()
+        };
+        let mut runtime = super::AlertRuntime::new(&settings, None);
+        let snapshot = alert_runtime_snapshot(&[(80.0, 200), (95.0, 200)]);
+        let events = runtime.refresh(&snapshot, &settings, 100);
+        #[cfg(not(target_os = "macos"))]
+        let expected = [AlertSeverity::Warning, AlertSeverity::Critical];
+        #[cfg(target_os = "macos")]
+        let expected = [AlertSeverity::Critical];
+
+        assert_eq!(runtime_alert_severities(&events), expected);
+    }
+
+    #[test]
+    fn alert_runtime_duplicate_key_across_reset() {
+        let settings = super::AppSettings {
+            alerts_enabled: true,
+            codex_enabled: true,
+            ..Default::default()
+        };
+        let mut runtime = super::AlertRuntime::new(&settings, None);
+        let snapshot = alert_runtime_snapshot(&[(95.0, 200), (80.0, 300)]);
+        let events = runtime.refresh(&snapshot, &settings, 100);
+        #[cfg(not(target_os = "macos"))]
+        let expected = [AlertSeverity::Critical, AlertSeverity::Warning];
+        #[cfg(target_os = "macos")]
+        let expected = [AlertSeverity::Warning];
+
+        assert_eq!(runtime_alert_severities(&events), expected);
+    }
+
+    #[test]
+    fn alert_runtime_single_limit_deduplicates_after_acceptance() {
+        let settings = super::AppSettings {
+            alerts_enabled: true,
+            codex_enabled: true,
+            ..Default::default()
+        };
+        let mut runtime = super::AlertRuntime::new(&settings, None);
+        let snapshot = alert_runtime_snapshot(&[(80.0, 200)]);
+        let events = runtime.refresh(&snapshot, &settings, 100);
+        assert_eq!(runtime_alert_severities(&events), [AlertSeverity::Warning]);
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                runtime_alert_severities(&runtime.refresh(&snapshot, &settings, 101)),
+                [AlertSeverity::Warning]
+            );
+            assert!(runtime.mark_accepted(&events[0]));
+        }
+
+        assert!(runtime.refresh(&snapshot, &settings, 102).is_empty());
+    }
+
+    #[test]
+    fn alert_notification_copy_is_localized_for_all_supported_languages() {
+        let event = agent_usage_monitor_core::AlertEvent {
+            key: AlertKey {
+                provider_id: "codex".into(),
+                window: AlertWindow::FiveHour,
+            },
+            severity: AlertSeverity::Warning,
+            remaining_percent: 20,
+            reset_at: Some(123),
+            popup_duration_seconds: 8,
+        };
+        let expected = [
+            (
+                super::Locale::Uk,
+                "Codex · 5 год · попередження",
+                "Залишилося 20%",
+            ),
+            (
+                super::Locale::En,
+                "Codex · 5-hour limit · warning",
+                "20% remaining",
+            ),
+            (
+                super::Locale::Pl,
+                "Codex · limit 5-godzinny · ostrzeżenie",
+                "Pozostało 20%",
+            ),
+            (
+                super::Locale::Ru,
+                "Codex · лимит на 5 часов · предупреждение",
+                "Осталось 20%",
+            ),
+        ];
+        for (locale, title, message) in expected {
+            assert_eq!(
+                alert_notification_copy(&event, locale),
+                (title.into(), message.into())
+            );
+        }
+    }
+
+    #[test]
+    fn mac_notification_identifiers_distinguish_provider_window_and_severity() {
+        let make = |provider_id: &str, window, severity| agent_usage_monitor_core::AlertEvent {
+            key: AlertKey {
+                provider_id: provider_id.into(),
+                window,
+            },
+            severity,
+            remaining_percent: 20,
+            reset_at: None,
+            popup_duration_seconds: 8,
+        };
+        assert_eq!(
+            super::mac_notification_identifier(&make(
+                "claude",
+                AlertWindow::Weekly,
+                AlertSeverity::Critical
+            )),
+            "aum.claude.weekly.critical"
+        );
+        assert_ne!(
+            super::mac_notification_identifier(&make(
+                "codex",
+                AlertWindow::Weekly,
+                AlertSeverity::Critical
+            )),
+            super::mac_notification_identifier(&make(
+                "claude",
+                AlertWindow::Weekly,
+                AlertSeverity::Critical
+            ))
+        );
+        assert_ne!(
+            super::mac_notification_identifier(&make(
+                "claude",
+                AlertWindow::FiveHour,
+                AlertSeverity::Critical
+            )),
+            super::mac_notification_identifier(&make(
+                "claude",
+                AlertWindow::Weekly,
+                AlertSeverity::Critical
+            ))
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn notification_feedback_persists_authorization_state_but_not_test_results() {
+        use super::notifications::MacNotificationStatus as Status;
+
+        for status in [
+            Status::PermissionPending,
+            Status::PermissionRequired,
+            Status::Denied,
+            Status::BannersDisabled,
+            Status::PresentationDisabled,
+            Status::Unavailable,
+        ] {
+            assert!(super::macos_authorization_feedback(status).is_some());
+        }
+        for status in [Status::Accepted, Status::Failed, Status::Duplicate] {
+            assert!(super::macos_authorization_feedback(status).is_none());
+        }
+    }
 
     #[test]
     fn about_distribution_preview_only_overrides_isolated_display_state() {
