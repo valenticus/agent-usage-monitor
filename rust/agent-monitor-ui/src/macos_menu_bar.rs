@@ -428,8 +428,16 @@ impl MacosMenuBar {
 
     pub fn set_accessory_policy(mtm: MainThreadMarker) -> Result<(), String> {
         let app = NSApplication::sharedApplication(mtm);
-        if !app.setActivationPolicy(NSApplicationActivationPolicy::Accessory) {
+        // LSUIElement bundles launch with Accessory already applied. AppKit
+        // reports `false` when asked to set the existing policy again, so
+        // only request a change when the current policy differs.
+        if accessory_policy_change_needed(app.activationPolicy())
+            && !app.setActivationPolicy(NSApplicationActivationPolicy::Accessory)
+        {
             return Err("AppKit refused accessory activation policy".into());
+        }
+        if app.activationPolicy() != NSApplicationActivationPolicy::Accessory {
+            return Err("AppKit did not retain accessory activation policy".into());
         }
         Ok(())
     }
@@ -449,6 +457,10 @@ impl MacosMenuBar {
             }
         });
     }
+}
+
+fn accessory_policy_change_needed(current: NSApplicationActivationPolicy) -> bool {
+    current != NSApplicationActivationPolicy::Accessory
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -894,6 +906,19 @@ fn close_key_window(event: &NSEvent) -> bool {
 mod tests {
     use super::*;
     use crate::tray::DataFreshness;
+
+    #[test]
+    fn existing_lsui_element_accessory_policy_needs_no_second_set() {
+        assert!(!accessory_policy_change_needed(
+            NSApplicationActivationPolicy::Accessory
+        ));
+        assert!(accessory_policy_change_needed(
+            NSApplicationActivationPolicy::Regular
+        ));
+        assert!(accessory_policy_change_needed(
+            NSApplicationActivationPolicy::Prohibited
+        ));
+    }
 
     #[test]
     fn command_shortcuts_match_latin_letters_and_non_latin_layout_key_codes() {

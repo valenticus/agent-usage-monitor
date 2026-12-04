@@ -52,6 +52,7 @@ slint-build.workspace = true
 
 [dev-dependencies]
 i-slint-backend-testing = "=1.19.0"
+tokio = { workspace = true, features = ["test-util"] }
 
 # Same fontique Slint resolves fonts with; the macOS font-resolution test asks
 # it which face the generic system UI family maps to.

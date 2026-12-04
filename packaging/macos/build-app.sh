@@ -1,0 +1,176 @@
+#!/bin/bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd -P)"
+MANIFEST="$REPO_ROOT/rust/Cargo.toml"
+OUTPUT_DIR="$REPO_ROOT/rust/target/macos"
+MACOS_MIN_VERSION="14.0"
+SIGNING_IDENTITY="${AUM_SIGNING_IDENTITY:--}"
+QA_NOTIFICATIONS=0
+OUTPUT_EXPLICIT=0
+EXPECTED_ARCHS="${AUM_EXPECTED_ARCHS:-x86_64}"
+EXPECTED_TEAM_ID="K9XMA8AGM9"
+
+usage() {
+    cat <<'EOF'
+Usage: packaging/macos/build-app.sh [--qa-notifications] [--output-dir DIR]
+       [--sign-identity IDENTITY] [--expected-archs ARCHES]
+
+Builds a native Intel .app from the locked, offline Rust workspace. By default
+it uses an ad-hoc signature; pass an Apple Development identity for local
+notification and LaunchServices QA. Set AUM_SIGNING_IDENTITY to provide the
+identity without a command-line option.
+
+--qa-notifications builds a debug-only synthetic alert sequence in a separate
+QA bundle. It never enables provider refresh. The stable bundle identity is
+shared so existing notification authorization applies.
+EOF
+}
+
+while (($#)); do
+    case "$1" in
+        --output-dir)
+            [[ $# -ge 2 ]] || { usage >&2; exit 2; }
+            OUTPUT_DIR="$2"
+            OUTPUT_EXPLICIT=1
+            shift 2
+            ;;
+        --qa-notifications)
+            QA_NOTIFICATIONS=1
+            shift
+            ;;
+        --sign-identity)
+            [[ $# -ge 2 ]] || { usage >&2; exit 2; }
+            SIGNING_IDENTITY="$2"
+            shift 2
+            ;;
+        --expected-archs)
+            [[ $# -ge 2 ]] || { usage >&2; exit 2; }
+            EXPECTED_ARCHS="$2"
+            shift 2
+            ;;
+        --help|-h)
+            usage
+            exit 0
+            ;;
+        *)
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+if ((QA_NOTIFICATIONS && !OUTPUT_EXPLICIT)); then
+    OUTPUT_DIR="$REPO_ROOT/rust/target/macos-qa-bundle"
+fi
+
+[[ "$(uname -s)" == Darwin ]] || { echo "macOS packaging requires Darwin." >&2; exit 1; }
+[[ "$(uname -m)" == x86_64 ]] || { echo "This M7.1 workflow builds the Intel x86_64 app only." >&2; exit 1; }
+export MACOSX_DEPLOYMENT_TARGET="$MACOS_MIN_VERSION"
+
+OUTPUT_DIR="$(mkdir -p "$OUTPUT_DIR" && cd "$OUTPUT_DIR" && pwd -P)"
+case "$OUTPUT_DIR/" in
+    "$REPO_ROOT/rust/target/"*) ;;
+    *) echo "Output must remain under rust/target to protect source and user data." >&2; exit 1 ;;
+esac
+PRODUCTION_OUTPUT="$REPO_ROOT/rust/target/macos"
+if [[ "$OUTPUT_DIR" == "$PRODUCTION_OUTPUT" && "$SIGNING_IDENTITY" == "-" ]]; then
+    echo "The production bundle requires the Apple Development identity for Team $EXPECTED_TEAM_ID." >&2
+    exit 1
+fi
+
+VERSION="$(cargo metadata --manifest-path "$MANIFEST" --no-deps --format-version 1 --offline \
+    | /usr/bin/python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "agent-usage-monitor-ui"))')"
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]] || {
+    echo "Cargo package version is not a safe bundle version: $VERSION" >&2
+    exit 1
+}
+
+if ((QA_NOTIFICATIONS)); then
+    cargo build --manifest-path "$MANIFEST" --workspace --locked --offline
+    cargo rustc --manifest-path "$MANIFEST" -p agent-usage-monitor-core \
+        --bin agent-usage-monitor-claude-bridge --locked --offline -- \
+        -C "link-arg=-mmacosx-version-min=$MACOS_MIN_VERSION"
+    BUILD_DIR="$REPO_ROOT/rust/target/debug"
+else
+    cargo build --manifest-path "$MANIFEST" --workspace --release --locked --offline
+    cargo rustc --manifest-path "$MANIFEST" -p agent-usage-monitor-core \
+        --bin agent-usage-monitor-claude-bridge --release --locked --offline -- \
+        -C "link-arg=-mmacosx-version-min=$MACOS_MIN_VERSION"
+    BUILD_DIR="$REPO_ROOT/rust/target/release"
+fi
+
+APP="$OUTPUT_DIR/Agent Usage Monitor.app"
+STAGING="$(mktemp -d "$OUTPUT_DIR/.aum-app-build.XXXXXX")"
+ICONSET="$STAGING/AppIcon.iconset"
+trap 'rm -rf "$STAGING"' EXIT
+mkdir -p "$ICONSET" "$STAGING/App.app/Contents/MacOS" \
+    "$STAGING/App.app/Contents/Helpers" "$STAGING/App.app/Contents/Resources"
+
+for size in 16 32 128 256 512; do
+    /usr/bin/sips -s format png -z "$size" "$size" "$REPO_ROOT/assets/icon.png" \
+        --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
+    if ((size <= 512)); then
+        double=$((size * 2))
+        /usr/bin/sips -s format png -z "$double" "$double" "$REPO_ROOT/assets/icon.png" \
+            --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
+    fi
+done
+/usr/bin/iconutil -c icns "$ICONSET" -o "$STAGING/App.app/Contents/Resources/AppIcon.icns"
+
+cp "$BUILD_DIR/agent-usage-monitor" \
+    "$STAGING/App.app/Contents/MacOS/agent-usage-monitor"
+cp "$BUILD_DIR/agent-usage-monitor-claude-bridge" \
+    "$STAGING/App.app/Contents/Helpers/agent-usage-monitor-claude-bridge"
+chmod 755 "$STAGING/App.app/Contents/MacOS/agent-usage-monitor" \
+    "$STAGING/App.app/Contents/Helpers/agent-usage-monitor-claude-bridge"
+
+/usr/bin/sed -e "s/@VERSION@/$VERSION/g" \
+    -e "s/@MACOS_MIN_VERSION@/$MACOS_MIN_VERSION/g" "$SCRIPT_DIR/Info.plist.in" \
+    > "$STAGING/App.app/Contents/Info.plist"
+/usr/bin/plutil -lint "$STAGING/App.app/Contents/Info.plist"
+
+if [[ "$SIGNING_IDENTITY" == "-" ]]; then
+    codesign --force --sign - --timestamp=none \
+        --identifier com.valenticus.agent-usage-monitor.claude-bridge \
+        "$STAGING/App.app/Contents/Helpers/agent-usage-monitor-claude-bridge"
+    codesign --force --sign - --timestamp=none \
+        "$STAGING/App.app"
+else
+    codesign --force --sign "$SIGNING_IDENTITY" --timestamp=none \
+        --identifier com.valenticus.agent-usage-monitor.claude-bridge \
+        "$STAGING/App.app/Contents/Helpers/agent-usage-monitor-claude-bridge"
+    codesign --force --sign "$SIGNING_IDENTITY" --timestamp=none \
+        "$STAGING/App.app"
+fi
+
+if [[ "$SIGNING_IDENTITY" == "-" ]]; then
+    VALIDATION_TEAM="-"
+else
+    VALIDATION_TEAM="$EXPECTED_TEAM_ID"
+fi
+"$SCRIPT_DIR/validate-app.sh" "$STAGING/App.app" "$EXPECTED_ARCHS" "$VALIDATION_TEAM"
+
+if [[ -e "$APP" ]]; then
+    [[ ! -L "$APP" && -d "$APP/Contents" && -f "$APP/Contents/Info.plist" ]] || {
+        echo "Refusing to replace non-bundle output: $APP" >&2
+        exit 1
+    }
+    BACKUP="$OUTPUT_DIR/.Agent Usage Monitor.previous.$$"
+    [[ ! -e "$BACKUP" ]] || { echo "Refusing to overwrite existing backup: $BACKUP" >&2; exit 1; }
+    mv "$APP" "$BACKUP"
+fi
+if ! mv "$STAGING/App.app" "$APP"; then
+    if [[ -n "${BACKUP:-}" && -d "$BACKUP" ]]; then
+        mv "$BACKUP" "$APP"
+    fi
+    echo "Could not install validated app bundle; previous output was restored." >&2
+    exit 1
+fi
+if [[ -n "${BACKUP:-}" && -d "$BACKUP" ]]; then
+    rm -rf "$BACKUP"
+fi
+
+echo "Built $APP (version $VERSION, signing identity: $SIGNING_IDENTITY)"
+echo "Bundle identifier: com.valenticus.agent-usage-monitor"

@@ -366,6 +366,17 @@ impl UiSnapshot {
         }
     }
 
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    pub(crate) fn notification_qa(providers: Vec<ProviderSnapshot>) -> Self {
+        Self {
+            providers,
+            demo: false,
+            loading: false,
+            claude_bridge_enabled: false,
+            claude_usage: ClaudeUsageSnapshot::default(),
+        }
+    }
+
     pub fn unavailable() -> Self {
         Self {
             providers: vec![empty_provider("codex"), empty_provider("claude")],

@@ -26,6 +26,8 @@ mod macos_hover;
 mod macos_instance;
 #[cfg(target_os = "macos")]
 mod macos_menu_bar;
+#[cfg(all(target_os = "macos", debug_assertions))]
+mod macos_notification_qa;
 #[cfg(target_os = "macos")]
 mod macos_shutdown;
 #[cfg(target_os = "macos")]
@@ -617,6 +619,13 @@ fn deliver_alerts(
             let scope = mac_notification_scope(&event);
             if slint::invoke_from_event_loop(move || {
                 notifications::show_macos(title, message, identifier, scope, move |outcome| {
+                    #[cfg(all(target_os = "macos", debug_assertions))]
+                    qa_notification_log(&format!(
+                        "QA_NOTIFY_OUTCOME: provider={} window={:?} severity={:?} status={outcome:?}",
+                        candidate.event.key.provider_id,
+                        candidate.event.key.window,
+                        candidate.event.severity,
+                    ));
                     if matches!(
                         outcome,
                         notifications::MacNotificationStatus::Accepted
@@ -665,6 +674,246 @@ fn deliver_alerts(
         status_window,
         status_locale,
     );
+}
+
+#[cfg(all(target_os = "macos", debug_assertions))]
+fn start_qa_notification_sequence(
+    alerts: SharedAlerts,
+    current: SharedSnapshot,
+    config: SharedSettings,
+    locale: SharedLocale,
+    main_window: slint::Weak<MainWindow>,
+    status_window: slint::Weak<SettingsWindow>,
+) {
+    use agent_usage_monitor_core::{ProviderSnapshot, RateLimitSnapshot, RateLimitWindow};
+
+    let started_at = now_unix();
+    let primary_cycle_one = started_at + 7_200;
+    let weekly_cycle_one = started_at + 3 * 86_400;
+    let primary_cycle_two = primary_cycle_one + 3_600;
+    let weekly_cycle_two = weekly_cycle_one + 3_600;
+    let steps = [
+        (
+            "primary_warning",
+            50.0,
+            55.0,
+            90.0,
+            90.0,
+            primary_cycle_one,
+            weekly_cycle_one,
+        ),
+        (
+            "duplicate_primary_warning",
+            50.0,
+            55.0,
+            90.0,
+            90.0,
+            primary_cycle_one,
+            weekly_cycle_one,
+        ),
+        (
+            "primary_critical",
+            15.0,
+            10.0,
+            90.0,
+            90.0,
+            primary_cycle_one,
+            weekly_cycle_one,
+        ),
+        (
+            "duplicate_primary_critical",
+            15.0,
+            10.0,
+            90.0,
+            90.0,
+            primary_cycle_one,
+            weekly_cycle_one,
+        ),
+        (
+            "weekly_warning",
+            90.0,
+            90.0,
+            50.0,
+            55.0,
+            primary_cycle_one,
+            weekly_cycle_one,
+        ),
+        (
+            "duplicate_weekly_warning",
+            90.0,
+            90.0,
+            50.0,
+            55.0,
+            primary_cycle_one,
+            weekly_cycle_one,
+        ),
+        (
+            "reset_recovery",
+            90.0,
+            90.0,
+            90.0,
+            90.0,
+            primary_cycle_two,
+            weekly_cycle_two,
+        ),
+        (
+            "rearmed_primary_warning",
+            50.0,
+            55.0,
+            90.0,
+            90.0,
+            primary_cycle_two,
+            weekly_cycle_two,
+        ),
+        (
+            "duplicate_rearmed_warning",
+            50.0,
+            55.0,
+            90.0,
+            90.0,
+            primary_cycle_two,
+            weekly_cycle_two,
+        ),
+    ];
+
+    qa_notification_log(&format!(
+        "QA_NOTIFICATION_SEQUENCE: steps={} interval_seconds=3 providers=codex,claude; live providers disabled",
+        steps.len()
+    ));
+    if let Some(window) = main_window.upgrade() {
+        let _ = window.window().hide();
+    }
+    if let Some(window) = status_window.upgrade() {
+        let _ = window.window().hide();
+    }
+    let main_window_to_hide = main_window.clone();
+    let status_window_to_hide = status_window.clone();
+    slint::Timer::single_shot(Duration::from_millis(750), move || {
+        let main_hidden = if let Some(window) = main_window_to_hide.upgrade() {
+            let _ = window.window().hide();
+            !window.window().is_visible()
+        } else {
+            true
+        };
+        let settings_hidden = if let Some(window) = status_window_to_hide.upgrade() {
+            let _ = window.window().hide();
+            !window.window().is_visible()
+        } else {
+            true
+        };
+        qa_notification_log(&format!(
+            "QA_WINDOWS: main_hidden={main_hidden} settings_hidden={settings_hidden}"
+        ));
+    });
+    thread::spawn(move || {
+        for (
+            index,
+            (
+                name,
+                codex_primary,
+                claude_primary,
+                codex_weekly,
+                claude_weekly,
+                primary_reset,
+                weekly_reset,
+            ),
+        ) in steps.into_iter().enumerate()
+        {
+            thread::sleep(Duration::from_secs(3));
+            let now = now_unix();
+            let window = |remaining: f64, duration, resets_at| RateLimitWindow {
+                used_percent: 100.0 - remaining,
+                window_duration_mins: Some(duration),
+                resets_at: Some(resets_at),
+            };
+            let provider = |provider_id: &str, primary: f64, weekly: f64| ProviderSnapshot {
+                provider_id: provider_id.into(),
+                status: ProviderStatus::Available,
+                version: None,
+                limits: vec![RateLimitSnapshot {
+                    limit_id: None,
+                    limit_name: None,
+                    primary: Some(window(primary, 300, primary_reset)),
+                    secondary: Some(window(weekly, 10_080, weekly_reset)),
+                    plan_type: Some("Synthetic QA".into()),
+                    rate_limit_reached_type: None,
+                }],
+                last_success_unix_seconds: Some(now),
+                error: None,
+            };
+            let snapshot = adapter::UiSnapshot::notification_qa(vec![
+                provider("codex", codex_primary, codex_weekly),
+                provider("claude", claude_primary, claude_weekly),
+            ]);
+            let step_alerts = alerts.clone();
+            let step_current = current.clone();
+            let step_config = config.clone();
+            let step_locale = locale.clone();
+            let step_window = status_window.clone();
+            if slint::invoke_from_event_loop(move || {
+                if let Ok(mut current) = step_current.lock() {
+                    *current = snapshot.clone();
+                }
+                let candidates = match step_alerts.lock() {
+                    Ok(mut runtime) => {
+                        runtime.refresh(&snapshot, &lock_settings(&step_config), now)
+                    }
+                    Err(_) => {
+                        qa_notification_log(&format!(
+                            "QA_ALERT_STEP: index={} name={} result=lock_failed",
+                            index + 1,
+                            name
+                        ));
+                        return;
+                    }
+                };
+                qa_notification_log(&format!(
+                    "QA_ALERT_STEP: index={} name={} candidates={}",
+                    index + 1,
+                    name,
+                    candidates.len()
+                ));
+                deliver_alerts(
+                    &None,
+                    candidates,
+                    lock_locale(&step_locale),
+                    step_alerts,
+                    step_current,
+                    step_config,
+                    step_window,
+                    step_locale,
+                );
+            })
+            .is_err()
+            {
+                qa_notification_log(&format!(
+                    "QA_ALERT_STEP: index={} name={} result=event_loop_unavailable",
+                    index + 1,
+                    name
+                ));
+                return;
+            }
+        }
+        qa_notification_log("QA_NOTIFICATION_SEQUENCE: complete");
+    });
+}
+
+#[cfg(all(target_os = "macos", debug_assertions))]
+fn qa_notification_log(message: &str) {
+    use std::io::Write;
+
+    eprintln!("{message}");
+    let Some(directory) = settings::settings_directory() else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(&directory);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(directory.join("qa-notification-sequence.log"))
+    {
+        let _ = writeln!(file, "{message}");
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -1067,6 +1316,26 @@ fn validate_synthetic_settings(path: &Path, fixture: &Path) -> Result<(), &'stat
 fn main() -> Result<(), slint::PlatformError> {
     let args: Vec<String> = std::env::args().collect();
     #[cfg(all(target_os = "macos", debug_assertions))]
+    let qa_notification_sequence = args.iter().any(|arg| arg == "--qa-notification-sequence");
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    let qa_notification_profile = if qa_notification_sequence {
+        match macos_notification_qa::validate(&args) {
+            Ok(profile) => Some(profile),
+            Err(error) => {
+                eprintln!("QA_NOTIFICATION_SEQUENCE: refused before startup: {error}");
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(all(target_os = "macos", not(debug_assertions)))]
+    if args.iter().any(|arg| arg == "--qa-notification-sequence") {
+        eprintln!("--qa-notification-sequence is unavailable in release builds.");
+        return Ok(());
+    }
+
+    #[cfg(all(target_os = "macos", debug_assertions))]
     if let Some(fixture) = args
         .iter()
         .find_map(|arg| arg.strip_prefix("--qa-validate-synthetic-settings="))
@@ -1151,6 +1420,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let qa_isolated = args.iter().any(|arg| arg == "--qa-isolated");
     #[cfg(not(debug_assertions))]
     let qa_isolated = false;
+    #[cfg(not(all(target_os = "macos", debug_assertions)))]
+    let qa_notification_sequence = false;
     QA_ISOLATED.store(qa_isolated, Ordering::Release);
     let macos_background = cfg!(target_os = "macos") && !qa_isolated;
     #[cfg(debug_assertions)]
@@ -1206,8 +1477,12 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     if usize::from(demo_mode) + usize::from(live_mode) + usize::from(empty_mode) > 1
         || (claude_bridge_enabled && (demo_mode || empty_mode))
+        || (qa_notification_sequence
+            && (qa_isolated || demo_mode || live_mode || empty_mode || claude_bridge_enabled))
     {
-        eprintln!("Choose only one mode: --live, --demo, or --empty.");
+        eprintln!(
+            "Choose one application mode and keep notification QA isolated from live integrations."
+        );
         return Ok(());
     }
     #[cfg(target_os = "macos")]
@@ -1229,14 +1504,29 @@ fn main() -> Result<(), slint::PlatformError> {
         macos_menu_bar::MacosMenuBar::set_accessory_policy(mtm)
             .map_err(|error| slint::PlatformError::OtherError(error.into()))?;
     }
-    let use_live = live_mode || (!demo_mode && !empty_mode);
+    let use_live = !qa_notification_sequence && (live_mode || (!demo_mode && !empty_mode));
     // Empty path = no persistent storage (Store data folder unavailable or
     // unknown identity): defaults in memory, every save refused and reported
     // in Settings. Never a %TEMP% or EXE-folder fallback.
-    let data_directory = if cfg!(target_os = "macos") && qa_isolated {
-        None
-    } else {
-        settings::settings_directory()
+    let data_directory = {
+        #[cfg(all(target_os = "macos", debug_assertions))]
+        {
+            if qa_isolated {
+                None
+            } else if let Some(profile) = qa_notification_profile.as_ref() {
+                Some(profile.settings_directory.clone())
+            } else {
+                settings::settings_directory()
+            }
+        }
+        #[cfg(not(all(target_os = "macos", debug_assertions)))]
+        {
+            if cfg!(target_os = "macos") && qa_isolated {
+                None
+            } else {
+                settings::settings_directory()
+            }
+        }
     };
     let settings_path = if data_directory.is_some() {
         settings::settings_path().unwrap_or_default()
@@ -1265,6 +1555,11 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     #[cfg(target_os = "macos")]
     let (config, settings_path) = {
+        #[cfg(debug_assertions)]
+        let settings_path = qa_notification_profile
+            .as_ref()
+            .map(|profile| profile.settings_directory.join("settings.json"))
+            .unwrap_or(settings_path);
         let (loaded, path, storage) = load_macos_settings(settings_path);
         MACOS_SETTINGS_STORAGE.set(storage);
         (Arc::new(Mutex::new(loaded)), path)
@@ -1293,6 +1588,26 @@ fn main() -> Result<(), slint::PlatformError> {
         }
         config
     };
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    if qa_notification_sequence {
+        let qa_settings = lock_settings(&config);
+        if !qa_settings.codex_enabled
+            || !qa_settings.claude_enabled
+            || !qa_settings.alerts_enabled
+            || qa_settings.claude_cli_refresh_enabled
+            || qa_settings.macos_claude_bridge_enabled
+            || qa_settings.automatic_update_checks_enabled
+            || (
+                qa_settings.warning_threshold,
+                qa_settings.critical_threshold,
+            ) != (60, 20)
+        {
+            eprintln!(
+                "QA_NOTIFICATION_SEQUENCE: refused; isolated profile must enable both alert providers at 60/20 and disable all provider refreshes"
+            );
+            return Ok(());
+        }
+    }
     // Debug-only visual review aid: override the theme in memory (never saved).
     #[cfg(debug_assertions)]
     if let Some(theme) = args
@@ -2520,6 +2835,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let worker_snapshot = current.clone();
         let worker_config = config.clone();
         let worker_locale = locale.clone();
+        let worker_alerts = alerts.clone();
         let worker_window = window.as_weak();
         let worker_settings_window = settings_window.as_weak();
         let worker_token = cancellation.clone();
@@ -2536,7 +2852,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     current: worker_snapshot,
                     config: worker_config,
                     locale: worker_locale,
-                    alerts: alerts.clone(),
+                    alerts: worker_alerts,
                     notifier: worker_notifier,
                 },
                 worker_token,
@@ -2549,6 +2865,18 @@ fn main() -> Result<(), slint::PlatformError> {
     } else {
         None
     };
+
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    if qa_notification_sequence {
+        start_qa_notification_sequence(
+            alerts.clone(),
+            current.clone(),
+            config.clone(),
+            locale.clone(),
+            window.as_weak(),
+            settings_window.as_weak(),
+        );
+    }
 
     let countdown_window = window.as_weak();
     let countdown_snapshot = current.clone();
@@ -4544,13 +4872,49 @@ fn refresh_statusline_state() {
 
 /// The command this AUM copy would suggest (None when its path is refused).
 fn bridge_command() -> Result<String, claude_statusline::CommandError> {
-    let directory = std::env::current_exe()
-        .ok()
-        .and_then(|path| path.parent().map(Path::to_path_buf));
     #[cfg(target_os = "macos")]
-    return claude_statusline::suggested_macos_command(directory.as_deref());
+    return claude_statusline::suggested_macos_command(
+        std::env::current_exe()
+            .ok()
+            .and_then(|path| resolve_macos_bridge_path(&path))
+            .as_deref()
+            .and_then(Path::parent),
+    );
     #[cfg(not(target_os = "macos"))]
-    claude_statusline::suggested_command(packaged::is_packaged(), directory.as_deref())
+    {
+        let directory = std::env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(Path::to_path_buf));
+        claude_statusline::suggested_command(packaged::is_packaged(), directory.as_deref())
+    }
+}
+
+/// Finds the bundled macOS Claude status-line helper from the running app
+/// executable. A native bundle keeps helpers in `Contents/Helpers`; cargo-run
+/// development builds keep it next to the main executable.
+#[cfg(target_os = "macos")]
+fn resolve_macos_bridge_path(executable: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let helper_name = claude_statusline::BRIDGE_EXE.trim_end_matches(".exe");
+    let executable_directory = executable.parent()?;
+    if executable_directory
+        .file_name()
+        .is_some_and(|name| name == "MacOS")
+        && let Some(contents) = executable_directory.parent()
+    {
+        let bundled = contents.join("Helpers").join(helper_name);
+        if std::fs::metadata(&bundled)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+        {
+            return Some(bundled);
+        }
+    }
+
+    let sibling = executable_directory.join(helper_name);
+    std::fs::metadata(&sibling)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+        .then_some(sibling)
 }
 
 /// (text, error, copy offered) for the statusLine row. `command_supported`
@@ -5491,12 +5855,51 @@ fn now_unix() -> i64 {
 mod tests {
     use agent_usage_monitor_core::{AlertKey, AlertSeverity, AlertWindow};
 
+    #[cfg(target_os = "macos")]
+    use super::resolve_macos_bridge_path;
     use super::{
         AboutPreview, AboutPreviewStatus, Distribution, PhysicalWorkArea, SettingsScreenSignature,
         UpdateStatus, about_display_distribution, alert_notification_copy,
         apply_about_preview_status, configure_about_update_ui, settings_geometry,
         update_checks_allowed,
     };
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bundled_claude_bridge_resolves_from_contents_helpers() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let bundle = tempfile::tempdir().unwrap();
+        let main_directory = bundle.path().join("Contents/MacOS");
+        let helper_directory = bundle.path().join("Contents/Helpers");
+        std::fs::create_dir_all(&main_directory).unwrap();
+        std::fs::create_dir_all(&helper_directory).unwrap();
+        let main = main_directory.join("agent-usage-monitor");
+        let bundled_helper = helper_directory.join("agent-usage-monitor-claude-bridge");
+        let stale_sibling = main_directory.join("agent-usage-monitor-claude-bridge");
+        std::fs::write(&main, b"main").unwrap();
+        std::fs::write(&bundled_helper, b"helper").unwrap();
+        std::fs::write(&stale_sibling, b"stale development copy").unwrap();
+        std::fs::set_permissions(&bundled_helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&stale_sibling, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(resolve_macos_bridge_path(&main), Some(bundled_helper));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn development_claude_bridge_resolves_beside_cargo_executable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let main = directory.path().join("agent-usage-monitor");
+        let helper = directory.path().join("agent-usage-monitor-claude-bridge");
+        std::fs::write(&main, b"main").unwrap();
+        std::fs::write(&helper, b"helper").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(resolve_macos_bridge_path(&main), Some(helper));
+    }
 
     fn alert_runtime_snapshot(limits: &[(f64, i64)]) -> super::adapter::UiSnapshot {
         use agent_usage_monitor_core::{

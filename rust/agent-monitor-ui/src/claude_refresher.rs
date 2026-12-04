@@ -449,6 +449,30 @@ enum WaitResult {
 }
 
 async fn run_with_intervals<F>(
+    settings: tokio::sync::watch::Receiver<crate::settings::AppSettings>,
+    sender: tokio::sync::mpsc::Sender<ClaudeRefreshEvent>,
+    refresh_requests: tokio::sync::mpsc::Receiver<ManualRefreshRequest>,
+    cancellation: CancellationToken,
+    refresh_interval: Duration,
+    failure_cooldown: Duration,
+    refresh: F,
+) where
+    F: FnMut(CancellationToken, Option<u64>, i64) -> RefreshFuture,
+{
+    run_with_intervals_observed(
+        settings,
+        sender,
+        refresh_requests,
+        cancellation,
+        refresh_interval,
+        failure_cooldown,
+        refresh,
+        || {},
+    )
+    .await;
+}
+
+async fn run_with_intervals_observed<F, H>(
     mut settings: tokio::sync::watch::Receiver<crate::settings::AppSettings>,
     sender: tokio::sync::mpsc::Sender<ClaudeRefreshEvent>,
     mut refresh_requests: tokio::sync::mpsc::Receiver<ManualRefreshRequest>,
@@ -456,8 +480,10 @@ async fn run_with_intervals<F>(
     refresh_interval: Duration,
     failure_cooldown: Duration,
     mut refresh: F,
+    mut timer_registered: H,
 ) where
     F: FnMut(CancellationToken, Option<u64>, i64) -> RefreshFuture,
+    H: FnMut(),
 {
     let mut pending_manual = None;
     // Wall-clock time of the last successful CLI refresh (failures leave it).
@@ -501,6 +527,7 @@ async fn run_with_intervals<F>(
                 &cancellation,
                 &mut refresh_requests,
                 remaining,
+                &mut timer_registered,
             )
             .await
             {
@@ -595,7 +622,15 @@ async fn run_with_intervals<F>(
                 failure_cooldown
             }
         };
-        match wait_for_next(&mut settings, &cancellation, &mut refresh_requests, delay).await {
+        match wait_for_next(
+            &mut settings,
+            &cancellation,
+            &mut refresh_requests,
+            delay,
+            &mut timer_registered,
+        )
+        .await
+        {
             WaitResult::Manual(request) => pending_manual = Some(request),
             WaitResult::Elapsed | WaitResult::Disabled => {}
             WaitResult::Cancelled => break,
@@ -603,18 +638,29 @@ async fn run_with_intervals<F>(
     }
 }
 
-async fn wait_for_next(
+async fn wait_for_next<H: FnMut()>(
     settings: &mut tokio::sync::watch::Receiver<crate::settings::AppSettings>,
     cancellation: &CancellationToken,
     refresh_requests: &mut tokio::sync::mpsc::Receiver<ManualRefreshRequest>,
     duration: Duration,
+    timer_registered: &mut H,
 ) -> WaitResult {
     let sleep = tokio::time::sleep(duration);
     tokio::pin!(sleep);
+    let mut registration_reported = false;
+    let registered_sleep = std::future::poll_fn(|context| {
+        let result = sleep.as_mut().poll(context);
+        if !registration_reported {
+            registration_reported = true;
+            timer_registered();
+        }
+        result
+    });
+    tokio::pin!(registered_sleep);
     loop {
         tokio::select! {
             _ = cancellation.cancelled() => return WaitResult::Cancelled,
-            _ = &mut sleep => return WaitResult::Elapsed,
+            _ = &mut registered_sleep => return WaitResult::Elapsed,
             request = refresh_requests.recv() => {
                 return request.map_or(WaitResult::Cancelled, WaitResult::Manual);
             }
@@ -638,7 +684,7 @@ fn now_unix() -> i64 {
 mod tests {
     use super::{
         ClaudeRefreshEvent, ClaudeRefreshFailure, ManualRefreshRequest, RefreshFuture, run_command,
-        run_with_intervals,
+        run_with_intervals, run_with_intervals_observed,
     };
     use agent_usage_monitor_core::parse_claude_cli_usage;
     use std::sync::{
@@ -989,7 +1035,7 @@ mod tests {
         task.await.unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn failed_refresh_uses_cooldown_before_retrying() {
         let enabled = crate::settings::AppSettings {
             claude_cli_refresh_enabled: true,
@@ -997,11 +1043,12 @@ mod tests {
         };
         let (_settings_tx, settings_rx) = watch::channel(enabled);
         let (sender, mut receiver) = mpsc::channel(2);
+        let (timer_sender, mut timer_receiver) = mpsc::unbounded_channel();
         let (_request_sender, request_receiver) = mpsc::channel(1);
         let cancellation = CancellationToken::new();
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = calls.clone();
-        let task = tokio::spawn(run_with_intervals(
+        let task = tokio::spawn(run_with_intervals_observed(
             settings_rx,
             sender,
             request_receiver,
@@ -1012,6 +1059,9 @@ mod tests {
                 observed.fetch_add(1, Ordering::SeqCst);
                 Box::pin(async { Err(ClaudeRefreshFailure::NonzeroExit) }) as RefreshFuture
             },
+            move || {
+                let _ = timer_sender.send(());
+            },
         ));
         assert!(matches!(
             receiver.recv().await,
@@ -1020,10 +1070,33 @@ mod tests {
                 ..
             })
         ));
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        // The worker has polled and registered the cooldown Sleep before the
+        // test advances Tokio's clock.
+        timer_receiver.recv().await.unwrap();
+        let cooldown_started = tokio::time::Instant::now();
+        tokio::time::advance(Duration::from_millis(79)).await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        assert!(calls.load(Ordering::SeqCst) >= 2);
+        assert!(receiver.try_recv().is_err());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        for _ in 0..10 {
+            if calls.load(Ordering::SeqCst) == 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            tokio::time::Instant::now(),
+            cooldown_started + Duration::from_millis(80),
+            "Tokio must not auto-advance past the tested cooldown boundary"
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(ClaudeRefreshEvent::Failed {
+                failure: ClaudeRefreshFailure::NonzeroExit,
+                ..
+            })
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
         cancellation.cancel();
         task.await.unwrap();
     }
