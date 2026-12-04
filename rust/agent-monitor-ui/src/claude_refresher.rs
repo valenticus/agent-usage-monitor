@@ -472,6 +472,8 @@ async fn run_with_intervals<F>(
     .await;
 }
 
+// Keep the worker's independent channels, timings and test observer explicit.
+#[allow(clippy::too_many_arguments)]
 async fn run_with_intervals_observed<F, H>(
     mut settings: tokio::sync::watch::Receiver<crate::settings::AppSettings>,
     sender: tokio::sync::mpsc::Sender<ClaudeRefreshEvent>,
