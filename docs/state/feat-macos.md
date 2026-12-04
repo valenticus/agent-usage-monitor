@@ -1115,3 +1115,9 @@ The explicit interactive command `cargo test -p agent-usage-monitor-ui --test ma
 **Final independent audit acceptance.** The independent Claude audit accepted the M7.1 final remediation after the signing identity discrepancy was resolved. The audit acceptance confirms the CN developer identifier (`P5BQTVYAYZ`) and OU Team ID (`K9XMA8AGM9`) were distinguished correctly; the retained signed production bundle and isolated synthetic launcher results above are the verified evidence. The macOS 14 runtime limitation remains open.
 
 No real provider was contacted, no owner Settings or notification permission was changed, and no `main` modification, PR or later M7 task was made.
+
+### M7.1 · Windows CI lint closure (2026-12-04)
+
+The Windows CI failure on baseline `b55f5212f41dac9cc59c1a99595833317ffbd2b9` was limited to Clippy's `too_many_arguments` lint on `run_with_intervals_observed`. Added a narrowly scoped `#[allow(clippy::too_many_arguments)]` with a comment documenting why the worker inputs and test timer-registration observer remain explicit. This does not alter provider behavior or the deterministic cooldown test; its timer-registration synchronization and 79/80 ms boundary assertions are unchanged.
+
+Local formatting, locked offline workspace check, all **417 workspace tests**, and `git diff --check` passed. The host-target `cargo clippy --workspace --all-targets -- -D warnings` reports unrelated target-conditional lint warnings on the macOS host; the actual Windows CI Clippy step passed with its configured command. Windows CI run [47400403641](https://github.com/valenticus/agent-usage-monitor/actions/runs/47400403641) completed successfully, including Clippy, tests and Windows application build. M7.1 closure is recorded; no M7.2 work was started.
