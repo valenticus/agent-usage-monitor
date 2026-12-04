@@ -223,8 +223,8 @@ impl SettingsLayoutSnapshot {
     }
 }
 
-/// Tracks whether the Settings size was chosen by the user. Only a native
-/// modal size loop that contains `WM_SIZING` counts: Windows sends
+/// Windows-only tracker for whether the Settings size was chosen by the user.
+/// Only a native modal size loop that contains `WM_SIZING` counts: Windows sends
 /// `WM_SIZING` solely while the user drags a border or sizes the window from
 /// the keyboard. App-requested `SetWindowPos` resizes (including Winit's
 /// asynchronous `set_size`), DPI changes, maximize and snap never send it, so
@@ -259,7 +259,7 @@ impl SettingsSizeOwnership {
     }
 
     /// `WM_EXITSIZEMOVE` with the final logical client size. Returns the
-    /// size recorded as user-selected, if this loop resized the window.
+    /// user-selected size if this Windows loop resized the window.
     fn exit_size_move(&mut self, client_logical: (f32, f32)) -> Option<(f32, f32)> {
         let user_resized = self.in_size_move && self.user_sizing_seen;
         self.in_size_move = false;
@@ -910,7 +910,7 @@ fn qa_font_probe() {
 #[cfg(all(debug_assertions, target_os = "macos"))]
 fn qa_snapshot_windows(directory: &Path, appearance: &str) {
     let windows = MACOS_THEME_WINDOWS.with(|windows| windows.borrow().clone());
-    let Some((main, _, panel)) = windows else {
+    let Some((main, preview, panel)) = windows else {
         return;
     };
     let write = |name: &str, window: &slint::Window| {
@@ -932,6 +932,9 @@ fn qa_snapshot_windows(directory: &Path, appearance: &str) {
     };
     if let Some(main) = main.upgrade() {
         write("usage", main.window());
+    }
+    if let Some(preview) = preview.upgrade() {
+        write("preview", preview.window());
     }
     if let Some(panel) = panel.upgrade() {
         // Every Settings page, in the same window, at the same size.
@@ -963,6 +966,14 @@ thread_local! {
     /// What was last pushed, so a duplicate system notification repaints nothing.
     static MACOS_LAST_RESOLVED: RefCell<Option<macos_appearance::Resolved>> =
         const { RefCell::new(None) };
+}
+
+/// Settings keeps its resizable native frame; minimize and zoom/full screen
+/// are disabled so only the Close button remains active.
+#[cfg(target_os = "macos")]
+fn macos_restrict_window_buttons(window: &slint::Window) {
+    use slint::winit_030::{WinitWindowAccessor, winit::window::WindowButtons};
+    window.with_winit_window(|native| native.set_enabled_buttons(WindowButtons::CLOSE));
 }
 
 /// Pushes one resolved appearance to the Usage, preview and Settings windows.
@@ -1359,6 +1370,8 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     let window = MainWindow::new()?;
+    #[cfg(target_os = "macos")]
+    window.set_native_controls(true);
     let preview_window = MainWindow::new()?;
     preview_window.set_compact(true);
     PREVIEW_WINDOW.with(|preview| *preview.borrow_mut() = Some(preview_window.as_weak()));
@@ -1482,12 +1495,23 @@ fn main() -> Result<(), slint::PlatformError> {
     settings_window.window().on_close_requested({
         let panel = settings_window.as_weak();
         move || {
-            // A user-selected size was already recorded when its native size
-            // loop ended; an automatic size is deliberately not retained.
+            // Windows retains an explicitly user-resized size. macOS always
+            // recalculates its content-based height and stores no manual size.
             if let Some(panel) = panel.upgrade() {
                 let _ = panel.hide();
             }
             slint::CloseRequestResponse::HideWindow
+        }
+    });
+    #[cfg(target_os = "macos")]
+    settings_window.on_required_height_changed({
+        let panel = settings_window.as_weak();
+        move || {
+            if let Some(panel) = panel.upgrade()
+                && panel.window().is_visible()
+            {
+                macos_fit_settings_height(&panel, "content");
+            }
         }
     });
     settings_window.on_select_tab({
@@ -2037,18 +2061,6 @@ fn main() -> Result<(), slint::PlatformError> {
                 .and_then(|manager| manager.icon_rect())
         })
     };
-    #[cfg(target_os = "macos")]
-    {
-        for controller in [&flyout, &hover_preview] {
-            let slot = macos_menu_slot.clone();
-            controller.set_screen_scale_provider(move || {
-                slot.borrow()
-                    .as_ref()
-                    .and_then(std::rc::Weak::upgrade)
-                    .and_then(|manager| manager.icon_scale())
-            });
-        }
-    }
     #[cfg(all(not(windows), not(target_os = "macos")))]
     let hover_preview = flyout::Flyout::new_with_main(&preview_window, Some(&window), || None);
     #[cfg(target_os = "macos")]
@@ -2063,23 +2075,6 @@ fn main() -> Result<(), slint::PlatformError> {
             apply_latest_to_preview(&snapshot, &config, &locale);
         })
     };
-    #[cfg(target_os = "macos")]
-    {
-        use slint::winit_030::WinitWindowAccessor;
-        let hover = std::rc::Rc::downgrade(&macos_hover_controller);
-        window
-            .window()
-            .on_winit_window_event(move |_window, event| {
-                if matches!(
-                    event,
-                    slint::winit_030::winit::event::WindowEvent::Focused(false)
-                ) && let Some(hover) = hover.upgrade()
-                {
-                    hover.main_became_inactive();
-                }
-                slint::winit_030::EventResult::Propagate
-            });
-    }
     // AppKit tracking needs Slint's native NSView. A hidden Slint window has
     // no native handle until realized, so create the preview off-screen and
     // transparent before installing the status item. warm_up() hides it again
@@ -4714,6 +4709,80 @@ fn show_settings_centered(window: &SettingsWindow) {
     });
 }
 
+/// Logical Settings client height on macOS: the tallest page's measured
+/// content height, limited to the display work area below the native title
+/// bar. Content scrolls only when it cannot fit in that space.
+#[cfg(any(target_os = "macos", test))]
+fn macos_settings_client_height(
+    required_content_height: f32,
+    work_area_height: Option<f64>,
+    title_bar_height: f64,
+) -> f32 {
+    let required = required_content_height.ceil().max(1.0);
+    match work_area_height {
+        Some(work) => required.min(((work - title_bar_height).floor() as f32).max(1.0)),
+        None => required,
+    }
+}
+
+/// Fits the Settings client to its measured content. Runs after the window is
+/// shown (native text metrics and the display scale are final only then) and
+/// whenever the measured content height changes. macOS sizing is always
+/// automatic; retained user sizing is a Windows-only behavior.
+#[cfg(target_os = "macos")]
+fn macos_fit_settings_height(window: &SettingsWindow, phase: &str) {
+    let native = macos_flyout::native_client_metrics(window.window());
+    let target = macos_settings_client_height(
+        window.get_required_settings_height(),
+        native.and_then(|metrics| metrics.work_area_height),
+        native.map_or(28.0, |metrics| metrics.title_bar_height),
+    );
+    let scale = window.window().scale_factor().max(0.5);
+    let current = window.window().size().to_logical(scale);
+    let width = if current.width > 0.0 {
+        current.width
+    } else {
+        window.get_default_width()
+    };
+    if (window.get_settings_window_height() - target).abs() > 0.25 {
+        window.set_settings_window_height(target);
+    }
+    if (current.height - target).abs() > 0.25 {
+        window
+            .window()
+            .set_size(slint::LogicalSize::new(width, target));
+        macos_flyout::keep_inside_work_area(window.window());
+    }
+    trace_settings_geometry(window, phase);
+}
+
+/// Native Settings geometry trace (`AUM_TRACE_MENU_BAR`): AppKit frame and
+/// client height against Slint's viewport, content and scroll extent.
+#[cfg(target_os = "macos")]
+fn trace_settings_geometry(window: &SettingsWindow, phase: &str) {
+    if std::env::var_os("AUM_TRACE_MENU_BAR").is_none() {
+        return;
+    }
+    let scale = window.window().scale_factor().max(0.5);
+    let slint_size = window.window().size().to_logical(scale);
+    let native = macos_flyout::native_client_metrics(window.window());
+    macos_flyout::trace(&format!(
+        "settings geometry phase={phase} tab={} slint_scale={scale:.2} slint_client={:.2}x{:.2} native={native:?} viewport={:.2} content={:.2} scroll_extent={:.2} active_required={:.2} required_all={:.2} pages={:.2}/{:.2}/{:.2} window_height_prop={:.2}",
+        window.get_selected_tab(),
+        slint_size.width,
+        slint_size.height,
+        window.get_settings_scroll_viewport_height(),
+        window.get_settings_scroll_content_height(),
+        window.get_settings_scroll_max_extent(),
+        window.get_active_page_required_height(),
+        window.get_required_settings_height(),
+        window.get_general_page_required_height(),
+        window.get_notifications_page_required_height(),
+        window.get_about_page_window_required_height(),
+        window.get_settings_window_height(),
+    ));
+}
+
 fn show_settings_measured(window: &SettingsWindow) {
     #[cfg(windows)]
     let pre_fit_logical_size = window
@@ -4726,6 +4795,11 @@ fn show_settings_measured(window: &SettingsWindow) {
     #[cfg(windows)]
     let opened_with_automatic_size = retained_settings_window_size().is_none();
     let _ = window.show();
+    #[cfg(target_os = "macos")]
+    {
+        macos_restrict_window_buttons(window.window());
+        macos_fit_settings_height(window, "shown");
+    }
     #[cfg(windows)]
     if !install_settings_size_tracker(window.window()) {
         retry_settings_size_tracker(window.as_weak(), 20);
@@ -4740,9 +4814,9 @@ fn show_settings_measured(window: &SettingsWindow) {
         retry_title_bar(window.as_weak(), mode, 20);
     }
     // Native text metrics can settle only after the window is shown. On every
-    // open with an automatic size (no user-selected size retained), remeasure
-    // once and apply the common page height if the user has not resized the
-    // window meanwhile. A user-selected size remains authoritative.
+    // Windows open with an automatic size, remeasure and apply the common page
+    // height if the user has not resized the window meanwhile. Windows retains
+    // explicit user sizing; macOS always uses the measured content height.
     //
     // On Windows, Winit applies `set_size` asynchronously: `Window::size()`
     // keeps the old value until `WindowEvent::Resized` arrives. A size read
@@ -6501,6 +6575,7 @@ mod tests {
             let resolved = macos_appearance::resolve_in(&named_appearance(dark)).unwrap();
             let usage = MainWindow::new().unwrap();
             usage.set_standalone(true);
+            usage.set_native_controls(true);
             usage.set_native_appearance(true);
             usage.set_native_palette(resolved.palette());
             usage.invoke_apply_theme_palette();
@@ -6536,18 +6611,69 @@ mod tests {
         i_slint_backend_testing::init_no_event_loop();
         let windows = MainWindow::new().unwrap();
         let native = MainWindow::new().unwrap();
-        native.set_standalone(true);
+        native.set_native_controls(true);
         native.set_native_appearance(true);
+        let preview = MainWindow::new().unwrap();
+        preview.set_compact(true);
+        preview.set_native_appearance(true);
         for (codex, claude) in [(true, true), (true, false), (false, true), (false, false)] {
-            for window in [&windows, &native] {
+            for window in [&windows, &native, &preview] {
                 window.set_codex_enabled(codex);
                 window.set_claude_enabled(claude);
             }
-            assert_eq!(native.get_flyout_width(), 440.0);
-            assert_eq!(native.get_flyout_width(), windows.get_flyout_width());
-            assert_eq!(native.get_flyout_height(), windows.get_flyout_height());
+            // ~9 % wider than the 440 px Windows flyout; Main and the hover
+            // preview share one logical width.
+            assert_eq!(native.get_flyout_width(), 480.0);
+            assert_eq!(native.get_flyout_width(), preview.get_flyout_width());
+            assert!(native.get_flyout_width() > windows.get_flyout_width());
             assert!(native.get_flyout_width() > native.get_flyout_height());
+            // Statistics content is unchanged: the native toolbar only removes
+            // the Windows top padding (8 px) above the 28 px action row.
+            assert_eq!(
+                windows.get_flyout_height() - native.get_flyout_height(),
+                8.0
+            );
         }
+    }
+
+    /// The toolbar's right glyph inset equals the native controls' left inset
+    /// and the 28 px action row is centred on the controls.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_toolbar_mirrors_the_traffic_light_inset_and_centre() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = MainWindow::new().unwrap();
+        window.set_native_controls(true);
+        window.set_native_appearance(true);
+        window.set_controls_inset(14.0);
+        window.set_controls_center_y(16.0);
+        window.set_codex_enabled(true);
+        window.set_claude_enabled(false);
+        // Row top = centre - 14; sections start 4 px below the 28 px row.
+        let baseline = {
+            window.set_controls_center_y(14.0);
+            window.get_flyout_height()
+        };
+        window.set_controls_center_y(16.0);
+        assert_eq!(window.get_flyout_height() - baseline, 2.0);
+        assert_eq!(window.get_flyout_width(), 480.0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_toolbar_uses_traffic_light_pitch_without_overlapping_hit_areas() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = MainWindow::new().unwrap();
+        let windows_pitch = window.get_action_pitch();
+        window.set_native_controls(true);
+        window.set_native_appearance(true);
+        window.set_controls_inset(8.0);
+        window.set_controls_pitch(20.0);
+        assert_eq!(windows_pitch, 30.0);
+        assert_eq!(window.get_action_pitch(), 20.0);
+        assert_eq!(window.get_action_width(), 20.0);
+        let right_glyph_edge = window.get_actions_left() + 20.0 + 10.0 + 8.0;
+        assert_eq!(window.get_flyout_width() - right_glyph_edge, 8.0);
     }
 
     /// Windows keeps the original flyout and Settings geometry: none of the
@@ -6576,6 +6702,116 @@ mod tests {
     /// Long translated labels must fit in the compact macOS Settings window:
     /// the page width is the same for every language, and every language
     /// measures to a window height that still fits a laptop display.
+    #[test]
+    fn macos_settings_height_follows_content_and_caps_at_the_work_area() {
+        // Content that fits: exactly its measured height (rounded up to a
+        // whole point, never padded).
+        assert_eq!(
+            macos_settings_client_height(611.0, Some(1025.0), 28.0),
+            611.0
+        );
+        assert_eq!(
+            macos_settings_client_height(610.2, Some(1025.0), 28.0),
+            611.0
+        );
+        assert_eq!(macos_settings_client_height(611.0, None, 28.0), 611.0);
+        // Content taller than the work area below the native title bar.
+        assert_eq!(
+            macos_settings_client_height(1200.0, Some(1025.0), 28.0),
+            997.0
+        );
+        assert_eq!(
+            macos_settings_client_height(611.0, Some(500.0), 28.0),
+            472.0
+        );
+    }
+
+    /// M6.7 owner QA: General scrolled by 13 pt because the window height was
+    /// measured on the hidden window (598 pt) while the shown page needs
+    /// 611 pt. The fit derived from the measured content leaves no scroll on
+    /// any page, in every language, including after a live language change.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_settings_fit_leaves_no_scroll_on_any_page_or_language() {
+        i_slint_backend_testing::init_no_event_loop();
+        let resolved = macos_appearance::resolve_in(&named_appearance(false)).unwrap();
+        let panel = SettingsWindow::new().unwrap();
+        panel.set_native_appearance(true);
+        panel.set_native_palette(resolved.palette());
+        panel.invoke_apply_theme_palette();
+        let changes = Rc::new(std::cell::Cell::new(0));
+        panel.on_required_height_changed({
+            let changes = changes.clone();
+            move || changes.set(changes.get() + 1)
+        });
+        for locale in [Locale::Uk, Locale::En, Locale::Pl, Locale::Ru] {
+            update_settings_window(
+                &panel,
+                &AppSettings::default(),
+                locale,
+                true,
+                &adapter::UiSnapshot::unavailable(),
+                now_unix(),
+            );
+            let required = panel.get_required_settings_height();
+            let stale = required - 13.0;
+            panel.set_settings_window_height(stale);
+            panel
+                .window()
+                .set_size(slint::LogicalSize::new(720.0, stale));
+            let tallest = (0..3)
+                .max_by(|a, b| {
+                    let height = |tab| {
+                        panel.set_selected_tab(tab);
+                        panel.get_active_page_required_height()
+                    };
+                    height(*a).total_cmp(&height(*b))
+                })
+                .unwrap();
+            panel.set_selected_tab(tallest);
+            assert!(
+                panel.get_settings_scroll_max_extent() > 12.0,
+                "{locale:?}: a stale pre-show height must reproduce the scroll"
+            );
+
+            let target = macos_settings_client_height(required, Some(1025.0), 28.0);
+            panel.set_settings_window_height(target);
+            panel
+                .window()
+                .set_size(slint::LogicalSize::new(720.0, target));
+            for tab in 0..3 {
+                panel.set_selected_tab(tab);
+                assert_eq!(
+                    panel.get_settings_scroll_max_extent(),
+                    0.0,
+                    "{locale:?} tab {tab}: no scroll when the content fits"
+                );
+                assert_eq!(panel.get_settings_scroll_viewport_height(), target);
+                assert!(
+                    panel.get_active_page_required_height() <= target,
+                    "{locale:?} tab {tab}: page fits without extra height"
+                );
+            }
+            assert_eq!(
+                target,
+                required.ceil(),
+                "{locale:?}: no arbitrary extra height"
+            );
+            // A display too short for the content keeps scrolling available.
+            let short = macos_settings_client_height(required, Some(400.0), 28.0);
+            panel
+                .window()
+                .set_size(slint::LogicalSize::new(720.0, short));
+            panel.set_selected_tab(tallest);
+            assert!(panel.get_settings_scroll_max_extent() > 0.0);
+        }
+        // The measured height changed with the language at least once, and
+        // each change is reported so the native window is refitted.
+        slint::platform::update_timers_and_animations();
+        let _ = panel.get_required_settings_height();
+        assert!(changes.get() > 0, "language changes must request a refit");
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn compact_settings_fit_every_language() {

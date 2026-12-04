@@ -231,20 +231,27 @@ impl MacosMenuBar {
         let preview_hover_target: Retained<HoverTarget> =
             unsafe { msg_send![super(preview_hover_target), init] };
         // Accessory applications do not reliably receive the normal app-menu
-        // Cmd+Q route. A local, event-driven monitor consumes only Command-Q
-        // and dispatches through the same graceful Slint shutdown callback.
+        // Cmd+Q route. A local, event-driven monitor dispatches Command-Q
+        // through the same graceful Slint shutdown callback. Shift/Option
+        // filtering applies only to Cmd+W, which closes the active window.
         let quit = action_target.ivars().actions.quit.clone();
         let key_block = block2::RcBlock::new(move |event: std::ptr::NonNull<NSEvent>| {
             let event_ref = unsafe { event.as_ref() };
-            let command = event_ref
-                .modifierFlags()
-                .contains(objc2_app_kit::NSEventModifierFlags::Command);
-            let is_q = event_ref
+            let modifiers = event_ref.modifierFlags();
+            let command_q = command_q_shortcut(modifiers);
+            let command_w = command_w_shortcut(modifiers);
+            let characters = event_ref
                 .charactersIgnoringModifiers()
-                .is_some_and(|characters| characters.to_string().eq_ignore_ascii_case("q"));
-            if command && is_q {
+                .map(|characters| characters.to_string());
+            let key_code = event_ref.keyCode();
+            let is_q = shortcut_key_matches(characters.as_deref(), key_code, 'q', KEY_CODE_Q);
+            let is_w = shortcut_key_matches(characters.as_deref(), key_code, 'w', KEY_CODE_W);
+            if command_q && is_q {
                 trace_menu_event("Command-Q");
                 quit();
+                std::ptr::null_mut()
+            } else if command_w && is_w && close_key_window(event_ref) {
+                trace_menu_event("Command-W");
                 std::ptr::null_mut()
             } else {
                 event.as_ptr()
@@ -417,10 +424,6 @@ impl MacosMenuBar {
 
     pub fn icon_rect(&self) -> Option<IconRect> {
         crate::macos_flyout::status_item_rect(&self.button, self.mtm)
-    }
-
-    pub fn icon_scale(&self) -> Option<f32> {
-        crate::macos_flyout::status_item_scale(&self.button)
     }
 
     pub fn set_accessory_policy(mtm: MainThreadMarker) -> Result<(), String> {
@@ -823,10 +826,137 @@ fn should_attempt_render(last_success: Option<IconKey>, next: IconKey) -> bool {
     last_success != Some(next)
 }
 
+const KEY_CODE_Q: u16 = 12;
+const KEY_CODE_W: u16 = 13;
+
+/// A Command shortcut key matches by its Latin letter. Non-Latin layouts (for
+/// example Ukrainian or Russian) report a Cyrillic character for the same
+/// physical key, so they fall back to the ANSI key code. A Latin layout with a
+/// different arrangement (Dvorak) keeps matching the letter, never the code.
+fn shortcut_key_matches(
+    characters: Option<&str>,
+    key_code: u16,
+    letter: char,
+    ansi_key_code: u16,
+) -> bool {
+    match characters.and_then(|text| text.chars().next()) {
+        Some(first) if first.is_ascii() => first.eq_ignore_ascii_case(&letter),
+        _ => key_code == ansi_key_code,
+    }
+}
+
+fn command_shortcut_without_shift_or_option(flags: NSEventModifierFlags) -> bool {
+    flags.contains(NSEventModifierFlags::Command)
+        && !flags.contains(NSEventModifierFlags::Shift)
+        && !flags.contains(NSEventModifierFlags::Option)
+}
+
+fn command_q_shortcut(flags: NSEventModifierFlags) -> bool {
+    flags.contains(NSEventModifierFlags::Command)
+}
+
+fn command_w_shortcut(flags: NSEventModifierFlags) -> bool {
+    command_shortcut_without_shift_or_option(flags)
+}
+
+/// Cmd+W closes the window that received the key event through its own Close
+/// button path (hide, never quit). Only closable framed windows qualify.
+fn close_key_window(event: &NSEvent) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        trace_menu_event("Command-W: ignored outside the main thread");
+        return false;
+    };
+    // Prefer the event's window; fall back to the key window for events that
+    // carry no window number.
+    let Some(window) = event
+        .window(mtm)
+        .or_else(|| NSApplication::sharedApplication(mtm).keyWindow())
+    else {
+        trace_menu_event("Command-W: no event or key window");
+        return false;
+    };
+    trace_menu_event(&format!(
+        "Command-W: target style={:?} key={}",
+        window.styleMask(),
+        window.isKeyWindow()
+    ));
+    if !window
+        .styleMask()
+        .contains(objc2_app_kit::NSWindowStyleMask::Closable)
+    {
+        return false;
+    }
+    window.performClose(None);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tray::DataFreshness;
+
+    #[test]
+    fn command_shortcuts_match_latin_letters_and_non_latin_layout_key_codes() {
+        assert!(shortcut_key_matches(Some("w"), 99, 'w', KEY_CODE_W));
+        assert!(shortcut_key_matches(Some("W"), 99, 'w', KEY_CODE_W));
+        // Ukrainian / Russian layouts report Cyrillic for the same keys.
+        assert!(shortcut_key_matches(Some("ц"), KEY_CODE_W, 'w', KEY_CODE_W));
+        assert!(shortcut_key_matches(Some("й"), KEY_CODE_Q, 'q', KEY_CODE_Q));
+        assert!(!shortcut_key_matches(
+            Some("ц"),
+            KEY_CODE_Q,
+            'w',
+            KEY_CODE_W
+        ));
+        // Dvorak: key code 13 is a different Latin letter.
+        assert!(!shortcut_key_matches(
+            Some(","),
+            KEY_CODE_W,
+            'w',
+            KEY_CODE_W
+        ));
+        assert!(!shortcut_key_matches(
+            Some("e"),
+            KEY_CODE_W,
+            'w',
+            KEY_CODE_W
+        ));
+    }
+
+    #[test]
+    fn command_shortcuts_ignore_shift_and_option_combinations() {
+        let command = NSEventModifierFlags::Command;
+        assert!(command_w_shortcut(command));
+        assert!(!command_w_shortcut(
+            command.union(NSEventModifierFlags::Shift)
+        ));
+        assert!(!command_w_shortcut(
+            command.union(NSEventModifierFlags::Option)
+        ));
+        assert!(!command_w_shortcut(
+            command
+                .union(NSEventModifierFlags::Shift)
+                .union(NSEventModifierFlags::Option)
+        ));
+        assert!(!command_w_shortcut(NSEventModifierFlags::Shift));
+    }
+
+    #[test]
+    fn command_q_keeps_accepted_shift_and_option_modifier_behavior() {
+        let command = NSEventModifierFlags::Command;
+        for modifiers in [
+            command,
+            command.union(NSEventModifierFlags::Shift),
+            command.union(NSEventModifierFlags::Option),
+            command
+                .union(NSEventModifierFlags::Shift)
+                .union(NSEventModifierFlags::Option),
+        ] {
+            assert!(command_q_shortcut(modifiers));
+        }
+        assert!(!command_q_shortcut(NSEventModifierFlags::Shift));
+        assert!(shortcut_key_matches(Some("й"), KEY_CODE_Q, 'q', KEY_CODE_Q));
+    }
 
     #[test]
     fn renderer_errors_are_logged_once_per_input_and_still_retried() {

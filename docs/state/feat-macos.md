@@ -6,9 +6,9 @@ Milestone 1 builds the shared Rust workspace on macOS and restores Windows-speci
 
 **Implemented in Milestone 1.** The shared Slint Settings view measures content and chooses a logical size. The macOS tests exercise content growth, layout stability, and scrolling with fixtures whose overflow does not depend on font widths. They use the Slint testing backend and do not verify actual on-screen window geometry.
 
-**Current macOS limitations.** Screen work-area clamping and native DPI/display scaling integration are not implemented. The `center` parameter is unused on macOS. The monitor-fit timer remains Windows-only.
+**Current macOS geometry.** Main and hover preview use Menu Bar anchoring in logical screen coordinates. Settings auto-height uses measured content and is capped below the native title bar. Settings frames are kept in the visible work area; if a frame is taller than that area, AppKit's bottom-up coordinates place its top edge on the upper visible boundary so the native title bar stays reachable. Windows retains separate monitor-fit and manual-size behavior. Physical mixed-DPI multi-display placement remains a hardware QA limitation.
 
-**Planned.** On macOS, resolve the active display and usable bounds, center the first Settings window within those bounds, and handle scale-factor changes when the window moves between displays. Verify that native resizing respects the content minimum and preserves a user-selected size. Test mixed-scale displays, changes in usable work area, and a window reopened after its original display disconnects.
+**Historical plan, superseded by M6.7.** Settings uses the active display's usable bounds. Windows retains an explicitly user-resized size; macOS recalculates its content-based height and does not persist manual size. Mixed-scale displays and a window reopened after its original display disconnects remain hardware QA items.
 
 ## M4 · macOS application lifecycle
 
@@ -173,17 +173,17 @@ Slint/Winit creates the preview's native window only after entering the event lo
 
 **Verified by source and tests:** shared provider-column mapping for all four enablement combinations; renderer geometry and bottom-up minimum fill at 16/20/24/32/48 px; fresh, stale, unavailable and zero-quota masks; negative-origin AppKit-to-top-left geometry conversion; main and preview state independence; and lock ownership/release plus symlink rejection. `cargo fmt --check`, `cargo check --workspace --all-targets --locked`, `cargo test --workspace --locked` (40 Core + 3 bridge + 241 UI = 284 passed, 0 failed), and `cargo build --release -p agent-usage-monitor-ui --locked` succeed on the development Mac. `git diff --check` passes.
 
-**Verified in a release runtime:** `--demo` launched without live provider requests and remained running for at least 1 minute 48 seconds after the initial hidden preview realization. The startup log contained no Menu Bar initialization or preview-tracking error. PID 78369 showed 0.0% CPU in five 2-second `ps` samples. RSS grew from 93,080 KiB at 45 seconds to 102,200 KiB at 1 minute 39 seconds, then stayed stable across five 2-second samples. This checks process persistence and idle resource use only; the computer-use capture did not expose the accessory status item, so its on-screen visibility, icon rendering and user interactions are not yet runtime-verified.
+**Historical release runtime check (PID 78369; stopped).** `--demo` ran without live provider requests for at least 1 minute 48 seconds after the initial hidden preview realization. The startup log contained no Menu Bar initialization or preview-tracking error. It showed 0.0% CPU in five 2-second samples. RSS rose from 93,080 KiB to 102,200 KiB and then stabilized. This checked process persistence and idle resource use only; the computer-use capture did not expose the accessory status item, so visibility, icon rendering and interactions were not verified in that check.
 
 **Windows preservation:** Windows keeps its existing Win32 tray, notification, positioning, timer, and menu implementations behind their existing platform gates. The shared RGBA tray renderer retains its existing output for all prior sizes; size 48 and alpha-mask rendering are used only by the macOS backend. Windows runtime and CI verification remain pending for this Milestone 5 change.
 
-**Owner/independent review next:** inspect the already-running release `--demo` process. Test left single/double click, right click, hover pointer transitions, Settings close, Exit/Cmd+Q, Light/Dark appearance, and available displays. Do not treat untested display arrangements as verified. Windows CI/runtime verification also remains pending; no commit or push has been made.
+**Historical review checkpoint (demo stopped).** The planned owner review covered status-item clicks, hover, Settings close, Exit/Cmd+Q, appearance and display placement. Later owner QA and final M6.7 acceptance are recorded below. Unverified hardware display arrangements remain limitations.
 
 ## Milestone 5 owner QA remediation (in progress)
 
 The remediation adds clipped AppKit backing layers to both shared Slint window surfaces. A 12 pt `CALayer` corner radius with `masksToBounds` clips the rendered content; the host `NSWindow` is non-opaque with a clear background and retains its native shadow. This is native rounded clipping, not a second renderer or a promise of native material/translucency. Physical on-screen confirmation is pending.
 
-Hover remains event-driven and keeps the 400 ms enter, 2 s leave, 5 s refresh hold and 60 s refresh timeout. The hover controller now refuses to show while the native menu is open or the main window is foreground, and retries when the main window loses focus while the pointer is still over the status item. Menu close rechecks pointer position against the status-item screen rect. `AUM_TRACE_MENU_BAR=1` enables event diagnostics; without it, these traces are silent. No pointer polling was added.
+Hover remains event-driven and keeps the 400 ms enter, 2 s leave, 5 s refresh hold and 60 s refresh timeout. On macOS, `MacosHover` receives AppKit tracking-area enter/exit callbacks and runs the one-shot hover timer; after checking menu and pointer state it dispatches `preview.hover()`. This path does not suppress hover because Main Usage is focused, and the preview is kept non-activating. Menu close rechecks pointer position against the status-item screen rect. `AUM_TRACE_MENU_BAR=1` enables event diagnostics; without it, these traces are silent. No pointer polling was added. Windows continues to use its existing shared foreground suppression.
 
 Historical implementation note: the initial Menu Bar renderer exposed Compact, Balanced and Roomy comparison variants. This experiment is superseded by the finalization record below; only the owner-approved B2 geometry remains in source and is used in every macOS build.
 
@@ -191,7 +191,7 @@ Right-click and Control-click on the status item use an event monitor to open th
 
 **Validation of remediation:** `cargo fmt --all -- --check`, `cargo check --workspace --all-targets --locked --offline`, `cargo test --workspace --locked --offline`, `cargo build --release -p agent-usage-monitor-ui --locked --offline`, and `git diff --check` pass. The workspace test run reports 40 Core + 3 bridge + 244 UI = 287 passed, 0 failed. UI check warnings remain the existing macOS dead-code warnings for Windows-only paths; no warnings are suppressed. Unit coverage includes menu-click classification, hover suppression, exact English menu order, and all icon variant bounds/alpha semantics. Windows runtime and CI are not verified for this uncommitted change.
 
-**Earlier release runtime startup/idle check (superseded by the second owner QA section below):** the demo process (PID 78369) was verified and stopped; the later run used PID 80113. The checks confirmed process persistence and idle resource use only. The computer-use surface did not expose the accessory status item or a usable app-specific accessibility target, so native hover/click/menu interactions remained unverified at that stage.
+**Earlier release runtime startup/idle check (PIDs 78369 and 80113 stopped).** The checks confirmed process persistence and idle resource use only. The computer-use surface did not expose the accessory status item or a usable app-specific accessibility target, so native hover/click/menu interactions remained unverified at that stage.
 
 ## Milestone 5 second owner QA remediation (in progress)
 
@@ -219,7 +219,7 @@ Historical implementation note: a framed prototype and multiple bar dimensions w
 
 **Regression tests:** the anchor test uses the observed pointer coordinate near x=1200 and verifies the calculated anchor follows that point rather than the host x=0; a negative-origin coordinate case is retained. The button hit-test regression still covers both quota columns, gap, and padding. A test pins the double-click recognizer requirement to two clicks. Manual post-fix hover, double-click, main-close, and menu-dismissal verification is still required; no physical success is claimed here.
 
-**Current follow-up validation (verified):** `cargo fmt --all -- --check`, `cargo check --workspace --all-targets --locked --offline`, `cargo test --workspace --locked --offline`, `cargo build --release -p agent-usage-monitor-ui --locked --offline`, and `git diff --check` pass. Tests: 40 Core + 3 bridge + 247 UI = 290 passed, 0 failed. The check emitted 81 app-binary and 35 test-binary warnings, primarily existing Windows-only dead code in this macOS build; the release build emitted the app-binary warning set. No warning suppression was added. The previous instrumented release demo PID 81827 was verified and stopped with SIGTERM. Corrected isolated `--demo` PID 83177 is running with `AUM_TRACE_MENU_BAR=1`; its new log is `/tmp/aum-m5-owner-qa-regression.log`. Startup is clean and its geometry line labels the launch-time cursor as a pointer sample, not the status-item's position. No physical post-fix hover/click/menu verification has yet been performed. Await owner QA before further review; Windows CI/runtime was not run.
+**Historical follow-up validation (demo PID 83177 stopped).** Formatting, check, tests, release build and diff check passed at that checkpoint (40 Core + 3 bridge + 247 UI = 290). The isolated demo verified startup diagnostics only; later native interaction results are recorded in the final M6.7 sections below.
 
 ## Milestone 5 audit-driven native remediation (in progress)
 
@@ -237,7 +237,7 @@ The existing isolated release demo PID 83177 was identity-checked, its log was c
 
 The audit-driven remediation is implemented in the working tree; no commit or push was made. Formatting (`cargo fmt --all -- --check`), the locked offline workspace check (`cargo check --workspace --all-targets --locked --offline`), the locked offline workspace tests (`cargo test --workspace --locked --offline`), the release UI build (`cargo build --release -p agent-usage-monitor-ui --locked --offline`), and `git diff --check` pass. The final test run reported 40 Core tests, 3 bridge tests, and 247 UI tests: 290 passed, 0 failed. The workspace check emitted 81 app-target and 35 test-target warnings, primarily Windows-only code unused on macOS; no global suppression was added. The release build had already completed successfully from the current source after the hover timer cleanup.
 
-The corrected isolated release `--demo` app is running for owner QA with deterministic mock provider data and `AUM_TRACE_MENU_BAR=1`; current PID is 84918 and output is tee'd to `/tmp/aum-m5-audit-remediation.log`. SIGINT shutdown of the prior managed demo was observed with exit code 0 and `SHUTDOWN: SIGINT`. Startup diagnostics confirm that the initial unplaced status host frame `(0,-24,32,24)` is rejected as an anchor. Automated UI pointer placement did not produce a hover trace or visible preview, so post-fix hover, full-host click dispatch, context-menu dismissal, preview level/CGWindow stacking, and active/maximized foreground-app behavior remain unverified pending owner interaction. Existing owner logs and probe files were preserved.
+**Historical owner QA demo (PID 84918 stopped).** Its startup diagnostics confirmed rejection of the initial unplaced status-host frame `(0,-24,32,24)`. Automated pointer placement did not produce a hover trace or visible preview at that checkpoint; subsequent owner interaction results are recorded below. Its historical trace was `/tmp/aum-m5-audit-remediation.log`.
 
 The current native session is a single 1680×1050 logical display at 2× backing scale. Negative-origin and host-padding geometry are covered by unit tests, but multiple physical displays, fullscreen Spaces, menu-bar auto-hide/limited space, and Retina scaling on another display still require manual native QA. Windows behavior is guarded by platform cfg and unit coverage, but Windows CI/runtime has not been rerun in this remediation.
 
@@ -269,7 +269,7 @@ No color change was made. The Slint Settings dropdown uses AppKit-derived `windo
 
 **Verified 2026-12-01 on macOS:** `cargo fmt --all -- --check`, `cargo check --workspace --all-targets --locked --offline`, `cargo test --workspace --locked --offline`, `cargo build --release -p agent-usage-monitor-ui --locked --offline`, and `git diff --check` all pass. The workspace run reported 40 Core + 3 bridge + 248 UI tests: **291 passed, 0 failed** (plus 0 doc tests). The check emitted 80 app-binary warnings and 35 test-binary warnings, primarily existing Windows-path dead code in this macOS build. The release build emitted the app-binary warning set. No warning suppression was added.
 
-Final release demo is running as PID **88493**, launched with `--demo` and `AUM_TRACE_MENU_BAR=1`; no icon-selection environment variable was set. The previous visual-polish demo was identity-checked as stopped before launch. The deterministic demo path does not issue real provider requests, and Claude bridge remains disabled. Five two-second idle `ps` samples reported **0.0% CPU** and **92,092 KiB RSS** each. The startup trace confirms the native 16 pt item uses a 48×48 bitmap at 2× display backing scale; it is logged at `/tmp/aum-m5-finalization.log`. Earlier successful QA logs were preserved unchanged, including `/tmp/aum-m5-audit-remediation.log`.
+**Historical finalization demo (PID 88493 stopped).** It used `--demo`, made no provider requests, and reported 0.0% CPU in five idle samples. Its startup trace recorded the 16 pt item using a 48×48 bitmap at 2× backing scale. The trace was `/tmp/aum-m5-finalization.log`.
 
 ### Compatibility and remaining limitations
 
@@ -297,7 +297,7 @@ Windows tray rendering, themes, appearance, and interactions remain on their exi
 
 Verified on macOS: `cargo fmt --all -- --check`, `cargo check --workspace --all-targets --locked --offline`, `cargo test --workspace --locked --offline`, `cargo build --release -p agent-usage-monitor-ui --locked --offline`, and `git diff --check` pass. Tests: **40 Core + 3 bridge + 256 UI = 299 passed, 0 failed** (0 doc tests). The check emitted 80 app-target and 35 test-target warnings, mainly existing Windows-only dead code in this macOS build; release emitted the app-target warnings. No warnings were suppressed.
 
-The previous demo PID 88493 was verified by its exact command line and exited after SIGTERM before replacement. The corrected B2 release demo is running as PID **89875** with `--demo` and `AUM_TRACE_MENU_BAR=1`; it makes no real provider requests and the Claude bridge remains off. Its startup trace is `/tmp/aum-m5-audit-remediation-final.log`. Five two-second idle samples showed 0.0% CPU and 93,096 KiB RSS. Earlier successful QA logs remain preserved.
+**Historical B2 demo (PID 89875 stopped).** It used `--demo`, did not contact providers, and showed 0.0% CPU in five idle samples. Its startup trace was `/tmp/aum-m5-audit-remediation-final.log`.
 
 The final independent audit verdict is **PASS**; all mandatory findings are resolved. Workspace tests passed **299/299**, including **256/256 UI tests**. The owner reports native functional QA **10/10**, and the final B2 icon is approved. No physical multi-display or mixed-DPI verification is claimed. Fullscreen Spaces, menu-bar auto-hide/limited space, and other Retina display profiles remain native QA limitations. Windows CI/runtime compatibility has not been verified by this macOS run; CI should provide the Windows check after push. No commit or push was made before this acceptance step; Milestone 6 has not started.
 
@@ -771,3 +771,231 @@ All five requested commands passed on Intel macOS. The locked offline workspace 
 Independent Claude review returned PASS WITH CONDITIONS and reported a passing WindowServer regression. The independent mutation test also passed by detecting the activation-policy regression when the correction was disabled. The production correction was retained.
 
 M7 still owns the bundled Accessory and Dock check, including the bundle's `LSUIElement`, plus actual notification authorization and delivery, real-session Claude bridge and reset-format verification, and the physical device and display checks in the baseline matrix. The synthetic bridge blocker for this Mac was resolved without modifying the owner's profile. Independent targeted review and coordinator approval remain pending.
+
+## M6.7 · Final native macOS window polish
+
+Baseline `bbd4f676bed705ac153407f8b4187a0601ffb99a`. Not committed; awaiting owner visual acceptance and the independent Codex audit.
+
+### Owner-approved requirements
+1. Genuine AppKit window controls on Main Usage and Settings: native traffic lights on the left; red Close hides the window (never quits); yellow minimize and green zoom/full screen disabled; no custom Close button; dragging, keyboard focus and Accessory policy preserved; Cmd+W closes the active window; Cmd+Q still terminates gracefully.
+2. Main toolbar: Refresh and Settings stay on the right; no gap left by Close; right-edge inset matches the native controls' left inset; controls vertically centred on the traffic lights; compact.
+3. Main Usage and hover preview are about 9 % wider with an identical logical width; provider layout, horizontal padding, percentage and reset columns unchanged (extra width goes to the progress bars); hover preview stays frameless; Windows unchanged.
+4. No Light/Dark, Settings, B2 icon, provider, refresh or notification regressions.
+
+### Implementation
+- `main.slint`: new `native-controls`, `controls-inset`, `controls-center-y` properties. With `native-controls` the window is framed, the Close button is dropped, `top-pad` follows the measured traffic-light centre (28 px row centred on it), the right glyph inset equals the measured left inset, and the drag region is kept. `flyout-width` is 480 with native appearance (macOS only) and 440 otherwise. Windows tokens are untouched.
+- `macos_flyout.rs::configure_native_controls`: runs on the realized Main window. Applies FullSizeContentView, a transparent title bar and a hidden title through `NSWindow` (winit's attribute hook runs before Slint knows the title, so a title-keyed hook never matched), disables minimize and zoom through `set_enabled_buttons(CLOSE)`, measures the close button (12 pt circle centred in its frame) and re-applies the content size once if the style changed. The custom rounded-corner treatment is skipped for the framed window.
+- `main.rs`: Main sets `native-controls`; Settings keeps its resizable frame and gets `set_enabled_buttons(CLOSE)` after show.
+- `macos_menu_bar.rs`: the existing local key monitor also handles Cmd+W (`performClose` on the key window when it has a Close button). Shortcut matching now uses the Latin letter and falls back to the ANSI key code for non-Latin layouts. QA found the owner's Ukrainian layout reports "ц"/"й", so the previous Cmd+Q branch never matched there (AppKit's default Quit item masked it). Dvorak-style Latin layouts still match the letter.
+
+### Measurements (logical points, synthetic data, two providers)
+| Item | Before | After |
+|---|---|---|
+| Main / preview width | 440 / 440 | 480 / 480 (+9.1 %) |
+| Main height | 235 + 8 (top padding) = 243 | 235 |
+| Preview height | 185 | 185 |
+| Traffic lights (AX frames, window-relative) | n/a (frameless) | close x=6, minimize x=26, zoom x=46, y=6, 16x16 |
+| Toolbar | Refresh, Settings, Close; 16 px inset | Refresh, Settings; inset from AppKit metrics; row centred at y=14 |
+Progress-bar length grew by the 40 pt of extra width; padding (16), name column and the percentage/reset columns are unchanged.
+
+### Native QA (isolated synthetic profile, sandbox, no network, release build)
+| Check | Result |
+|---|---|
+| Red Close (AXPress) hides Main, app stays alive | PASS |
+| Yellow / green | PASS: AXEnabled=0 on Main and Settings; no AXFullScreenButton |
+| Cmd+W | PASS: closes Settings, then hides Main; app stays alive |
+| Reopen Main by double-click on the status item | PASS |
+| Gear in toolbar opens Settings | PASS |
+| Window sizes | Main 480x235, preview 480x185, Settings 720x626 |
+| Accessory policy | PASS (`app_stays_accessory_after_winit_finishes_launching`) |
+| Light and Dark Slint renders (Main, preview, Settings pages) | PASS, identical geometry |
+| Hover timing/position and context menu | Unchanged code path; spot-checked with the hover preview at 480x185 |
+
+Not verified: Screen Recording is not granted, so `screencapture` of other windows returned only the wallpaper. The images in `qa/snap` are Slint content renders (no native title bar). Traffic-light inset parity is therefore based on AppKit metrics and AX frames, not on pixels. Languages and one-provider layouts are covered by the layout tests, not by a fresh visual pass. Physical keyboard (non-synthetic) Cmd+W, Cmd+Q and Escape remain for the owner or M7.
+
+### Validation
+`cargo fmt --all -- --check`, `cargo check --workspace --all-targets --locked --offline` and `git diff --check` pass. `cargo test --workspace --locked --offline` passes with 398 tests (395 plus three new: traffic-light geometry, native toolbar mirroring, shortcut matching). The interactive WindowServer test passes. `cargo build --release -p agent-usage-monitor-ui --locked --offline` succeeds. Windows was not built on this machine; its tokens are asserted unchanged (`windows_geometry_tokens_are_unchanged`, 440 px).
+
+### Final owner QA corrections
+
+The initial M6.7 release reproduced all three observations in an isolated demo. AppKit accessibility reported 30 pt between the toolbar button centres and 20 pt between Close and Minimize. While Main Usage had focus, the native hover trace reached the 400 ms deadline and reported `main_active=true` as the reason for suppression. Dragging Main Usage from `(853,37)` to `(570,285)` and closing it made the next opening reuse `(570,285)`.
+
+- The toolbar now uses the AppKit traffic-light centre pitch, with 20 pt as the fallback. Native buttons use the measured pitch as their hit width and retain the 28 pt row height and 16 pt glyphs. The glyph edge inset and vertical alignment remain driven by AppKit. Windows keeps its 30 pt pitch and 28 pt hit width.
+- The actual macOS hover path is `MacosHover`: AppKit tracking-area callbacks start its 400 ms one-shot, and the due callback checks `HoverFlags::should_show()` before dispatching `preview.hover()`. That production path does not suppress hover because Main Usage is focused; the preview remains non-activating. The two-second leave timer and native context-menu suppression remain in place. The preview rests off-screen between hovers so winit does not re-show it with `makeKeyAndOrderFront`. The obsolete shared `hover_timer_foreground` helper was removed; Windows keeps its foreground suppression in the shared pointer scheduler.
+- A fresh macOS Main Usage opening reads the current native status-item anchor and its display work area in logical points. Main and preview use the accepted shared anchor; an unavailable status-item frame uses the primary work area. An already visible Main Usage window is only focused by Open and retains its dragged position. Windows keeps its saved-position path and Settings keeps its existing placement behavior.
+
+**Final remediation validation:** `cargo fmt --all -- --check` passes. `cargo check --workspace --all-targets --locked --offline` passes. `cargo test --workspace --locked --offline` passes with **401 tests** (57 Core + 3 bridge + 341 UI), preserving all 398 prior passes and adding three focused regression assertions/tests for traffic-light pitch, focused-Main preview dispatch at the existing 400 ms deadline, and reopening from the current status-item anchor after a simulated drag. The unattended suite reports the interactive WindowServer test as ignored, as designed. `cargo build --release -p agent-usage-monitor-ui --locked --offline` succeeds. The explicit interactive command `cargo test -p agent-usage-monitor-ui --test macos_menu_bar_lifecycle --locked --offline -- --ignored --nocapture` passes in WindowServer: the isolated child stayed accessory after Winit finished launching and shut down cleanly. `git diff --check` passes. Existing cross-platform dead-code warnings remain; Windows runtime/build was not run.
+
+**Historical owner visual QA demo (PID 44374 stopped).** The detached `--demo` process used isolated HOME `/tmp/aum-m67-owner-qa.En6qOD` and synthetic values; its startup trace confirmed Menu Bar host geometry, 2× backing scale and the B2 icon bitmap. It made no provider requests and did not access owner settings.
+
+**Checkpoint at this stage (superseded by the owner acceptance below):** physical confirmation of focused-Main hover, toolbar spacing against rendered traffic lights, dragging, and current-anchor reopening was still pending. The owner later approved the native window design in Light and Dark and reported final manual QA 4/4 PASS.
+
+### M6.7 · Final two owner QA defects (2026-12-04)
+
+Owner manual QA reported two failures: Main Usage reopened at its last dragged position, and the first Settings page had a small vertical scroll. The corrective implementation and its subsequent owner acceptance are recorded in this section and later M6.7 records.
+
+**Native QA tooling.** A Swift helper (scratchpad, not in the repo) reads AX window frames and WindowServer bounds (`CGWindowListCopyWindowInfo`, on-screen flag and frame), double-clicks and right-clicks the status item with real HID events, presses context-menu items through AX, drags Main by its header with real mouse events and clicks the red Close button. Synthetic clicks need a unique `mouseEventNumber`; otherwise the status-item monitor correctly discards them as duplicates. Every run used `--demo` with a temporary HOME and TMPDIR and `AUM_TRACE_MENU_BAR=1`. No real providers were contacted and no owner settings were read or written.
+
+**Defect 1, Main Usage position: root cause.**
+- The owner's demo binary (built 23:05:07 after the last source edit at 22:59:37) was not stale. On that binary, drag → red Close or Cmd+W → double-click or menu Open reopened at the anchor `(888,234)` in every synthetic cycle. A 1.5 ms WindowServer timeline showed no intermediate frame at the old position.
+- A native discrepancy reproduces the reported symptom. AppKit can order Main out without a close request, for example when the application is hidden (simulated with AX `AXHidden`) or when the window is on another Space. Slint's `is_visible()` follows only Slint's own show and hide calls, so it stays `true`. `open_full` then took the "already visible" branch and only called `focus_window`. Measured on the old code: dragged to `(588,454)`, application hidden (`on=false`), double-click left Main hidden. When it was shown again, it appeared at the dragged `(588,454)` with no recalculation.
+- The owner's exact close method was not captured (the trace of PID 44374 was not persisted), so it is not proven that this was the owner's path. It is the only path found that produces the symptom on the release binary.
+
+**Defect 1 fix.** `Flyout::open_full` decides between Focus and Present with `open_action(mode, slint_visible, native_on_screen)`. On macOS, `native_on_screen` is `NSWindow.isVisible && isOnActiveSpace && !NSApp.isHidden` (`macos_flyout::native_presence`). A window that Slint believes is shown but that is not on screen is hidden through Slint, the application is unhidden without activation, and the normal hidden-window presentation runs. That presentation places Main at -32000, shows it, and positions it from the current status-item anchor. A window that is really on screen is only focused and keeps its dragged position. The trace now logs every open decision and the native frame after positioning. Hover preview, Windows and Settings placement are unchanged.
+
+**Defect 1 native results (final release binary, logical pt, WindowServer frames).**
+| Cycle | Open via | Opened at | Dragged to | After Close |
+|---|---|---|---|---|
+| 1 | double-click | 888,234 | 798,289 | off screen |
+| 2 | menu Open | 888,234 | 708,344 | off screen |
+| 3 | double-click | 888,234 | 618,399 | off screen |
+| 4 | menu Open | 888,234 | 528,454 | off screen |
+| 5 | double-click | 888,234 | 438,509 | off screen |
+| 6 | menu Open | 888,234 | 348,564 | off screen |
+| App hidden | double-click | 888,234 (was stuck hidden, then 588,454) | 588,454 | AppKit hidden |
+| Already visible | double-click | stays at 688,384 (action=Focus) | n/a | n/a |
+Closing used the red Close button (real click). Cmd+W was tested earlier with synthetic key events. Synthetic Cmd+W is unsafe when AUM is not the active application, because the key event reaches the frontmost application. One such event in this session went to the previously frontmost application.
+
+**Defect 2, Settings height: root cause.** On macOS, Settings height is computed on the hidden window before it is shown. Windows has a post-show re-measure, but macOS had none. Native measurement before the fix (English, General): NSWindow frame 626, client 598, title bar 28, scale 2.0, Flickable viewport 598, General content 611, **scroll extent 13**. The other pages measured 482 (Notifications) and 590 (About).
+
+**Defect 2 fix.**
+- `macos_fit_settings_height` sets the client height to `macos_settings_client_height(required, work_area, title_bar)`. That value is the tallest page's measured height rounded up to a whole point, limited to the display's visible frame minus the native title bar, with no extra padding.
+- The fit runs right after `show()`. It also runs whenever `required-settings-height` changes, through a new Slint `changed` → `required-height-changed` callback. Tab, language and content changes all go through that callback.
+- `keep_inside_work_area` clamps both horizontal and vertical frame origins to the display's visible work area when the window grows or is repositioned. Settings height on macOS remains content-measured and automatic; manual size persistence is Windows-only. The 720 pt width and visual design are unchanged. Windows code paths are untouched.
+
+**Defect 2 native results (final release binary).** In all four languages (en, uk, pl, ru), every page (General, Notifications, About, then General again) measures: frame 639, client 611, title bar 28, scale 2.0, work area 1025, viewport 611, content 611, **scroll extent 0.00**. Russian About is 603 and still fits within 611. A display too short for the content keeps scrolling (unit test).
+
+**Regression tests (3 new).**
+- `flyout::open_focuses_only_a_window_that_is_natively_on_screen`: Slint-visible but AppKit-hidden Main must be Presented, not Focused.
+- `macos_settings_height_follows_content_and_caps_at_the_work_area`.
+- `macos_settings_fit_leaves_no_scroll_on_any_page_or_language`: reproduces the stale-height scroll (> 12 pt), then asserts zero extent on every tab in all four languages on one window across live language changes, no extra height, scrolling kept on a short work area, and that language changes fire the refit callback.
+
+**Validation.**
+- `cargo fmt --all -- --check` passes after `cargo fmt`.
+- `cargo check --workspace --all-targets --locked --offline` passes.
+- `cargo test --workspace --locked --offline`: **404 passed** (57 Core + 3 bridge + 344 UI). That is all 401 previous tests plus 3 new ones, with 1 interactive test ignored as designed.
+- `cargo build --release -p agent-usage-monitor-ui --locked --offline` passes.
+- The interactive WindowServer test `app_stays_accessory_after_winit_finishes_launching` passes.
+- `git diff --check` passes.
+- Windows was not built on this machine.
+
+**Historical owner QA demo (PID 48096 stopped).** It used `--demo` with isolated HOME/TMPDIR under `/tmp/aum-m67b-ukrainian.FP0Cza`; its synthetic settings and log are historical and are not present as a running process.
+
+**Remaining for the owner.**
+- Confirm Main reopening with physical double-click, physical drag and the close method normally used. If it still fails, the `main open request` and `flyout presentation ... native_frame` lines in that log show the decision and the real frame.
+- Physical Cmd+W.
+
+Do not commit, push, modify main or start M7 until requested.
+
+### M6.7 · Final positioning and visual consistency (2026-12-04)
+
+The owner's screenshot showed Main Usage and the hover preview open at the same time. This section records the pre-acceptance investigation and correction; final owner acceptance follows in chronological order below.
+
+**Positioning.**
+- Main opened 197 pt below the status item because `present` reserved the preview's height plus a 12 pt gap, even when no preview was visible. `macos_flyout::placement`/`anchored_position` no longer take a preview height. Main and the preview now share one anchor directly below the status item: `(889,37)` on this display, with the status item at x 1113–1145.
+- Native QA exposed a follow-on issue. After context-menu Open, the menu closes with the pointer still over the icon. Hover then resumed, and after 400 ms the status-level preview covered the new Main toolbar at the shared anchor. Drags and Close clicks then hit the preview.
+- `MacosHover::open_full` now sets `awaiting_exit` through `HoverFlags::opened_main`. `should_show` stays false until the pointer leaves the status item (`exited_icon`); a later hover works normally. The 400 ms and 2 s timers are unchanged.
+- The native-visibility fix from the previous section (`open_action`, hidden or other-Space reopening) is unchanged.
+
+**Visual comparison (final accepted AppKit properties).**
+| Property | Hover preview | Main Usage |
+|---|---|---|
+| Style | borderless preview | titled, native controls, full-size content |
+| Opaque / background | false / clear | false / clear |
+| Content layer | radius 12, masksToBounds, borderWidth 0 | square clipping, opaque Slint content, borderWidth 0 |
+| Native controls | none | genuine AppKit traffic lights |
+| Shadow / focus | native shadow, non-activating | native shadow; focused on explicit Open |
+
+**Historical independent border investigation (2026-12-04; before the A/B experiment).**
+
+The focused and inactive runtime traces show no Slint border or Core Animation layer border on either window (`border_width=0`). Main is `titled | closable | fullSizeContentView`, opaque with AppKit `windowBackgroundColor`, radius 0 and a visible shadow. Preview is `borderless | closable`, non-opaque with a clear background, radius 12 clipping and a visible shadow. Thus the outline is not an explicit Slint border or layer stroke. Its source is the native window/compositor edge associated with Main's titled, opaque AppKit surface and its contrast against the sampled window surface; the probe does not isolate whether the one-pixel light rim is drawn as AppKit frame decoration or produced by WindowServer composition. No pixel capture was available, so the former cannot be asserted as an exact drawing primitive.
+
+At the investigation checkpoint the trace was observed in Dark. Main reported `key=true` when focused. Preview reported both `key=true` on some enter paths and `key=false` later, even though its intended show path did not request activation. It was therefore inaccurate to treat preview role/window level as proof of inactivity. The later controlled A/B comparison and owner approval in Light and Dark are recorded in the following sections.
+
+**Supported public AppKit alternatives considered at that point.** Apple documents `titlebarSeparatorStyle = .none`, which can suppress the titlebar/content separator only; Main already used a transparent title bar and full-size content, and this API does not claim to remove the outer edge. A non-opaque titled NSWindow with clear background was selected for the controlled A/B experiment below. The borderless alternative would require a custom NSWindow subclass and explicit key eligibility, with trade-offs to native controls, focus, keyboard, drag and close behavior. No private API or rendering hack was used.
+
+**Finding and recommendation.** The current evidence identifies the relevant layer as native NSWindow/WindowServer composition, not AUM's own border drawing, but cannot distinguish AppKit's titled-frame rim from compositor treatment at a pixel level. A supported route exists in principle—transparent, non-opaque titled NSWindow—so the prior claim that the rim cannot be changed while retaining real traffic lights was too categorical. Whether that route removes the observed rim while keeping opaque-looking content and the required shadow is unverified. Do not change production code on this evidence. The next valid investigation step is an owner-approved isolated Light/Dark pixel capture of Main both key and inactive, then an A/B native-only trial of `isOpaque=false`/clear background and `.none` separator against the current configuration; compare content edges, shadow, native controls, focus and drag. Screen Recording is not granted here, and changing owner permissions or system appearance was not authorized.
+
+**Native results (final release build, WindowServer frames, logical pt).**
+| Scenario | Result |
+|---|---|
+| A. Open Main without hover | Main at 889,37 |
+| B. Open while the preview is visible | Preview at 889,37 (layer 25) before; after double-click only Main at 889,37 (preview dismissed) |
+| C. Hover while Main is open | Preview at 889,37 above Main; Main unmoved and still the focused window; after leaving, the preview hides and Main keeps focus |
+| D. Six cycles of open, drag, red Close, reopen (double-click and menu Open alternating) | Every opening at 889,37; drags reached 799,107 … 349,457; every close took the window off screen |
+| E. Open while Main is already visible | Stays at the dragged 689,237 |
+| F. Reopen after the application was hidden | 889,37 |
+| Settings (regression check) | client 611, viewport 611, scroll extent 0 on every tab |
+
+**Tests.** One new test (`open_suppresses_the_preview_until_the_pointer_leaves_the_status_item`). `reopened_main_uses_current_anchor_and_leaves_room_for_preview` was replaced by `main_and_preview_share_the_status_item_anchor_without_reserved_space`, because the reserved-space behaviour it asserted was removed on purpose.
+
+**Validation.**
+- `cargo fmt --all -- --check` passes.
+- `cargo check --workspace --all-targets --locked --offline` passes.
+- `cargo test --workspace --locked --offline`: **405 passed** (57 Core + 3 bridge + 345 UI); 1 interactive test ignored as designed.
+- The release build passes.
+- The interactive WindowServer test `app_stays_accessory_after_winit_finishes_launching` passes.
+- `git diff --check` passes.
+- Windows was not built on this machine; the code changes are macOS-only.
+
+**Historical owner QA demo (PID 49520 stopped).** It used `--demo` with isolated HOME/TMPDIR under `/tmp/aum-m67b-ukrainian.MabizD`, system appearance, synthetic values and tracing; it made no provider requests and did not touch owner settings.
+
+**Historical review checkpoint (superseded by owner approval below).** The owner subsequently approved variant B in both appearances and reported the final visual QA results in the following acceptance record.
+
+### M6.7 · Isolated native outline A/B experiment (2026-12-04)
+
+Historical experiment record: A/B configurations were prepared behind QA-only launch flags; the production default was left unchanged until owner comparison. Both used a native titled/closable/full-size-content NSWindow with genuine standard traffic lights, key-window behavior, 480×235 pt Main client geometry, and native shadow. The experiment did not use the preview or Windows paths.
+
+**Historical configurations.** A was the opaque window with `windowBackgroundColor`. B set `isOpaque = false`, a clear NSWindow background and a square, clipped, opaque content layer. Both reported style mask 32771, a 0 pt layer border and `hasShadow = true`. The experiment switches were removed after owner approval; B is now the production Main window configuration. Light/Dark comparison used isolated synthetic QA profiles.
+
+**Light/Dark runtime comparison at experiment time.** The release build was launched in all four combinations. A and B both opened at 480×235 pt at the status item anchor (Main frame origin x=909, y=37 on the 1680×1050 pt display). The resolved sample surface was [246,246,246] in Light and [40,40,40] in Dark. In all four runs the style mask, zero layer border, square content radius and shadow were retained. Main became the app key window when open. B's native `opaque=false` and clear background properties were verified in its Dark trace; the same B settings were applied in Light. Pixel capture was unavailable during the automated experiment, so no visual conclusion was drawn there. The owner later confirmed B's perimeter in Light and Dark and approved it, as recorded below.
+
+**Preview focus investigation.** The earlier `preview key=true` trace was an inconsistent observation on one enter path, so a key-window snapshot is now recorded immediately before and after the preview presentation. In focused Main + hover runs for both A-Light and B-Light, the app was active, Main matched `[NSApp keyWindow]`, `main_is_key=true`, and `preview_is_key=false` both before and after showing the preview. The preview remained at its normal hover delay and anchored position. Thus the previous trace alone did not establish keyboard focus theft; controlled A/B checks show no focus change. The preview remains a non-activating window.
+
+**Owner comparison at experiment time.** B-Dark was left open as PID 50891 with synthetic data and an isolated temporary profile. The owner later approved B in both appearances; all temporary comparison processes have since exited. No provider accounts or owner settings were accessed.
+
+**Validation on the experiment source.** `cargo fmt --all -- --check`, `cargo check --workspace --all-targets --locked --offline`, `cargo test --workspace --locked --offline` (**405 passed; 1 interactive test ignored**), and `cargo build --release -p agent-usage-monitor-ui --locked --offline` passed. The interactive WindowServer lifecycle test `app_stays_accessory_after_winit_finishes_launching` passed. `git diff --check` passes. These results validated build and focus/window behavior at experiment close; the owner's later visual approval is recorded below. Windows was not built on this macOS host, and no Windows source path was changed.
+
+**Owner visual approval and final acceptance are recorded below.**
+
+### M6.7 · Final production cleanup and owner acceptance (2026-12-04)
+
+The owner approved variant B in Light and Dark. Final manual QA: **4/4 PASS**. Previous functional QA: **5/5 PASS**. Variant B is now the permanent macOS Main Usage surface: the titled NSWindow is non-opaque with a clear background; its square content layer clips the opaque Slint content, and the native shadow and AppKit traffic-light controls remain enabled. The native content remains 480 pt wide, and the accepted toolbar alignment, anchor positioning, hover behavior, automatic Settings height, live theme switching, Cmd+W and Cmd+Q are unchanged. Windows code and rendering behavior are unchanged.
+
+Removed the experimental A/B and appearance launch switches, the experimental auto-open/hover path, the process-wide appearance override, and the outline/focus-specific runtime diagnostics. The normal settings-driven appearance path now always determines the AppKit appearance and Slint theme. General isolated QA mode, snapshots, geometry tools and standard Menu Bar tracing remain available.
+
+**Temporary demo cleanup.** The approved B-Light synthetic QA process (PID 51460) and its temporary launch job were no longer present when production cleanup ran; `launchctl` reported the LaunchAgent service was already unloaded. Its temporary plist and wrapper script were removed. During final audit remediation, a separate verified `--demo` process (PID 52913) using isolated HOME/TMPDIR was stopped, and both synthetic QA profiles and their logs were removed. No AUM QA LaunchAgent remains loaded. No real provider accounts or owner settings were accessed.
+
+**Final validation.** `cargo fmt --all -- --check` passes. `cargo check --workspace --all-targets --locked --offline` passes. `cargo test --workspace --locked --offline` passes with **405 passed, 0 failed** (57 Core + 3 bridge + 345 UI); the single WindowServer integration test is ignored in the unattended suite. `cargo build --release -p agent-usage-monitor-ui --locked --offline` passes. The interactive WindowServer test `app_stays_accessory_after_winit_finishes_launching` passes (1 passed). `git diff --check` passes. Existing platform-conditional dead-code warnings remain; there are no build or test failures.
+
+**Remaining limitations and gate.** Windows was not built or run on this macOS host; no Windows source path was changed. The Claude audit's six Low findings are resolved; targeted review remains pending. Do not commit, push, modify `main`, or start M7.
+
+### M6.7 · Initial Claude audit remediation (six Low findings)
+
+Resolved all six Claude Low findings while preserving the owner-approved variant B Main window, native traffic lights, 480 pt geometry, Menu Bar anchoring, live theme behavior, keyboard layout support, provider integrations, notification semantics and Windows paths.
+
+1. Removed the trace-only 100 ms and 500 ms Settings callbacks after opening and the 50 ms trace callback after tab selection. Content measurement and visible-height recalculation remain event-driven; the 16 ms post-layout open turn and native title-bar retry remain for geometry/creation timing. `AUM_TRACE_MENU_BAR=1` still enables on-demand geometry traces.
+2. Kept macOS Settings height content-based, including work-area capping and scrolling only when content cannot fit. No macOS manual-size persistence was added. Comments now state that retained user sizing and its `WM_SIZING` tracker belong to Windows.
+3. Removed the unused `hover_timer_foreground` branch. macOS hover production uses AppKit tracking-area callbacks in `MacosHover`, the existing 400 ms one-shot, `HoverFlags::should_show()`, then `preview.hover()`; the preview remains non-activating. The regression exercises the macOS production hover decision path, and Windows foreground suppression remains in its shared pointer scheduler. The state description now names `macos_hover.rs` as the timer/state owner.
+4. Replaced the main-thread `expect()` in Cmd+W handling with a logged safe return. At that stage Shift/Option filtering applied to both Cmd+W and Cmd+Q; the later targeted audit restoration of accepted Cmd+Q modifier behavior is recorded in the closure below. Character/key-code matching for supported layouts remains.
+5. `keep_inside_work_area` now clamps both coordinates against the visible frame, including negative-origin displays and windows larger than the available area. Added boundary regression coverage; Settings' automatic height and Menu Bar anchoring continue to use their existing placement flows.
+6. `apply_main_window_surface` obtains the NSWindow through the shared `ns_window()` helper before applying the clear background, clipping and shadow properties.
+
+**Validation:** `cargo fmt --all -- --check`, `cargo check --workspace --all-targets --locked --offline`, `cargo test --workspace --locked --offline`, release build, interactive WindowServer lifecycle test and `git diff --check` all pass. Workspace tests: **407 passed, 0 failed** (57 Core + 3 bridge + 347 UI), preserving all 405 earlier passes and adding two focused regression tests for shortcut modifiers and work-area clamping. The unattended suite reports the interactive lifecycle test as ignored; the explicit `cargo test -p agent-usage-monitor-ui --test macos_menu_bar_lifecycle --locked --offline -- --ignored --nocapture` run passed in WindowServer. Release command: `cargo build --release -p agent-usage-monitor-ui --locked --offline`. Existing macOS cross-platform dead-code warnings remain; Windows runtime/build was not run.
+
+**Synthetic QA cleanup at this checkpoint:** the remaining `--demo` process used an isolated temporary HOME/TMPDIR and synthetic data; it exited on SIGTERM. The two profiles `/tmp/aum-m67b-english.Xunjiz` and `/tmp/aum-outline-b-light-final.ci6maV` were removed. The later targeted audit inventory and cleanup are recorded in the closure below. No AUM QA LaunchAgent remained loaded. Real provider accounts and owner settings were not accessed.
+
+**Review checkpoint before targeted Claude follow-up.** The targeted audit findings and their resolution are recorded in the final closure below.
+
+### M6.7 · Targeted Claude audit closure (2026-12-04)
+
+Resolved all four remaining Low findings without changing the owner-approved appearance, keyboard layout matching, Menu Bar anchoring, Settings automatic height, or Windows behavior.
+
+1. **Cmd+Q modifiers:** `command_q_shortcut` accepts Command with Shift and/or Option, preserving the previously accepted behavior. `command_w_shortcut` alone rejects Shift and Option, preventing unintended Cmd+Shift+W and Cmd+Option+W. Both still use the existing character/key-code matching, including non-Latin layouts; focused tests cover Cmd+Q variants and Cmd+W filtering.
+2. **Oversized Settings frames:** normal frame clamping remains unchanged. When the Settings frame exceeds its visible work area, `clamp_frame_origin` returns `visible_origin + visible_extent - frame_extent`. Since AppKit's Y axis grows upward, this aligns the frame's upper edge with the upper visible boundary and keeps the native title bar reachable. The regression test now expects that placement at both normal and negative monitor origins.
+3. **State documentation:** corrected the current geometry summary and stale Main/preview surface claims; marked historical demo processes as stopped; marked A/B flags and earlier conclusions as historical; and ordered the final records as owner defect fixes, positioning, A/B, owner acceptance, initial Claude audit, and targeted closure.
+4. **QA cleanup:** verified 34 isolated synthetic M6.7 QA directories using their demo traces, isolated profile contents, QA-only lock markers, and prior launch records. Removed those directories plus six matching/stale outline path pointers. Preserved other temporary paths such as `/private/tmp/aum-auth-qa.qo15xB`, `/private/tmp/aum-audit`, and older M2/M6.3 QA directories. No owner settings or real provider account data were accessed.
+
+**Validation passed:** `cargo fmt --all -- --check`; `cargo check --workspace --all-targets --locked --offline`; `cargo test --workspace --locked --offline`; `cargo build --release -p agent-usage-monitor-ui --locked --offline`; `cargo test -p agent-usage-monitor-ui --test macos_menu_bar_lifecycle --locked --offline -- --ignored --nocapture`; and `git diff --check`. Workspace tests: **408 passed, 0 failed** (57 Core + 3 bridge + 348 UI), preserving all 407 prior passes and adding the Cmd+Q modifier regression test. The unattended suite reports the one WindowServer lifecycle test as ignored; its explicit interactive run passed (1 passed). Existing cross-platform dead-code warnings remain. Windows CI will run after the requested push.
+
+**Final review gate:** signed commit and push to `origin/feat/macos` are requested; do not modify `main`, create a PR, or start M7.

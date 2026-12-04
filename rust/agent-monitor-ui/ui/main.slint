@@ -492,7 +492,7 @@ component HeaderButton inherits Rectangle {
     accessible-role: button;
     accessible-label: root.tooltip;
     Icon {
-        x: 6px;
+        x: (parent.width - self.width) / 2;
         y: 6px;
         commands: root.icon;
         tint: Theme.text-secondary;
@@ -1162,6 +1162,15 @@ component ProviderSection inherits Rectangle {
 
 export component MainWindow inherits Window {
     in property <bool> standalone: false;
+    // macOS pinned Main Usage window: genuine AppKit traffic-light controls
+    // overlay the top-left of a full-size content view. The custom Close
+    // button is dropped and the toolbar aligns to the measured controls.
+    in property <bool> native-controls: false;
+    // Left inset (close button's left edge) and vertical centre of the
+    // native controls, measured from AppKit at run time.
+    in property <length> controls-inset: 13px;
+    in property <length> controls-pitch: 20px;
+    in property <length> controls-center-y: 14px;
     in property <bool> compact: false;
     in property <bool> demo-mode: false;
     in property <int> theme-kind: 0;
@@ -1224,7 +1233,7 @@ export component MainWindow inherits Window {
     property <int> section-count: (root.codex-enabled ? 1 : 0) + (root.claude-enabled ? 1 : 0);
     // Full: a 28 px action row (8 px from the top) above the content.
     // Compact: no actions, content starts right at the top padding.
-    property <length> top-pad: root.compact ? 12px : 8px;
+    property <length> top-pad: root.compact ? 12px : (root.native-controls ? max(0px, root.controls-center-y - root.actions-height / 2) : 8px);
     property <length> actions-height: 28px;
     property <length> sections-top: root.compact ? root.top-pad : root.top-pad + root.actions-height + 4px;
     // Name row + 2 quota rows (see ProviderSection).
@@ -1236,15 +1245,17 @@ export component MainWindow inherits Window {
     property <length> content-width: root.flyout-width - FlyoutGrid.side-pad * 2;
     // Logical size, also read by Rust to position the window near the tray.
     // Always wider than tall (horizontal rectangle).
-    out property <length> flyout-width: 440px;
+    // macOS (native appearance) is ~9 % wider; the extra width goes to the
+    // progress bars. Windows keeps 440 px.
+    out property <length> flyout-width: root.native-appearance ? 480px : 440px;
     out property <length> flyout-height: root.section-count == 0
         ? root.sections-top + 48px + root.bottom-pad
         : root.sections-top + root.section-count * root.section-height + (root.section-count - 1) * root.section-gap + root.bottom-pad;
 
-    title: root.standalone ? "Agent Usage Monitor" : "AgentUsageMonitor";
+    title: (root.standalone || root.native-controls) ? "Agent Usage Monitor" : "AgentUsageMonitor";
     width: root.flyout-width;
     height: root.flyout-height;
-    no-frame: !root.standalone;
+    no-frame: !root.standalone && !root.native-controls;
     // Opaque: the software renderer presents through GDI without per-pixel
     // alpha, so "transparent" pixels would show as black. Windows 11 DWM
     // rounds and antialiases the corners (see flyout.rs apply_native_corners).
@@ -1278,10 +1289,12 @@ export component MainWindow inherits Window {
 
     // ── Actions (full flyout only): top right; icon glyphs end on the 16 px
     // content edge (28 px button, 16 px glyph, 6 px inner margin). ──
-    property <length> actions-right: root.flyout-width - FlyoutGrid.side-pad + 6px;
-    property <length> actions-left: root.actions-right - (root.standalone ? 2 * 28px + 2px : 3 * 28px + 2 * 2px);
+    out property <length> action-width: root.native-controls ? root.controls-pitch : 28px;
+    out property <length> action-pitch: root.native-controls ? root.controls-pitch : 30px;
+    property <length> actions-right: root.native-controls ? root.flyout-width - root.controls-inset + (root.action-width - 16px) / 2 : root.flyout-width - FlyoutGrid.side-pad + 6px;
+    out property <length> actions-left: root.actions-right - (root.action-width + root.action-pitch * ((root.standalone || root.native-controls) ? 1 : 2));
     if !root.compact && !root.standalone: TouchArea {
-        // Drag region: the whole action row left of the buttons.
+        // Drag region (the native controls sit above it in AppKit): the whole action row left of the buttons.
         x: 0px;
         y: 0px;
         width: root.actions-left;
@@ -1294,6 +1307,7 @@ export component MainWindow inherits Window {
     }
     if !root.compact: HeaderButton {
         x: root.actions-left;
+        width: root.action-width;
         y: root.top-pad;
         icon: Icons.refresh;
         tooltip: root.refresh-label;
@@ -1301,13 +1315,14 @@ export component MainWindow inherits Window {
         clicked => { root.refresh-requested(); }
     }
     if !root.compact: HeaderButton {
-        x: root.actions-left + 30px;
+        x: root.actions-left + root.action-pitch;
+        width: root.action-width;
         y: root.top-pad;
         icon: Icons.gear;
         tooltip: root.settings-label;
         clicked => { root.open-settings(); }
     }
-    if !root.compact && !root.standalone: HeaderButton {
+    if !root.compact && !root.standalone && !root.native-controls: HeaderButton {
         x: root.actions-left + 60px;
         y: root.top-pad;
         icon: Icons.close;
@@ -1766,6 +1781,10 @@ export component SettingsWindow inherits Window {
     callback open-update-release();
     callback toggle-automatic-update-checks();
     callback close-settings();
+    // The measured content height changed (tab, language, wrapped text or
+    // conditional rows); Rust refits the native window on macOS.
+    callback required-height-changed();
+    changed required-settings-height => { root.required-height-changed(); }
 
     title: Theme.native-active ? root.title-label : "AgentUsageMonitor — " + root.title-label;
     icon: root.window-icon;

@@ -9,7 +9,7 @@
 //! invalidates an older one, so an obsolete fade can never hide a window that
 //! was re-shown or pinned in the meantime.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -50,6 +50,30 @@ fn hover_decision(role: WindowRole, mode: Mode, main_is_foreground: bool) -> Opt
     (role == WindowRole::Preview).then(|| hover_action(mode, main_is_foreground))
 }
 
+#[cfg(target_os = "macos")]
+fn macos_hover_decision(role: WindowRole, mode: Mode) -> Option<HoverAction> {
+    hover_decision(role, mode, false)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenAction {
+    /// Main is already on screen: bring it forward where the user left it.
+    Focus,
+    /// Main is closed (or only Slint believes it is shown): position it from
+    /// the current anchor and show it.
+    Present,
+}
+
+/// `native_on_screen` is AppKit's view of the window (`None` where the
+/// platform has no separate native visibility to consult).
+fn open_action(mode: Mode, slint_visible: bool, native_on_screen: Option<bool>) -> OpenAction {
+    if mode == Mode::FullPinned && slint_visible && native_on_screen.unwrap_or(true) {
+        OpenAction::Focus
+    } else {
+        OpenAction::Present
+    }
+}
+
 fn compact_presentation(role: WindowRole) -> bool {
     role == WindowRole::Preview
 }
@@ -62,15 +86,12 @@ struct Rect {
     height: i32,
 }
 
-type ScreenScaleProvider = Box<dyn Fn() -> Option<f32>>;
-
 pub struct Flyout {
     window: slint::Weak<MainWindow>,
     role: WindowRole,
     /// Read-only foreground eligibility check; preview operations never write here.
     main_window: Option<slint::Weak<MainWindow>>,
     icon_rect: Box<dyn Fn() -> Option<IconRect>>,
-    screen_scale: RefCell<Option<ScreenScaleProvider>>,
     mode: Cell<Mode>,
     /// When the temporary preview should start hiding (cursor left it).
     hide_deadline: Cell<Option<Instant>>,
@@ -83,6 +104,7 @@ pub struct Flyout {
     /// Set while a context-menu refresh is running; the preview stays visible.
     refresh_started: Cell<Option<Instant>>,
     /// Last position of the pinned flyout (kept across close/open).
+    #[cfg(not(target_os = "macos"))]
     pinned_position: Cell<Option<slint::PhysicalPosition>>,
     /// Target on-screen rectangle of the current presentation.
     target: Cell<Option<Rect>>,
@@ -245,12 +267,12 @@ impl Flyout {
             },
             main_window: main_window.map(MainWindow::as_weak),
             icon_rect: Box::new(icon_rect),
-            screen_scale: RefCell::new(None),
             mode: Cell::new(Mode::Hidden),
             hide_deadline: Cell::new(None),
             hold_until: Cell::new(None),
             hover_since: Cell::new(None),
             refresh_started: Cell::new(None),
+            #[cfg(not(target_os = "macos"))]
             pinned_position: Cell::new(None),
             target: Cell::new(None),
             corner_key: Cell::new(None),
@@ -262,12 +284,6 @@ impl Flyout {
             no_activate_writes: Cell::new(0),
             style_error_logged: Cell::new(false),
         })
-    }
-
-    /// Supplies the native display scale used for a macOS status-item anchor.
-    #[cfg(target_os = "macos")]
-    pub fn set_screen_scale_provider(&self, provider: impl Fn() -> Option<f32> + 'static) {
-        *self.screen_scale.borrow_mut() = Some(Box::new(provider));
     }
 
     /// The single place that changes the native window style. Called right
@@ -363,9 +379,11 @@ impl Flyout {
 
     /// Tray hover is accepted only by the preview controller.
     pub fn hover(self: &Rc<Self>) {
-        let Some(decision) =
-            hover_decision(self.role, self.mode.get(), self.main_window_is_foreground())
-        else {
+        #[cfg(target_os = "macos")]
+        let decision = macos_hover_decision(self.role, self.mode.get());
+        #[cfg(not(target_os = "macos"))]
+        let decision = hover_decision(self.role, self.mode.get(), self.main_window_is_foreground());
+        let Some(decision) = decision else {
             return;
         };
         match decision {
@@ -415,12 +433,6 @@ impl Flyout {
         }
     }
 
-    /// Public read-only foreground query for the native macOS hover driver.
-    #[cfg(target_os = "macos")]
-    pub fn main_is_foreground(&self) -> bool {
-        self.main_window_is_foreground()
-    }
-
     /// Pointer movement over the tray icon. The preview opens once the cursor
     /// has rested there for `HOVER_DELAY` (checked in `tick`).
     pub fn pointer_over_icon(&self) {
@@ -442,17 +454,42 @@ impl Flyout {
         if self.role != WindowRole::Main {
             return;
         }
-        if self.mode.get() == Mode::FullPinned
-            && self
-                .window
-                .upgrade()
-                .is_some_and(|window| window.window().is_visible())
-        {
-            if let Some(window) = self.window.upgrade() {
+        let window = self.window.upgrade();
+        let slint_visible = window
+            .as_ref()
+            .is_some_and(|window| window.window().is_visible());
+        #[cfg(target_os = "macos")]
+        let native = window
+            .as_ref()
+            .and_then(|window| crate::macos_flyout::native_presence(window.window()));
+        #[cfg(not(target_os = "macos"))]
+        let native: Option<bool> = None;
+        #[cfg(target_os = "macos")]
+        let on_screen = native.map(crate::macos_flyout::NativePresence::on_screen);
+        #[cfg(not(target_os = "macos"))]
+        let on_screen = native;
+        let action = open_action(self.mode.get(), slint_visible, on_screen);
+        #[cfg(target_os = "macos")]
+        crate::macos_flyout::trace(&format!(
+            "main open request mode={:?} slint_visible={slint_visible} native={native:?} action={action:?}",
+            self.mode.get()
+        ));
+        if action == OpenAction::Focus {
+            if let Some(window) = window {
                 activate_window(&window);
             }
             self.clear_timers();
             return;
+        }
+        // AppKit can order Main out without a close request (application
+        // hidden, window left on another Space) while Slint still reports
+        // it visible. That window is closed for the user: order it out
+        // through Slint so the reopening below takes the hidden-window path
+        // and derives its frame from the current status-item anchor.
+        #[cfg(target_os = "macos")]
+        if slint_visible && let Some(window) = window.as_ref() {
+            let _ = window.hide();
+            crate::macos_flyout::unhide_application_without_activation();
         }
         self.mode.set(Mode::FullPinned);
         self.clear_timers();
@@ -461,6 +498,7 @@ impl Flyout {
 
     /// Close button: hide to the tray (the application keeps running).
     pub fn close(self: &Rc<Self>) {
+        #[cfg(not(target_os = "macos"))]
         self.remember_pinned_position();
         self.mode.set(Mode::Hidden);
         self.clear_timers();
@@ -469,6 +507,7 @@ impl Flyout {
 
     /// The window was closed by the system (e.g. Alt+F4).
     pub fn closed_externally(&self) {
+        #[cfg(not(target_os = "macos"))]
         self.remember_pinned_position();
         self.mode.set(Mode::Hidden);
         self.clear_timers();
@@ -622,6 +661,7 @@ impl Flyout {
         self.refresh_started.set(Some(Instant::now()));
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn remember_pinned_position(&self) {
         if self.mode.get() != Mode::FullPinned {
             return;
@@ -645,6 +685,49 @@ impl Flyout {
     }
 
     /// Shows this controller's fixed presentation; it never changes role.
+    #[cfg(target_os = "macos")]
+    fn present(self: &Rc<Self>, activate: bool) {
+        use slint::winit_030::{WinitWindowAccessor, winit::dpi::LogicalPosition};
+
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let compact = compact_presentation(self.role);
+        window.set_compact(compact);
+        self.animation.stop();
+        self.hiding.set(false);
+        self.no_activate_writes.set(0);
+        if !window.window().is_visible() {
+            window
+                .window()
+                .set_position(slint::PhysicalPosition::new(-32000, -32000));
+            let _ = window.show();
+        }
+        self.apply_native_corners(&window);
+        let width = window.get_flyout_width().round() as i32;
+        let height = window.get_flyout_height().round() as i32;
+        let icon = (self.icon_rect)();
+        // Main and the hover preview share one anchor directly below the
+        // status item; no space is reserved for a preview that may not be shown.
+        let position = crate::macos_flyout::placement(icon, width, height, EDGE_GAP as i32);
+        window
+            .window()
+            .set_size(slint::LogicalSize::new(width as f32, height as f32));
+        window.window().with_winit_window(|native| {
+            native.set_outer_position(LogicalPosition::new(position.0, position.1));
+        });
+        self.sync_native_style(&window);
+        if activate {
+            activate_window(&window);
+        }
+        crate::macos_flyout::trace(&format!(
+            "flyout presentation role={:?} activate={activate} status_anchor={icon:?} position_logical={position:?} size_logical={width}x{height} native_frame={:?}",
+            self.role,
+            crate::macos_flyout::native_frame(window.window())
+        ));
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn present(self: &Rc<Self>, activate: bool) {
         let Some(window) = self.window.upgrade() else {
             return;
@@ -654,17 +737,7 @@ impl Flyout {
         window.set_compact(compact);
         // Each presentation gets a fresh write budget for activation style.
         self.no_activate_writes.set(0);
-        let fallback_scale = window.window().scale_factor();
-        let native_scale = self
-            .screen_scale
-            .borrow()
-            .as_ref()
-            .and_then(|provider| provider());
-        let scale = if self.role == WindowRole::Preview || self.pinned_position.get().is_none() {
-            native_scale.unwrap_or(fallback_scale)
-        } else {
-            fallback_scale
-        };
+        let scale = window.window().scale_factor();
         let (width, height) = Self::logical_size_at(&window, scale);
         let position = if !compact {
             self.pinned_position
@@ -674,21 +747,6 @@ impl Flyout {
         } else {
             self.anchor(width, height, scale)
         };
-        #[cfg(target_os = "macos")]
-        if std::env::var_os("AUM_TRACE_MENU_BAR").is_some() {
-            crate::macos_flyout::trace(&format!(
-                "flyout presentation role={:?} compact={} activate={} status_anchor={:?} scale={:.2} position_physical=({}, {}) size_physical={}x{}",
-                self.role,
-                compact,
-                activate,
-                (self.icon_rect)(),
-                scale,
-                position.x,
-                position.y,
-                width,
-                height,
-            ));
-        }
         self.target.set(Some(Rect {
             x: position.x,
             y: position.y,
@@ -723,6 +781,18 @@ impl Flyout {
         let Some(window) = self.window.upgrade() else {
             return;
         };
+        #[cfg(target_os = "macos")]
+        if !showing && self.role == WindowRole::Preview {
+            // winit shows an existing macOS window with makeKeyAndOrderFront.
+            // Keep the preview realized off-screen so the next hover only
+            // moves it and cannot take the key window from Main Usage.
+            window
+                .window()
+                .set_position(slint::PhysicalPosition::new(-32000, -32000));
+            self.hiding.set(false);
+            self.sync_native_style(&window);
+            return;
+        }
         let generation = self.generation.get() + 1;
         self.generation.set(generation);
         self.animation.stop();
@@ -850,16 +920,10 @@ impl Flyout {
     }
 
     /// Position near the tray icon inside the work area of its monitor.
+    #[cfg(not(target_os = "macos"))]
     fn anchor(&self, width: i32, height: i32, scale: f32) -> slint::PhysicalPosition {
         let gap = (EDGE_GAP * scale).round() as i32;
         let icon = (self.icon_rect)();
-        #[cfg(target_os = "macos")]
-        let icon = icon.map(|rect| IconRect {
-            left: (rect.left as f32 * scale).round() as i32,
-            top: (rect.top as f32 * scale).round() as i32,
-            right: (rect.right as f32 * scale).round() as i32,
-            bottom: (rect.bottom as f32 * scale).round() as i32,
-        });
         let (ax, ay) = icon
             .map(|rect| ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2))
             .or_else(cursor_position)
@@ -892,7 +956,23 @@ impl Flyout {
     /// pixel boundary.
     fn apply_native_corners(&self, window: &MainWindow) {
         #[cfg(target_os = "macos")]
-        crate::macos_flyout::apply_native_window_corners(window);
+        if window.get_native_controls() {
+            // Framed window: AppKit owns the shape, shadow and traffic lights.
+            if let Some(controls) = crate::macos_flyout::configure_native_controls(window) {
+                window.set_controls_inset(controls.inset);
+                window.set_controls_center_y(controls.center_y);
+                window.set_controls_pitch(controls.pitch);
+                if controls.style_changed {
+                    let (width, height) = Self::physical_size(window);
+                    window
+                        .window()
+                        .set_size(slint::PhysicalSize::new(width as u32, height as u32));
+                }
+            }
+            crate::macos_flyout::apply_main_window_surface(window);
+        } else {
+            crate::macos_flyout::apply_native_window_corners(window);
+        }
         #[cfg(windows)]
         {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -1193,6 +1273,7 @@ pub(crate) fn work_area_at(_x: i32, _y: i32) -> Option<WorkArea> {
 
 /// Restores a remembered pinned position unchanged while its center remains on
 /// a monitor. If that monitor disappeared, the caller falls back to the tray.
+#[cfg(not(target_os = "macos"))]
 fn restore_position(
     position: slint::PhysicalPosition,
     width: i32,
@@ -1222,27 +1303,12 @@ fn restore_position(
     }
 }
 
-#[cfg(target_os = "macos")]
-fn work_area_at_scaled(x: i32, y: i32, scale: f32) -> Option<WorkArea> {
-    let mtm = objc2_foundation::MainThreadMarker::new()?;
-    let logical = crate::macos_flyout::work_area_at(
-        f64::from(x) / f64::from(scale.max(0.5)),
-        f64::from(y) / f64::from(scale.max(0.5)),
-        mtm,
-    )?;
-    Some(WorkArea {
-        left: (logical.left as f32 * scale).round() as i32,
-        top: (logical.top as f32 * scale).round() as i32,
-        right: (logical.right as f32 * scale).round() as i32,
-        bottom: (logical.bottom as f32 * scale).round() as i32,
-    })
-}
-
 #[cfg(not(target_os = "macos"))]
 fn work_area_at_scaled(x: i32, y: i32, _scale: f32) -> Option<WorkArea> {
     work_area_at(x, y)
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn restore_pinned_position(
     position: slint::PhysicalPosition,
     center_on_monitor: bool,
@@ -1401,11 +1467,28 @@ fn set_alpha(window: &MainWindow, alpha: u8) {
 mod tests {
     use super::{
         HOVER_DELAY, HoverAction, HoverTimerAction, MAX_NO_ACTIVATE_WRITES, Mode, NativeStyle,
-        StyleAction, WindowRole, compact_presentation, hover_action, hover_decision,
-        hover_timer_action, native_style, next_hover_since, no_activate_action,
+        OpenAction, StyleAction, WindowRole, compact_presentation, hover_action, hover_decision,
+        hover_timer_action, native_style, next_hover_since, no_activate_action, open_action,
         pointer_hover_candidate, restore_pinned_position,
     };
     use std::time::{Duration, Instant};
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_hover_routes_to_preview_even_with_an_open_main() {
+        assert_eq!(
+            super::macos_hover_decision(WindowRole::Preview, Mode::Hidden),
+            Some(HoverAction::ShowCompact)
+        );
+        assert_eq!(
+            super::macos_hover_decision(WindowRole::Preview, Mode::CompactTemporary),
+            Some(HoverAction::KeepCompact)
+        );
+        assert_eq!(
+            super::macos_hover_decision(WindowRole::Main, Mode::FullPinned),
+            None
+        );
+    }
 
     #[test]
     fn no_activate_is_decided_from_the_live_style() {
@@ -1657,6 +1740,35 @@ mod tests {
                 "{role:?} mode={mode:?} visible={visible}"
             );
         }
+    }
+
+    /// M6.7 owner QA: Slint still reports Main shown after AppKit ordered it
+    /// out without a close request (application hidden, another Space).
+    /// Open must then reposition from the anchor instead of only focusing
+    /// the window at its last dragged frame.
+    #[test]
+    fn open_focuses_only_a_window_that_is_natively_on_screen() {
+        assert_eq!(
+            open_action(Mode::FullPinned, true, Some(true)),
+            OpenAction::Focus,
+            "a visible Main keeps its dragged position"
+        );
+        assert_eq!(
+            open_action(Mode::FullPinned, true, Some(false)),
+            OpenAction::Present,
+            "AppKit hid Main: reopen from the current anchor"
+        );
+        assert_eq!(
+            open_action(Mode::FullPinned, false, Some(false)),
+            OpenAction::Present
+        );
+        assert_eq!(open_action(Mode::Hidden, false, None), OpenAction::Present);
+        assert_eq!(
+            open_action(Mode::Hidden, true, Some(true)),
+            OpenAction::Present
+        );
+        // Platforms without a separate native visibility keep Slint's view.
+        assert_eq!(open_action(Mode::FullPinned, true, None), OpenAction::Focus);
     }
 
     #[test]

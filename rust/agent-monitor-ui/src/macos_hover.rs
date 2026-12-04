@@ -50,6 +50,10 @@ pub struct MacosHover {
     preview_interacted_during_refresh: Cell<bool>,
     refresh_pending: Cell<bool>,
     menu_open: Cell<bool>,
+    /// Main was just opened from the status item. The pointer is still on
+    /// the icon, so the preview waits for it to leave and re-enter instead
+    /// of covering the new Main toolbar at the shared anchor.
+    awaiting_exit: Cell<bool>,
     show_timer: Timer,
     hide_timer: Timer,
     refresh_timer: Timer,
@@ -69,11 +73,12 @@ struct HoverFlags {
     preview_interacted_during_refresh: bool,
     refresh_pending: bool,
     menu_open: bool,
+    awaiting_exit: bool,
 }
 
 impl HoverFlags {
-    fn should_show(self, main_active: bool) -> bool {
-        self.icon_hovered && !self.menu_open && !main_active
+    fn should_show(self) -> bool {
+        self.icon_hovered && !self.menu_open && !self.awaiting_exit
     }
 
     fn should_schedule_leave(self) -> bool {
@@ -108,6 +113,23 @@ impl HoverFlags {
         (self, action)
     }
 
+    /// Open was chosen from the status item (double-click or menu).
+    fn opened_main(mut self) -> Self {
+        self.menu_open = false;
+        self.icon_hovered = false;
+        self.preview_hovered = false;
+        self.refresh_pending = false;
+        self.preview_interacted_during_refresh = false;
+        self.awaiting_exit = true;
+        self
+    }
+
+    fn exited_icon(mut self) -> Self {
+        self.icon_hovered = false;
+        self.awaiting_exit = false;
+        self
+    }
+
     fn finish_refresh_timeout(&mut self) -> bool {
         std::mem::replace(&mut self.refresh_pending, false)
     }
@@ -121,6 +143,7 @@ impl MacosHover {
             preview_interacted_during_refresh: self.preview_interacted_during_refresh.get(),
             refresh_pending: self.refresh_pending.get(),
             menu_open: self.menu_open.get(),
+            awaiting_exit: self.awaiting_exit.get(),
         }
     }
 
@@ -131,6 +154,7 @@ impl MacosHover {
             .set(flags.preview_interacted_during_refresh);
         self.refresh_pending.set(flags.refresh_pending);
         self.menu_open.set(flags.menu_open);
+        self.awaiting_exit.set(flags.awaiting_exit);
     }
 
     pub fn new(
@@ -147,6 +171,7 @@ impl MacosHover {
             preview_interacted_during_refresh: Cell::new(false),
             refresh_pending: Cell::new(false),
             menu_open: Cell::new(false),
+            awaiting_exit: Cell::new(false),
             show_timer: Timer::default(),
             hide_timer: Timer::default(),
             refresh_timer: Timer::default(),
@@ -161,20 +186,6 @@ impl MacosHover {
         self.schedule_show();
     }
 
-    /// Re-evaluate the hover after the main window loses focus. AppKit does
-    /// not send a second mouse-enter event when the pointer remains over the
-    /// status item while the foreground window changes.
-    pub fn main_became_inactive(self: &Rc<Self>) {
-        trace_hover(&format!(
-            "main window became inactive; icon_hovered={} menu_open={}",
-            self.icon_hovered.get(),
-            self.menu_open.get()
-        ));
-        if self.icon_hovered.get() && !self.menu_open.get() {
-            self.schedule_show();
-        }
-    }
-
     fn schedule_show(self: &Rc<Self>) {
         if self.menu_open.get() {
             return;
@@ -186,14 +197,13 @@ impl MacosHover {
                 let Some(this) = weak.upgrade() else { return };
                 let icon_hovered = this.icon_hovered.get();
                 let menu_open = this.menu_open.get();
-                let main_active = this.main_is_active();
-                if this.flags().should_show(main_active) {
+                if this.flags().should_show() {
                     trace_hover("hover delay elapsed; showing preview");
                     (this.refresh_preview)();
                     this.preview.hover();
                 } else {
                     trace_hover(&format!(
-                        "hover delay elapsed; suppressed icon_hovered={icon_hovered} menu_open={menu_open} main_active={main_active}"
+                        "hover delay elapsed; suppressed icon_hovered={icon_hovered} menu_open={menu_open}"
                     ));
                 }
             });
@@ -201,7 +211,7 @@ impl MacosHover {
 
     pub fn icon_exited(self: &Rc<Self>) {
         trace_hover("status item pointer exited");
-        self.icon_hovered.set(false);
+        self.set_flags(self.flags().exited_icon());
         self.show_timer.stop();
         self.schedule_leave();
     }
@@ -248,15 +258,12 @@ impl MacosHover {
     }
 
     pub fn open_full(&self) {
-        self.menu_open.set(false);
-        self.icon_hovered.set(false);
-        self.preview_hovered.set(false);
+        trace_hover("main opened; preview dismissed until the pointer leaves the status item");
+        self.set_flags(self.flags().opened_main());
         self.show_timer.stop();
         self.hide_timer.stop();
         self.refresh_timer.stop();
         self.hold_timer.stop();
-        self.refresh_pending.set(false);
-        self.preview_interacted_during_refresh.set(false);
         self.preview.dismiss_preview();
     }
 
@@ -364,14 +371,6 @@ impl MacosHover {
     }
 }
 
-impl MacosHover {
-    fn main_is_active(&self) -> bool {
-        self.main
-            .upgrade()
-            .is_some_and(|_| self.preview.main_is_foreground())
-    }
-}
-
 fn trace_hover(event: &str) {
     crate::macos_flyout::trace(event);
 }
@@ -405,13 +404,9 @@ mod tests {
             icon_hovered: true,
             ..HoverFlags::default()
         };
-        assert!(hovering.should_show(false));
+        assert!(hovering.should_show());
         assert!(
-            !hovering.should_show(true),
-            "foreground main window suppresses hover"
-        );
-        assert!(
-            !hovering.opened_menu().should_show(false),
+            !hovering.opened_menu().should_show(),
             "an open context menu suppresses a stale show callback"
         );
     }
@@ -467,6 +462,35 @@ mod tests {
         );
     }
 
+    /// Main and the preview share one anchor. After Open (double-click or
+    /// the context menu, whose close reports the pointer still on the icon),
+    /// the preview must not reappear over the new Main toolbar until the
+    /// pointer leaves the status item; a later hover works again.
+    #[test]
+    fn open_suppresses_the_preview_until_the_pointer_leaves_the_status_item() {
+        let hovering = HoverFlags {
+            icon_hovered: true,
+            preview_hovered: true,
+            ..HoverFlags::default()
+        };
+        assert!(hovering.should_show());
+        let opened = hovering.opened_main();
+        assert!(!opened.should_show());
+        assert!(!opened.preview_hovered);
+
+        // Context menu: Open is dispatched, then the menu closes over the icon.
+        let (after_menu, action) = opened.opened_menu().opened_main().closed_menu(true);
+        assert_eq!(action, MenuCloseAction::ResumeHover);
+        assert!(after_menu.icon_hovered);
+        assert!(!after_menu.should_show(), "no preview over the new Main");
+
+        // Leaving and re-entering the status item re-enables hover.
+        let mut again = after_menu.exited_icon();
+        assert!(!again.awaiting_exit);
+        again.icon_hovered = true;
+        assert!(again.should_show());
+    }
+
     #[test]
     fn menu_open_and_dismissal_reconcile_pointer_and_cancel_stale_callbacks() {
         let before_menu = HoverFlags {
@@ -475,6 +499,7 @@ mod tests {
             preview_interacted_during_refresh: true,
             refresh_pending: true,
             menu_open: false,
+            awaiting_exit: false,
         };
         let menu = before_menu.opened_menu();
         assert!(menu.menu_open);
@@ -482,17 +507,17 @@ mod tests {
         assert!(!menu.preview_hovered);
         assert!(!menu.refresh_pending);
         assert!(!menu.preview_interacted_during_refresh);
-        assert!(!menu.should_show(false));
+        assert!(!menu.should_show());
         assert!(!menu.should_dismiss_after_leave());
 
         let (over_icon, action) = menu.closed_menu(true);
         assert_eq!(action, MenuCloseAction::ResumeHover);
-        assert!(over_icon.should_show(false));
+        assert!(over_icon.should_show());
         assert!(!over_icon.should_dismiss_after_leave());
 
         let (away, action) = menu.closed_menu(false);
         assert_eq!(action, MenuCloseAction::WaitForLeave);
         assert!(away.should_schedule_leave());
-        assert!(!away.should_show(false));
+        assert!(!away.should_show());
     }
 }
