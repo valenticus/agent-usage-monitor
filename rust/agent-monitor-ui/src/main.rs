@@ -48,6 +48,8 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 #[cfg(any(windows, target_os = "macos"))]
 use std::rc::Rc;
+#[cfg(target_os = "macos")]
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -1693,7 +1695,13 @@ fn main() -> Result<(), slint::PlatformError> {
     let settings_window = SettingsWindow::new()?;
     #[cfg(target_os = "macos")]
     {
-        settings_window.set_startup_supported(false);
+        // Launch at login exists only for the stable application bundle and
+        // never for isolated or synthetic QA runs.
+        MACOS_LOGIN_ITEM_AVAILABLE.store(
+            !qa_isolated && !qa_notification_sequence && autostart::macos_login_item_available(),
+            Ordering::Release,
+        );
+        settings_window.set_startup_supported(startup_controller().is_some());
         MACOS_THEME_WINDOWS.with(|windows| {
             *windows.borrow_mut() = Some((
                 window.as_weak(),
@@ -1942,9 +1950,10 @@ fn main() -> Result<(), slint::PlatformError> {
         );
         move || import_exe_settings(&values)
     });
-    // MSIX: StartupTask results arrive on the controller's worker thread and
-    // are applied on the UI thread. At launch the task is only read.
-    if packaged::is_packaged() {
+    // MSIX StartupTask / macOS SMAppService: results arrive on the
+    // controller's worker thread and are applied on the UI thread. At launch
+    // the registration is only read, never changed.
+    if let Some(controller) = startup_controller() {
         let values = callback_context(
             &config,
             &settings_path,
@@ -1955,21 +1964,39 @@ fn main() -> Result<(), slint::PlatformError> {
             &current,
         );
         let values = Mutex::new(values);
-        let controller = autostart::packaged_controller();
         controller.set_listener(move |request, result| {
+            #[cfg(target_os = "macos")]
+            let result_received_at = std::time::Instant::now();
             let Ok(values) = values.lock().map(|values| values.clone()) else {
                 return;
             };
             let result = result.clone();
+            #[cfg(target_os = "macos")]
+            let enqueue_started_at = std::time::Instant::now();
             let _ = slint::invoke_from_event_loop(move || {
+                #[cfg(target_os = "macos")]
+                autostart::trace_macos_timing(
+                    "event-loop-result-wait",
+                    result_received_at.elapsed(),
+                );
+                #[cfg(target_os = "macos")]
+                let ui_started_at = std::time::Instant::now();
                 apply_packaged_startup_result(&values, request, result);
+                #[cfg(target_os = "macos")]
+                autostart::trace_macos_timing("actual-ui-update", ui_started_at.elapsed());
             });
+            #[cfg(target_os = "macos")]
+            autostart::trace_macos_timing("event-loop-enqueue-call", enqueue_started_at.elapsed());
         });
-        if let Some(request) = launch_startup_request(packaged::state()) {
+        #[cfg(target_os = "macos")]
+        let request = Some(autostart::StartupRequest::Refresh);
+        #[cfg(not(target_os = "macos"))]
+        let request = launch_startup_request(packaged::state());
+        if let Some(request) = request {
             controller.submit(request);
         }
     }
-    if !qa_isolated && !cfg!(target_os = "macos") {
+    if !qa_isolated && (!cfg!(target_os = "macos") || startup_controller().is_some()) {
         settings_window.on_toggle_startup({
             let values = callback_context(
                 &config,
@@ -3593,23 +3620,180 @@ fn refresh_settings_panel(context: &CallbackContext) {
     }
 }
 
+/// macOS: this process is the stable AUM bundle and may offer launch at login.
+#[cfg(target_os = "macos")]
+static MACOS_LOGIN_ITEM_AVAILABLE: AtomicBool = AtomicBool::new(false);
+/// Keeps a failed macOS login-item change visible if Settings was closed
+/// before its worker returned. A successful retry clears the notice.
+#[cfg(target_os = "macos")]
+static MACOS_STARTUP_FAILURE_PENDING: AtomicBool = AtomicBool::new(false);
+/// AUM keeps the control looking normal while ServiceManagement finishes.
+/// A second click replaces the queued target; only one native request runs at
+/// a time and the eventual OS state is always reconciled below.
+#[cfg(target_os = "macos")]
+static MACOS_STARTUP_OPTIMISTIC_TARGET: AtomicU8 = AtomicU8::new(0);
+#[cfg(target_os = "macos")]
+static MACOS_STARTUP_QUEUED_TARGET: AtomicU8 = AtomicU8::new(0);
+#[cfg(target_os = "macos")]
+static MACOS_STARTUP_CONFIRMED_STATUS: std::sync::OnceLock<
+    Mutex<Option<autostart::StartupStatus>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "macos")]
+fn encode_macos_startup_target(target: Option<bool>) -> u8 {
+    match target {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn decode_macos_startup_target(value: u8) -> Option<bool> {
+    match value {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_startup_optimistic_target() -> Option<bool> {
+    decode_macos_startup_target(MACOS_STARTUP_OPTIMISTIC_TARGET.load(Ordering::Acquire))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_startup_click_target(
+    queued: Option<bool>,
+    optimistic: Option<bool>,
+    confirmed: Option<bool>,
+) -> Option<bool> {
+    queued.or(optimistic).or(confirmed).map(|enabled| !enabled)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_startup_follow_up(
+    actual: autostart::StartupStatus,
+    queued: Option<bool>,
+) -> Option<autostart::StartupRequest> {
+    queued
+        .filter(|want| *want != actual.enabled && actual.control == autostart::StartupControl::App)
+        .map(autostart::StartupRequest::Set)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MacosStartupFailureTransition {
+    follow_up: Option<autostart::StartupRequest>,
+    requeued_target: Option<bool>,
+    optimistic_target: Option<bool>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_startup_failure_transition(
+    request: autostart::StartupRequest,
+    queued: Option<bool>,
+    confirmed: Option<autostart::StartupStatus>,
+) -> MacosStartupFailureTransition {
+    match (request, queued) {
+        (autostart::StartupRequest::Set(_), Some(target)) => MacosStartupFailureTransition {
+            follow_up: Some(autostart::StartupRequest::Refresh),
+            requeued_target: Some(target),
+            optimistic_target: Some(target),
+        },
+        _ => MacosStartupFailureTransition {
+            follow_up: None,
+            requeued_target: None,
+            optimistic_target: confirmed.map(|status| status.enabled),
+        },
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_startup_confirmed_status() -> Option<autostart::StartupStatus> {
+    MACOS_STARTUP_CONFIRMED_STATUS
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|status| *status)
+}
+
+#[cfg(target_os = "macos")]
+fn set_macos_startup_confirmed_status(status: autostart::StartupStatus) {
+    if let Ok(mut confirmed) = MACOS_STARTUP_CONFIRMED_STATUS
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+    {
+        *confirmed = Some(status);
+    }
+}
+
+/// The asynchronous sign-in registration controller: the MSIX StartupTask, or
+/// the macOS `SMAppService.mainApp` login item. EXE builds use the HKCU `Run`
+/// value synchronously instead (None).
+fn startup_controller() -> Option<&'static autostart::StartupController> {
+    #[cfg(target_os = "macos")]
+    if MACOS_LOGIN_ITEM_AVAILABLE.load(Ordering::Acquire) {
+        return Some(autostart::macos_controller());
+    }
+    packaged::is_packaged().then(autostart::packaged_controller)
+}
+
 /// Requests submitted at launch: the MSIX startup task is only read, never
 /// changed. EXE builds reconcile their Run value synchronously instead.
+#[cfg(any(not(target_os = "macos"), test))]
 fn launch_startup_request(state: packaged::PackageState) -> Option<autostart::StartupRequest> {
     (state == packaged::PackageState::Packaged).then_some(autostart::StartupRequest::Refresh)
 }
 
-/// UI thread: applies a finished StartupTask request.
+/// UI thread: applies a finished StartupTask (MSIX) or login item (macOS)
+/// request. The system registration is the source of truth.
 fn apply_packaged_startup_result(
     context: &CallbackContext,
     request: autostart::StartupRequest,
     result: autostart::StartupResult,
 ) {
+    #[cfg(target_os = "macos")]
+    let apply_started_at = std::time::Instant::now();
     let _mutation = settings_mutation_guard();
     let (config, path, ..) = context;
     let mut updated = lock_settings(config);
+    #[cfg(target_os = "macos")]
+    let follow_up;
     match &result {
         Ok(status) => {
+            #[cfg(target_os = "macos")]
+            eprintln!("AUTOSTART: login item {request:?} -> {status:?}");
+            #[cfg(target_os = "macos")]
+            {
+                set_macos_startup_confirmed_status(*status);
+                match request {
+                    autostart::StartupRequest::Set(_) => {
+                        MACOS_STARTUP_FAILURE_PENDING.store(false, Ordering::Release);
+                        let queued = decode_macos_startup_target(
+                            MACOS_STARTUP_QUEUED_TARGET.swap(0, Ordering::AcqRel),
+                        );
+                        follow_up = macos_startup_follow_up(*status, queued);
+                        if let Some(autostart::StartupRequest::Set(want)) = follow_up {
+                            MACOS_STARTUP_OPTIMISTIC_TARGET
+                                .store(encode_macos_startup_target(Some(want)), Ordering::Release);
+                        } else {
+                            MACOS_STARTUP_OPTIMISTIC_TARGET.store(0, Ordering::Release);
+                        }
+                    }
+                    autostart::StartupRequest::Refresh => {
+                        let queued = decode_macos_startup_target(
+                            MACOS_STARTUP_QUEUED_TARGET.swap(0, Ordering::AcqRel),
+                        );
+                        follow_up = macos_startup_follow_up(*status, queued);
+                        if let Some(autostart::StartupRequest::Set(want)) = follow_up {
+                            MACOS_STARTUP_OPTIMISTIC_TARGET
+                                .store(encode_macos_startup_target(Some(want)), Ordering::Release);
+                        } else if queued.is_some() {
+                            MACOS_STARTUP_OPTIMISTIC_TARGET.store(0, Ordering::Release);
+                        }
+                    }
+                }
+            }
             updated.launch_at_startup = status.enabled;
             if let autostart::StartupRequest::Set(want) = request {
                 if status.enabled != want {
@@ -3621,19 +3805,102 @@ fn apply_packaged_startup_result(
                 }
             }
         }
-        Err(error) => eprintln!("AUTOSTART: startup task {request:?} failed: {error}"),
+        Err(error) => {
+            eprintln!("AUTOSTART: startup task {request:?} failed: {error}");
+            #[cfg(target_os = "macos")]
+            {
+                MACOS_STARTUP_FAILURE_PENDING.store(true, Ordering::Release);
+                let queued = decode_macos_startup_target(
+                    MACOS_STARTUP_QUEUED_TARGET.swap(0, Ordering::AcqRel),
+                );
+                let transition = macos_startup_failure_transition(
+                    request,
+                    queued,
+                    macos_startup_confirmed_status(),
+                );
+                MACOS_STARTUP_QUEUED_TARGET.store(
+                    encode_macos_startup_target(transition.requeued_target),
+                    Ordering::Release,
+                );
+                MACOS_STARTUP_OPTIMISTIC_TARGET.store(
+                    encode_macos_startup_target(transition.optimistic_target),
+                    Ordering::Release,
+                );
+                follow_up = transition.follow_up;
+            }
+        }
     }
     publish_settings(context, updated);
+    #[cfg(target_os = "macos")]
+    {
+        drop(_mutation);
+        if let Some(request) = follow_up {
+            if !autostart::macos_controller().submit(request) {
+                MACOS_STARTUP_OPTIMISTIC_TARGET.store(0, Ordering::Release);
+                MACOS_STARTUP_FAILURE_PENDING.store(true, Ordering::Release);
+                refresh_settings_panel(context);
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    autostart::trace_macos_timing("result-apply-publish-settings", apply_started_at.elapsed());
 }
 
 fn toggle_autostart(context: &CallbackContext) {
+    #[cfg(target_os = "macos")]
+    let callback_started_at = std::time::Instant::now();
+    #[cfg(target_os = "macos")]
+    let mutation_lock_started_at = std::time::Instant::now();
     let _mutation = settings_mutation_guard();
-    if packaged::is_packaged() {
-        let controller = autostart::packaged_controller();
-        let request = autostart::toggle_request(controller.last().as_ref());
-        if controller.submit(request) {
+    #[cfg(target_os = "macos")]
+    autostart::trace_macos_timing("ui-mutation-lock-wait", mutation_lock_started_at.elapsed());
+    if let Some(controller) = startup_controller() {
+        #[cfg(target_os = "macos")]
+        {
+            let confirmed = controller
+                .last()
+                .and_then(|result| result.ok().map(|status| status.enabled));
+            let Some(want) = macos_startup_click_target(
+                decode_macos_startup_target(MACOS_STARTUP_QUEUED_TARGET.load(Ordering::Acquire)),
+                macos_startup_optimistic_target(),
+                confirmed,
+            ) else {
+                // The row is non-interactive until an initial status read
+                // confirms a state, so this is only a defensive guard.
+                return;
+            };
+            if macos_startup_optimistic_target().is_some() || controller.busy() {
+                MACOS_STARTUP_QUEUED_TARGET
+                    .store(encode_macos_startup_target(Some(want)), Ordering::Release);
+                MACOS_STARTUP_OPTIMISTIC_TARGET
+                    .store(encode_macos_startup_target(Some(want)), Ordering::Release);
+                refresh_settings_panel(context);
+                return;
+            }
+            let request = autostart::StartupRequest::Set(want);
+            MACOS_STARTUP_OPTIMISTIC_TARGET
+                .store(encode_macos_startup_target(Some(want)), Ordering::Release);
+            MACOS_STARTUP_FAILURE_PENDING.store(false, Ordering::Release);
+            let submitted = controller.submit(request);
+            autostart::trace_macos_timing(
+                "click-callback-to-controller-submit",
+                callback_started_at.elapsed(),
+            );
             refresh_settings_panel(context);
+            if !submitted {
+                MACOS_STARTUP_OPTIMISTIC_TARGET.store(0, Ordering::Release);
+                refresh_settings_panel(context);
+            }
+            return;
         }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let request = autostart::toggle_request(controller.last().as_ref());
+            if controller.submit(request) {
+                refresh_settings_panel(context);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
         return;
     }
     let (config, path, ..) = context;
@@ -3742,6 +4009,38 @@ fn startup_row(last: Option<&autostart::StartupResult>, busy: bool) -> StartupRo
 
 fn startup_row_error() -> StartupRow {
     startup_row(Some(&Err(String::new())), false)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn startup_row_with_pending_error(mut row: StartupRow, pending: bool) -> StartupRow {
+    if pending {
+        row.text = StartupText::Error;
+    }
+    row
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn startup_row_with_optimistic_target(mut row: StartupRow, target: Option<bool>) -> StartupRow {
+    if let Some(enabled) = target {
+        row.enabled = enabled;
+        row.interactive = true;
+        row.busy = false;
+        row.text = StartupText::Normal;
+    }
+    row
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn startup_row_with_confirmed_status(
+    row: StartupRow,
+    confirmed: Option<autostart::StartupStatus>,
+) -> StartupRow {
+    if !row.busy && row.text == StartupText::Error {
+        if let Some(status) = confirmed {
+            return startup_row(Some(&Ok(status)), false);
+        }
+    }
+    row
 }
 
 fn startup_text(labels: &localization::SettingsStrings, text: StartupText) -> &'static str {
@@ -4291,6 +4590,8 @@ fn update_settings_window(
     snapshot: &adapter::UiSnapshot,
     now: i64,
 ) {
+    #[cfg(target_os = "macos")]
+    let update_started_at = std::time::Instant::now();
     let labels = locale.settings();
     use slint::SharedString;
     let production_distribution = Distribution::current();
@@ -4339,15 +4640,18 @@ fn update_settings_window(
     // EXE: one synchronous HKCU `Run` read. MSIX: the StartupTask controller's
     // last result, never a WinRT call on this (UI) thread; a locked task
     // (Windows or policy) is shown with an explanation and is not operable.
-    let startup_row = if cfg!(target_os = "macos") || QA_ISOLATED.load(Ordering::Acquire) {
+    // macOS without the stable bundle identity has no login item row.
+    let controller = startup_controller();
+    let startup_row = if QA_ISOLATED.load(Ordering::Acquire)
+        || (cfg!(target_os = "macos") && controller.is_none())
+    {
         StartupRow {
             enabled: false,
             interactive: false,
             busy: false,
             text: StartupText::Normal,
         }
-    } else if packaged::is_packaged() {
-        let controller = autostart::packaged_controller();
+    } else if let Some(controller) = controller {
         startup_row(controller.last().as_ref(), controller.busy())
     } else {
         let status = std::env::current_exe()
@@ -4375,6 +4679,20 @@ fn update_settings_window(
             _ => startup_row,
         }
     };
+    #[cfg(target_os = "macos")]
+    let confirmed_startup_status = macos_startup_confirmed_status();
+    #[cfg(target_os = "macos")]
+    let startup_row = startup_row_with_confirmed_status(startup_row, confirmed_startup_status);
+    #[cfg(target_os = "macos")]
+    let optimistic_target = match confirmed_startup_status {
+        Some(status) if status.control != autostart::StartupControl::App => None,
+        _ => macos_startup_optimistic_target(),
+    };
+    #[cfg(target_os = "macos")]
+    let startup_row = startup_row_with_pending_error(
+        startup_row_with_optimistic_target(startup_row, optimistic_target),
+        MACOS_STARTUP_FAILURE_PENDING.load(Ordering::Acquire),
+    );
     window.set_startup_state_known(startup_row.interactive);
     window.set_startup_busy(startup_row.busy);
     window.set_startup_enabled(startup_row.enabled);
@@ -4622,6 +4940,8 @@ fn update_settings_window(
     window.set_claude_source(labels.claude_source.into());
     window.set_legal_note(labels.legal.into());
     window.set_copyright_line(format!("© 2026 Valentyn Fetisov · {}", labels.license).into());
+    #[cfg(target_os = "macos")]
+    autostart::trace_macos_timing("settings-window-render-update", update_started_at.elapsed());
 }
 
 fn configure_about_update_ui(
@@ -5053,10 +5373,11 @@ fn show_settings_centered(window: &SettingsWindow) {
         refresh_statusline_state();
         apply_statusline_row(window);
     }
-    // MSIX: the user may have changed the startup task in Windows meanwhile;
-    // re-read it off the UI thread (the toggle waits until the result is in).
-    if packaged::is_packaged()
-        && autostart::packaged_controller().submit(autostart::StartupRequest::Refresh)
+    // MSIX / macOS: the user may have changed the registration in the
+    // system settings meanwhile; re-read it off the UI thread (the toggle
+    // waits until the result is in).
+    if startup_controller()
+        .is_some_and(|controller| controller.submit(autostart::StartupRequest::Refresh))
     {
         window.set_startup_busy(true);
     }
@@ -8652,6 +8973,144 @@ mod tests {
                 labels.startup_checking
             );
         }
+    }
+
+    #[test]
+    fn closed_settings_preserve_startup_failure_feedback_until_retry() {
+        use autostart::{StartupControl, StartupStatus};
+        let actual = Ok(StartupStatus {
+            enabled: false,
+            control: StartupControl::App,
+        });
+        let row = startup_row_with_pending_error(startup_row(Some(&actual), false), true);
+        assert_eq!(row.text, StartupText::Error);
+        assert!(row.interactive, "the OS-reported state remains operable");
+        assert!(!row.enabled);
+
+        let checking = startup_row_with_pending_error(startup_row(Some(&actual), true), true);
+        assert_eq!(checking.text, StartupText::Error);
+        assert!(checking.busy && !checking.interactive);
+    }
+
+    #[test]
+    fn optimistic_startup_target_moves_switch_without_busy_or_disabled_styling() {
+        use autostart::{StartupControl, StartupStatus};
+        let actual = Ok(StartupStatus {
+            enabled: false,
+            control: StartupControl::App,
+        });
+        let checking = startup_row(Some(&actual), true);
+        let optimistic_on = startup_row_with_optimistic_target(checking, Some(true));
+        assert!(optimistic_on.enabled);
+        assert!(optimistic_on.interactive);
+        assert!(!optimistic_on.busy);
+        assert_eq!(optimistic_on.text, StartupText::Normal);
+
+        let confirmed_on = Ok(StartupStatus {
+            enabled: true,
+            control: StartupControl::App,
+        });
+        let optimistic_off =
+            startup_row_with_optimistic_target(startup_row(Some(&confirmed_on), true), Some(false));
+        assert!(!optimistic_off.enabled);
+        assert!(optimistic_off.interactive);
+        assert!(!optimistic_off.busy);
+        assert_eq!(optimistic_off.text, StartupText::Normal);
+    }
+
+    #[test]
+    fn startup_clicks_serialize_latest_target_and_reconcile_with_os_state() {
+        use autostart::{StartupControl, StartupRequest, StartupStatus};
+        let first = macos_startup_click_target(None, None, Some(false));
+        assert_eq!(first, Some(true));
+        let second = macos_startup_click_target(None, first, Some(false));
+        assert_eq!(second, Some(false));
+        let third = macos_startup_click_target(Some(true), Some(false), Some(false));
+        assert_eq!(third, Some(false), "queued desired state takes precedence");
+
+        assert_eq!(
+            macos_startup_follow_up(
+                StartupStatus {
+                    enabled: true,
+                    control: StartupControl::App,
+                },
+                Some(false),
+            ),
+            Some(StartupRequest::Set(false)),
+            "a queued target is run after the confirmed first result"
+        );
+        assert_eq!(
+            macos_startup_follow_up(
+                StartupStatus {
+                    enabled: false,
+                    control: StartupControl::App,
+                },
+                Some(false),
+            ),
+            None,
+            "matching actual state needs no redundant native call"
+        );
+        assert_eq!(
+            macos_startup_follow_up(
+                StartupStatus {
+                    enabled: true,
+                    control: StartupControl::DisabledInWindows,
+                },
+                Some(false),
+            ),
+            None,
+            "OS-controlled state is never overridden"
+        );
+    }
+
+    #[test]
+    fn failed_refresh_clears_queued_retry_and_restores_last_confirmed_state() {
+        use autostart::{StartupControl, StartupRequest, StartupStatus};
+        let confirmed = StartupStatus {
+            enabled: false,
+            control: StartupControl::App,
+        };
+
+        // A failed Set may trigger one status refresh for a queued click.
+        let after_set_failure = macos_startup_failure_transition(
+            StartupRequest::Set(true),
+            Some(false),
+            Some(confirmed),
+        );
+        assert_eq!(after_set_failure.follow_up, Some(StartupRequest::Refresh));
+        assert_eq!(after_set_failure.requeued_target, Some(false));
+        assert_eq!(after_set_failure.optimistic_target, Some(false));
+
+        // If that refresh also fails, it must clear the queue. Handling any
+        // later refresh failure cannot schedule another request.
+        let after_refresh_failure = macos_startup_failure_transition(
+            StartupRequest::Refresh,
+            after_set_failure.requeued_target,
+            Some(confirmed),
+        );
+        assert_eq!(after_refresh_failure.follow_up, None);
+        assert_eq!(after_refresh_failure.requeued_target, None);
+        assert_eq!(after_refresh_failure.optimistic_target, Some(false));
+        let repeated_refresh_failure = macos_startup_failure_transition(
+            StartupRequest::Refresh,
+            after_refresh_failure.requeued_target,
+            Some(confirmed),
+        );
+        assert_eq!(repeated_refresh_failure.follow_up, None);
+        assert_eq!(repeated_refresh_failure.requeued_target, None);
+
+        let error_row = startup_row_with_pending_error(
+            startup_row(Some(&Err("status unavailable".into())), false),
+            true,
+        );
+        let reconciled = startup_row_with_confirmed_status(error_row, Some(confirmed));
+        assert!(!reconciled.enabled);
+        assert!(reconciled.interactive);
+        assert_eq!(
+            startup_row_with_pending_error(reconciled, true).text,
+            StartupText::Error,
+            "the last confirmed switch state is shown with persistent failure feedback"
+        );
     }
 
     /// Fake status-line listener: counts starts, how many run right now (a

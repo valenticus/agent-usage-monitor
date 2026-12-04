@@ -374,7 +374,7 @@ impl Locale {
     }
 
     pub fn settings(self) -> SettingsStrings {
-        match self {
+        let strings = match self {
             Self::Uk => SettingsStrings {
                 title: "Налаштування",
                 general: "Загальне",
@@ -827,7 +827,54 @@ impl Locale {
                 report_issue: "Сообщить о проблеме",
                 legal: "Claude и Codex являются товарными знаками соответствующих владельцев. AgentUsageMonitor (AUM) — независимый проект, не связанный с OpenAI или Anthropic и не одобренный ими.",
             },
-        }
+        };
+        #[cfg(target_os = "macos")]
+        let strings = self.with_macos_login_item(strings);
+        strings
+    }
+
+    /// macOS: the General startup row describes the native login item
+    /// (`SMAppService`) instead of the Windows sign-in startup entry. The
+    /// approval text replaces the Windows "turned off in Windows" text for
+    /// the same state (`requiresApproval`).
+    #[cfg(target_os = "macos")]
+    fn with_macos_login_item(self, mut strings: SettingsStrings) -> SettingsStrings {
+        let [label, description, approval, error, checking] = match self {
+            Self::Uk => [
+                "Відкривати під час входу",
+                "Запускати Agent Usage Monitor у рядку меню після входу в macOS.",
+                "Agent Usage Monitor вимкнено в об’єктах входу. Дозвольте його в Системні параметри → Загальні → Об’єкти входу.",
+                "Не вдалося перевірити або змінити запуск під час входу.",
+                "Перевірка запуску під час входу…",
+            ],
+            Self::En => [
+                "Open at login",
+                "Start Agent Usage Monitor in the menu bar after you log in to macOS.",
+                "Agent Usage Monitor is turned off in Login Items. Allow it in System Settings → General → Login Items.",
+                "Could not check or change launch at login.",
+                "Checking launch at login…",
+            ],
+            Self::Pl => [
+                "Otwieraj po zalogowaniu",
+                "Uruchamiaj Agent Usage Monitor na pasku menu po zalogowaniu do macOS.",
+                "Agent Usage Monitor jest wyłączony w rzeczach otwieranych podczas logowania. Zezwól na niego w Ustawienia systemowe → Ogólne → Rzeczy otwierane podczas logowania.",
+                "Nie można sprawdzić ani zmienić uruchamiania po zalogowaniu.",
+                "Sprawdzanie uruchamiania po zalogowaniu…",
+            ],
+            Self::Ru => [
+                "Открывать при входе",
+                "Запускать Agent Usage Monitor в строке меню после входа в macOS.",
+                "Agent Usage Monitor выключен в объектах входа. Разрешите его в Системные настройки → Основные → Объекты входа.",
+                "Не удалось проверить или изменить запуск при входе.",
+                "Проверка запуска при входе…",
+            ],
+        };
+        strings.startup = label;
+        strings.startup_description = description;
+        strings.startup_windows_controlled = approval;
+        strings.startup_error = error;
+        strings.startup_checking = checking;
+        strings
     }
 }
 
@@ -1063,6 +1110,26 @@ mod tests {
             ] {
                 assert!(!value.is_empty());
             }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_startup_row_describes_the_login_item_in_every_locale() {
+        for locale in [Locale::Uk, Locale::En, Locale::Pl, Locale::Ru] {
+            let strings = locale.settings();
+            for value in [
+                strings.startup,
+                strings.startup_description,
+                strings.startup_windows_controlled,
+                strings.startup_error,
+                strings.startup_checking,
+            ] {
+                assert!(!value.is_empty());
+                assert!(!value.contains("Windows"), "{locale:?}: {value}");
+            }
+            assert!(strings.startup_description.contains("macOS"));
+            assert!(strings.startup_windows_controlled.contains("→"));
         }
     }
 

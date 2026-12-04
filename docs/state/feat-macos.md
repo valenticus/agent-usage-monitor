@@ -1121,3 +1121,170 @@ No real provider was contacted, no owner Settings or notification permission was
 The Windows CI failure on baseline `b55f5212f41dac9cc59c1a99595833317ffbd2b9` was limited to Clippy's `too_many_arguments` lint on `run_with_intervals_observed`. Added a narrowly scoped `#[allow(clippy::too_many_arguments)]` with a comment documenting why the worker inputs and test timer-registration observer remain explicit. This does not alter provider behavior or the deterministic cooldown test; its timer-registration synchronization and 79/80 ms boundary assertions are unchanged.
 
 Local formatting, locked offline workspace check, all **417 workspace tests**, and `git diff --check` passed. The host-target `cargo clippy --workspace --all-targets -- -D warnings` reports unrelated target-conditional lint warnings on the macOS host; the actual Windows CI Clippy step passed with its configured command. Windows CI run [47400403641](https://github.com/valenticus/agent-usage-monitor/actions/runs/47400403641) completed successfully, including Clippy, tests and Windows application build. M7.1 closure is recorded; no M7.2 work was started.
+
+## M7.2 · Native launch at login (owner QA 11/11 PASS; final audit accepted; uncommitted)
+
+Baseline `fcd750b`. Uncommitted working-tree change; nothing was committed or pushed, and `main` was not modified. ARM64 and DMG work has not started.
+
+**Implementation.** The existing General Settings startup row now drives a macOS login item through the public `SMAppService.mainApp` API (ServiceManagement, macOS 13+; AUM's minimum is 14.0). There is no LaunchAgent plist, script, `sudo`, helper login item or polling. The objc2 bindings crate for ServiceManagement is not in the locked offline registry, so the four calls (`mainAppService`, `status`, `registerAndReturnError:`, `unregisterAndReturnError:`) are sent with `objc2::msg_send!` and the system framework is linked directly; no dependency or `Cargo.lock` change was made. The backend plugs into the existing `StartupController` (already used by MSIX): every SMAppService call runs on its short-lived worker thread inside an autorelease pool, one request at a time, and results are applied on the UI thread.
+
+**Ownership rules.** The system registration is the source of truth; `launch_at_startup` in `settings.json` is only a mirror written when the user toggles. At launch and whenever Settings opens AUM only reads the status, so changes made in System Settings → General → Login Items are shown on the next Settings open, and a toggle sends the desired state straight to the idempotent `register`/`unregister` call (the preflight read was removed in the latency correction below); the shown and persisted state always comes from the fresh post-change read, so a stale "off" click on an item the user already enabled (or a stale "on" click on one already removed) changes nothing. AUM never registers on its own, including when an older settings file says `launch_at_startup: true`.
+
+| `SMAppServiceStatus` | Row | Toggle |
+|---|---|---|
+| `enabled` | on | operable (unregister) |
+| `notRegistered` | off | operable (register) |
+| `notFound` | off | operable; no record exists, registering remains the user's choice |
+| `requiresApproval` | off, with "allow it in System Settings → General → Login Items" | not operable; never re-registered by AUM (the existing `DisabledInWindows` state, as for MSIX `DisabledByUser`) |
+| unknown value / read failure | error text | not operable; re-read on next Settings open |
+
+A failed `register`/`unregister` re-reads the status: if the requested state is in place (e.g. `kSMErrorAlreadyRegistered`) or registration is waiting for approval (`kSMErrorLaunchDeniedByUser`), that actual state is shown; otherwise the error (domain, code, description) is logged and the row shows the error text.
+
+**Availability.** The row appears only when the running process is the bundle `com.valenticus.agent-usage-monitor`, and never in `--qa-isolated` or the debug `--qa-notification-sequence` run (which shares the bundle ID). A bare `cargo run` executable keeps the row hidden as before. Windows EXE (HKCU `Run`) and MSIX (`StartupTask`) paths, strings and behaviour are unchanged: the shared helper still returns the MSIX controller only for packaged builds. macOS overrides only the five startup strings (label, description, approval, error, checking) in Ukrainian, English, Polish and Russian; the Windows strings are untouched. Login launch uses the normal launch path: Menu Bar only, Main and Settings hidden, `LSUIElement` Accessory policy and the existing per-user single-instance lock.
+
+**Tests.** 6 new tests (423 total: 57 Core + 3 bridge + 363 UI, 1 interactive ignored by default): status mapping for all four `SMAppServiceStatus` values plus unknown values; reads never register or unregister; user register/unregister then fresh re-read; external System Settings changes are respected and `requiresApproval` is never overridden; register/unregister errors (`LaunchDeniedByUser`, `AlreadyRegistered`, `InvalidSignature`, failed and effectively-successful unregister, unreadable state); and macOS startup copy in all four locales.
+
+**Validation (2026-12-04, Intel macOS 15.8.1).** `cargo fmt --all -- --check`, `cargo check --workspace --all-targets --locked --offline`, `cargo test --workspace --locked --offline` (**423 passed, 0 failed**), the interactive WindowServer test (**1/1**) and `git diff --check` pass. Clippy reports no warnings in the changed code (existing host-target warnings remain). `packaging/macos/build-app.sh` rebuilt the release production bundle signed with Team `K9XMA8AGM9`; `validate-app.sh … x86_64 K9XMA8AGM9` passes (minimum 14.0 for main and helper, nested signatures). The main executable links `/System/Library/Frameworks/ServiceManagement.framework`.
+
+**Native registration check.** The rebuilt production bundle was launched through LaunchServices with an isolated synthetic HOME and `--demo` (no providers, owner settings untouched). Initial system status: not registered (off). Through the Settings switch (Accessibility press): `Set(true) -> enabled`; after Quit and a fresh launch AUM read `enabled` at startup. Then `Set(false) -> not enabled`; a fresh launch read off. The owner's original state (not registered) was restored. Each launch showed only the status item (Main and Settings hidden, Accessory policy, bundle ID confirmed); a second launch during the run exited with the existing single-instance message. The synthetic profiles were removed. A `sfltool dumpbtm` read was attempted and stopped immediately because it requires administrator access; no prompt was answered and nothing changed. No logout, restart or System Settings change was performed.
+
+**Not verified here.** Actual launch after logout/login; `requiresApproval` produced by turning AUM off in System Settings; the macOS "Login Item Added" notification; Ukrainian/Polish/Russian System Settings path names against the localized macOS UI; Windows runtime (unchanged code paths; CI after push).
+
+### M7.2 · Owner QA checklist
+
+1. Quit any running AUM. Open `rust/target/macos/Agent Usage Monitor.app` normally (Finder or `open`).
+2. Settings → General: "Open at login" is **off** (nothing was registered automatically).
+3. Turn it **on**. macOS may show "Login Item Added". System Settings → General → Login Items lists Agent Usage Monitor as allowed.
+4. Quit AUM, reopen it, open Settings: the switch is still **on**.
+5. Log out and log back in (or restart). AUM starts in the Menu Bar only: no Main, no Settings, no Dock icon. Open the menu once: exactly one AUM status item and process.
+6. In System Settings → Login Items, turn AUM **off**. Reopen AUM Settings: the switch is off and the row says to allow it in System Settings; the switch is not operable and AUM does not turn it back on.
+7. Turn AUM back on in System Settings, reopen AUM Settings: the switch shows **on**.
+8. Turn it **off** in AUM Settings: System Settings no longer lists AUM as allowed (or removes it). Log out/in: AUM does not start.
+9. Switch language (Ukrainian, English, Polish, Russian) and check the row text and the System Settings path wording.
+10. Leave the switch in your preferred final state.
+
+### M7.2 · Sign-in toggle latency investigation (2026-12-04)
+
+**Baseline timing evidence.** With `AUM_AUTOSTART_TRACE=1` in the isolated synthetic demo, the two startup `SMAppService.status` calls took **2167.065 ms** and **1425.153 ms**. Their worker queue waits were **0.346 ms** and **0.296 ms**. The Settings render took **1.392 ms** and **1.464 ms**; result event-loop waits were **0.182 ms** and **0.163 ms**; the result-to-UI path took **17.863 ms** and **20.052 ms**. These were launch-time refreshes, not user-toggle samples. The code path for a toggle also performed a fresh `status` read before register/unregister and a second read afterward. The measured native status cost, combined with that avoidable pre-read, explains the several-second delay much better than worker scheduling or UI rendering. The owner-reported 4–5 seconds was not independently timed from a click in this session.
+
+The final corrected demo's launch refresh measured **1238.482 ms** in `SMAppService.status`, **1.667 ms** in worker queue wait, **2.129 ms** in Settings rendering, **0.208 ms** waiting for UI event-loop delivery, and **22.974 ms** through result application. This is a post-correction startup sample only; it does not measure register/unregister or toggle completion.
+
+**Correction.** `SMAppService.register`/`unregister` now receives the requested desired state directly; the subsequent `status` read remains the authority for the displayed and persisted state. If the native mutation fails, AUM still reads actual state and only accepts it if it matches the request or requires user approval; unreadable or contradictory state stays an error. This removes one status round trip per successful toggle without optimistic switch changes. The worker remains independent of Settings visibility. A failed operation is retained in the Settings row after the panel is closed and reopened, until a retry succeeds.
+
+**After-correction verification.** The focused fake-Service regression confirms one post-change status read on success, idempotent handling of stale desired-state requests, actual-state reconciliation after API errors, and worker completion after its result listener is gone. A UI-row regression confirms failure feedback survives the close/reopen path. The full workspace suite passes **425 tests** (57 Core + 3 bridge + 365 UI; the WindowServer test is ignored in the default command). The explicit interactive WindowServer lifecycle test passes **1/1**. Formatting and locked offline workspace check pass. A post-correction native register/unregister duration and click-to-visible-completion sample could not be collected: this computer-use session exposed the app window but not the system status-item menu, and the ScreenCaptureKit interaction failed with `SCStreamErrorDomain -3812`. The fresh trace-enabled synthetic demo is left running so the owner can capture that real click path; its profile disables Codex, Claude, Claude CLI refresh, bridge and alerts. No provider account was contacted, no owner settings or login-item state was changed.
+
+#### Owner toggle traces and optimistic response (2026-12-04)
+
+PID 76590's isolated synthetic demo recorded three ON and three OFF
+interactions after the redundant preflight status read was removed. These are
+stage-level measurements from the owner's actual Settings interactions, with
+times measured from UI callback entry (not hardware click):
+
+| Toggle | Native mutation | Post-mutation `SMAppService.status` | Worker backend total | Callback to final UI |
+|---|---:|---:|---:|---:|
+| ON 1 | register 494.256 ms | 345.344 ms | 840.004 ms | 862.483 ms |
+| ON 2 | register 491.129 ms | 347.646 ms | 839.031 ms | 861.104 ms |
+| ON 3 | register 481.637 ms | 345.265 ms | 827.144 ms | 849.773 ms |
+| OFF 1 | unregister 575.285 ms | 347.807 ms | 923.479 ms | 947.454 ms |
+| OFF 2 | unregister 568.554 ms | 350.996 ms | 919.884 ms | 943.880 ms |
+| OFF 3 | unregister 598.256 ms | 345.331 ms | 943.834 ms | 966.487 ms |
+
+Mean completion was 857.787 ms ON and 952.607 ms OFF. Mean native
+register/unregister time was 489.007/580.698 ms; the verifying status read
+averaged 346.085/348.045 ms. Worker queue waits were 0.100–0.156 ms,
+callback-to-submit was 0.065–0.118 ms, UI event-loop delivery waited
+0.046–0.062 ms, and final UI application took 21.827–23.693 ms. The earlier
+4–5 second figure is an owner-reported baseline without per-toggle stage
+traces, so it is not an apples-to-apples measured comparison. The earlier
+instrumented launch-time status reads were 1.425–2.167 seconds; they were
+refreshes, not toggles. These actual post-correction toggle samples confirm
+that remaining latency is largely native registration and verification, not
+queueing or a blocked UI.
+
+The macOS switch now immediately reflects the desired state using its normal
+interactive styling while the serialized ServiceManagement request is in
+flight. A further click replaces the queued target; after each response, AUM
+compares that target with the returned OS state and makes at most one next
+request if the OS still allows app control. The confirmed OS state remains
+authoritative and is what gets persisted. On failure, optimistic state is
+cleared unless another queued user intent remains, the error is logged and
+shown in Settings, and the notice survives closing/reopening Settings until a
+successful retry. If a click was queued behind a failed mutation, AUM first
+refreshes SMAppService status, then applies the queued target only when the
+confirmed state differs and app control is still allowed. The controller and completion listener outlive the Settings
+panel, so closing the panel does not cancel the native operation. Windows
+continues using its existing synchronous HKCU or packaged StartupTask paths;
+no Windows files or behavior changed.
+
+Focused regression coverage verifies normal-style immediate switch movement,
+latest-target serialization, no redundant request when the confirmed state
+already matches, and no override when the OS controls registration. Full
+validation and the rebuilt isolated QA app results are recorded below after
+completion.
+
+**Final M7.2 latency validation (2026-12-04).** The focused immediate-switch,
+serialization/reconciliation tests passed **2/2**. `cargo fmt --all -- --check`,
+`cargo check --workspace --all-targets --locked --offline`,
+`cargo test --workspace --locked --offline` (**427 passed, 0 failed**: 57 Core,
+3 bridge, 367 UI; one interactive WindowServer lifecycle test is ignored by
+default), and `git diff --check` all pass. The explicit WindowServer lifecycle
+command also passed 1/1; its unbundled test process reports native notifications
+unavailable as expected because it has no app bundle identity. The release packaging workflow completed and
+its retained production bundle passed `validate-app.sh` for x86_64 / Team
+K9XMA8AGM9, including main/helper architecture checks, nested signature and
+bundle structure validation. The app signature reports the expected stable
+bundle identity and Team ID.
+
+The final corrected signed release is left running detached as PID 77917 (PPID 1)
+from `rust/target/macos/Agent Usage Monitor.app`, using the prior isolated
+synthetic profile at `rust/target/macos-m72-autostart-latency.Yybj8W`. Its
+Settings file remains mode 0600, with Codex, Claude, Claude CLI refresh,
+bridge, and alerts disabled; launch-at-startup remains false. AppKit reports
+the configured Dark appearance, and the visible demo window reports
+“Monitoring disabled.” No real provider account, owner settings, or login-item
+state was accessed or changed. The owner can now review the immediate switch
+movement and native completion behavior in the isolated demo.
+
+### M7.2 · Owner QA results and final independent audit (2026-12-04)
+
+**Owner QA: 11/11 PASS.** Original autostart functionality **6/6 PASS**; final optimistic toggle UX **5/5 PASS**. Measured native completion from the owner's own toggles: ON ≈ **858 ms**, OFF ≈ **953 ms** (stage table above). Actual logout/login launch is **deferred to final installed-app QA** and is not claimed here.
+
+**Final independent audit (baseline `fcd750b`, uncommitted M7.2 working tree).** Reviewed SMAppService register/unregister, OS-state reconciliation, optimistic switch and rapid-click coalescing, serialized native operations, error recovery and external changes, completion after Settings closes, Windows EXE/MSIX paths, QA isolation and localization. Re-run on Intel macOS 15.8.1: `cargo fmt --all -- --check`, `cargo test --workspace --offline` (**427 passed**: 57 Core, 3 bridge, 367 UI; 1 interactive ignored by default) and `git diff --check` pass. Host-target macOS Clippy remains non-clean with pre-existing target-conditional lints (CI runs Clippy on Windows only); Windows was not compiled on this host (no Windows target installed), so Windows Clippy/tests rely on CI after push. Code reading confirms the non-macOS paths are unchanged in effect: the shared `startup_controller()` returns the MSIX controller only when packaged, the EXE `Run` path, launch read and `toggle_request` are as before, and all macOS state is `cfg`-gated.
+
+Confirmed defect (low, latent, non-blocking): in `apply_packaged_startup_result`, the error branch re-queues a pending user target and submits `Refresh` regardless of whether the failed request was `Set` or `Refresh`. If `SMAppService.status` failed persistently (only possible today through an unknown future status value or a missing `mainAppService`) while a click was queued behind a failed mutation, the `Refresh` → error → `Refresh` cycle would not terminate. It cannot occur on macOS 14–15, whose status is always 0–3. Minimal fix: re-queue only when the failed request was `Set`, and clear the optimistic target on a failed `Refresh`.
+
+Not changed by the audit: no code, owner settings, login-item state or notification permission. Nothing was committed or pushed; M7.3 not started.
+
+### M7.2 · Final Low finding remediation and closure (2026-12-04)
+
+**Audit finding resolved.** `apply_packaged_startup_result` now schedules the
+queued-target status refresh only when a `Set` failed and there is a queued
+user target. A failed `Refresh` clears that target and stops automatic retries.
+Successful status reads retain the last confirmed `StartupStatus`; after a
+Refresh failure the optimistic switch is restored from that confirmed state,
+respecting whether the OS had locked control. Error feedback remains visible.
+The focused regression simulates a failed Set, its one permitted Refresh, and
+repeated Refresh failures; it proves that the failure transition returns no
+follow-up request and clears the queue. Instant switch movement and rapid-click
+coalescing remain covered by their existing regressions.
+
+**Acceptance evidence.** Owner QA is **11/11 PASS** and the independent Claude
+audit is **PASS**. The full workspace suite passes **428 tests** (427 accepted
+baseline + 1 retry-loop regression: 57 Core, 3 bridge, 368 UI; one interactive
+WindowServer test is ignored by default). Formatting, locked all-target check,
+and `git diff --check` pass. `packaging/macos/build-app.sh` rebuilt the
+release with Apple Development identity SHA-1
+`071C613044B367B5D821BFD8C5BF9597F70716FD`. The retained production bundle
+passed `validate-app.sh` for x86_64 and Team K9XMA8AGM9; main and helper
+architectures, nested signatures, bundle structure, identifier and Team ID
+were verified. Actual logout/login launch remains explicitly **deferred to final
+installed-app QA**; it is not claimed as tested here.
+
+**Synthetic QA cleanup.** Verified PID 77917 was the detached demo at the
+production bundle path, using only the isolated `rust/target` profile. The
+profile's mode-0600 Settings had providers, bridge, alerts and startup launch
+all disabled; the final SMAppService read was `enabled: false`. The process
+exited on SIGTERM, and only that isolated profile and its path marker were
+removed. No temporary ServiceManagement login registration remains; owner
+settings, production bundle, notification permission and unrelated files were
+preserved.
