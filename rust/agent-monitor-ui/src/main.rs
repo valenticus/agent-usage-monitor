@@ -3681,6 +3681,7 @@ fn macos_startup_follow_up(
         .map(autostart::StartupRequest::Set)
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MacosStartupFailureTransition {
     follow_up: Option<autostart::StartupRequest>,
