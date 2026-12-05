@@ -79,11 +79,12 @@ Downloaded copies, unsigned, under `rust/target/integration-qa-artifacts/` (git-
 | `agent-usage-monitor-msix-unsigned/AgentUsageMonitor_0.3.0.0_x64.msix` | `e39d35476c7d6db7301e348b53a33f3da8dc191982b3f1b63d1b3405935d44f6` | 6,946,402 B |
 The MSIX is the real Store upload package (identity checked against Partner Center) but is **unsigned**: Partner Center signs submissions, and it cannot be installed on a normal PC without a locally trusted test certificate, which CI never holds; MSIX runtime QA therefore needs the owner's own test signing or the Store pipeline. None of these Windows artifacts has been run by an agent.
 
-## Remaining platform runtime QA limitations
+## Remaining platform runtime QA limitations (accepted by the coordinator before merge, 2026-12-05)
+These are explicit, accepted limitations of the merge; none is claimed as verified.
 - macOS: visible notification banners without screen sharing; a physical click on the Notification Settings button; actual logout/login persistence; Apple Silicon GUI runtime (built, tested and bundle-validated on native runners, never launched on hardware); downloaded-app first-launch Gatekeeper behaviour; Developer ID signing and notarization (deferred).
 - Windows: the MSIX job is static validation only (no signing, install or runtime); installer install/upgrade/uninstall and Store runtime are not exercised by CI; the Windows runtime was not re-QA'd on this integration branch beyond the unchanged Windows CI.
 - Cross-platform: no combined Windows+macOS manual smoke test of the merged branch.
 
 ## Next actions
-- Owner review of this branch; decide pull-request/merge into `main` and set required checks.
-- Re-sign/rebuild release artifacts only after that decision; no release has been published.
+- PR #20 merged into `main` with a merge commit only (details in the post-merge record). Source branches `integration/macos-cross-platform` and `feat/macos` are kept for now.
+- Owner runtime QA of the listed limitations; re-sign/rebuild release artifacts only on a separate release decision. No release has been published.
