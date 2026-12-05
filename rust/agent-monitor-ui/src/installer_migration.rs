@@ -1377,4 +1377,62 @@ mod tests {
             assert!(INSTALLER_SCRIPT.contains(&format!("russian.{key}=")));
         }
     }
+
+    #[test]
+    fn uninstall_reservation_never_trips_inherited_legacy_app_mutex_check() {
+        // Installs first made by v0.1.0-v0.2.0 keep their AppMutex record in
+        // unins000.dat, and Inno checks it right after usAppMutexCheck. The
+        // reservation from InitializeUninstall must be released for that check
+        // and taken again at usUninstall, before anything is removed.
+        // packaging/windows/tests/uninstall-guard runs this end to end.
+        assert!(!INSTALLER_SCRIPT.contains("\nAppMutex="));
+        let guard = source_between(
+            INSTALLER_SCRIPT,
+            "procedure GuardAumUninstallStep",
+            "{ Compact uninstall window",
+        );
+        let release = guard.find("if CurUninstallStep = usAppMutexCheck then begin\n    ReleaseAumReservation;\n    exit;").expect("release before Inno's AppMutex check");
+        let reserve = guard
+            .find("if TryReserveAumMutex() then exit;")
+            .expect("reserve again at usUninstall");
+        let abort = guard
+            .find("  Abort;\nend;")
+            .expect("Abort when it cannot be reserved again");
+        assert!(guard.contains("if CurUninstallStep <> usUninstall then exit;"));
+        assert!(release < reserve && reserve < abort);
+        assert!(guard.contains("CustomMessage('UninstallRunningBlocker')"));
+        assert!(guard.contains("CustomMessage('UninstallMutexFailure')"));
+        assert!(!guard.contains("WaitForAumReservation"));
+
+        let step = source_between(
+            INSTALLER_SCRIPT,
+            "procedure CurUninstallStepChanged",
+            "procedure DeinitializeUninstall",
+        );
+        let hook = step
+            .find("GuardAumUninstallStep(CurUninstallStep);")
+            .expect("guard hooked");
+        assert!(hook < step.find("SaveForeignRunValue();").unwrap());
+        let deinit = source_between(
+            INSTALLER_SCRIPT,
+            "procedure DeinitializeUninstall",
+            "\nend;",
+        );
+        assert!(deinit.contains("ReleaseAumReservation;"));
+        let deinit_setup =
+            source_between(INSTALLER_SCRIPT, "procedure DeinitializeSetup", "\nend;");
+        assert!(deinit_setup.contains("CloseHandle(AppMutexHandle);"));
+
+        // Markers the regression harness extracts the guard by.
+        for (start, end) in [
+            ("function CreateMutexW", "function SetTimer"),
+            ("function TryReserveAumMutex", "function FailPreparation"),
+            (
+                "function InitializeUninstall()",
+                "{ Compact uninstall window",
+            ),
+        ] {
+            assert!(!source_between(INSTALLER_SCRIPT, start, end).is_empty());
+        }
+    }
 }
