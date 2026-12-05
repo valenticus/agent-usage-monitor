@@ -51,6 +51,29 @@ The `pull_request` event itself has not been exercised (no pull request was open
 ## Local validation on the merged tree (Intel macOS 15.8.1)
 `cargo fmt --all -- --check` clean; `cargo test --workspace --locked --offline`: **436 passed, 0 failed** (57 Core + 3 bridge + 376 UI; one interactive lifecycle test ignored by default); Python packaging tests 6/6. The earlier macOS release-candidate DMGs and checksums were not touched or overwritten (CI artifacts use new names; DMGs live only under `rust/target`).
 
+## Independent audit (Codex, audited commit `ffa5849`)
+Verdict: **PASS WITH CONDITIONS, no confirmed integration defects.** The conditions were not itemized in the message that recorded the verdict; they are read here as the runtime QA limitations listed below, which remain open and are not claimed as verified. Changes after the audited commit: `930dda0` (CI only: builds and uploads the unsigned MSIX from the packaging job's binaries) and state/documentation edits; no production code changed.
+
+## Freshness against `main` (checked 2026-12-05)
+`origin/main` is still `3e8545f` and is an ancestor of the branch (0 commits behind, 34 ahead); no re-merge was needed. `main` has no branch protection and no rulesets before this work.
+
+## Native Intel macOS smoke test (prepared and run from the integration branch)
+Build: `packaging/macos/build-app.sh --arch x86_64 --output-dir rust/target/integration-smoke --sign-identity <Apple Development>` at `930dda0` (source identical to the audited commit apart from CI). `rust/target/integration-smoke/Agent Usage Monitor.app`: x86_64, minimum 14.0, `com.valenticus.agent-usage-monitor`, Team `K9XMA8AGM9`, strict `validate-app.sh` and deep signature pass; it is not installed anywhere. Automated smoke (isolated empty `HOME`, `--demo`, no provider access): launches, resolves the system appearance (Dark) before any window, logs login item `enabled: false`, **writes no file in the fresh profile, makes no notification-authorization request**, and exits cleanly on SIGTERM.
+
+Owner runtime QA of this build (isolated profile; production settings and the installed app are untouched; quit any other AUM first because the single-instance lock is per user session):
+`HOME=/tmp/aum-int-home "…/rust/target/integration-smoke/Agent Usage Monitor.app/Contents/MacOS/agent-usage-monitor" --demo`
+Check: defaults (Appearance System, system language, Codex/Claude on, Claude refresh and bridge off, Notifications off, Launch at login off); menu bar icon, hover preview, Main Usage and Settings; Notifications switch asks for permission only when turned on; Show test and the Notification Settings button; clean quit.
+
+## Windows runtime QA artifacts (same integration line; CI run [47553716948](https://github.com/valenticus/agent-usage-monitor/actions/runs/47553716948) at `930dda0`, all four jobs green)
+Downloaded copies, unsigned, under `rust/target/integration-qa-artifacts/` (git-ignored; CI copies expire 2026-12-19):
+| Artifact | SHA-256 | Size |
+| --- | --- | --- |
+| `agent-usage-monitor-windows/agent-usage-monitor.exe` (release EXE) | `0200e0e39c698e5372c8fcf5a3c6a78c4c47b47e39b326884e8f268658f53b48` | 15,823,872 B |
+| `agent-usage-monitor-windows-packages/AgentUsageMonitor-0.3.0-win-x64-portable.zip` | `fd9280503a2f3d259d3cbe825b5c887b244145ff82e365d3ac3ff75e654af840` | 6,973,439 B |
+| `agent-usage-monitor-windows-packages/AgentUsageMonitor-0.3.0-win-x64-setup.exe` (Inno Setup 6.7.4) | `f8c8f6866520af71f81ce6e4081a7b166b8a6d0190660e61aebd2133966bdc8c` | 7,528,535 B |
+| `agent-usage-monitor-msix-unsigned/AgentUsageMonitor_0.3.0.0_x64.msix` | `e39d35476c7d6db7301e348b53a33f3da8dc191982b3f1b63d1b3405935d44f6` | 6,946,402 B |
+The MSIX is the real Store upload package (identity checked against Partner Center) but is **unsigned**: Partner Center signs submissions, and it cannot be installed on a normal PC without a locally trusted test certificate, which CI never holds; MSIX runtime QA therefore needs the owner's own test signing or the Store pipeline. None of these Windows artifacts has been run by an agent.
+
 ## Remaining platform runtime QA limitations
 - macOS: visible notification banners without screen sharing; a physical click on the Notification Settings button; actual logout/login persistence; Apple Silicon GUI runtime (built, tested and bundle-validated on native runners, never launched on hardware); downloaded-app first-launch Gatekeeper behaviour; Developer ID signing and notarization (deferred).
 - Windows: the MSIX job is static validation only (no signing, install or runtime); installer install/upgrade/uninstall and Store runtime are not exercised by CI; the Windows runtime was not re-QA'd on this integration branch beyond the unchanged Windows CI.
