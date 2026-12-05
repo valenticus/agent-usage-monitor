@@ -2,6 +2,8 @@
 
 mod alerts;
 mod claude_pipe;
+#[cfg(target_os = "macos")]
+mod claude_socket;
 mod claude_status_line;
 mod claude_usage;
 mod codex;
@@ -10,14 +12,18 @@ mod process_tools;
 mod provider;
 
 pub use alerts::{
-    AlertEngine, AlertEngineState, AlertEvent, AlertKey, AlertSettings, AlertSeverity,
-    AlertStateStore, AlertStateStoreError, AlertWindow, AlertWindowState,
+    AlertCandidate, AlertEngine, AlertEngineState, AlertEvent, AlertKey, AlertSettings,
+    AlertSeverity, AlertStateStore, AlertStateStoreError, AlertWindow, AlertWindowState,
     minimum_five_hour_remaining,
 };
+#[cfg(not(target_os = "macos"))]
+pub use claude_pipe::send_claude_status_snapshot;
 pub use claude_pipe::{
     CLAUDE_PIPE_NAME, CLAUDE_PIPE_OVERRIDE_ENV, CLAUDE_TEST_PIPE_PREFIX, resolve_client_pipe_name,
-    run_claude_status_pipe, run_claude_status_pipe_named, send_claude_status_snapshot,
+    run_claude_status_pipe, run_claude_status_pipe_named,
 };
+#[cfg(target_os = "macos")]
+pub use claude_socket::{run_claude_status_socket, send_claude_status_snapshot};
 pub use claude_status_line::ClaudeStatusLineSnapshot;
 pub use claude_usage::{
     ClaudeCliOutputError, ClaudeUsageSnapshot, ClaudeUsageSource, ClaudeUsageWindow,
@@ -27,6 +33,8 @@ pub use codex::{CodexAppServerClient, CodexClientConfig, CodexRateLimitProvider}
 pub use models::{
     ProviderError, ProviderSnapshot, ProviderStatus, RateLimitSnapshot, RateLimitWindow,
 };
+#[cfg(target_os = "macos")]
+pub use process_tools::{finish_macos_process_group, observe_macos_child_exit};
 pub use process_tools::{resolve_cli_executable, resolve_cli_in, system_tool_path};
 pub use provider::{ProviderState, RateLimitProvider};
 

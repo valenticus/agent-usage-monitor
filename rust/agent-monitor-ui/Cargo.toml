@@ -17,9 +17,7 @@ serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-windows-sys.workspace = true
 chrono.workspace = true
-raw-window-handle.workspace = true
 semver = "1"
 
 # Encodes the notification identity PNG and decodes embedded provider marks.
@@ -28,7 +26,21 @@ png = "0.18"
 # Same version Slint already builds for its own SVG rendering (no new crates).
 resvg = { version = "0.49", default-features = false }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
+libc = "0.2"
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSAccessibility", "NSAccessibilityProtocols", "NSApplication", "NSAppearance", "NSBitmapImageRep", "NSButton", "NSClickGestureRecognizer", "NSColor", "NSColorSpace", "NSControl", "NSEvent", "NSGestureRecognizer", "NSImage", "NSImageRep", "NSMenu", "NSMenuItem", "NSPasteboard", "NSRunningApplication", "NSScreen", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSTrackingArea", "NSView", "NSVisualEffectView", "NSWindow", "NSGraphics", "NSWorkspace", "objc2-core-foundation", "objc2-quartz-core", "block2"] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["CALayer"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSArray", "NSData", "NSDictionary", "NSBundle", "NSDistributedNotificationCenter", "NSKeyValueObserving", "NSLocale", "NSNotification", "NSObject", "NSOperation", "NSString", "block2"] }
+objc2-user-notifications = { version = "0.3.2", default-features = false, features = ["std", "UNUserNotificationCenter", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationSettings", "UNNotificationSound", "UNNotificationTrigger", "block2"] }
+raw-window-handle.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+
 [target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+raw-window-handle.workspace = true
+
 # WinRT toast notifications (ToastNotificationManager) and, in the MSIX build,
 # the package StartupTask (Windows.ApplicationModel) and the package's own
 # data folder (Windows.Storage.ApplicationData); RoInitialize for the threads
@@ -40,6 +52,12 @@ slint-build.workspace = true
 
 [dev-dependencies]
 i-slint-backend-testing = "=1.19.0"
+tokio = { workspace = true, features = ["test-util"] }
+
+# Same fontique Slint resolves fonts with; the macOS font-resolution test asks
+# it which face the generic system UI family maps to.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+fontique = "=0.12.0"
 
 [[bin]]
 name = "agent-usage-monitor"

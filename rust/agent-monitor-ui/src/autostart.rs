@@ -21,6 +21,18 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+/// Opt-in, stage-level timing for diagnosing the macOS login-item path.
+/// Nothing is logged during normal application use.
+#[cfg(target_os = "macos")]
+pub(crate) fn trace_macos_timing(stage: &str, elapsed: std::time::Duration) {
+    if std::env::var_os("AUM_AUTOSTART_TRACE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        eprintln!(
+            "AUTOSTART_TIMING: stage={stage} elapsed_ms={:.3}",
+            elapsed.as_secs_f64() * 1000.0
+        );
+    }
+}
+
 #[cfg(windows)]
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 #[cfg(windows)]
@@ -211,8 +223,10 @@ pub enum StartupControl {
     /// AUM's own toggle decides (HKCU `Run`, or a packaged task that is
     /// simply enabled or disabled).
     App,
-    /// MSIX only: the user turned the startup task off in Windows (Settings >
-    /// Apps > Startup or Task Manager). Only the user can turn it back on there.
+    /// The user turned launch at sign-in off in the operating system's own
+    /// settings, and only the user can turn it back on there: MSIX
+    /// `DisabledByUser` (Settings > Apps > Startup or Task Manager), or macOS
+    /// `SMAppService` `requiresApproval` (System Settings > Login Items).
     DisabledInWindows,
     /// MSIX only: policy fixes the startup task on or off (or the device does
     /// not support startup tasks).
@@ -339,6 +353,8 @@ impl StartupController {
 
     /// Starts `request` unless another one is still running.
     pub fn submit(&self, request: StartupRequest) -> bool {
+        #[cfg(target_os = "macos")]
+        let submitted_at = std::time::Instant::now();
         if self
             .state
             .busy
@@ -352,12 +368,18 @@ impl StartupController {
         let spawned = std::thread::Builder::new()
             .name("aum-startup-task".into())
             .spawn(move || {
+                #[cfg(target_os = "macos")]
+                trace_macos_timing("worker-queue-wait", submitted_at.elapsed());
+                #[cfg(target_os = "macos")]
+                let backend_started_at = std::time::Instant::now();
                 let result =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match request {
                         StartupRequest::Refresh => backend.query(),
                         StartupRequest::Set(enabled) => backend.set(enabled),
                     }))
                     .unwrap_or_else(|_| Err("startup task worker panicked".into()));
+                #[cfg(target_os = "macos")]
+                trace_macos_timing("worker-backend-total", backend_started_at.elapsed());
                 finish(&state, request, result);
             });
         if let Err(error) = spawned {
@@ -551,6 +573,403 @@ mod startup_task {
                 assert_eq!(state.status(), StartupStatus { enabled, control });
             }
             assert!(State::from_winrt(StartupTaskState(99)).is_err());
+        }
+    }
+}
+
+/// The macOS login-item controller (`SMAppService.mainApp` backend). Like the
+/// MSIX task, it is only read at launch and when Settings opens; it is changed
+/// solely by the user's own toggle.
+#[cfg(target_os = "macos")]
+pub fn macos_controller() -> &'static StartupController {
+    static CONTROLLER: OnceLock<StartupController> = OnceLock::new();
+    CONTROLLER.get_or_init(|| StartupController::new(Arc::new(login_item::MacosBackend)))
+}
+
+/// Whether this process is the stable AUM application bundle, the identity
+/// `SMAppService.mainApp` registers. A bare executable (development run) or a
+/// bundle with another identifier never offers the login item.
+#[cfg(target_os = "macos")]
+pub fn macos_login_item_available() -> bool {
+    objc2_foundation::NSBundle::mainBundle()
+        .bundleIdentifier()
+        .is_some_and(|identifier| identifier.to_string() == login_item::BUNDLE_IDENTIFIER)
+}
+
+/// macOS launch at login through the public `SMAppService.mainApp` API
+/// (macOS 13+; AUM's minimum is 14.0). No LaunchAgent plist, script or
+/// polling: the system owns the registration, and the user can change it in
+/// System Settings > General > Login Items at any time.
+///
+/// Status mapping (`SMAppServiceStatus`):
+/// * `enabled` -> on, operable;
+/// * `notRegistered` -> off, operable;
+/// * `requiresApproval` -> off, owned by the user in System Settings
+///   ([`StartupControl::DisabledInWindows`], the same "turned off by the user
+///   in the OS settings" state as the MSIX `DisabledByUser`): AUM never
+///   registers again on its own and the toggle is not operable;
+/// * `notFound` -> off, operable: no registration record exists for this
+///   bundle, so registering stays the user's explicit choice;
+/// * any other value -> error.
+#[cfg(any(target_os = "macos", test))]
+mod login_item {
+    #[cfg(target_os = "macos")]
+    use super::trace_macos_timing;
+    use super::{StartupControl, StartupResult, StartupStatus};
+
+    #[cfg(target_os = "macos")]
+    pub const BUNDLE_IDENTIFIER: &str = "com.valenticus.agent-usage-monitor";
+
+    pub const NOT_REGISTERED: isize = 0;
+    pub const ENABLED: isize = 1;
+    pub const REQUIRES_APPROVAL: isize = 2;
+    pub const NOT_FOUND: isize = 3;
+
+    /// A failed `register`/`unregister` call (`NSError` domain and code).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct ServiceError {
+        pub domain: String,
+        pub code: isize,
+        pub description: String,
+    }
+
+    /// The `SMAppService.mainApp` operations AUM uses.
+    pub trait Service {
+        fn status(&self) -> Result<isize, String>;
+        fn register(&self) -> Result<(), ServiceError>;
+        fn unregister(&self) -> Result<(), ServiceError>;
+    }
+
+    pub fn status_from_raw(raw: isize) -> StartupResult {
+        let (enabled, control) = match raw {
+            ENABLED => (true, StartupControl::App),
+            NOT_REGISTERED | NOT_FOUND => (false, StartupControl::App),
+            REQUIRES_APPROVAL => (false, StartupControl::DisabledInWindows),
+            other => return Err(format!("unknown SMAppService status {other}")),
+        };
+        Ok(StartupStatus { enabled, control })
+    }
+
+    pub fn query(service: &dyn Service) -> StartupResult {
+        status_from_raw(service.status()?)
+    }
+
+    /// Applies the user's desired state and returns the actual OS state from
+    /// a fresh post-change read. `register` and `unregister` are desired-state
+    /// operations, so a preflight status read is redundant: it cost a second
+    /// synchronous ServiceManagement round trip and still could not make the
+    /// later mutation atomic with System Settings. The mutation result plus a
+    /// fresh post-change read handles stale UI safely. A state that needs
+    /// approval in System Settings is reported, never overridden.
+    pub fn set(service: &dyn Service, want: bool) -> StartupResult {
+        #[cfg(target_os = "macos")]
+        let change_started_at = std::time::Instant::now();
+        let outcome = if want {
+            let result = service.register();
+            #[cfg(target_os = "macos")]
+            trace_macos_timing("register-total", change_started_at.elapsed());
+            result
+        } else {
+            let result = service.unregister();
+            #[cfg(target_os = "macos")]
+            trace_macos_timing("unregister-total", change_started_at.elapsed());
+            result
+        };
+        match outcome {
+            Ok(()) => {
+                #[cfg(target_os = "macos")]
+                let verification_started_at = std::time::Instant::now();
+                let result = query(service);
+                #[cfg(target_os = "macos")]
+                trace_macos_timing(
+                    "verification-status-total",
+                    verification_started_at.elapsed(),
+                );
+                result
+            }
+            Err(error) => after_failed_change(service, want, &error),
+        }
+    }
+
+    /// A failed call can still leave the requested state in place (for
+    /// example `kSMErrorAlreadyRegistered`) or put registration behind the
+    /// user's approval (`kSMErrorLaunchDeniedByUser`). Report that actual
+    /// state; anything else is an error and the row shows it.
+    fn after_failed_change(
+        service: &dyn Service,
+        want: bool,
+        error: &ServiceError,
+    ) -> StartupResult {
+        let operation = if want { "register" } else { "unregister" };
+        let failure = format!(
+            "SMAppService {operation} failed ({} {}): {}",
+            error.domain, error.code, error.description
+        );
+        match query(service) {
+            Ok(status)
+                if status.enabled == want
+                    || status.control == StartupControl::DisabledInWindows =>
+            {
+                eprintln!("AUTOSTART: {failure}; actual login item state {status:?}");
+                Ok(status)
+            }
+            Ok(_) => Err(failure),
+            Err(read) => Err(format!("{failure}; state could not be read: {read}")),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[link(name = "ServiceManagement", kind = "framework")]
+    unsafe extern "C" {}
+
+    /// `SMAppService.mainAppService`, called only on the controller's worker
+    /// thread, each call inside its own autorelease pool.
+    #[cfg(target_os = "macos")]
+    struct MainApp;
+
+    #[cfg(target_os = "macos")]
+    impl MainApp {
+        fn with_service<T>(
+            body: impl FnOnce(&objc2::runtime::AnyObject) -> Result<T, String>,
+        ) -> Result<T, String> {
+            use objc2::rc::Retained;
+            use objc2::runtime::{AnyClass, AnyObject};
+            objc2::rc::autoreleasepool(|_| {
+                let class = AnyClass::get(c"SMAppService")
+                    .ok_or_else(|| "SMAppService is unavailable on this system".to_owned())?;
+                let service: Option<Retained<AnyObject>> =
+                    unsafe { objc2::msg_send![class, mainAppService] };
+                let service =
+                    service.ok_or_else(|| "SMAppService.mainApp is unavailable".to_owned())?;
+                body(&service)
+            })
+        }
+
+        fn change(register: bool) -> Result<(), ServiceError> {
+            use objc2::rc::Retained;
+            use objc2_foundation::NSError;
+            let mut failure = None;
+            let unavailable = Self::with_service(|service| {
+                let native_started_at = std::time::Instant::now();
+                let result: Result<(), Retained<NSError>> = unsafe {
+                    if register {
+                        objc2::msg_send![service, registerAndReturnError: _]
+                    } else {
+                        objc2::msg_send![service, unregisterAndReturnError: _]
+                    }
+                };
+                trace_macos_timing(
+                    if register {
+                        "native-register-call"
+                    } else {
+                        "native-unregister-call"
+                    },
+                    native_started_at.elapsed(),
+                );
+                failure = result.err().map(|error| ServiceError {
+                    domain: error.domain().to_string(),
+                    code: error.code(),
+                    description: error.localizedDescription().to_string(),
+                });
+                Ok(())
+            });
+            if let Err(message) = unavailable {
+                return Err(ServiceError {
+                    domain: "AUM".into(),
+                    code: -1,
+                    description: message,
+                });
+            }
+            failure.map_or(Ok(()), Err)
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Service for MainApp {
+        fn status(&self) -> Result<isize, String> {
+            Self::with_service(|service| {
+                let native_started_at = std::time::Instant::now();
+                let status = unsafe { objc2::msg_send![service, status] };
+                trace_macos_timing("native-status-call", native_started_at.elapsed());
+                Ok(status)
+            })
+        }
+
+        fn register(&self) -> Result<(), ServiceError> {
+            Self::change(true)
+        }
+
+        fn unregister(&self) -> Result<(), ServiceError> {
+            Self::change(false)
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub struct MacosBackend;
+
+    #[cfg(target_os = "macos")]
+    impl super::StartupBackend for MacosBackend {
+        fn query(&self) -> StartupResult {
+            query(&MainApp)
+        }
+
+        fn set(&self, enabled: bool) -> StartupResult {
+            set(&MainApp, enabled)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::cell::{Cell, RefCell};
+
+        /// A scripted `SMAppService`: status reads return the queued values
+        /// (the last one repeats); calls are recorded.
+        struct Fake {
+            statuses: RefCell<Vec<Result<isize, String>>>,
+            change: Result<(), ServiceError>,
+            calls: RefCell<Vec<&'static str>>,
+            reads: Cell<usize>,
+        }
+
+        impl Fake {
+            fn new(statuses: &[isize], change: Result<(), ServiceError>) -> Self {
+                Self {
+                    statuses: RefCell::new(statuses.iter().map(|value| Ok(*value)).collect()),
+                    change,
+                    calls: RefCell::new(Vec::new()),
+                    reads: Cell::new(0),
+                }
+            }
+        }
+
+        impl Service for Fake {
+            fn status(&self) -> Result<isize, String> {
+                let index = self.reads.get();
+                self.reads.set(index + 1);
+                let statuses = self.statuses.borrow();
+                statuses[index.min(statuses.len() - 1)].clone()
+            }
+            fn register(&self) -> Result<(), ServiceError> {
+                self.calls.borrow_mut().push("register");
+                self.change.clone()
+            }
+            fn unregister(&self) -> Result<(), ServiceError> {
+                self.calls.borrow_mut().push("unregister");
+                self.change.clone()
+            }
+        }
+
+        fn error(code: isize) -> ServiceError {
+            ServiceError {
+                domain: "SMAppServiceErrorDomain".into(),
+                code,
+                description: "synthetic".into(),
+            }
+        }
+
+        fn status(enabled: bool, control: StartupControl) -> StartupStatus {
+            StartupStatus { enabled, control }
+        }
+
+        #[test]
+        fn every_sm_app_service_status_maps_to_the_actual_login_state() {
+            use StartupControl::{App, DisabledInWindows};
+            assert_eq!(status_from_raw(ENABLED), Ok(status(true, App)));
+            assert_eq!(status_from_raw(NOT_REGISTERED), Ok(status(false, App)));
+            assert_eq!(status_from_raw(NOT_FOUND), Ok(status(false, App)));
+            assert_eq!(
+                status_from_raw(REQUIRES_APPROVAL),
+                Ok(status(false, DisabledInWindows))
+            );
+            assert!(status_from_raw(4).is_err());
+            assert!(status_from_raw(-1).is_err());
+        }
+
+        #[test]
+        fn reading_the_state_never_registers_or_unregisters() {
+            for raw in [NOT_REGISTERED, ENABLED, REQUIRES_APPROVAL, NOT_FOUND] {
+                let service = Fake::new(&[raw], Ok(()));
+                assert!(query(&service).is_ok());
+                assert!(service.calls.borrow().is_empty());
+            }
+            let unreadable = Fake::new(&[0], Ok(()));
+            *unreadable.statuses.borrow_mut() = vec![Err("XPC failure".into())];
+            assert!(query(&unreadable).is_err());
+            assert!(unreadable.calls.borrow().is_empty());
+        }
+
+        #[test]
+        fn user_toggle_changes_desired_state_then_reports_the_fresh_state() {
+            let service = Fake::new(&[ENABLED], Ok(()));
+            assert_eq!(set(&service, true), Ok(status(true, StartupControl::App)));
+            assert_eq!(*service.calls.borrow(), ["register"]);
+            assert_eq!(service.reads.get(), 1, "only the post-change state is read");
+
+            let service = Fake::new(&[ENABLED], Ok(()));
+            assert_eq!(set(&service, true), Ok(status(true, StartupControl::App)));
+            assert_eq!(*service.calls.borrow(), ["register"]);
+            assert_eq!(service.reads.get(), 1);
+
+            let service = Fake::new(&[NOT_REGISTERED], Ok(()));
+            assert_eq!(set(&service, false), Ok(status(false, StartupControl::App)));
+            assert_eq!(*service.calls.borrow(), ["unregister"]);
+            assert_eq!(service.reads.get(), 1);
+        }
+
+        #[test]
+        fn stale_desired_state_requests_are_idempotent_and_report_actual_state() {
+            // Stale UI asked for "on", but the user already enabled it.
+            // SMAppService may return AlreadyRegistered; the follow-up read
+            // still reports the OS state instead of claiming an error.
+            let service = Fake::new(&[ENABLED], Err(error(12)));
+            assert_eq!(set(&service, true), Ok(status(true, StartupControl::App)));
+            assert_eq!(*service.calls.borrow(), ["register"]);
+            // Stale UI asked for "off", but the user already removed it.
+            let service = Fake::new(&[NOT_REGISTERED], Err(error(6)));
+            assert_eq!(set(&service, false), Ok(status(false, StartupControl::App)));
+            assert_eq!(*service.calls.borrow(), ["unregister"]);
+            // Turned off in System Settings: registration is attempted only
+            // because the user explicitly requested it. SMAppService's
+            // approval error is followed by a read and never overridden.
+            let service = Fake::new(&[REQUIRES_APPROVAL], Err(error(11)));
+            assert_eq!(
+                set(&service, true),
+                Ok(status(false, StartupControl::DisabledInWindows))
+            );
+            assert_eq!(*service.calls.borrow(), ["register"]);
+        }
+
+        #[test]
+        fn registration_errors_report_the_actual_state_or_fail() {
+            use StartupControl::{App, DisabledInWindows};
+            // kSMErrorLaunchDeniedByUser: registered behind user approval.
+            let service = Fake::new(&[REQUIRES_APPROVAL], Err(error(11)));
+            assert_eq!(set(&service, true), Ok(status(false, DisabledInWindows)));
+            // kSMErrorAlreadyRegistered: already enabled.
+            let service = Fake::new(&[ENABLED], Err(error(12)));
+            assert_eq!(set(&service, true), Ok(status(true, App)));
+            // kSMErrorInvalidSignature: nothing changed; reported as an error.
+            let service = Fake::new(&[NOT_REGISTERED], Err(error(3)));
+            let failure = set(&service, true).unwrap_err();
+            assert!(failure.contains("register failed"), "{failure}");
+            assert!(failure.contains(" 3)"), "{failure}");
+            // Unregister failed and the item is still enabled: an error.
+            let service = Fake::new(&[ENABLED], Err(error(2)));
+            assert!(
+                set(&service, false)
+                    .unwrap_err()
+                    .contains("unregister failed")
+            );
+            // Unregister reported an error but the item is gone: off.
+            let service = Fake::new(&[NOT_REGISTERED], Err(error(6)));
+            assert_eq!(set(&service, false), Ok(status(false, App)));
+            // A successful native mutation is not presented as verified if
+            // the subsequent OS status read fails.
+            let service = Fake::new(&[0], Ok(()));
+            *service.statuses.borrow_mut() = vec![Err("XPC failure".into())];
+            assert!(set(&service, true).unwrap_err().contains("XPC failure"));
+            assert_eq!(*service.calls.borrow(), ["register"]);
         }
     }
 }
@@ -803,6 +1222,25 @@ mod tests {
         assert_eq!(result, Err("access denied".into()));
         assert_eq!(controller.last(), Some(Err("access denied".into())));
         assert!(!controller.busy());
+    }
+
+    #[test]
+    fn startup_operation_finishes_after_settings_listener_is_closed() {
+        let (controller, _backend, release, done) = gated_controller();
+        drop(done);
+        assert!(controller.submit(StartupRequest::Set(true)));
+        release.send(Ok(status(true, StartupControl::App))).unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while controller.busy() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        assert!(!controller.busy(), "worker did not finish after UI closure");
+        assert_eq!(
+            controller.last(),
+            Some(Ok(status(true, StartupControl::App)))
+        );
     }
 
     struct PanickingBackend;

@@ -5,50 +5,125 @@ import { Palette } from "std-widgets.slint";
 // kind: 0 = Graphite (default), 1 = Bluish Dark, 2 = Light.
 // Status levels: 0 = normal, 1 = warning, 2 = critical, 3 = neutral / no data.
 // ─────────────────────────────────────────────────────────────────────────────
+// Semantic colours supplied by the macOS appearance backend (NSColor resolved
+// against the effective appearance, converted to sRGB, alpha preserved).
+// level-* are indexed by status level: 0 normal, 1 warning, 2 critical, 3 neutral.
+struct NativePalette {
+    window-bg: color,
+    sidebar-bg: color,
+    card-bg: color,
+    popup-bg: color,
+    input-bg: color,
+    button-bg: color,
+    border: color,
+    input-border: color,
+    plan-border: color,
+    track: color,
+    flyout-divider: color,
+    hover: color,
+    pressed: color,
+    nav-active: color,
+    nav-active-text: color,
+    popup-shadow: color,
+    text-primary: color,
+    text-secondary: color,
+    text-muted: color,
+    text-disabled: color,
+    accent: color,
+    focus: color,
+    toggle-on-track: color,
+    toggle-on-track-hover: color,
+    toggle-off-track: color,
+    toggle-off-track-hover: color,
+    toggle-off-border: color,
+    toggle-knob: color,
+    level-bar: [color],
+    level-text: [color],
+    level-chip: [color],
+}
+
 export global Theme {
     in-out property <int> kind: 0;
+    // macOS only: semantic colours resolved from AppKit NSColor by the Rust
+    // appearance backend (see macos_appearance.rs). Never set on Windows, so
+    // every Windows value above is unchanged.
+    in-out property <bool> native-active: false;
+    in-out property <NativePalette> native;
     out property <bool> light: kind == 2;
     out property <bool> bluish: kind == 1;
 
-    out property <color> window-bg: light ? #f3f3f3 : (bluish ? #121923 : #202020);
-    out property <color> sidebar-bg: light ? #e8e8e8 : (bluish ? #0e141c : #1b1b1b);
-    out property <color> card-bg: light ? #ffffff : (bluish ? #19212d : #2b2b2b);
-    out property <color> input-bg: light ? #ffffff : (bluish ? #151c27 : #262626);
-    out property <color> button-bg: light ? #ffffff : (bluish ? #161e29 : #242424);
-    out property <color> border: light ? #dadada : (bluish ? #243040 : #3a3a3a);
-    out property <color> input-border: light ? #d9d9d9 : (bluish ? #2c3a4d : #3a3a3a);
-    out property <color> plan-border: light ? #d4d4d4 : (bluish ? #33425a : #4a4a4a);
-    out property <color> track: light ? #e3e5e8 : (bluish ? #2a3240 : #404040);
+    out property <color> window-bg: native-active ? native.window-bg : (light ? #f3f3f3 : (bluish ? #121923 : #202020));
+    out property <color> sidebar-bg: native-active ? native.sidebar-bg : (light ? #e8e8e8 : (bluish ? #0e141c : #1b1b1b));
+    out property <color> card-bg: native-active ? native.card-bg : (light ? #ffffff : (bluish ? #19212d : #2b2b2b));
+    out property <color> input-bg: native-active ? native.input-bg : (light ? #ffffff : (bluish ? #151c27 : #262626));
+    out property <color> button-bg: native-active ? native.button-bg : (light ? #ffffff : (bluish ? #161e29 : #242424));
+    out property <color> border: native-active ? native.border : (light ? #dadada : (bluish ? #243040 : #3a3a3a));
+    out property <color> input-border: native-active ? native.input-border : (light ? #d9d9d9 : (bluish ? #2c3a4d : #3a3a3a));
+    out property <color> plan-border: native-active ? native.plan-border : (light ? #d4d4d4 : (bluish ? #33425a : #4a4a4a));
+    out property <color> track: native-active ? native.track : (light ? #e3e5e8 : (bluish ? #2a3240 : #404040));
     // Thin, low-contrast separator between providers in the cardless flyout.
-    out property <color> flyout-divider: light ? #dadada : (bluish ? #222c3a : #323232);
+    out property <color> flyout-divider: native-active ? native.flyout-divider : (light ? #dadada : (bluish ? #222c3a : #323232));
     // Compact theme-aware tray context menu.
     out property <color> menu-bg: light ? #fafafa : (bluish ? #192331 : #202020);
     out property <color> menu-hover: light ? #ececec : (bluish ? #29384a : #333333);
     out property <color> menu-pressed: light ? #e2e2e2 : (bluish ? #314459 : #3b3b3b);
     out property <color> menu-divider: light ? #e2e2e2 : (bluish ? #263345 : #333333);
-    out property <color> hover: light ? #00000012 : #ffffff14;
-    out property <color> pressed: light ? #0000001f : #ffffff24;
-    out property <color> nav-active: light ? #00000012 : #ffffff14;
-    out property <color> popup-shadow: light ? #00000026 : #00000066;
+    out property <color> hover: native-active ? native.hover : (light ? #00000012 : #ffffff14);
+    out property <color> pressed: native-active ? native.pressed : (light ? #0000001f : #ffffff24);
+    out property <color> nav-active: native-active ? native.nav-active : (light ? #00000012 : #ffffff14);
+    out property <color> popup-shadow: native-active ? native.popup-shadow : (light ? #00000026 : #00000066);
 
     // Text hierarchy. Light uses darker neutrals for readability:
     // primary #171717, secondary #424242, status/reset #525252, disabled #737373.
-    out property <color> text-primary: light ? #171717 : (bluish ? #eaf0f6 : #f3f3f3);
-    out property <color> text-secondary: light ? #424242 : (bluish ? #b4bfcb : #c8c8c8);
-    out property <color> text-muted: light ? #525252 : (bluish ? #8c97a4 : #9c9c9c);
-    out property <color> text-disabled: light ? #737373 : (bluish ? #6b7684 : #7a7a7a);
-    out property <color> accent: light ? #4f6a8f : #6f87a8;
+    out property <color> text-primary: native-active ? native.text-primary : (light ? #171717 : (bluish ? #eaf0f6 : #f3f3f3));
+    out property <color> text-secondary: native-active ? native.text-secondary : (light ? #424242 : (bluish ? #b4bfcb : #c8c8c8));
+    out property <color> text-muted: native-active ? native.text-muted : (light ? #525252 : (bluish ? #8c97a4 : #9c9c9c));
+    out property <color> text-disabled: native-active ? native.text-disabled : (light ? #737373 : (bluish ? #6b7684 : #7a7a7a));
+    out property <color> accent: native-active ? native.accent : (light ? #4f6a8f : #6f87a8);
 
     // Switches: neutral monochrome in every theme (never an accent colour).
     // ON = darker/stronger grey track, white knob right; OFF = lighter grey
     // track (with a grey outline on Light), white knob left. The knob also
     // moves and grows, so the state never relies on colour alone.
-    out property <color> toggle-on-track: light ? #5c5c5c : #737373;
-    out property <color> toggle-on-track-hover: light ? #4d4d4d : #808080;
-    out property <color> toggle-off-track: light ? #d4d4d4 : #474747;
-    out property <color> toggle-off-track-hover: light ? #c8c8c8 : #525252;
-    out property <color> toggle-off-border: light ? #ababab : #5c5c5c;
-    out property <color> toggle-knob: #ffffff;
+    out property <color> toggle-on-track: native-active ? native.toggle-on-track : (light ? #5c5c5c : #737373);
+    out property <color> toggle-on-track-hover: native-active ? native.toggle-on-track-hover : (light ? #4d4d4d : #808080);
+    out property <color> toggle-off-track: native-active ? native.toggle-off-track : (light ? #d4d4d4 : #474747);
+    out property <color> toggle-off-track-hover: native-active ? native.toggle-off-track-hover : (light ? #c8c8c8 : #525252);
+    out property <color> toggle-off-border: native-active ? native.toggle-off-border : (light ? #ababab : #5c5c5c);
+    out property <color> toggle-knob: native-active ? native.toggle-knob : (#ffffff);
+
+    // Selection inside menus and lists. Windows: unchanged hover/active fills.
+    // macOS: AppKit's accent selection colour with its matching label colour.
+    out property <color> nav-active-text: native-active ? native.nav-active-text : text-primary;
+    out property <color> option-hover: native-active ? native.nav-active : hover;
+    out property <color> option-hover-text: native-active ? native.nav-active-text : text-primary;
+    out property <color> option-current: native-active ? native.hover : nav-active;
+    out property <color> focus-ring: native-active ? native.focus : accent;
+
+    // Shape and control metrics. The non-native values are the original
+    // literals; macOS uses compact AppKit-style dimensions.
+    out property <color> popup-bg: native-active ? native.popup-bg : input-bg;
+    out property <length> card-border-width: native-active ? 0px : 1px;
+    // Settings layout. Windows keeps the original values.
+    out property <length> settings-sidebar-width: 200px;
+    out property <length> settings-default-width: 720px;
+    out property <length> settings-min-width: native-active ? 560px : 680px;
+    out property <length> nav-top: native-active ? 72px : 78px;
+    out property <length> nav-pitch: native-active ? 34px : 44px;
+    out property <length> page-pad-top: native-active ? 20px : 28px;
+    out property <length> page-pad-side: native-active ? 24px : 32px;
+    out property <length> page-pad-bottom: native-active ? 20px : 24px;
+    out property <length> section-gap: native-active ? 16px : 20px;
+    out property <length> row-min-height: native-active ? 40px : 54px;
+    out property <length> row-tall-height: native-active ? 44px : 55px;
+    out property <length> radius-card: native-active ? 10px : 12px;
+    out property <length> radius-nav: native-active ? 6px : 8px;
+    out property <length> nav-height: native-active ? 28px : 40px;
+    out property <length> button-height: native-active ? 22px : 32px;
+    out property <length> button-small-height: native-active ? 20px : 24px;
+    out property <length> dropdown-height: native-active ? 24px : 34px;
+    out property <length> dropdown-item-height: native-active ? 22px : 32px;
+    out property <length> separator-width: 1px;
 
     // Semantic quota colours (v0.2.0, F-10): one family per state, used by
     // bars, percentage text, chips, legend dots and the tray icon.
@@ -56,18 +131,21 @@ export global Theme {
     // Text may use a darker (Light) or brighter (dark themes) shade of the
     // same hue than the bar, for contrast; never a different hue.
     public pure function level-bar(level: int) -> color {
+        if (native-active) { return native.level-bar[level]; }
         if (level == 0) { return light ? #1e9e64 : #5fbf8f; }
         if (level == 1) { return light ? #d97706 : #f59e0b; }
         if (level == 2) { return light ? #d13b4a : #e4707a; }
         return light ? #aab3bc : #6b7380;
     }
     public pure function level-text(level: int) -> color {
+        if (native-active) { return native.level-text[level]; }
         if (level == 0) { return light ? #167c52 : #5fbf8f; }
         if (level == 1) { return light ? #b45309 : #fbbf24; }
         if (level == 2) { return light ? #c0283a : #e4707a; }
         return text-muted;
     }
     public pure function level-chip(level: int) -> color {
+        if (native-active) { return native.level-chip[level]; }
         if (level == 0) { return light ? #1e9e641f : #5fbf8f24; }
         if (level == 1) { return light ? #d977061f : #f59e0b26; }
         if (level == 2) { return light ? #d13b4a1f : #e4707a24; }
@@ -90,6 +168,15 @@ export global Theme {
 // are real instances, not synthesized bold.
 export global Typography {
     in-out property <string> family: "Segoe UI Variable Text";
+    // Type scale. Windows sizes are the original literals; macOS follows the
+    // system text styles (body 13, subheadline/caption 11, title 20).
+    out property <length> caption: Theme.native-active ? 11px : 12px;
+    out property <length> body: 13px;
+    out property <length> emphasis: Theme.native-active ? 13px : 14px;
+    out property <length> title: Theme.native-active ? 20px : 22px;
+    // Weights: macOS uses regular / medium / semibold of the system font.
+    out property <int> weight-medium: 500;
+    out property <int> weight-strong: 600;
 }
 
 // Settings navigation icons (own drawings in the sliders-horizontal / bell /
@@ -129,6 +216,46 @@ global Icons {
     out property <string> external: "M8 16l8 -8 M9.5 8h6.5v6.5";
     out property <string> lock: "M6.5 11h11v9h-11z M8.5 11V8a3.5 3.5 0 0 1 7 0v3";
     out property <string> shield: "M12 3l7 3v5.5c0 4.5 -3 7.5 -7 9.5c-4 -2 -7 -5 -7 -9.5V6z";
+}
+
+// macOS keyboard focus. `owner` records the control that currently shows the
+// system focus indicator (also used by tests). Never touched on Windows.
+export global KeyboardFocus {
+    in-out property <string> owner;
+}
+
+// Keyboard focus for native appearance: a FocusScope that is reachable with
+// Tab, activates with Space or Return and draws the system keyboard-focus
+// indicator (NSColor.keyboardFocusIndicatorColor) outside the control. It sits
+// below the control's TouchArea, so a mouse click never shows the ring.
+// Instantiated only while Theme.native-active, so the Windows element tree and
+// focus behaviour are unchanged.
+component NativeFocus inherits FocusScope {
+    in property <length> radius: 6px;
+    in property <string> label;
+    callback activate();
+    key-pressed(event) => {
+        if (event.text == " " || event.text == Key.Return) {
+            root.activate();
+            return accept;
+        }
+        return reject;
+    }
+    focus-gained(reason) => { KeyboardFocus.owner = root.label; }
+    focus-lost(reason) => {
+        if (KeyboardFocus.owner == root.label) { KeyboardFocus.owner = ""; }
+    }
+    Rectangle {
+        x: -3px;
+        y: -3px;
+        width: parent.width + 6px;
+        height: parent.height + 6px;
+        visible: root.has-focus;
+        background: transparent;
+        border-width: 3px;
+        border-color: Theme.focus-ring;
+        border-radius: root.radius + 3px;
+    }
 }
 
 component Icon inherits Rectangle {
@@ -235,6 +362,12 @@ component ToggleSwitch inherits Rectangle {
         background: Theme.toggle-knob;
         animate x, width, height { duration: 140ms; easing: ease-out; }
     }
+    if Theme.native-active: NativeFocus {
+        enabled: root.enabled;
+        radius: root.height / 2;
+        label: "switch";
+        activate => { root.toggled(); }
+    }
     touch := TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;
@@ -249,8 +382,8 @@ component Divider inherits Rectangle {
 
 component Card inherits Rectangle {
     background: Theme.card-bg;
-    border-radius: 12px;
-    border-width: 1px;
+    border-radius: Theme.radius-card;
+    border-width: Theme.card-border-width;
     border-color: Theme.border;
     VerticalLayout {
         @children
@@ -259,9 +392,11 @@ component Card inherits Rectangle {
 
 component SectionLabel inherits Text {
     height: 24px;
-    font-size: 12px;
+    // macOS: a sentence-case group heading in the body size; Windows keeps the
+    // small tracked capitals (the text is upper-cased on that platform).
+    font-size: Theme.native-active ? Typography.body : Typography.caption;
     font-weight: 600;
-    letter-spacing: 0.3px;
+    letter-spacing: Theme.native-active ? 0px : 0.3px;
     color: Theme.text-secondary;
     vertical-alignment: center;
 }
@@ -277,7 +412,7 @@ component StatusChip inherits Rectangle {
         padding-right: 8px;
         Text {
             text: root.text;
-            font-size: 12px;
+            font-size: Typography.caption;
             color: Theme.level-text(root.level);
             vertical-alignment: center;
         }
@@ -296,7 +431,7 @@ component PlanChip inherits Rectangle {
         padding-right: 8px;
         Text {
             text: root.text;
-            font-size: 12px;
+            font-size: Typography.caption;
             color: Theme.text-secondary;
             vertical-alignment: center;
         }
@@ -308,30 +443,35 @@ component NavItem inherits Rectangle {
     in property <string> icon;
     in property <bool> active;
     callback clicked();
-    height: 40px;
-    border-radius: 8px;
+    height: Theme.nav-height;
+    border-radius: Theme.radius-nav;
     background: root.active ? Theme.nav-active : (touch.pressed ? Theme.pressed : (touch.has-hover ? Theme.hover : transparent));
     accessible-role: tab;
     accessible-label: root.text;
     Icon {
         x: 14px;
-        y: 12px;
         commands: root.icon;
         grid: 16;
         // Same geometry, stroke and colour in both states: the active item is
         // shown by its background (and label), never by a heavier icon.
-        tint: Theme.text-secondary;
+        y: (root.height - 16px) / 2;
+        tint: root.active ? Theme.nav-active-text : Theme.text-secondary;
     }
     Text {
         x: 42px;
         width: root.width - 50px;
         height: root.height;
         text: root.text;
-        font-size: 13px;
+        font-size: Typography.body;
         font-weight: root.active ? 500 : 400;
-        color: root.active ? Theme.text-primary : Theme.text-secondary;
+        color: root.active ? Theme.nav-active-text : Theme.text-secondary;
         vertical-alignment: center;
         overflow: elide;
+    }
+    if Theme.native-active: NativeFocus {
+        radius: Theme.radius-nav;
+        label: "navigation:" + root.text;
+        activate => { root.clicked(); }
     }
     touch := TouchArea {
         mouse-cursor: pointer;
@@ -352,10 +492,16 @@ component HeaderButton inherits Rectangle {
     accessible-role: button;
     accessible-label: root.tooltip;
     Icon {
-        x: 6px;
+        x: (parent.width - self.width) / 2;
         y: 6px;
         commands: root.icon;
         tint: Theme.text-secondary;
+    }
+    if Theme.native-active: NativeFocus {
+        enabled: root.enabled;
+        radius: 6px;
+        label: "header:" + root.tooltip;
+        activate => { root.clicked(); }
     }
     touch := TouchArea {
         enabled: root.enabled;
@@ -370,7 +516,7 @@ component SettingsButton inherits Rectangle {
     in property <bool> small: false;
     in property <length> label-optical-padding-bottom: 0px;
     callback clicked();
-    height: root.small ? 24px : 32px;
+    height: root.small ? Theme.button-small-height : Theme.button-height;
     border-radius: 6px;
     border-width: 1px;
     border-color: Theme.input-border;
@@ -389,10 +535,13 @@ component SettingsButton inherits Rectangle {
         alignment: center;
         Text {
             text: root.text;
-            font-size: 13px;
-            font-weight: 500;
+            font-size: Typography.body;
+            font-weight: Theme.native-active ? 400 : 500;
             color: Theme.text-primary;
             vertical-alignment: center;
+            // macOS: long translated captions shrink with an ellipsis instead
+            // of overflowing the button. Windows keeps its original clipping.
+            overflow: Theme.native-active ? TextOverflow.elide : TextOverflow.clip;
         }
         if root.external: VerticalLayout {
             alignment: center;
@@ -403,6 +552,12 @@ component SettingsButton inherits Rectangle {
                 tint: Theme.text-primary;
             }
         }
+    }
+    if Theme.native-active: NativeFocus {
+        enabled: root.enabled;
+        radius: 6px;
+        label: "button:" + root.text;
+        activate => { root.clicked(); }
     }
     touch := TouchArea {
         enabled: root.enabled;
@@ -416,9 +571,16 @@ component Dropdown inherits Rectangle {
     in-out property <int> current-index;
     in property <bool> open-up: false;
     callback selected(string);
-    property <length> item-height: 32px;
+    property <length> item-height: Theme.dropdown-item-height;
     property <length> popup-height: root.model.length * root.item-height + 8px;
-    height: 34px;
+    // Keyboard navigation inside the open list (macOS native appearance).
+    property <int> highlighted: root.current-index;
+    property <bool> keyboard-active: false;
+    function choose(index: int) {
+        root.current-index = index;
+        root.selected(root.model[index]);
+    }
+    height: Theme.dropdown-height;
     border-radius: 6px;
     border-width: 1px;
     border-color: Theme.input-border;
@@ -434,7 +596,7 @@ component Dropdown inherits Rectangle {
         width: root.width - 46px;
         height: root.height;
         text: root.model[root.current-index];
-        font-size: 13px;
+        font-size: Typography.body;
         color: Theme.text-primary;
         vertical-alignment: center;
         overflow: elide;
@@ -447,17 +609,53 @@ component Dropdown inherits Rectangle {
         commands: Icons.chevron;
         tint: Theme.text-secondary;
     }
+    if Theme.native-active: NativeFocus {
+        radius: 6px;
+        label: "dropdown";
+        activate => {
+            root.highlighted = root.current-index;
+            root.keyboard-active = true;
+            popup.show();
+        }
+    }
     touch := TouchArea {
         mouse-cursor: pointer;
-        clicked => { popup.show(); }
+        clicked => { root.keyboard-active = false; popup.show(); }
     }
     popup := PopupWindow {
         x: 0px;
         y: root.open-up ? -root.popup-height - 4px : root.height + 4px;
         width: root.width;
         height: root.popup-height;
+        menu-keys := FocusScope {
+            // The popup content is created each time it is shown: take the
+            // keyboard so arrows, Return and Escape work immediately.
+            init => { self.focus(); }
+            key-pressed(event) => {
+                if (event.text == Key.DownArrow) {
+                    root.keyboard-active = true;
+                    root.highlighted = min(root.highlighted + 1, root.model.length - 1);
+                    return accept;
+                }
+                if (event.text == Key.UpArrow) {
+                    root.keyboard-active = true;
+                    root.highlighted = max(root.highlighted - 1, 0);
+                    return accept;
+                }
+                if (event.text == Key.Return || event.text == " ") {
+                    root.choose(root.highlighted);
+                    popup.close();
+                    return accept;
+                }
+                if (event.text == Key.Escape) {
+                    popup.close();
+                    return accept;
+                }
+                return reject;
+            }
+        }
         Rectangle {
-            background: Theme.input-bg;
+            background: Theme.popup-bg;
             border-radius: 8px;
             border-width: 1px;
             border-color: Theme.input-border;
@@ -469,19 +667,21 @@ component Dropdown inherits Rectangle {
                 for item[index] in root.model: option := Rectangle {
                     height: root.item-height;
                     border-radius: 4px;
-                    background: option-touch.has-hover ? Theme.hover : (index == root.current-index ? Theme.nav-active : transparent);
+                    property <bool> highlighted: root.keyboard-active ? index == root.highlighted : option-touch.has-hover;
+                    background: highlighted ? Theme.option-hover : (index == root.current-index ? Theme.option-current : transparent);
                     Text {
                         x: 9px;
                         width: parent.width - 18px;
                         height: parent.height;
                         text: item;
-                        font-size: 13px;
+                        font-size: Typography.body;
                         font-weight: index == root.current-index ? 500 : 400;
-                        color: Theme.text-primary;
+                        color: option.highlighted ? Theme.option-hover-text : Theme.text-primary;
                         vertical-alignment: center;
                         overflow: elide;
                     }
                     option-touch := TouchArea {
+                        moved => { root.keyboard-active = false; }
                         clicked => {
                             root.current-index = index;
                             root.selected(item);
@@ -501,7 +701,7 @@ component SettingsRow inherits Rectangle {
     // The description reports a problem (e.g. state could not be verified).
     in property <bool> error: false;
     in property <length> vertical-padding: 7px;
-    min-height: 54px;
+    min-height: Theme.row-min-height;
     HorizontalLayout {
         padding-left: 16px;
         padding-right: 16px;
@@ -521,7 +721,7 @@ component SettingsRow inherits Rectangle {
             }
             if root.description != "": Text {
                 text: root.description;
-                font-size: 12px;
+                font-size: Typography.caption;
                 color: root.error ? Theme.level-text(1) : Theme.text-muted;
                 wrap: word-wrap;
             }
@@ -568,7 +768,7 @@ component ProviderSettingsHeader inherits Rectangle {
                 alignment: start;
                 Text {
                     text: root.name;
-                    font-size: 14px;
+                    font-size: Typography.emphasis;
                     font-weight: 600;
                     color: Theme.text-primary;
                     vertical-alignment: center;
@@ -583,7 +783,7 @@ component ProviderSettingsHeader inherits Rectangle {
             }
             Text {
                 text: root.detail;
-                font-size: 12px;
+                font-size: Typography.caption;
                 color: Theme.text-muted;
                 wrap: word-wrap;
             }
@@ -619,7 +819,7 @@ component LegendItem inherits HorizontalLayout {
     }
     Text {
         text: root.text;
-        font-size: 13px;
+        font-size: Typography.body;
         color: Theme.text-secondary;
         wrap: word-wrap;
     }
@@ -724,7 +924,7 @@ component FeatureRow inherits Rectangle {
         width: root.width - 61px;
         height: root.height;
         text: root.text;
-        font-size: 13px;
+        font-size: Typography.body;
         color: Theme.text-primary;
         vertical-alignment: center;
         wrap: word-wrap;
@@ -765,15 +965,15 @@ global FlyoutGrid {
     out property <length> reset-gap: 16px;
     out property <length> reset-width: 78px;
     out property <length> bar-height: 6px;
-    out property <length> percent-font-size: 13px;
-    out property <length> header-font-size: 14px;
+    out property <length> percent-font-size: Typography.body;
+    out property <length> header-font-size: Typography.emphasis;
     // Quota rows: 12/13 px text → round(13 × 0.114) = 1 px.
     out property <length> quota-shape-offset: round(self.percent-font-size * 233.5 / 2048 / 1px) * 1px;
     // "98%": round(13 × 0.05) = 1 px.
     out property <length> digit-offset: round(self.percent-font-size * 102.5 / 2048 / 1px) * 1px;
     // Header rows mix a 14 px name and 12 px status: the axis uses their
     // mean size, round(13 × 0.114) = 1 px.
-    out property <length> status-font-size: 12px;
+    out property <length> status-font-size: Typography.caption;
     out property <length> header-shape-offset: round((self.header-font-size + self.status-font-size) / 2 * 233.5 / 2048 / 1px) * 1px;
 }
 
@@ -803,7 +1003,7 @@ component QuotaRow inherits Rectangle {
         Text {
             width: FlyoutGrid.label-width;
             text: root.label;
-            font-size: 12px;
+            font-size: Typography.caption;
             color: Theme.text-secondary;
             vertical-alignment: center;
             overflow: elide;
@@ -833,7 +1033,9 @@ component QuotaRow inherits Rectangle {
             Text {
                 text: root.remaining;
                 font-size: FlyoutGrid.percent-font-size;
-                font-weight: 500;
+                // macOS: warning and critical are also semibold, since their
+                // text colour is the plain label colour.
+                font-weight: Theme.native-active && root.level >= 1 && root.level <= 2 ? Typography.weight-strong : 500;
                 color: root.available ? Theme.level-text(root.level) : Theme.text-disabled;
                 horizontal-alignment: right;
                 vertical-alignment: center;
@@ -843,7 +1045,7 @@ component QuotaRow inherits Rectangle {
         Text {
             width: FlyoutGrid.reset-width;
             text: root.reset;
-            font-size: 12px;
+            font-size: Typography.caption;
             color: Theme.text-muted;
             horizontal-alignment: right;
             vertical-alignment: center;
@@ -924,7 +1126,7 @@ component ProviderSection inherits Rectangle {
         Text {
             max-width: 150px;
             text: root.status-label;
-            font-size: 12px;
+            font-size: Typography.caption;
             color: Theme.text-muted;
             vertical-alignment: center;
             overflow: elide;
@@ -959,9 +1161,21 @@ component ProviderSection inherits Rectangle {
 }
 
 export component MainWindow inherits Window {
+    in property <bool> standalone: false;
+    // macOS pinned Main Usage window: genuine AppKit traffic-light controls
+    // overlay the top-left of a full-size content view. The custom Close
+    // button is dropped and the toolbar aligns to the measured controls.
+    in property <bool> native-controls: false;
+    // Left inset (close button's left edge) and vertical centre of the
+    // native controls, measured from AppKit at run time.
+    in property <length> controls-inset: 13px;
+    in property <length> controls-pitch: 20px;
+    in property <length> controls-center-y: 14px;
     in property <bool> compact: false;
     in property <bool> demo-mode: false;
     in property <int> theme-kind: 0;
+    in property <bool> native-appearance: false;
+    in property <NativePalette> native-palette;
     in property <int> warning-threshold: 25;
     in property <int> critical-threshold: 10;
     in property <color> accent-color: #6f87a8;
@@ -1019,7 +1233,7 @@ export component MainWindow inherits Window {
     property <int> section-count: (root.codex-enabled ? 1 : 0) + (root.claude-enabled ? 1 : 0);
     // Full: a 28 px action row (8 px from the top) above the content.
     // Compact: no actions, content starts right at the top padding.
-    property <length> top-pad: root.compact ? 12px : 8px;
+    property <length> top-pad: root.compact ? 12px : (root.native-controls ? max(0px, root.controls-center-y - root.actions-height / 2) : 8px);
     property <length> actions-height: 28px;
     property <length> sections-top: root.compact ? root.top-pad : root.top-pad + root.actions-height + 4px;
     // Name row + 2 quota rows (see ProviderSection).
@@ -1031,28 +1245,38 @@ export component MainWindow inherits Window {
     property <length> content-width: root.flyout-width - FlyoutGrid.side-pad * 2;
     // Logical size, also read by Rust to position the window near the tray.
     // Always wider than tall (horizontal rectangle).
-    out property <length> flyout-width: 440px;
+    // macOS (native appearance) is ~9 % wider; the extra width goes to the
+    // progress bars. Windows keeps 440 px.
+    out property <length> flyout-width: root.native-appearance ? 480px : 440px;
     out property <length> flyout-height: root.section-count == 0
         ? root.sections-top + 48px + root.bottom-pad
         : root.sections-top + root.section-count * root.section-height + (root.section-count - 1) * root.section-gap + root.bottom-pad;
 
-    title: "AgentUsageMonitor";
+    title: (root.standalone || root.native-controls) ? "Agent Usage Monitor" : "AgentUsageMonitor";
     width: root.flyout-width;
     height: root.flyout-height;
-    no-frame: true;
+    no-frame: !root.standalone && !root.native-controls;
     // Opaque: the software renderer presents through GDI without per-pixel
     // alpha, so "transparent" pixels would show as black. Windows 11 DWM
     // rounds and antialiases the corners (see flyout.rs apply_native_corners).
     background: Theme.window-bg;
     default-font-family: Typography.family;
-    default-font-size: 13px;
+    default-font-size: Typography.body;
     accessible-role: groupbox;
     accessible-label: root.usage-title-label;
 
-    init => { Theme.kind = root.theme-kind; }
+    init => {
+        Theme.kind = root.theme-kind;
+        Theme.native-active = root.native-appearance;
+        Theme.native = root.native-palette;
+    }
     changed theme-kind => { Theme.kind = root.theme-kind; }
+    changed native-appearance => { Theme.native-active = root.native-appearance; }
+    changed native-palette => { Theme.native = root.native-palette; }
     public function apply-theme-palette() {
         Theme.kind = root.theme-kind;
+        Theme.native-active = root.native-appearance;
+        Theme.native = root.native-palette;
         Palette.color-scheme = root.theme-kind == 2 ? ColorScheme.light : ColorScheme.dark;
     }
 
@@ -1065,10 +1289,12 @@ export component MainWindow inherits Window {
 
     // ── Actions (full flyout only): top right; icon glyphs end on the 16 px
     // content edge (28 px button, 16 px glyph, 6 px inner margin). ──
-    property <length> actions-right: root.flyout-width - FlyoutGrid.side-pad + 6px;
-    property <length> actions-left: root.actions-right - 3 * 28px - 2 * 2px;
-    if !root.compact: TouchArea {
-        // Drag region: the whole action row left of the buttons.
+    out property <length> action-width: root.native-controls ? root.controls-pitch : 28px;
+    out property <length> action-pitch: root.native-controls ? root.controls-pitch : 30px;
+    property <length> actions-right: root.native-controls ? root.flyout-width - root.controls-inset + (root.action-width - 16px) / 2 : root.flyout-width - FlyoutGrid.side-pad + 6px;
+    out property <length> actions-left: root.actions-right - (root.action-width + root.action-pitch * ((root.standalone || root.native-controls) ? 1 : 2));
+    if !root.compact && !root.standalone: TouchArea {
+        // Drag region (the native controls sit above it in AppKit): the whole action row left of the buttons.
         x: 0px;
         y: 0px;
         width: root.actions-left;
@@ -1081,6 +1307,7 @@ export component MainWindow inherits Window {
     }
     if !root.compact: HeaderButton {
         x: root.actions-left;
+        width: root.action-width;
         y: root.top-pad;
         icon: Icons.refresh;
         tooltip: root.refresh-label;
@@ -1088,13 +1315,14 @@ export component MainWindow inherits Window {
         clicked => { root.refresh-requested(); }
     }
     if !root.compact: HeaderButton {
-        x: root.actions-left + 30px;
+        x: root.actions-left + root.action-pitch;
+        width: root.action-width;
         y: root.top-pad;
         icon: Icons.gear;
         tooltip: root.settings-label;
         clicked => { root.open-settings(); }
     }
-    if !root.compact: HeaderButton {
+    if !root.compact && !root.standalone && !root.native-controls: HeaderButton {
         x: root.actions-left + 60px;
         y: root.top-pad;
         icon: Icons.close;
@@ -1167,7 +1395,7 @@ export component MainWindow inherits Window {
         Text {
             text: root.disabled-label;
             color: Theme.text-secondary;
-            font-size: 13px;
+            font-size: Typography.body;
             horizontal-alignment: center;
             vertical-alignment: center;
         }
@@ -1202,7 +1430,7 @@ component MenuItem inherits Rectangle {
         width: root.width - 46px;
         height: root.height;
         text: root.text;
-        font-size: 13px;
+        font-size: Typography.body;
         color: Theme.text-primary;
         vertical-alignment: center;
         overflow: elide;
@@ -1238,7 +1466,7 @@ export component TrayMenu inherits Window {
     no-frame: true;
     background: Theme.menu-bg;
     default-font-family: Typography.family;
-    default-font-size: 13px;
+    default-font-size: Typography.body;
 
     init => { Theme.kind = root.theme-kind; }
     changed theme-kind => { Theme.kind = root.theme-kind; }
@@ -1339,7 +1567,11 @@ export component TrayMenu inherits Window {
 // ─────────────────────────────── Settings ────────────────────────────────────
 
 export component SettingsWindow inherits Window {
+    in property <bool> startup-supported: true;
+    in property <bool> claude-bridge-supported: true;
     in property <int> theme-kind: 0;
+    in property <bool> native-appearance: false;
+    in property <NativePalette> native-palette;
     in property <color> accent-color: #6f87a8;
     in property <image> window-icon;
     in property <image> codex-icon;
@@ -1363,6 +1595,10 @@ export component SettingsWindow inherits Window {
     // MSIX: a startup task request or read is in flight; the toggle waits.
     in property <bool> startup-busy: false;
     in property <bool> alerts-enabled: true;
+    in property <bool> alerts-error: false;
+    in property <bool> notification-settings-visible: false;
+    in property <string> open-notification-settings-label: "";
+    in property <bool> duration-setting-visible: true;
     in property <bool> exhausted-alerts-enabled: true;
     in property <bool> include-weekly: true;
     in property <int> warning-threshold: 25;
@@ -1531,6 +1767,7 @@ export component SettingsWindow inherits Window {
     callback critical-selected(string);
     callback duration-selected(string);
     callback toggle-alerts();
+    callback open-notification-settings();
     callback toggle-exhausted-alerts();
     callback toggle-weekly();
     callback toggle-codex();
@@ -1547,24 +1784,36 @@ export component SettingsWindow inherits Window {
     callback open-update-release();
     callback toggle-automatic-update-checks();
     callback close-settings();
+    // The measured content height changed (tab, language, wrapped text or
+    // conditional rows); Rust refits the native window on macOS.
+    callback required-height-changed();
+    changed required-settings-height => { root.required-height-changed(); }
 
-    title: "AgentUsageMonitor — " + root.title-label;
+    title: Theme.native-active ? root.title-label : "AgentUsageMonitor — " + root.title-label;
     icon: root.window-icon;
     // Rust measures every page while hidden and sets one shared window height
     // before showing it. This value is only the initial hidden-window fallback.
-    out property <length> default-width: 720px;
+    out property <length> default-width: Theme.settings-default-width;
     preferred-width: root.default-width;
     preferred-height: root.settings-window-height;
-    min-width: 680px;
+    min-width: Theme.settings-min-width;
     min-height: root.minimum-settings-window-height;
     default-font-family: Typography.family;
-    default-font-size: 14px;
+    default-font-size: Typography.emphasis;
     background: Theme.window-bg;
 
-    init => { Theme.kind = root.theme-kind; }
+    init => {
+        Theme.kind = root.theme-kind;
+        Theme.native-active = root.native-appearance;
+        Theme.native = root.native-palette;
+    }
     changed theme-kind => { Theme.kind = root.theme-kind; }
+    changed native-appearance => { Theme.native-active = root.native-appearance; }
+    changed native-palette => { Theme.native = root.native-palette; }
     public function apply-theme-palette() {
         Theme.kind = root.theme-kind;
+        Theme.native-active = root.native-appearance;
+        Theme.native = root.native-palette;
         Palette.color-scheme = root.theme-kind == 2 ? ColorScheme.light : ColorScheme.dark;
     }
     public function select-settings-tab(tab: int) {
@@ -1579,12 +1828,12 @@ export component SettingsWindow inherits Window {
     Rectangle {
         x: 0px;
         y: 0px;
-        width: 200px;
+        width: Theme.settings-sidebar-width;
         height: root.height;
         background: Theme.sidebar-bg;
     }
     Rectangle {
-        x: 200px;
+        x: Theme.settings-sidebar-width;
         y: 0px;
         width: 1px;
         height: root.height;
@@ -1612,15 +1861,15 @@ export component SettingsWindow inherits Window {
         width: 125px;
         height: 18px;
         text: root.title-label;
-        font-size: 13px;
+        font-size: Typography.body;
         color: Theme.text-muted;
         vertical-alignment: center;
         overflow: elide;
     }
     NavItem {
         x: 12px;
-        y: 78px;
-        width: 176px;
+        y: Theme.nav-top + 0 * Theme.nav-pitch;
+        width: Theme.settings-sidebar-width - 24px;
         text: root.general-label;
         icon: NavIcons.sliders;
         active: root.selected-tab == 0;
@@ -1628,8 +1877,8 @@ export component SettingsWindow inherits Window {
     }
     NavItem {
         x: 12px;
-        y: 122px;
-        width: 176px;
+        y: Theme.nav-top + 1 * Theme.nav-pitch;
+        width: Theme.settings-sidebar-width - 24px;
         text: root.notifications-label;
         icon: NavIcons.bell;
         active: root.selected-tab == 1;
@@ -1637,8 +1886,8 @@ export component SettingsWindow inherits Window {
     }
     NavItem {
         x: 12px;
-        y: 166px;
-        width: 176px;
+        y: Theme.nav-top + 2 * Theme.nav-pitch;
+        width: Theme.settings-sidebar-width - 24px;
         text: root.about-label;
         icon: NavIcons.info;
         active: root.selected-tab == 2;
@@ -1651,15 +1900,15 @@ export component SettingsWindow inherits Window {
         height: 24px;
         text: root.app-version;
         color: Theme.text-muted;
-        font-size: 13px;
+        font-size: Typography.body;
         vertical-alignment: center;
     }
 
     // Content: padding 28 / 32 / 24 / 32, sections 20 apart, label 24 + 4.
     content := Flickable {
-        x: 201px;
+        x: Theme.settings-sidebar-width + 1px;
         y: 0px;
-        width: root.width - 201px;
+        width: root.width - Theme.settings-sidebar-width - 1px;
         height: root.height;
         content-width: self.width;
         content-height: max(self.height, root.active-page-required-height);
@@ -1672,17 +1921,17 @@ export component SettingsWindow inherits Window {
             width: content.width;
             height: self.preferred-height;
             visible: root.selected-tab == 0;
-            padding-top: 28px;
-            padding-left: 32px;
-            padding-right: 32px;
-            padding-bottom: 24px;
+            padding-top: Theme.page-pad-top;
+            padding-left: Theme.page-pad-side;
+            padding-right: Theme.page-pad-side;
+            padding-bottom: Theme.page-pad-bottom;
             spacing: 0px;
             alignment: start;
 
             Text {
                 height: 28px;
                 text: root.general-label;
-                font-size: 22px;
+                font-size: Typography.title;
                 font-weight: 600;
                 color: Theme.text-primary;
                 vertical-alignment: center;
@@ -1692,20 +1941,20 @@ export component SettingsWindow inherits Window {
             VerticalLayout {
                 spacing: 0px;
                 // Settings cannot be saved (no persistent storage).
-                if root.storage-warning != "": Rectangle { height: 20px; }
+                if root.storage-warning != "": Rectangle { height: Theme.section-gap; }
                 if root.storage-warning != "": Card {
                     SettingsRow {
                         title: root.storage-warning;
                         error: true;
                     }
                 }
-                Rectangle { height: 20px; }
+                Rectangle { height: Theme.section-gap; }
                 SectionLabel { text: root.appearance-label; }
                 Rectangle { height: 4px; }
                 Card {
                     VerticalLayout {
                         SettingsRow {
-                            min-height: 55px;
+                            min-height: Theme.row-tall-height;
                             title: root.theme-name-label;
                             Dropdown {
                                 width: 160px;
@@ -1716,7 +1965,7 @@ export component SettingsWindow inherits Window {
                         }
                         Divider { }
                         SettingsRow {
-                            min-height: 55px;
+                            min-height: Theme.row-tall-height;
                             title: root.language-name-label;
                             Dropdown {
                                 width: 160px;
@@ -1727,8 +1976,8 @@ export component SettingsWindow inherits Window {
                         }
                     }
                 }
-                Rectangle { height: 8px; }
-                Card {
+                if root.startup-supported: Rectangle { height: 8px; }
+                if root.startup-supported: Card {
                     SettingsRow {
                         title: root.startup-label;
                         description: root.startup-description;
@@ -1754,7 +2003,7 @@ export component SettingsWindow inherits Window {
                         }
                     }
                 }
-                Rectangle { height: 20px; }
+                Rectangle { height: Theme.section-gap; }
                 SectionLabel { text: root.providers-label; }
                 Rectangle { height: 4px; }
                 Card {
@@ -1792,8 +2041,8 @@ export component SettingsWindow inherits Window {
                                 toggled => { root.toggle-claude-cli-refresh(); }
                             }
                         }
-                        Divider { }
-                        SettingsRow {
+                        if root.claude-bridge-supported: Divider { }
+                        if root.claude-bridge-supported: SettingsRow {
                             title: root.claude-bridge-label;
                             description: root.claude-bridge-description;
                             ToggleSwitch {
@@ -1805,8 +2054,8 @@ export component SettingsWindow inherits Window {
                         // Claude Code statusLine state (read when Settings opens).
                         // "Copy" is offered only when the status line is free;
                         // a status line owned by another tool is never replaced.
-                        Divider { }
-                        SettingsRow {
+                        if root.claude-bridge-supported: Divider { }
+                        if root.claude-bridge-supported: SettingsRow {
                             title: root.statusline-label;
                             description: root.statusline-text;
                             error: root.statusline-error;
@@ -1838,7 +2087,7 @@ export component SettingsWindow inherits Window {
                             Text {
                                 horizontal-stretch: 1;
                                 text: root.source-note;
-                                font-size: 12px;
+                                font-size: Typography.caption;
                                 color: Theme.text-muted;
                                 wrap: word-wrap;
                             }
@@ -1854,17 +2103,17 @@ export component SettingsWindow inherits Window {
             width: content.width;
             height: self.preferred-height;
             visible: root.selected-tab == 1;
-            padding-top: 28px;
-            padding-left: 32px;
-            padding-right: 32px;
-            padding-bottom: 24px;
+            padding-top: Theme.page-pad-top;
+            padding-left: Theme.page-pad-side;
+            padding-right: Theme.page-pad-side;
+            padding-bottom: Theme.page-pad-bottom;
             spacing: 0px;
             alignment: start;
 
             Text {
                 height: 28px;
                 text: root.notifications-label;
-                font-size: 22px;
+                font-size: Typography.title;
                 font-weight: 600;
                 color: Theme.text-primary;
                 vertical-alignment: center;
@@ -1873,7 +2122,7 @@ export component SettingsWindow inherits Window {
             // ── Notifications ──
             VerticalLayout {
                 spacing: 0px;
-                Rectangle { height: 20px; }
+                Rectangle { height: Theme.section-gap; }
                 Card {
                     SettingsRow {
                         min-height: 78px;
@@ -1881,13 +2130,14 @@ export component SettingsWindow inherits Window {
                         vertical-padding: 12px;
                         title: root.alerts-title;
                         description: root.alerts-description;
+                        error: root.alerts-error;
                         ToggleSwitch {
                             checked: root.alerts-enabled;
                             toggled => { root.toggle-alerts(); }
                         }
                     }
                 }
-                Rectangle { height: 20px; }
+                Rectangle { height: Theme.section-gap; }
                 SectionLabel { text: root.thresholds-label; }
                 Rectangle { height: 4px; }
                 Card {
@@ -1923,13 +2173,19 @@ export component SettingsWindow inherits Window {
                         }
                     }
                 }
-                Rectangle { height: 20px; }
+                Rectangle { height: Theme.section-gap; }
                 HorizontalLayout {
                     height: 24px;
                     SectionLabel {
                         horizontal-stretch: 1;
                         text: root.display-label;
                     }
+                    if root.notification-settings-visible: SettingsButton {
+                        small: true;
+                        text: root.open-notification-settings-label;
+                        clicked => { root.open-notification-settings(); }
+                    }
+                    if root.notification-settings-visible: Rectangle { width: 8px; }
                     SettingsButton {
                         small: true;
                         text: root.show-test-label;
@@ -1957,7 +2213,7 @@ export component SettingsWindow inherits Window {
                             }
                         }
                         Divider { }
-                        SettingsRow {
+                        if root.duration-setting-visible: SettingsRow {
                             title: root.duration-name-label;
                             description: root.duration-description;
                             Dropdown {
@@ -1979,17 +2235,17 @@ export component SettingsWindow inherits Window {
             width: content.width;
             height: self.preferred-height;
             visible: root.selected-tab == 2;
-            padding-top: 28px;
-            padding-left: 32px;
-            padding-right: 32px;
-            padding-bottom: 24px;
+            padding-top: Theme.page-pad-top;
+            padding-left: Theme.page-pad-side;
+            padding-right: Theme.page-pad-side;
+            padding-bottom: Theme.page-pad-bottom;
             spacing: 0px;
             alignment: start;
 
             Text {
                 height: 28px;
                 text: root.about-label;
-                font-size: 22px;
+                font-size: Typography.title;
                 font-weight: 600;
                 color: Theme.text-primary;
                 vertical-alignment: center;
@@ -2026,7 +2282,7 @@ export component SettingsWindow inherits Window {
                         }
                         Text {
                             text: root.about-tagline;
-                            font-size: 13px;
+                            font-size: Typography.body;
                             color: Theme.text-secondary;
                             overflow: elide;
                         }
@@ -2078,7 +2334,7 @@ export component SettingsWindow inherits Window {
                 Rectangle { height: 16px; }
                 update-distribution-label := Text {
                     text: root.update-distribution-label;
-                    font-size: 12px;
+                    font-size: Typography.caption;
                     color: Theme.text-muted;
                     wrap: word-wrap;
                 }
@@ -2110,7 +2366,7 @@ export component SettingsWindow inherits Window {
                         update-status-label := Text {
                             width: parent.width;
                             text: root.update-status;
-                            font-size: 13px;
+                            font-size: Typography.body;
                             color: root.update-available ? Theme.accent : Theme.text-secondary;
                             wrap: word-wrap;
                         }
@@ -2131,21 +2387,37 @@ export component SettingsWindow inherits Window {
                     height: root.settings-about-gap-after-update-actions;
                 }
                 // Two equal-width actions spanning the content column, 12 px apart.
+                // Windows: two half-width buttons. macOS: stacked full-width
+                // buttons, since long translated captions do not fit side by side
+                // in the narrower window.
                 about-links := Rectangle {
-                    height: 32px;
-                    SettingsButton {
+                    height: Theme.native-active ? 2 * Theme.button-height + 8px : 32px;
+                    if !Theme.native-active: SettingsButton {
                         x: 0px;
                         width: (parent.width - 12px) / 2;
                         text: root.about-repository;
                         external: true;
                         clicked => { root.open-repository(); }
                     }
-                    SettingsButton {
+                    if !Theme.native-active: SettingsButton {
                         x: (parent.width + 12px) / 2;
                         width: (parent.width - 12px) / 2;
                         text: root.about-report-issue;
                         external: true;
                         clicked => { root.open-issues(); }
+                    }
+                    if Theme.native-active: VerticalLayout {
+                        spacing: 8px;
+                        SettingsButton {
+                            text: root.about-repository;
+                            external: true;
+                            clicked => { root.open-repository(); }
+                        }
+                        SettingsButton {
+                            text: root.about-report-issue;
+                            external: true;
+                            clicked => { root.open-issues(); }
+                        }
                     }
                 }
                 Rectangle {
@@ -2156,7 +2428,7 @@ export component SettingsWindow inherits Window {
                     legal-note-label := Text {
                         max-width: 420px;
                         text: root.legal-note;
-                        font-size: 12px;
+                        font-size: Typography.caption;
                         color: Theme.text-muted;
                         horizontal-alignment: center;
                         wrap: word-wrap;
@@ -2173,7 +2445,7 @@ export component SettingsWindow inherits Window {
                 }
                 copyright-label := Text {
                     text: root.copyright-line;
-                    font-size: 12px;
+                    font-size: Typography.caption;
                     color: Theme.text-muted;
                     horizontal-alignment: center;
                     wrap: word-wrap;

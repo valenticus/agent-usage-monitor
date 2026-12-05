@@ -18,6 +18,38 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  macos-arm64:
+    # Native Apple Silicon runner supplies the Rust target and SDK needed by
+    # the shared macOS packaging workflow; this job only uploads a build artifact.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+          components: rustfmt
+
+      - name: Fetch locked workspace dependencies
+        run: cargo fetch --locked
+        working-directory: rust
+
+      - name: Verify formatting
+        run: cargo fmt --all -- --check
+        working-directory: rust
+
+      - name: Build and validate Apple Silicon application bundle
+        run: packaging/macos/build-app.sh --arch arm64 --output-dir rust/target/macos-arm64 --sign-identity -
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-usage-monitor-macos-arm64-${{ github.sha }}
+          path: rust/target/macos-arm64/Agent Usage Monitor Apple Silicon.app/
+          if-no-files-found: error
+          retention-days: 14
+
   windows:
     runs-on: windows-latest
     timeout-minutes: 45

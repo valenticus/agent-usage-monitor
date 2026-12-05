@@ -18,6 +18,36 @@ pub enum ThemeMode {
     Light,
 }
 
+/// macOS appearance preference. `System` follows the system appearance and is
+/// an automatic preference, not a third visual theme: macOS has exactly two
+/// appearances, native Light and native Dark. Stored in a separate optional
+/// field so the Windows `theme_mode` values and serialization are untouched.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MacosAppearance {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl MacosAppearance {
+    /// The macOS preference for a settings file. An explicit macOS choice
+    /// wins. Otherwise a legacy `theme_mode` is migrated in memory only: the
+    /// default Graphite value (which cannot be told apart from an untouched
+    /// profile) follows the system, an explicit Light stays Light, and the
+    /// explicit Bluish Dark choice stays Dark. Nothing is rewritten until the
+    /// user picks an appearance.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn resolve(explicit: Option<Self>, legacy: ThemeMode) -> Self {
+        explicit.unwrap_or(match legacy {
+            ThemeMode::Graphite => Self::System,
+            ThemeMode::Light => Self::Light,
+            ThemeMode::BluishDark => Self::Dark,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Language {
@@ -34,6 +64,22 @@ pub enum Language {
 pub struct AppSettings {
     pub schema_version: u32,
     pub theme_mode: ThemeMode,
+    /// macOS only; never written by other platforms.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub macos_appearance: Option<MacosAppearance>,
+    /// Optional absolute macOS Codex CLI path. `None` uses secure discovery.
+    /// This is deliberately not exposed in the Settings UI.
+    #[cfg(target_os = "macos")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub macos_codex_executable_override: Option<String>,
+    /// Optional absolute macOS Claude CLI path. `None` uses secure discovery.
+    /// This is deliberately not exposed in the Settings UI.
+    #[cfg(target_os = "macos")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub macos_claude_executable_override: Option<String>,
+    /// Independent macOS status-line listener opt-in.
+    #[cfg(target_os = "macos")]
+    pub macos_claude_bridge_enabled: bool,
     pub language: Language,
     pub codex_enabled: bool,
     pub claude_enabled: bool,
@@ -63,6 +109,13 @@ impl Default for AppSettings {
         Self {
             schema_version: 1,
             theme_mode: ThemeMode::Graphite,
+            macos_appearance: None,
+            #[cfg(target_os = "macos")]
+            macos_codex_executable_override: None,
+            #[cfg(target_os = "macos")]
+            macos_claude_executable_override: None,
+            #[cfg(target_os = "macos")]
+            macos_claude_bridge_enabled: false,
             language: Language::Ukrainian,
             codex_enabled: true,
             claude_enabled: true,
@@ -83,7 +136,57 @@ impl Default for AppSettings {
     }
 }
 
+/// Picks the first supported UI language from macOS-style preferred language
+/// tags (`en-US`, `uk`, `pl-PL`, `ru`...), falling back to English.
+#[cfg(any(target_os = "macos", test))]
+pub fn language_from_preferred<S: AsRef<str>>(preferred: &[S]) -> Language {
+    for tag in preferred {
+        let primary = tag
+            .as_ref()
+            .split(['-', '_'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        match primary.as_str() {
+            "uk" => return Language::Ukrainian,
+            "en" => return Language::English,
+            "pl" => return Language::Polish,
+            "ru" => return Language::Russian,
+            _ => {}
+        }
+    }
+    Language::English
+}
+
+#[cfg(target_os = "macos")]
+fn system_preferred_languages() -> Vec<String> {
+    use objc2_foundation::NSLocale;
+    NSLocale::preferredLanguages()
+        .iter()
+        .map(|tag| tag.to_string())
+        .collect()
+}
+
 impl AppSettings {
+    /// Settings for a profile that has never been saved. Differs from
+    /// [`Default`] (which also fills fields missing from an existing file, so
+    /// upgrades keep their behaviour) on macOS only: notifications start off
+    /// until the user asks for them, and the language follows the system.
+    pub fn factory_defaults() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self {
+                language: language_from_preferred(&system_preferred_languages()),
+                alerts_enabled: false,
+                ..Self::default()
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self::default()
+        }
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.schema_version != 1 {
             return Err("unsupported settings version");
@@ -114,12 +217,29 @@ pub enum SettingsError {
 /// [`settings_directory`]): the defaults are used and nothing is touched.
 pub fn load(path: &Path) -> Result<AppSettings, SettingsError> {
     if path.as_os_str().is_empty() {
-        return Ok(AppSettings::default());
+        return Ok(AppSettings::factory_defaults());
+    }
+    #[cfg(target_os = "macos")]
+    match std::fs::metadata(path) {
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "settings path is not a regular file",
+            )
+            .into());
+        }
+        Ok(_) => {}
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound && path.symlink_metadata().is_err() =>
+        {
+            return Ok(AppSettings::factory_defaults());
+        }
+        Err(error) => return Err(error.into()),
     }
     let data = match read_bounded(path, SETTINGS_MIGRATION_LIMIT) {
         Ok(data) => data,
         Err(SettingsError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(AppSettings::default());
+            return Ok(AppSettings::factory_defaults());
         }
         Err(error) => return Err(error),
     };
@@ -134,11 +254,13 @@ pub fn save(path: &Path, settings: &AppSettings) -> Result<(), SettingsError> {
         // No persistent storage: never report a save that did not happen.
         return Err(SettingsError::StorageUnavailable);
     }
-    if !write_allowed_for(
-        crate::packaged::state(),
-        path,
-        &unpackaged_settings_directory(),
-    ) {
+    if !cfg!(target_os = "macos")
+        && !write_allowed_for(
+            crate::packaged::state(),
+            path,
+            &unpackaged_settings_directory(),
+        )
+    {
         eprintln!("SETTINGS: refused to write the EXE build's settings from this process");
         return Err(SettingsError::Invalid);
     }
@@ -168,6 +290,7 @@ pub fn settings_path() -> Option<PathBuf> {
 /// AUM's data folder for this process (settings, alert state, user provider
 /// icons, notification icon):
 ///
+/// * macOS: `~/Library/Application Support/Agent Usage Monitor`.
 /// * EXE builds: `%APPDATA%\Agent Usage Monitor`, unchanged.
 /// * Store build: the package's own `LocalState` folder
 ///   (`ApplicationData.Current.LocalFolder`). It is private to the package,
@@ -182,6 +305,9 @@ pub fn settings_directory() -> Option<PathBuf> {
     static DIRECTORY: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     DIRECTORY
         .get_or_init(|| {
+            #[cfg(target_os = "macos")]
+            let directory = macos_data_directory(std::env::home_dir().as_deref());
+            #[cfg(not(target_os = "macos"))]
             let directory = resolve_data_directory(
                 crate::packaged::state(),
                 &unpackaged_settings_directory(),
@@ -198,6 +324,7 @@ pub fn settings_directory() -> Option<PathBuf> {
 }
 
 /// Whether settings can be persisted in this process.
+#[cfg(not(target_os = "macos"))]
 pub fn storage_available() -> bool {
     settings_directory().is_some()
 }
@@ -218,6 +345,16 @@ fn data_root() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
+#[cfg(target_os = "macos")]
+fn macos_data_directory(home: Option<&Path>) -> Option<PathBuf> {
+    home.filter(|home| home.is_absolute()).map(|home| {
+        home.join("Library")
+            .join("Application Support")
+            .join(UNPACKAGED_FOLDER)
+    })
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
 fn resolve_data_directory(
     state: crate::packaged::PackageState,
     unpackaged: &Path,
@@ -259,7 +396,7 @@ fn package_local_folder() -> Option<PathBuf> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn package_local_folder() -> Option<PathBuf> {
     None
 }
@@ -302,6 +439,13 @@ pub fn sanitize_import(source: &AppSettings) -> AppSettings {
     AppSettings {
         schema_version: 1,
         theme_mode: source.theme_mode,
+        macos_appearance: None,
+        #[cfg(target_os = "macos")]
+        macos_codex_executable_override: None,
+        #[cfg(target_os = "macos")]
+        macos_claude_executable_override: None,
+        #[cfg(target_os = "macos")]
+        macos_claude_bridge_enabled: false,
         language: source.language,
         codex_enabled: source.codex_enabled,
         claude_enabled: source.claude_enabled,
@@ -538,7 +682,178 @@ fn read_bounded(path: &Path, maximum_bytes: u64) -> Result<Vec<u8>, SettingsErro
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn preferred_language_picks_first_supported_else_english() {
+        assert_eq!(
+            language_from_preferred(&["uk-UA", "en"]),
+            Language::Ukrainian
+        );
+        assert_eq!(
+            language_from_preferred(&["de-DE", "pl_PL"]),
+            Language::Polish
+        );
+        assert_eq!(language_from_preferred(&["RU"]), Language::Russian);
+        assert_eq!(language_from_preferred(&["en-GB"]), Language::English);
+        assert_eq!(language_from_preferred(&["de-DE", "fr"]), Language::English);
+        assert_eq!(language_from_preferred::<&str>(&[]), Language::English);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_factory_defaults_start_quiet_and_keep_other_defaults() {
+        let factory = AppSettings::factory_defaults();
+        assert!(!factory.alerts_enabled);
+        assert!(!factory.launch_at_startup);
+        assert!(factory.codex_enabled && factory.claude_enabled);
+        assert!(!factory.claude_cli_refresh_enabled);
+        assert!(!factory.macos_claude_bridge_enabled);
+        assert_eq!(factory.macos_appearance, None);
+        // Fields missing from an existing file keep the historical defaults.
+        assert!(AppSettings::default().alerts_enabled);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn existing_macos_settings_keep_saved_choices() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, br#"{"language":"ukrainian","alerts_enabled":true}"#).unwrap();
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.language, Language::Ukrainian);
+        assert!(loaded.alerts_enabled);
+        std::fs::write(&path, br#"{"language":"english","alerts_enabled":false}"#).unwrap();
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.language, Language::English);
+        assert!(!loaded.alerts_enabled);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn non_macos_factory_defaults_are_unchanged() {
+        assert_eq!(AppSettings::factory_defaults(), AppSettings::default());
+    }
+
     use super::*;
+
+    #[test]
+    fn legacy_theme_values_migrate_to_the_two_macos_appearances() {
+        use MacosAppearance::*;
+        assert_eq!(MacosAppearance::resolve(None, ThemeMode::Graphite), System);
+        assert_eq!(MacosAppearance::resolve(None, ThemeMode::Light), Light);
+        assert_eq!(MacosAppearance::resolve(None, ThemeMode::BluishDark), Dark);
+        // An explicit macOS choice always wins over the legacy value.
+        assert_eq!(MacosAppearance::resolve(Some(Dark), ThemeMode::Light), Dark);
+        assert_eq!(
+            MacosAppearance::resolve(Some(System), ThemeMode::BluishDark),
+            System
+        );
+    }
+
+    #[test]
+    fn macos_appearance_is_optional_and_never_serialized_for_windows_profiles() {
+        let defaults = serde_json::to_string(&AppSettings::default()).unwrap();
+        assert!(!defaults.contains("macos_appearance"), "{defaults}");
+        // Files written before the field existed still load unchanged.
+        let loaded: AppSettings = serde_json::from_str(r#"{"theme_mode":"light"}"#).unwrap();
+        assert_eq!(loaded.macos_appearance, None);
+        assert_eq!(loaded.theme_mode, ThemeMode::Light);
+        let chosen = AppSettings {
+            macos_appearance: Some(MacosAppearance::Dark),
+            ..AppSettings::default()
+        };
+        let text = serde_json::to_string(&chosen).unwrap();
+        assert!(text.contains(r#""macos_appearance":"dark""#), "{text}");
+        assert_eq!(serde_json::from_str::<AppSettings>(&text).unwrap(), chosen);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_bridge_preference_round_trips_and_legacy_settings_stay_off() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        std::fs::write(&path, r#"{"claude_enabled":true,"claude_cli_refresh_enabled":true,"claude_bridge_listener_enabled":true,"exe_claude_bridge_enabled":true}"#).unwrap();
+        let mut settings = load(&path).unwrap();
+        assert!(!settings.macos_claude_bridge_enabled);
+        settings.macos_claude_bridge_enabled = true;
+        save(&path, &settings).unwrap();
+        assert_eq!(load(&path).unwrap(), settings);
+        assert!(!sanitize_import(&settings).macos_claude_bridge_enabled);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn optional_codex_cli_override_is_absent_by_default_and_round_trips() {
+        let defaults = serde_json::to_string(&AppSettings::default()).unwrap();
+        assert!(!defaults.contains("macos_codex_executable_override"));
+        assert!(!defaults.contains("macos_claude_executable_override"));
+        let configured = AppSettings {
+            macos_codex_executable_override: Some("/Applications/Codex CLI/bin/codex".to_owned()),
+            macos_claude_executable_override: Some("/Users/example/.local/bin/claude".to_owned()),
+            ..AppSettings::default()
+        };
+        let text = serde_json::to_string(&configured).unwrap();
+        assert!(text.contains("macos_codex_executable_override"));
+        assert!(text.contains("macos_claude_executable_override"));
+        assert_eq!(
+            serde_json::from_str::<AppSettings>(&text).unwrap(),
+            configured
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_storage_requires_an_absolute_home_directory() {
+        assert_eq!(
+            macos_data_directory(Some(Path::new("/Users/example"))),
+            Some(PathBuf::from(
+                "/Users/example/Library/Application Support/Agent Usage Monitor"
+            ))
+        );
+        for home in [None, Some(Path::new("")), Some(Path::new("relative/home"))] {
+            assert!(macos_data_directory(home).is_none());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_settings_round_trip_in_a_new_data_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let path = macos_data_directory(Some(home.path()))
+            .unwrap()
+            .join(SETTINGS_FILE);
+        assert!(!path.parent().unwrap().exists());
+        assert_eq!(load(&path).unwrap(), AppSettings::factory_defaults());
+        let chosen = AppSettings {
+            theme_mode: ThemeMode::Light,
+            codex_enabled: false,
+            claude_enabled: true,
+            claude_cli_refresh_enabled: false,
+            ..AppSettings::default()
+        };
+        save(&path, &chosen).unwrap();
+        assert_eq!(load(&path).unwrap(), chosen);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_storage_reports_unavailable_and_invalid_paths() {
+        assert!(matches!(
+            save(Path::new(""), &AppSettings::default()),
+            Err(SettingsError::StorageUnavailable)
+        ));
+        let home = tempfile::tempdir().unwrap();
+        let directory = macos_data_directory(Some(home.path())).unwrap();
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(SETTINGS_FILE);
+        std::fs::create_dir(&path).unwrap();
+        assert!(matches!(load(&path), Err(SettingsError::Io(_))));
+        assert!(matches!(
+            save(&path, &AppSettings::default()),
+            Err(SettingsError::Io(_))
+        ));
+        assert!(path.is_dir());
+    }
+
     use agent_usage_monitor_core::{
         AlertKey, AlertSeverity, AlertStateStore, AlertWindow, AlertWindowState,
     };
@@ -653,6 +968,7 @@ mod tests {
             AlertWindowState {
                 reset_at: Some(1_800_000_000),
                 highest_severity: Some(AlertSeverity::Critical),
+                cycle_generation: 0,
             },
         );
         AlertStateStore::save(&old.join("alert-state.json"), &alert_state).unwrap();
@@ -711,9 +1027,10 @@ mod tests {
 
     #[test]
     fn store_and_exe_builds_use_separate_data_folders() {
-        let unpackaged = Path::new(r"C:\Users\u\AppData\Roaming\Agent Usage Monitor");
-        let local_state =
-            PathBuf::from(r"C:\Users\u\AppData\Local\Packages\Pfn_sfbqfhxtgjc58\LocalState");
+        let root = std::path::absolute("test-settings").unwrap();
+        let unpackaged = root.join("Roaming").join(UNPACKAGED_FOLDER);
+        let unpackaged = unpackaged.as_path();
+        let local_state = root.join("Packages").join("LocalState");
         // EXE builds: the existing path, exactly.
         assert_eq!(
             resolve_data_directory(PackageState::Unpackaged, unpackaged, || None),
@@ -752,7 +1069,7 @@ mod tests {
     fn without_storage_nothing_is_read_or_saved() {
         // The empty path stands for "no persistent storage".
         let none = Path::new("");
-        assert_eq!(load(none).unwrap(), AppSettings::default());
+        assert_eq!(load(none).unwrap(), AppSettings::factory_defaults());
         assert!(matches!(
             save(none, &AppSettings::default()),
             Err(SettingsError::StorageUnavailable)
@@ -767,10 +1084,18 @@ mod tests {
 
     #[test]
     fn only_confirmed_unpackaged_processes_write_the_exe_settings() {
-        let unpackaged = Path::new(r"C:\Roaming\Agent Usage Monitor");
+        let root = std::path::absolute("test-settings").unwrap();
+        let roaming = root.join("Roaming");
+        let unpackaged = roaming.join(UNPACKAGED_FOLDER);
+        let unpackaged = unpackaged.as_path();
         let exe_file = unpackaged.join("settings.json");
-        let exe_file_other_case = Path::new(r"c:\roaming\agent usage monitor\SETTINGS.json");
-        let store_file = Path::new(r"C:\Local\Packages\Pfn\LocalState\settings.json");
+        let exe_file_other_case = roaming
+            .join(UNPACKAGED_FOLDER.to_ascii_lowercase())
+            .join("SETTINGS.json");
+        let store_file = root
+            .join("Packages")
+            .join("LocalState")
+            .join("settings.json");
         assert!(write_allowed_for(
             PackageState::Unpackaged,
             &exe_file,
@@ -778,13 +1103,15 @@ mod tests {
         ));
         for state in [PackageState::Packaged, PackageState::Unknown] {
             assert!(!write_allowed_for(state, &exe_file, unpackaged));
-            assert!(!write_allowed_for(state, exe_file_other_case, unpackaged));
-            assert!(write_allowed_for(state, store_file, unpackaged));
+            assert!(!write_allowed_for(state, &exe_file_other_case, unpackaged));
+            assert!(write_allowed_for(state, &store_file, unpackaged));
         }
         // A sibling folder with a longer name is not "inside".
         assert!(write_allowed_for(
             PackageState::Packaged,
-            Path::new(r"C:\Roaming\Agent Usage Monitor 2\settings.json"),
+            &roaming
+                .join(format!("{UNPACKAGED_FOLDER} 2"))
+                .join("settings.json"),
             unpackaged
         ));
     }

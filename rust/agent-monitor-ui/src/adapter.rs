@@ -366,6 +366,17 @@ impl UiSnapshot {
         }
     }
 
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    pub(crate) fn notification_qa(providers: Vec<ProviderSnapshot>) -> Self {
+        Self {
+            providers,
+            demo: false,
+            loading: false,
+            claude_bridge_enabled: false,
+            claude_usage: ClaudeUsageSnapshot::default(),
+        }
+    }
+
     pub fn unavailable() -> Self {
         Self {
             providers: vec![empty_provider("codex"), empty_provider("claude")],
@@ -660,6 +671,9 @@ pub fn apply_config(
     window.invoke_apply_theme_palette();
     window.set_accent_color(crate::theme::system_accent_color());
     let icons = crate::provider_icons::local();
+    #[cfg(target_os = "macos")]
+    let light = system_light;
+    #[cfg(not(target_os = "macos"))]
     let light = settings.theme_mode == crate::settings::ThemeMode::Light;
     // Flyout marks are 14 logical px (14/18/21/28 device px at 100/125/150/200 %).
     let scale = slint::ComponentHandle::window(window).scale_factor();
@@ -682,6 +696,15 @@ pub fn apply_config(
 }
 
 pub(crate) fn theme_kind(mode: crate::settings::ThemeMode, _system_light: bool) -> i32 {
+    // macOS has exactly two appearances. The legacy mode is ignored there:
+    // `_system_light` already reflects the resolved native appearance. It is
+    // unused on the platforms with the three legacy themes.
+    #[cfg(target_os = "macos")]
+    {
+        let _ = mode;
+        return if _system_light { 2 } else { 0 };
+    }
+    #[cfg(not(target_os = "macos"))]
     match mode {
         crate::settings::ThemeMode::Graphite => 0,
         crate::settings::ThemeMode::BluishDark => 1,
@@ -956,6 +979,18 @@ mod tests {
         assert!(provider_ui(&snapshot, "claude", 1).plan.is_empty());
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_theme_kind_has_exactly_two_values_from_the_resolved_appearance() {
+        use crate::settings::ThemeMode;
+
+        for mode in [ThemeMode::Graphite, ThemeMode::BluishDark, ThemeMode::Light] {
+            assert_eq!(theme_kind(mode, true), 2);
+            assert_eq!(theme_kind(mode, false), 0);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn theme_kind_maps_exactly_three_modes() {
         use crate::settings::ThemeMode;
@@ -1452,6 +1487,12 @@ mod tests {
     #[test]
     fn claude_refresh_categories_survive_adapter_and_localize_separately_from_bridge_errors() {
         let failures = [
+            ClaudeRefreshFailure::InvalidOverride,
+            ClaudeRefreshFailure::PermissionDenied,
+            ClaudeRefreshFailure::UntrustedExecutable,
+            ClaudeRefreshFailure::UnsupportedExecutable,
+            ClaudeRefreshFailure::IncompatibleCli,
+            ClaudeRefreshFailure::DiscoveryFailure,
             ClaudeRefreshFailure::SpawnFailure,
             ClaudeRefreshFailure::NonzeroExit,
             ClaudeRefreshFailure::Timeout,

@@ -10,6 +10,28 @@ mod claude_statusline;
 mod flyout;
 mod installer_migration;
 mod localization;
+#[cfg(target_os = "macos")]
+mod macos_appearance;
+#[cfg(target_os = "macos")]
+mod macos_claude;
+#[cfg(target_os = "macos")]
+mod macos_codex;
+#[cfg(target_os = "macos")]
+mod macos_discovery;
+#[cfg(target_os = "macos")]
+mod macos_flyout;
+#[cfg(target_os = "macos")]
+mod macos_hover;
+#[cfg(target_os = "macos")]
+mod macos_instance;
+#[cfg(target_os = "macos")]
+mod macos_menu_bar;
+#[cfg(all(target_os = "macos", debug_assertions))]
+mod macos_notification_qa;
+#[cfg(target_os = "macos")]
+mod macos_shutdown;
+#[cfg(target_os = "macos")]
+mod macos_wake;
 mod notifications;
 mod packaged;
 mod provider_icons;
@@ -24,17 +46,25 @@ slint::include_modules!();
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+#[cfg(any(windows, target_os = "macos"))]
 use std::rc::Rc;
+#[cfg(target_os = "macos")]
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(not(target_os = "macos"))]
+use agent_usage_monitor_core::run_claude_status_pipe as run_claude_status_bridge;
+#[cfg(target_os = "macos")]
+use agent_usage_monitor_core::run_claude_status_socket as run_claude_status_bridge;
 use agent_usage_monitor_core::{
     AlertEngine, AlertEvent, AlertSettings, AlertStateStore, AlertWindow, ClaudeStatusLineSnapshot,
-    CodexAppServerClient, CodexClientConfig, CodexRateLimitProvider, ProviderError, ProviderState,
-    ProviderStatus, RateLimitProvider, run_claude_status_pipe,
+    ProviderError, ProviderState, ProviderStatus, RateLimitProvider,
 };
+#[cfg(not(target_os = "macos"))]
+use agent_usage_monitor_core::{CodexAppServerClient, CodexClientConfig, CodexRateLimitProvider};
 use localization::Locale;
 use settings::{AppSettings, Language, ThemeMode};
 use tokio::sync::{mpsc, watch};
@@ -58,6 +88,20 @@ static QA_ABOUT_PREVIEW: std::sync::Mutex<Option<AboutPreview>> = std::sync::Mut
 static QA_GEOMETRY: AtomicBool = AtomicBool::new(false);
 static SETTINGS_OPEN_PENDING: AtomicBool = AtomicBool::new(false);
 static UPDATE_STATUS: std::sync::Mutex<UpdateStatus> = std::sync::Mutex::new(UpdateStatus::Idle);
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+enum MacAuthorizationFeedback {
+    PermissionPending,
+    PermissionRequired,
+    Denied,
+    BannersDisabled,
+    PresentationDisabled,
+    Unavailable,
+    RequestFailed,
+}
+#[cfg(target_os = "macos")]
+static MACOS_NOTIFICATION_AUTH_STATUS: std::sync::Mutex<Option<MacAuthorizationFeedback>> =
+    std::sync::Mutex::new(None);
 static SETTINGS_MUTATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static SETTINGS_LAYOUT: std::sync::Mutex<SettingsLayoutSnapshot> =
     std::sync::Mutex::new(SettingsLayoutSnapshot::new());
@@ -65,8 +109,11 @@ thread_local! {
     static PREVIEW_WINDOW: RefCell<Option<slint::Weak<MainWindow>>> = const { RefCell::new(None) };
 }
 
+#[cfg(any(windows, test))]
 const SETTINGS_MARGIN_LOGICAL: f32 = 16.0;
+#[cfg(any(windows, test))]
 const SETTINGS_CAPTION_LOGICAL: f32 = 32.0;
+#[cfg(any(windows, test))]
 const SETTINGS_MIN_HEIGHT_LOGICAL: f32 = 420.0;
 
 #[cfg(any(debug_assertions, test))]
@@ -166,6 +213,7 @@ struct SettingsScreenSignature {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct SettingsLayoutSnapshot {
+    #[cfg(windows)]
     screen: Option<SettingsScreenSignature>,
     size_ownership: SettingsSizeOwnership,
 }
@@ -173,14 +221,15 @@ struct SettingsLayoutSnapshot {
 impl SettingsLayoutSnapshot {
     const fn new() -> Self {
         Self {
+            #[cfg(windows)]
             screen: None,
             size_ownership: SettingsSizeOwnership::new(),
         }
     }
 }
 
-/// Tracks whether the Settings size was chosen by the user. Only a native
-/// modal size loop that contains `WM_SIZING` counts: Windows sends
+/// Windows-only tracker for whether the Settings size was chosen by the user.
+/// Only a native modal size loop that contains `WM_SIZING` counts: Windows sends
 /// `WM_SIZING` solely while the user drags a border or sizes the window from
 /// the keyboard. App-requested `SetWindowPos` resizes (including Winit's
 /// asynchronous `set_size`), DPI changes, maximize and snap never send it, so
@@ -215,7 +264,7 @@ impl SettingsSizeOwnership {
     }
 
     /// `WM_EXITSIZEMOVE` with the final logical client size. Returns the
-    /// size recorded as user-selected, if this loop resized the window.
+    /// user-selected size if this Windows loop resized the window.
     fn exit_size_move(&mut self, client_logical: (f32, f32)) -> Option<(f32, f32)> {
         let user_resized = self.in_size_move && self.user_sizing_seen;
         self.in_size_move = false;
@@ -240,12 +289,14 @@ impl SettingsSizeOwnership {
 /// on the monitor under the cursor; a visible window is fitted on the monitor
 /// that contains it, so a post-show remeasure cannot follow the mouse to
 /// another display.
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsMonitor {
     Cursor,
     Window,
 }
 
+#[cfg(any(windows, test))]
 fn settings_fit_monitor(window_visible: bool) -> SettingsMonitor {
     if window_visible {
         SettingsMonitor::Window
@@ -254,6 +305,7 @@ fn settings_fit_monitor(window_visible: bool) -> SettingsMonitor {
     }
 }
 
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct SettingsGeometry {
     width: f32,
@@ -297,6 +349,11 @@ pub(crate) fn skip_redundant_resume_refresh(
             .is_some_and(|last| last <= now && now.saturating_sub(last) < RESUME_COALESCE_SECONDS)
 }
 
+#[cfg(target_os = "macos")]
+type RuntimeAlert = agent_usage_monitor_core::AlertCandidate;
+#[cfg(not(target_os = "macos"))]
+type RuntimeAlert = AlertEvent;
+
 struct AlertRuntime {
     engine: AlertEngine,
     /// `None` without persistent storage: alert state stays in memory.
@@ -319,15 +376,299 @@ impl AlertRuntime {
         snapshot: &adapter::UiSnapshot,
         settings: &AppSettings,
         now: i64,
-    ) -> Vec<AlertEvent> {
+    ) -> Vec<RuntimeAlert> {
         let _ = self.engine.set_settings(alert_settings(settings));
         let providers = snapshot.alert_providers(settings.codex_enabled, settings.claude_enabled);
+        #[cfg(not(target_os = "macos"))]
         let events = self.engine.refresh(&providers, now);
+        #[cfg(target_os = "macos")]
+        let events = self.engine.candidates(&providers, now);
         if let Some(path) = &self.state_path {
             let _ = AlertStateStore::save(path, self.engine.state());
         }
         events
     }
+
+    #[cfg(target_os = "macos")]
+    fn mark_accepted(&mut self, candidate: &RuntimeAlert) -> bool {
+        let accepted = self.engine.mark_accepted(candidate);
+        if accepted && let Some(path) = &self.state_path {
+            let _ = AlertStateStore::save(path, self.engine.state());
+        }
+        accepted
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_notification_feedback(
+    status: notifications::MacNotificationStatus,
+    labels: &localization::SettingsStrings,
+) -> Option<(&'static str, bool)> {
+    use notifications::MacNotificationStatus as Status;
+    match status {
+        Status::PermissionPending => Some((labels.notification_permission_pending, false)),
+        Status::PermissionRequired => Some((labels.notification_permission_required, true)),
+        Status::Denied => Some((labels.notification_denied, true)),
+        Status::BannersDisabled => Some((labels.notification_banners_disabled, false)),
+        Status::PresentationDisabled => Some((labels.notification_presentation_disabled, true)),
+        Status::Unavailable => Some((labels.notification_unavailable, true)),
+        Status::RequestFailed => Some((labels.notification_request_failed, true)),
+        Status::Failed => Some((labels.notification_failed, true)),
+        Status::Accepted | Status::PermissionRequestRequired | Status::Duplicate => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_authorization_feedback(
+    status: notifications::MacNotificationStatus,
+) -> Option<MacAuthorizationFeedback> {
+    use notifications::MacNotificationStatus as Status;
+    match status {
+        Status::PermissionPending => Some(MacAuthorizationFeedback::PermissionPending),
+        Status::PermissionRequired => Some(MacAuthorizationFeedback::PermissionRequired),
+        Status::Denied => Some(MacAuthorizationFeedback::Denied),
+        Status::BannersDisabled => Some(MacAuthorizationFeedback::BannersDisabled),
+        Status::PresentationDisabled => Some(MacAuthorizationFeedback::PresentationDisabled),
+        Status::Unavailable => Some(MacAuthorizationFeedback::Unavailable),
+        Status::RequestFailed => Some(MacAuthorizationFeedback::RequestFailed),
+        Status::Accepted
+        | Status::PermissionRequestRequired
+        | Status::Failed
+        | Status::Duplicate => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_authorization_feedback_copy(
+    status: MacAuthorizationFeedback,
+    labels: &localization::SettingsStrings,
+) -> (&'static str, bool) {
+    match status {
+        MacAuthorizationFeedback::PermissionPending => {
+            (labels.notification_permission_pending, false)
+        }
+        MacAuthorizationFeedback::PermissionRequired => {
+            (labels.notification_permission_required, true)
+        }
+        MacAuthorizationFeedback::Denied => (labels.notification_denied, true),
+        MacAuthorizationFeedback::BannersDisabled => (labels.notification_banners_disabled, false),
+        MacAuthorizationFeedback::PresentationDisabled => {
+            (labels.notification_presentation_disabled, true)
+        }
+        MacAuthorizationFeedback::Unavailable => (labels.notification_unavailable, true),
+        MacAuthorizationFeedback::RequestFailed => (labels.notification_request_failed, true),
+    }
+}
+
+/// Sticky feedback worth keeping on screen for the current authorization
+/// state. Nothing is shown while notifications are switched off.
+#[cfg(target_os = "macos")]
+fn macos_state_feedback(
+    status: notifications::MacNotificationStatus,
+    alerts_enabled: bool,
+) -> Option<MacAuthorizationFeedback> {
+    use notifications::MacNotificationStatus as Status;
+    if !alerts_enabled {
+        return None;
+    }
+    match status {
+        Status::PermissionRequired | Status::PermissionRequestRequired => {
+            Some(MacAuthorizationFeedback::PermissionRequired)
+        }
+        other => macos_authorization_feedback(other),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_feedback_offers_system_settings(feedback: MacAuthorizationFeedback) -> bool {
+    matches!(
+        feedback,
+        MacAuthorizationFeedback::Denied
+            | MacAuthorizationFeedback::BannersDisabled
+            | MacAuthorizationFeedback::PresentationDisabled
+            | MacAuthorizationFeedback::RequestFailed
+    )
+}
+
+/// Paints the notification row from the stored authorization feedback.
+#[cfg(target_os = "macos")]
+fn render_macos_alerts_row(window: &SettingsWindow, labels: &localization::SettingsStrings) {
+    let feedback = MACOS_NOTIFICATION_AUTH_STATUS
+        .lock()
+        .ok()
+        .and_then(|status| *status);
+    if let Some(feedback) = feedback {
+        let (text, error) = macos_authorization_feedback_copy(feedback, labels);
+        window.set_alerts_description(text.into());
+        window.set_alerts_error(error);
+        window.set_notification_settings_visible(macos_feedback_offers_system_settings(feedback));
+    } else {
+        window.set_alerts_description(labels.alerts_description.into());
+        window.set_alerts_error(false);
+        window.set_notification_settings_visible(false);
+    }
+    window.set_open_notification_settings_label(labels.open_notification_settings.into());
+}
+
+/// Stores and shows the authorization state read from macOS (Settings
+/// reopened, app activated, or the switch was just turned on/off).
+#[cfg(target_os = "macos")]
+fn apply_macos_authorization_state(
+    window: slint::Weak<SettingsWindow>,
+    locale: SharedLocale,
+    status: notifications::MacNotificationStatus,
+    alerts_enabled: bool,
+) {
+    if let Ok(mut current) = MACOS_NOTIFICATION_AUTH_STATUS.lock() {
+        *current = macos_state_feedback(status, alerts_enabled);
+    }
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(window) = window.upgrade() {
+            let labels = lock_locale(&locale).settings();
+            render_macos_alerts_row(&window, &labels);
+        }
+    });
+}
+
+/// Explicit test notification result. Accepted means macOS took the request;
+/// it cannot tell whether the banner was visible, so the text says so.
+#[cfg(target_os = "macos")]
+fn set_macos_test_feedback(
+    window: slint::Weak<SettingsWindow>,
+    locale: SharedLocale,
+    status: notifications::MacNotificationStatus,
+) {
+    use notifications::MacNotificationStatus as Status;
+    if !matches!(status, Status::Accepted | Status::Duplicate) {
+        set_macos_notification_feedback(window, locale, status);
+        return;
+    }
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(window) = window.upgrade() {
+            let labels = lock_locale(&locale).settings();
+            let text = if status == Status::Accepted {
+                labels.notification_test_sent
+            } else {
+                labels.notification_test_busy
+            };
+            window.set_alerts_description(text.into());
+            window.set_alerts_error(false);
+            window.set_notification_settings_visible(status == Status::Accepted);
+            window.set_open_notification_settings_label(labels.open_notification_settings.into());
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+const MACOS_NOTIFICATION_SETTINGS_URL: &str =
+    "x-apple.systempreferences:com.apple.Notifications-Settings.extension";
+
+#[cfg(target_os = "macos")]
+fn open_macos_notification_settings() {
+    std::thread::spawn(|| {
+        let result = std::process::Command::new("/usr/bin/open")
+            .arg(MACOS_NOTIFICATION_SETTINGS_URL)
+            .status();
+        if matches!(result, Ok(status) if status.success()) {
+            eprintln!("NOTIFY: opened macOS Notification Settings");
+        } else {
+            eprintln!("NOTIFY: could not open macOS Notification Settings");
+        }
+    });
+}
+
+/// Connects the Settings button to `opener` (the real one outside tests).
+#[cfg(target_os = "macos")]
+fn wire_open_notification_settings(window: &SettingsWindow, opener: impl Fn() + 'static) {
+    window.on_open_notification_settings(opener);
+}
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    /// Re-reads the macOS notification authorization without prompting.
+    static MACOS_NOTIFICATION_REFRESH: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+}
+
+#[cfg(target_os = "macos")]
+fn refresh_macos_notification_state() {
+    let refresh = MACOS_NOTIFICATION_REFRESH.with(|slot| slot.borrow().clone());
+    if let Some(refresh) = refresh {
+        refresh();
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn set_macos_notification_feedback(
+    window: slint::Weak<SettingsWindow>,
+    locale: SharedLocale,
+    status: notifications::MacNotificationStatus,
+) {
+    if status == notifications::MacNotificationStatus::Duplicate {
+        return;
+    }
+    if let Ok(mut current) = MACOS_NOTIFICATION_AUTH_STATUS.lock() {
+        if status == notifications::MacNotificationStatus::Accepted {
+            *current = None;
+        } else if let Some(feedback) = macos_authorization_feedback(status) {
+            *current = Some(feedback);
+        }
+    }
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(window) = window.upgrade() {
+            let labels = lock_locale(&locale).settings();
+            let feedback = if status == notifications::MacNotificationStatus::Accepted {
+                MACOS_NOTIFICATION_AUTH_STATUS
+                    .lock()
+                    .ok()
+                    .and_then(|current| *current)
+                    .map(|current| macos_authorization_feedback_copy(current, &labels))
+            } else {
+                macos_notification_feedback(status, &labels)
+            };
+            if let Some((text, error)) = feedback {
+                window.set_alerts_description(text.into());
+                window.set_alerts_error(error);
+            } else if status == notifications::MacNotificationStatus::Accepted {
+                window.set_alerts_description(labels.alerts_description.into());
+                window.set_alerts_error(false);
+            }
+            let offers_settings = MACOS_NOTIFICATION_AUTH_STATUS
+                .lock()
+                .ok()
+                .and_then(|current| *current)
+                .is_some_and(macos_feedback_offers_system_settings);
+            window.set_notification_settings_visible(offers_settings);
+            window.set_open_notification_settings_label(labels.open_notification_settings.into());
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn recheck_current_macos_alerts(
+    alerts: SharedAlerts,
+    snapshot: SharedSnapshot,
+    settings: SharedSettings,
+    locale: SharedLocale,
+    status_window: slint::Weak<SettingsWindow>,
+) {
+    let latest = match snapshot.lock() {
+        Ok(snapshot) => snapshot.clone(),
+        Err(_) => return,
+    };
+    let candidates = match alerts.lock() {
+        Ok(mut runtime) => runtime.refresh(&latest, &lock_settings(&settings), now_unix()),
+        Err(_) => return,
+    };
+    deliver_alerts(
+        &None,
+        candidates,
+        lock_locale(&locale),
+        alerts,
+        snapshot,
+        settings,
+        status_window,
+        locale,
+    );
 }
 
 fn alert_settings(settings: &AppSettings) -> AlertSettings {
@@ -383,14 +724,372 @@ fn alert_notification_copy(event: &AlertEvent, locale: Locale) -> (String, Strin
     (format!("{provider} · {window} · {severity}"), message)
 }
 
-fn deliver_alerts(notifier: &Option<tray::TrayNotifier>, events: Vec<AlertEvent>, locale: Locale) {
-    let Some(notifier) = notifier else {
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The shared entry point carries the Windows notifier and the macOS async recheck context"
+)]
+fn deliver_alerts(
+    notifier: &Option<tray::TrayNotifier>,
+    events: Vec<RuntimeAlert>,
+    locale: Locale,
+    alerts: SharedAlerts,
+    current_snapshot: SharedSnapshot,
+    settings: SharedSettings,
+    status_window: slint::Weak<SettingsWindow>,
+    status_locale: SharedLocale,
+) {
+    #[cfg(windows)]
+    {
+        let _ = (
+            alerts,
+            current_snapshot,
+            settings,
+            status_window,
+            status_locale,
+        );
+        let Some(notifier) = notifier else { return };
+        for event in events {
+            let (title, message) = alert_notification_copy(&event, locale);
+            notifier.notify(&title, &message, event.popup_duration_seconds);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = notifier;
+        for candidate in events {
+            let alerts = alerts.clone();
+            let current_snapshot = current_snapshot.clone();
+            let settings = settings.clone();
+            let locale_for_retry = status_locale.clone();
+            let status_window = status_window.clone();
+            let status_locale = status_locale.clone();
+            let event = candidate.event.clone();
+            let (title, message) = alert_notification_copy(&event, locale);
+            let identifier = mac_notification_identifier(&event);
+            let scope = mac_notification_scope(&event);
+            if slint::invoke_from_event_loop(move || {
+                notifications::show_macos(title, message, identifier, scope, move |outcome| {
+                    #[cfg(all(target_os = "macos", debug_assertions))]
+                    qa_notification_log(&format!(
+                        "QA_NOTIFY_OUTCOME: provider={} window={:?} severity={:?} status={outcome:?}",
+                        candidate.event.key.provider_id,
+                        candidate.event.key.window,
+                        candidate.event.severity,
+                    ));
+                    if matches!(
+                        outcome,
+                        notifications::MacNotificationStatus::Accepted
+                            | notifications::MacNotificationStatus::BannersDisabled
+                    ) {
+                        set_macos_notification_feedback(
+                            status_window.clone(),
+                            status_locale.clone(),
+                            outcome,
+                        );
+                        let accepted = if let Ok(mut runtime) = alerts.lock() {
+                            runtime.mark_accepted(&candidate)
+                        } else {
+                            false
+                        };
+                        return accepted.then_some(move || {
+                            let _ = slint::invoke_from_event_loop(move || {
+                                recheck_current_macos_alerts(
+                                    alerts,
+                                    current_snapshot,
+                                    settings,
+                                    locale_for_retry,
+                                    status_window,
+                                );
+                            });
+                        });
+                    }
+                    set_macos_notification_feedback(status_window, status_locale, outcome);
+                    None
+                });
+            })
+            .is_err()
+            {
+                eprintln!("NOTIFY: macOS event loop unavailable; notification dropped");
+            }
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = (
+        notifier,
+        events,
+        locale,
+        alerts,
+        current_snapshot,
+        settings,
+        status_window,
+        status_locale,
+    );
+}
+
+#[cfg(all(target_os = "macos", debug_assertions))]
+fn start_qa_notification_sequence(
+    alerts: SharedAlerts,
+    current: SharedSnapshot,
+    config: SharedSettings,
+    locale: SharedLocale,
+    main_window: slint::Weak<MainWindow>,
+    status_window: slint::Weak<SettingsWindow>,
+) {
+    use agent_usage_monitor_core::{ProviderSnapshot, RateLimitSnapshot, RateLimitWindow};
+
+    let started_at = now_unix();
+    let primary_cycle_one = started_at + 7_200;
+    let weekly_cycle_one = started_at + 3 * 86_400;
+    let primary_cycle_two = primary_cycle_one + 3_600;
+    let weekly_cycle_two = weekly_cycle_one + 3_600;
+    let steps = [
+        (
+            "primary_warning",
+            50.0,
+            55.0,
+            90.0,
+            90.0,
+            primary_cycle_one,
+            weekly_cycle_one,
+        ),
+        (
+            "duplicate_primary_warning",
+            50.0,
+            55.0,
+            90.0,
+            90.0,
+            primary_cycle_one,
+            weekly_cycle_one,
+        ),
+        (
+            "primary_critical",
+            15.0,
+            10.0,
+            90.0,
+            90.0,
+            primary_cycle_one,
+            weekly_cycle_one,
+        ),
+        (
+            "duplicate_primary_critical",
+            15.0,
+            10.0,
+            90.0,
+            90.0,
+            primary_cycle_one,
+            weekly_cycle_one,
+        ),
+        (
+            "weekly_warning",
+            90.0,
+            90.0,
+            50.0,
+            55.0,
+            primary_cycle_one,
+            weekly_cycle_one,
+        ),
+        (
+            "duplicate_weekly_warning",
+            90.0,
+            90.0,
+            50.0,
+            55.0,
+            primary_cycle_one,
+            weekly_cycle_one,
+        ),
+        (
+            "reset_recovery",
+            90.0,
+            90.0,
+            90.0,
+            90.0,
+            primary_cycle_two,
+            weekly_cycle_two,
+        ),
+        (
+            "rearmed_primary_warning",
+            50.0,
+            55.0,
+            90.0,
+            90.0,
+            primary_cycle_two,
+            weekly_cycle_two,
+        ),
+        (
+            "duplicate_rearmed_warning",
+            50.0,
+            55.0,
+            90.0,
+            90.0,
+            primary_cycle_two,
+            weekly_cycle_two,
+        ),
+    ];
+
+    qa_notification_log(&format!(
+        "QA_NOTIFICATION_SEQUENCE: steps={} interval_seconds=3 providers=codex,claude; live providers disabled",
+        steps.len()
+    ));
+    if let Some(window) = main_window.upgrade() {
+        let _ = window.window().hide();
+    }
+    if let Some(window) = status_window.upgrade() {
+        let _ = window.window().hide();
+    }
+    let main_window_to_hide = main_window.clone();
+    let status_window_to_hide = status_window.clone();
+    slint::Timer::single_shot(Duration::from_millis(750), move || {
+        let main_hidden = if let Some(window) = main_window_to_hide.upgrade() {
+            let _ = window.window().hide();
+            !window.window().is_visible()
+        } else {
+            true
+        };
+        let settings_hidden = if let Some(window) = status_window_to_hide.upgrade() {
+            let _ = window.window().hide();
+            !window.window().is_visible()
+        } else {
+            true
+        };
+        qa_notification_log(&format!(
+            "QA_WINDOWS: main_hidden={main_hidden} settings_hidden={settings_hidden}"
+        ));
+    });
+    thread::spawn(move || {
+        for (
+            index,
+            (
+                name,
+                codex_primary,
+                claude_primary,
+                codex_weekly,
+                claude_weekly,
+                primary_reset,
+                weekly_reset,
+            ),
+        ) in steps.into_iter().enumerate()
+        {
+            thread::sleep(Duration::from_secs(3));
+            let now = now_unix();
+            let window = |remaining: f64, duration, resets_at| RateLimitWindow {
+                used_percent: 100.0 - remaining,
+                window_duration_mins: Some(duration),
+                resets_at: Some(resets_at),
+            };
+            let provider = |provider_id: &str, primary: f64, weekly: f64| ProviderSnapshot {
+                provider_id: provider_id.into(),
+                status: ProviderStatus::Available,
+                version: None,
+                limits: vec![RateLimitSnapshot {
+                    limit_id: None,
+                    limit_name: None,
+                    primary: Some(window(primary, 300, primary_reset)),
+                    secondary: Some(window(weekly, 10_080, weekly_reset)),
+                    plan_type: Some("Synthetic QA".into()),
+                    rate_limit_reached_type: None,
+                }],
+                last_success_unix_seconds: Some(now),
+                error: None,
+            };
+            let snapshot = adapter::UiSnapshot::notification_qa(vec![
+                provider("codex", codex_primary, codex_weekly),
+                provider("claude", claude_primary, claude_weekly),
+            ]);
+            let step_alerts = alerts.clone();
+            let step_current = current.clone();
+            let step_config = config.clone();
+            let step_locale = locale.clone();
+            let step_window = status_window.clone();
+            if slint::invoke_from_event_loop(move || {
+                if let Ok(mut current) = step_current.lock() {
+                    *current = snapshot.clone();
+                }
+                let candidates = match step_alerts.lock() {
+                    Ok(mut runtime) => {
+                        runtime.refresh(&snapshot, &lock_settings(&step_config), now)
+                    }
+                    Err(_) => {
+                        qa_notification_log(&format!(
+                            "QA_ALERT_STEP: index={} name={} result=lock_failed",
+                            index + 1,
+                            name
+                        ));
+                        return;
+                    }
+                };
+                qa_notification_log(&format!(
+                    "QA_ALERT_STEP: index={} name={} candidates={}",
+                    index + 1,
+                    name,
+                    candidates.len()
+                ));
+                deliver_alerts(
+                    &None,
+                    candidates,
+                    lock_locale(&step_locale),
+                    step_alerts,
+                    step_current,
+                    step_config,
+                    step_window,
+                    step_locale,
+                );
+            })
+            .is_err()
+            {
+                qa_notification_log(&format!(
+                    "QA_ALERT_STEP: index={} name={} result=event_loop_unavailable",
+                    index + 1,
+                    name
+                ));
+                return;
+            }
+        }
+        qa_notification_log("QA_NOTIFICATION_SEQUENCE: complete");
+    });
+}
+
+#[cfg(all(target_os = "macos", debug_assertions))]
+fn qa_notification_log(message: &str) {
+    use std::io::Write;
+
+    eprintln!("{message}");
+    let Some(directory) = settings::settings_directory() else {
         return;
     };
-    for event in events {
-        let (title, message) = alert_notification_copy(&event, locale);
-        notifier.notify(&title, &message, event.popup_duration_seconds);
+    let _ = std::fs::create_dir_all(&directory);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(directory.join("qa-notification-sequence.log"))
+    {
+        let _ = writeln!(file, "{message}");
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn mac_notification_identifier(event: &AlertEvent) -> String {
+    let window = match event.key.window {
+        AlertWindow::FiveHour => "five-hour",
+        AlertWindow::Weekly => "weekly",
+    };
+    let severity = match event.severity {
+        agent_usage_monitor_core::AlertSeverity::Warning => "warning",
+        agent_usage_monitor_core::AlertSeverity::Critical => "critical",
+        agent_usage_monitor_core::AlertSeverity::Exhausted => "exhausted",
+    };
+    format!("aum.{}.{}.{severity}", event.key.provider_id, window)
+}
+
+#[cfg(target_os = "macos")]
+fn mac_notification_scope(event: &AlertEvent) -> String {
+    format!(
+        "aum.{}.{}",
+        event.key.provider_id,
+        match event.key.window {
+            AlertWindow::FiveHour => "five-hour",
+            AlertWindow::Weekly => "weekly",
+        }
+    )
 }
 
 fn queue_manual_refresh(
@@ -443,13 +1142,438 @@ struct WorkerUiContext {
     notifier: Option<tray::TrayNotifier>,
 }
 
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MacosSettingsStorage {
+    Ready,
+    Unreadable,
+    Unavailable,
+    SaveFailed,
+}
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    static MACOS_SETTINGS_STORAGE: std::cell::Cell<MacosSettingsStorage> =
+        const { std::cell::Cell::new(MacosSettingsStorage::Ready) };
+}
+
+#[cfg(target_os = "macos")]
+fn macos_storage_warning(labels: &localization::SettingsStrings) -> &'static str {
+    match MACOS_SETTINGS_STORAGE.get() {
+        MacosSettingsStorage::Ready => "",
+        MacosSettingsStorage::Unreadable => labels.macos_settings_unreadable,
+        MacosSettingsStorage::Unavailable => labels.macos_storage_unavailable,
+        MacosSettingsStorage::SaveFailed => labels.macos_settings_save_failed,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn quit_on_macos_window_close(window: &slint::Window) {
+    window.on_close_requested(|| {
+        let _ = slint::quit_event_loop();
+        slint::CloseRequestResponse::HideWindow
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn load_macos_settings(path: PathBuf) -> (AppSettings, PathBuf, MacosSettingsStorage) {
+    if path.as_os_str().is_empty() {
+        return (
+            AppSettings::factory_defaults(),
+            path,
+            MacosSettingsStorage::Unavailable,
+        );
+    }
+    match settings::load(&path) {
+        Ok(settings) => (settings, path, MacosSettingsStorage::Ready),
+        Err(error) => {
+            eprintln!(
+                "SETTINGS: {} could not be loaded: {error:#}; settings writes are disabled for this session",
+                path.display()
+            );
+            let storage = if path.symlink_metadata().is_ok() {
+                MacosSettingsStorage::Unreadable
+            } else {
+                MacosSettingsStorage::Unavailable
+            };
+            (AppSettings::factory_defaults(), PathBuf::new(), storage)
+        }
+    }
+}
+
+/// Debug-only native probe for the window-surface sampler (it needs the main
+/// thread, so it cannot be an ordinary unit test). For Light and Dark and for
+/// several window colour spaces it runs the real sampler and checks that the
+/// sRGB result is the same whatever space the bitmap was rendered in, and that
+/// the default-space result equals what the app uses as its window colour.
+/// Per-window colour spaces only; no preference is changed.
+/// Enabled with `--qa-surface-probe` together with `--qa-snapshot`.
+#[cfg(all(debug_assertions, target_os = "macos"))]
+fn qa_surface_probe() {
+    use objc2_app_kit::{
+        NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSColorSpace,
+    };
+    let Some(mtm) = objc2_foundation::MainThreadMarker::new() else {
+        return;
+    };
+    let mut ok = true;
+    for (label, name) in [
+        ("light", unsafe { NSAppearanceNameAqua }),
+        ("dark", unsafe { NSAppearanceNameDarkAqua }),
+    ] {
+        let Some(appearance) = NSAppearance::appearanceNamed(name) else {
+            ok = false;
+            continue;
+        };
+        let spaces = [
+            ("default", None),
+            ("sRGB", Some(NSColorSpace::sRGBColorSpace())),
+            ("DisplayP3", Some(NSColorSpace::displayP3ColorSpace())),
+            ("AdobeRGB", Some(NSColorSpace::adobeRGB1998ColorSpace())),
+            ("GenericRGB", Some(NSColorSpace::genericRGBColorSpace())),
+            ("DeviceRGB", Some(NSColorSpace::deviceRGBColorSpace())),
+        ];
+        let mut reference: Option<[u8; 4]> = None;
+        for (space_name, space) in spaces {
+            match macos_appearance::sample_window_surface_in(mtm, &appearance, space.as_deref()) {
+                Ok(color) => {
+                    let bytes = color.to_bytes();
+                    let reference = *reference.get_or_insert(bytes);
+                    let agree = bytes[..3]
+                        .iter()
+                        .zip(&reference[..3])
+                        .all(|(a, b)| a.abs_diff(*b) <= 1);
+                    ok &= agree;
+                    eprintln!(
+                        "QA_SURFACE: {label} window-space={space_name} srgb={:?} agrees-with-default={agree}",
+                        &bytes[..3]
+                    );
+                }
+                Err(reason) => {
+                    ok = false;
+                    eprintln!("QA_SURFACE: {label} window-space={space_name} rejected: {reason}");
+                }
+            }
+        }
+        if let Some(resolved) = macos_appearance::resolve_in(&appearance).and_then(|r| {
+            macos_appearance::sample_window_surface(mtm, &appearance)
+                .ok()
+                .map(|s| r.with_surface(s))
+        }) {
+            eprintln!(
+                "QA_SURFACE: {label} palette window-background={:?}",
+                &resolved.colors.window_background.to_bytes()[..3]
+            );
+        }
+    }
+    eprintln!("QA_SURFACE_RESULT: {}", if ok { "ok" } else { "MISMATCH" });
+}
+
+/// Debug-only: renders the Usage window with several Typography families and
+/// logs a hash of each rendering. Equal hashes mean Slint resolved the same
+/// face; this is how the font resolution is verified at runtime.
+/// Enabled with `--qa-font-probe` together with `--qa-snapshot`.
+#[cfg(all(debug_assertions, target_os = "macos"))]
+fn qa_font_probe() {
+    use std::hash::{Hash, Hasher};
+    let windows = MACOS_THEME_WINDOWS.with(|windows| windows.borrow().clone());
+    let Some((main, _, _)) = windows else {
+        return;
+    };
+    let Some(main) = main.upgrade() else {
+        return;
+    };
+    for family in [
+        "",
+        "System Font",
+        ".AppleSystemUIFont",
+        "Nonexistent Family XYZ",
+        "Helvetica",
+        "Helvetica Neue",
+    ] {
+        main.global::<Typography>().set_family(family.into());
+        let Ok(buffer) = main.window().take_snapshot() else {
+            continue;
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        buffer.as_bytes().hash(&mut hasher);
+        eprintln!("QA_FONT: family={family:?} hash={:016x}", hasher.finish());
+    }
+    main.global::<Typography>().set_family("".into());
+}
+
+/// Debug-only macOS QA aid: renders the real Usage and Settings windows with
+/// Slint's own renderer into `<directory>/<name>-<appearance>.png`. It captures
+/// the Slint content (not the native title bar) and needs no Screen Recording
+/// permission. Enabled with `--qa-snapshot=<directory>`.
+#[cfg(all(debug_assertions, target_os = "macos"))]
+fn qa_snapshot_windows(directory: &Path, appearance: &str) {
+    let windows = MACOS_THEME_WINDOWS.with(|windows| windows.borrow().clone());
+    let Some((main, preview, panel)) = windows else {
+        return;
+    };
+    let write = |name: &str, window: &slint::Window| {
+        let Ok(buffer) = window.take_snapshot() else {
+            eprintln!("QA_SNAPSHOT: {name} could not be rendered");
+            return;
+        };
+        let path = directory.join(format!("{name}-{appearance}.png"));
+        let Ok(file) = std::fs::File::create(&path) else {
+            return;
+        };
+        let mut encoder = png::Encoder::new(file, buffer.width(), buffer.height());
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        if let Ok(mut writer) = encoder.write_header() {
+            let _ = writer.write_image_data(buffer.as_bytes());
+        }
+        eprintln!("QA_SNAPSHOT: wrote {}", path.display());
+    };
+    if let Some(main) = main.upgrade() {
+        write("usage", main.window());
+    }
+    if let Some(preview) = preview.upgrade() {
+        write("preview", preview.window());
+    }
+    if let Some(panel) = panel.upgrade() {
+        // Every Settings page, in the same window, at the same size.
+        for (tab, name) in ["general", "notifications", "about"]
+            .into_iter()
+            .enumerate()
+        {
+            panel.invoke_select_settings_tab(tab as i32);
+            write(&format!("settings-{name}"), panel.window());
+        }
+        panel.invoke_select_settings_tab(0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+static MACOS_NATIVE_LIGHT: AtomicBool = AtomicBool::new(false);
+#[cfg(all(debug_assertions, target_os = "macos"))]
+static QA_SNAPSHOT_DIRECTORY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    /// Windows that receive the native palette (UI thread only).
+    static MACOS_THEME_WINDOWS: RefCell<
+        Option<(slint::Weak<MainWindow>, slint::Weak<MainWindow>, slint::Weak<SettingsWindow>)>,
+    > = const { RefCell::new(None) };
+    /// The preference last applied to `NSApp` (see `macos_sync_appearance`).
+    static MACOS_APPLIED_PREFERENCE: std::cell::Cell<Option<settings::MacosAppearance>> =
+        const { std::cell::Cell::new(None) };
+    /// What was last pushed, so a duplicate system notification repaints nothing.
+    static MACOS_LAST_RESOLVED: RefCell<Option<macos_appearance::Resolved>> =
+        const { RefCell::new(None) };
+}
+
+/// Settings keeps its resizable native frame; minimize and zoom/full screen
+/// are disabled so only the Close button remains active.
+#[cfg(target_os = "macos")]
+fn macos_restrict_window_buttons(window: &slint::Window) {
+    use slint::winit_030::{WinitWindowAccessor, winit::window::WindowButtons};
+    window.with_winit_window(|native| native.set_enabled_buttons(WindowButtons::CLOSE));
+}
+
+/// Pushes one resolved appearance to the Usage, preview and Settings windows.
+#[cfg(target_os = "macos")]
+fn macos_push_native(resolved: &macos_appearance::Resolved, kind: i32) {
+    let palette = resolved.palette();
+    MACOS_THEME_WINDOWS.with(|windows| {
+        let windows = windows.borrow();
+        let Some((main, preview, panel)) = windows.as_ref() else {
+            return;
+        };
+        for window in [main, preview].into_iter().filter_map(slint::Weak::upgrade) {
+            window.set_native_appearance(true);
+            window.set_native_palette(palette.clone());
+            window.set_theme_kind(kind);
+            window.invoke_apply_theme_palette();
+        }
+        if let Some(panel) = panel.upgrade() {
+            panel.set_native_appearance(true);
+            panel.set_native_palette(palette.clone());
+            panel.set_theme_kind(kind);
+            panel.invoke_apply_theme_palette();
+        }
+    });
+}
+
+/// Applies the user's preference to AppKit, resolves the native colours for the
+/// effective appearance and pushes them to every window. Returns `true` when
+/// the resolved appearance or any system colour changed. UI thread only.
+#[cfg(target_os = "macos")]
+fn macos_sync_appearance(settings: &AppSettings) -> bool {
+    let Some(mtm) = objc2_foundation::MainThreadMarker::new() else {
+        return false;
+    };
+    // Only touch NSApp when the preference actually changed: assigning an
+    // appearance, even an equal one, makes `effectiveAppearance` notify, and
+    // the observer calls this function again.
+    let preference =
+        settings::MacosAppearance::resolve(settings.macos_appearance, settings.theme_mode);
+    if MACOS_APPLIED_PREFERENCE.with(|applied| applied.get() != Some(preference)) {
+        macos_appearance::apply_preference(mtm, preference);
+        MACOS_APPLIED_PREFERENCE.with(|applied| applied.set(Some(preference)));
+    }
+    let Some(resolved) = macos_appearance::resolve(mtm) else {
+        eprintln!("APPEARANCE: AppKit colours could not be resolved");
+        return false;
+    };
+    if MACOS_LAST_RESOLVED.with(|last| last.borrow().as_ref() == Some(&resolved)) {
+        return false;
+    }
+    MACOS_NATIVE_LIGHT.store(resolved.light, Ordering::Release);
+    macos_push_native(
+        &resolved,
+        adapter::theme_kind(settings.theme_mode, resolved.light),
+    );
+    eprintln!(
+        "APPEARANCE: resolved {} from AppKit, window surface {:?}",
+        if resolved.light { "Light" } else { "Dark" },
+        &resolved.colors.window_background.to_bytes()[..3]
+    );
+    MACOS_LAST_RESOLVED.with(|last| *last.borrow_mut() = Some(resolved));
+    true
+}
+
+#[cfg(all(target_os = "macos", any(debug_assertions, test)))]
+fn validate_synthetic_settings(path: &Path, fixture: &Path) -> Result<(), &'static str> {
+    let settings = settings::load(path).map_err(|_| "settings_invalid")?;
+    if !fixture.is_absolute()
+        || !fixture.is_file()
+        || fixture.canonicalize().ok().as_deref() != Some(fixture)
+        || settings
+            .macos_codex_executable_override
+            .as_deref()
+            .map(Path::new)
+            != Some(fixture)
+    {
+        return Err("fixture_override_invalid");
+    }
+    if !settings.codex_enabled
+        || settings.claude_enabled
+        || settings.claude_cli_refresh_enabled
+        || settings.macos_claude_bridge_enabled
+        || settings.automatic_update_checks_enabled
+        || settings.alerts_enabled
+    {
+        return Err("synthetic_settings_required");
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    let qa_notification_sequence = args.iter().any(|arg| arg == "--qa-notification-sequence");
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    let qa_notification_profile = if qa_notification_sequence {
+        match macos_notification_qa::validate(&args) {
+            Ok(profile) => Some(profile),
+            Err(error) => {
+                eprintln!("QA_NOTIFICATION_SEQUENCE: refused before startup: {error}");
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(all(target_os = "macos", not(debug_assertions)))]
+    if args.iter().any(|arg| arg == "--qa-notification-sequence") {
+        eprintln!("--qa-notification-sequence is unavailable in release builds.");
+        return Ok(());
+    }
+
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    if let Some(fixture) = args
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--qa-validate-synthetic-settings="))
+    {
+        let result = settings::settings_path()
+            .ok_or("settings_unavailable")
+            .and_then(|path| validate_synthetic_settings(&path, Path::new(fixture)));
+        match result {
+            Ok(()) => eprintln!("QA_SYNTHETIC_SETTINGS: valid"),
+            Err(reason) => {
+                eprintln!("QA_SYNTHETIC_SETTINGS: {reason}");
+                std::process::exit(2);
+            }
+        }
+        return Ok(());
+    }
+
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    if args.iter().any(|arg| arg == "--qa-claude-discovery") {
+        let discovery = macos_claude::MacosClaudeDiscovery::new(None);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| slint::PlatformError::OtherError(error.to_string().into()))?;
+        return match runtime.block_on(discovery.diagnose(CancellationToken::new())) {
+            Ok(result) => {
+                eprintln!(
+                    "CLAUDE_QA_DISCOVERY: selected source={} version={} architecture={} discovery_ms={} cache_reused={} cache_ms={}",
+                    result.source,
+                    result.version.as_deref().unwrap_or("not-reported"),
+                    result.architecture,
+                    result.discovery_ms,
+                    result.cache_reused,
+                    result.cache_ms,
+                );
+                Ok(())
+            }
+            Err(failure) => {
+                eprintln!(
+                    "CLAUDE_QA_DISCOVERY: result=failed category={}",
+                    failure.category()
+                );
+                std::process::exit(2);
+            }
+        };
+    }
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    if args.iter().any(|arg| arg == "--qa-codex-discovery") {
+        let provider = macos_codex::MacosCodexRateLimitProvider::new(None);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| slint::PlatformError::OtherError(error.to_string().into()))?;
+        return match runtime.block_on(provider.discover_only(CancellationToken::new())) {
+            Ok((source, architecture)) => {
+                eprintln!(
+                    "CODEX_QA_DISCOVERY: selected source={} architecture={}",
+                    source, architecture
+                );
+                Ok(())
+            }
+            Err(error) => {
+                eprintln!("CODEX_QA_DISCOVERY: {}", error.code);
+                std::process::exit(2);
+            }
+        };
+    }
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    if args.iter().any(|arg| arg == "--qa-codex-once") {
+        return match run_one_shot_codex_qa() {
+            Ok(()) => {
+                eprintln!("CODEX_QA_ONE_SHOT: result=success");
+                Ok(())
+            }
+            Err(category) => {
+                eprintln!("CODEX_QA_ONE_SHOT: result=failed category={category}");
+                std::process::exit(1);
+            }
+        };
+    }
     #[cfg(debug_assertions)]
     let qa_isolated = args.iter().any(|arg| arg == "--qa-isolated");
     #[cfg(not(debug_assertions))]
     let qa_isolated = false;
+    #[cfg(not(all(target_os = "macos", debug_assertions)))]
+    let qa_notification_sequence = false;
     QA_ISOLATED.store(qa_isolated, Ordering::Release);
+    let macos_background = cfg!(target_os = "macos") && !qa_isolated;
     #[cfg(debug_assertions)]
     QA_GEOMETRY.store(
         qa_isolated && args.iter().any(|arg| arg == "--qa-geometry"),
@@ -503,26 +1627,75 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     if usize::from(demo_mode) + usize::from(live_mode) + usize::from(empty_mode) > 1
         || (claude_bridge_enabled && (demo_mode || empty_mode))
+        || (qa_notification_sequence
+            && (qa_isolated || demo_mode || live_mode || empty_mode || claude_bridge_enabled))
     {
-        eprintln!("Choose only one mode: --live, --demo, or --empty.");
+        eprintln!(
+            "Choose one application mode and keep notification QA isolated from live integrations."
+        );
         return Ok(());
     }
-    let use_live = live_mode || (!demo_mode && !empty_mode);
+    #[cfg(target_os = "macos")]
+    let _macos_instance_guard = match macos_instance::InstanceGuard::acquire(qa_isolated) {
+        Ok(Some(guard)) => guard,
+        Ok(None) => {
+            eprintln!("INSTANCE: another AUM instance already owns this user session");
+            return Ok(());
+        }
+        Err(error) => {
+            eprintln!("INSTANCE: could not establish the per-user lock: {error}");
+            return Ok(());
+        }
+    };
+    #[cfg(target_os = "macos")]
+    if !qa_isolated {
+        let mtm = objc2_foundation::MainThreadMarker::new()
+            .expect("application startup must run on the main thread");
+        macos_menu_bar::MacosMenuBar::set_accessory_policy(mtm)
+            .map_err(|error| slint::PlatformError::OtherError(error.into()))?;
+    }
+    let use_live = !qa_notification_sequence && (live_mode || (!demo_mode && !empty_mode));
     // Empty path = no persistent storage (Store data folder unavailable or
     // unknown identity): defaults in memory, every save refused and reported
     // in Settings. Never a %TEMP% or EXE-folder fallback.
-    let data_directory = settings::settings_directory();
-    let settings_path = settings::settings_path().unwrap_or_default();
+    let data_directory = {
+        #[cfg(all(target_os = "macos", debug_assertions))]
+        {
+            if qa_isolated {
+                None
+            } else if let Some(profile) = qa_notification_profile.as_ref() {
+                Some(profile.settings_directory.clone())
+            } else {
+                settings::settings_directory()
+            }
+        }
+        #[cfg(not(all(target_os = "macos", debug_assertions)))]
+        {
+            if cfg!(target_os = "macos") && qa_isolated {
+                None
+            } else {
+                settings::settings_directory()
+            }
+        }
+    };
+    let settings_path = if data_directory.is_some() {
+        settings::settings_path().unwrap_or_default()
+    } else {
+        PathBuf::new()
+    };
     // The legacy "Agent Monitor" folder belongs to old EXE builds only. The
     // Store build never migrates automatically; it offers an explicit import.
-    if let Some(directory) = data_directory
-        .as_ref()
-        .filter(|_| packaged::is_confirmed_unpackaged())
+    if !cfg!(target_os = "macos")
+        && let Some(directory) = data_directory
+            .as_ref()
+            .filter(|_| packaged::is_confirmed_unpackaged())
         && settings::migrate_legacy_data(&settings::legacy_settings_directory(), directory).is_err()
     {
         eprintln!("Settings migration could not complete; existing data was retained.");
     }
-    if let Some(directory) = data_directory.as_ref().filter(|_| packaged::is_packaged()) {
+    if !cfg!(target_os = "macos")
+        && let Some(directory) = data_directory.as_ref().filter(|_| packaged::is_packaged())
+    {
         // Checked once (read-only) at launch; the row also disappears as soon
         // as the Store build has its own settings file.
         let _ = STORE_IMPORT_SOURCE_VALID.set(settings::import_available(
@@ -530,23 +1703,60 @@ fn main() -> Result<(), slint::PlatformError> {
             directory,
         ));
     }
-    let loaded_settings_result = settings::load(&settings_path);
-    let migration_can_persist = loaded_settings_result.is_ok() || !settings_path.exists();
-    let mut loaded_settings = loaded_settings_result.unwrap_or_default();
-    let mut autostart_reconciliation_allowed = migration_can_persist;
-    if !qa_isolated && migration_can_persist && packaged::is_confirmed_unpackaged() {
-        match installer_migration::consume_pending(&mut loaded_settings, &settings_path) {
-            Ok(true) => eprintln!("INSTALLER_MIGRATION: completed legacy bridge opt-in migration"),
-            Ok(false) => {}
-            Err(error) => {
-                eprintln!("INSTALLER_MIGRATION: migration remains pending: {error}");
-                autostart_reconciliation_allowed = false;
+    #[cfg(target_os = "macos")]
+    let (config, settings_path) = {
+        #[cfg(debug_assertions)]
+        let settings_path = qa_notification_profile
+            .as_ref()
+            .map(|profile| profile.settings_directory.join("settings.json"))
+            .unwrap_or(settings_path);
+        let (loaded, path, storage) = load_macos_settings(settings_path);
+        MACOS_SETTINGS_STORAGE.set(storage);
+        (Arc::new(Mutex::new(loaded)), path)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let config: SharedSettings = {
+        let loaded_settings_result = settings::load(&settings_path);
+        let migration_can_persist = loaded_settings_result.is_ok() || !settings_path.exists();
+        let mut loaded_settings = loaded_settings_result.unwrap_or_default();
+        let mut autostart_reconciliation_allowed = migration_can_persist;
+        if !qa_isolated && migration_can_persist && packaged::is_confirmed_unpackaged() {
+            match installer_migration::consume_pending(&mut loaded_settings, &settings_path) {
+                Ok(true) => {
+                    eprintln!("INSTALLER_MIGRATION: completed legacy bridge opt-in migration")
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    eprintln!("INSTALLER_MIGRATION: migration remains pending: {error}");
+                    autostart_reconciliation_allowed = false;
+                }
             }
         }
-    }
-    let config: SharedSettings = Arc::new(Mutex::new(loaded_settings));
-    if !qa_isolated && autostart_reconciliation_allowed {
-        reconcile_autostart(&config, &settings_path);
+        let config: SharedSettings = Arc::new(Mutex::new(loaded_settings));
+        if !qa_isolated && autostart_reconciliation_allowed {
+            reconcile_autostart(&config, &settings_path);
+        }
+        config
+    };
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    if qa_notification_sequence {
+        let qa_settings = lock_settings(&config);
+        if !qa_settings.codex_enabled
+            || !qa_settings.claude_enabled
+            || !qa_settings.alerts_enabled
+            || qa_settings.claude_cli_refresh_enabled
+            || qa_settings.macos_claude_bridge_enabled
+            || qa_settings.automatic_update_checks_enabled
+            || (
+                qa_settings.warning_threshold,
+                qa_settings.critical_threshold,
+            ) != (60, 20)
+        {
+            eprintln!(
+                "QA_NOTIFICATION_SEQUENCE: refused; isolated profile must enable both alert providers at 60/20 and disable all provider refreshes"
+            );
+            return Ok(());
+        }
     }
     // Debug-only visual review aid: override the theme in memory (never saved).
     #[cfg(debug_assertions)]
@@ -594,21 +1804,72 @@ fn main() -> Result<(), slint::PlatformError> {
     // The flyout is shown without activation only for temporary tray previews.
     // Explicit tray Open and Settings actions activate their windows normally.
     // The tray menu (also frameless) needs keyboard focus.
-    slint::BackendSelector::new()
-        .with_winit_window_attributes_hook(|attributes| {
+    let backend =
+        slint::BackendSelector::new().with_winit_window_attributes_hook(move |attributes| {
             if attributes.title == "AgentUsageMonitor" {
                 attributes.with_active(false)
             } else {
                 attributes
             }
-        })
-        .select()?;
+        });
+    #[cfg(target_os = "macos")]
+    let backend = if !qa_isolated {
+        use slint::winit_030::{SlintEvent, winit};
+
+        // An unbundled winit app defaults to Regular at applicationDidFinishLaunching.
+        // Match the Accessory policy already applied before backend initialization.
+        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+        let mut event_loop = winit::event_loop::EventLoop::<SlintEvent>::with_user_event();
+        event_loop.with_activation_policy(ActivationPolicy::Accessory);
+        backend.with_winit_event_loop_builder(event_loop)
+    } else {
+        backend
+    };
+    backend.select()?;
+
+    #[cfg(target_os = "macos")]
+    if !qa_isolated && !notifications::initialize_macos() {
+        eprintln!(
+            "NOTIFY: macOS service unavailable (app bundle identity or main thread unavailable)"
+        );
+    }
 
     let window = MainWindow::new()?;
+    #[cfg(target_os = "macos")]
+    window.set_native_controls(true);
     let preview_window = MainWindow::new()?;
     preview_window.set_compact(true);
     PREVIEW_WINDOW.with(|preview| *preview.borrow_mut() = Some(preview_window.as_weak()));
     let settings_window = SettingsWindow::new()?;
+    #[cfg(target_os = "macos")]
+    {
+        // Launch at login exists only for the stable application bundle and
+        // never for isolated or synthetic QA runs.
+        MACOS_LOGIN_ITEM_AVAILABLE.store(
+            !qa_isolated && !qa_notification_sequence && autostart::macos_login_item_available(),
+            Ordering::Release,
+        );
+        settings_window.set_startup_supported(startup_controller().is_some());
+        MACOS_THEME_WINDOWS.with(|windows| {
+            *windows.borrow_mut() = Some((
+                window.as_weak(),
+                preview_window.as_weak(),
+                settings_window.as_weak(),
+            ));
+        });
+        // Native system typography: no family is named, so Slint falls back to
+        // its generic system UI family, which fontique maps to the CoreText
+        // "System Font" (San Francisco). AppKit's private family name
+        // (".AppleSystemUIFont") is not resolvable by Slint and is not used.
+        for family_global in [
+            window.global::<Typography>(),
+            preview_window.global::<Typography>(),
+            settings_window.global::<Typography>(),
+        ] {
+            family_global.set_family("".into());
+        }
+        macos_sync_appearance(&lock_settings(&config));
+    }
     window.set_refresh_enabled(use_live);
     preview_window.set_refresh_enabled(use_live);
     settings_window.set_window_icon(theme::aum_icon_image(64));
@@ -705,12 +1966,23 @@ fn main() -> Result<(), slint::PlatformError> {
     settings_window.window().on_close_requested({
         let panel = settings_window.as_weak();
         move || {
-            // A user-selected size was already recorded when its native size
-            // loop ended; an automatic size is deliberately not retained.
+            // Windows retains an explicitly user-resized size. macOS always
+            // recalculates its content-based height and stores no manual size.
             if let Some(panel) = panel.upgrade() {
                 let _ = panel.hide();
             }
             slint::CloseRequestResponse::HideWindow
+        }
+    });
+    #[cfg(target_os = "macos")]
+    settings_window.on_required_height_changed({
+        let panel = settings_window.as_weak();
+        move || {
+            if let Some(panel) = panel.upgrade()
+                && panel.window().is_visible()
+            {
+                macos_fit_settings_height(&panel, "content");
+            }
         }
     });
     settings_window.on_select_tab({
@@ -826,9 +2098,10 @@ fn main() -> Result<(), slint::PlatformError> {
         );
         move || import_exe_settings(&values)
     });
-    // MSIX: StartupTask results arrive on the controller's worker thread and
-    // are applied on the UI thread. At launch the task is only read.
-    if packaged::is_packaged() {
+    // MSIX StartupTask / macOS SMAppService: results arrive on the
+    // controller's worker thread and are applied on the UI thread. At launch
+    // the registration is only read, never changed.
+    if let Some(controller) = startup_controller() {
         let values = callback_context(
             &config,
             &settings_path,
@@ -839,21 +2112,39 @@ fn main() -> Result<(), slint::PlatformError> {
             &current,
         );
         let values = Mutex::new(values);
-        let controller = autostart::packaged_controller();
         controller.set_listener(move |request, result| {
+            #[cfg(target_os = "macos")]
+            let result_received_at = std::time::Instant::now();
             let Ok(values) = values.lock().map(|values| values.clone()) else {
                 return;
             };
             let result = result.clone();
+            #[cfg(target_os = "macos")]
+            let enqueue_started_at = std::time::Instant::now();
             let _ = slint::invoke_from_event_loop(move || {
+                #[cfg(target_os = "macos")]
+                autostart::trace_macos_timing(
+                    "event-loop-result-wait",
+                    result_received_at.elapsed(),
+                );
+                #[cfg(target_os = "macos")]
+                let ui_started_at = std::time::Instant::now();
                 apply_packaged_startup_result(&values, request, result);
+                #[cfg(target_os = "macos")]
+                autostart::trace_macos_timing("actual-ui-update", ui_started_at.elapsed());
             });
+            #[cfg(target_os = "macos")]
+            autostart::trace_macos_timing("event-loop-enqueue-call", enqueue_started_at.elapsed());
         });
-        if let Some(request) = launch_startup_request(packaged::state()) {
+        #[cfg(target_os = "macos")]
+        let request = Some(autostart::StartupRequest::Refresh);
+        #[cfg(not(target_os = "macos"))]
+        let request = launch_startup_request(packaged::state());
+        if let Some(request) = request {
             controller.submit(request);
         }
     }
-    if !qa_isolated {
+    if !qa_isolated && (!cfg!(target_os = "macos") || startup_controller().is_some()) {
         settings_window.on_toggle_startup({
             let values = callback_context(
                 &config,
@@ -881,12 +2172,91 @@ fn main() -> Result<(), slint::PlatformError> {
             &settings_window,
             &current,
         );
+        #[cfg(target_os = "macos")]
+        let (enable_config, enable_locale, enable_alerts, enable_snapshot, enable_window) = (
+            config.clone(),
+            locale.clone(),
+            alerts.clone(),
+            current.clone(),
+            settings_window.as_weak(),
+        );
         move || {
             save_setting_change(&values, |settings| {
                 settings.alerts_enabled = !settings.alerts_enabled
-            })
+            });
+            #[cfg(target_os = "macos")]
+            {
+                // Turning notifications on is the explicit moment to ask
+                // macOS for permission; turning them off clears the guidance.
+                let enabled = lock_settings(&enable_config).alerts_enabled;
+                if !enabled {
+                    apply_macos_authorization_state(
+                        enable_window.clone(),
+                        enable_locale.clone(),
+                        notifications::MacNotificationStatus::Accepted,
+                        false,
+                    );
+                    return;
+                }
+                let state_window = enable_window.clone();
+                let state_locale = enable_locale.clone();
+                let state_alerts = enable_alerts.clone();
+                let state_snapshot = enable_snapshot.clone();
+                let state_config = enable_config.clone();
+                let pending_window = enable_window.clone();
+                let pending_locale = enable_locale.clone();
+                notifications::request_enable_macos(
+                    move |status| {
+                        apply_macos_authorization_state(
+                            state_window.clone(),
+                            state_locale.clone(),
+                            status,
+                            true,
+                        );
+                        if matches!(
+                            status,
+                            notifications::MacNotificationStatus::Accepted
+                                | notifications::MacNotificationStatus::BannersDisabled
+                        ) {
+                            let _ = slint::invoke_from_event_loop(move || {
+                                recheck_current_macos_alerts(
+                                    state_alerts,
+                                    state_snapshot,
+                                    state_config,
+                                    state_locale,
+                                    state_window,
+                                );
+                            });
+                        }
+                    },
+                    move || {
+                        set_macos_notification_feedback(
+                            pending_window,
+                            pending_locale,
+                            notifications::MacNotificationStatus::PermissionPending,
+                        );
+                    },
+                );
+            }
         }
     });
+    #[cfg(target_os = "macos")]
+    wire_open_notification_settings(&settings_window, open_macos_notification_settings);
+    #[cfg(target_os = "macos")]
+    {
+        let config = config.clone();
+        let locale = locale.clone();
+        let window = settings_window.as_weak();
+        let refresh: Rc<dyn Fn()> = Rc::new(move || {
+            let alerts_enabled = lock_settings(&config).alerts_enabled;
+            let window = window.clone();
+            let locale = locale.clone();
+            notifications::refresh_macos_authorization(move |status| {
+                apply_macos_authorization_state(window, locale, status, alerts_enabled);
+            });
+        });
+        MACOS_NOTIFICATION_REFRESH.with(|slot| *slot.borrow_mut() = Some(refresh));
+    }
     settings_window.on_warning_selected({
         let values = callback_context(
             &config,
@@ -1170,10 +2540,61 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         });
     }
+    #[cfg(target_os = "macos")]
+    settings_window.on_show_test_notification({
+        let locale = locale.clone();
+        let current = current.clone();
+        let alerts = alerts.clone();
+        let config = config.clone();
+        let status_window = settings_window.as_weak();
+        move || {
+            let labels = lock_locale(&locale).settings();
+            let result_window = status_window.clone();
+            let result_locale = locale.clone();
+            let authorized_window = status_window.clone();
+            let authorized_locale = locale.clone();
+            let authorized_alerts = alerts.clone();
+            let authorized_snapshot = current.clone();
+            let authorized_settings = config.clone();
+            let pending_window = status_window.clone();
+            let pending_locale = locale.clone();
+            notifications::request_test_macos(
+                labels.test_title.into(),
+                labels.test_message.into(),
+                "aum.test".into(),
+                move |status| {
+                    set_macos_test_feedback(result_window, result_locale, status);
+                },
+                move || {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        recheck_current_macos_alerts(
+                            authorized_alerts,
+                            authorized_snapshot,
+                            authorized_settings,
+                            authorized_locale,
+                            authorized_window,
+                        );
+                    });
+                },
+                move || {
+                    set_macos_notification_feedback(
+                        pending_window,
+                        pending_locale,
+                        notifications::MacNotificationStatus::PermissionPending,
+                    );
+                },
+            );
+        }
+    });
     #[cfg(windows)]
     let worker_notifier = Some(native_tray.notifier());
     #[cfg(not(windows))]
     let worker_notifier = None;
+
+    #[cfg(target_os = "macos")]
+    let macos_menu_slot = Rc::new(RefCell::new(
+        None::<std::rc::Weak<macos_menu_bar::MacosMenuBar>>,
+    ));
 
     // The main and hover-preview windows reuse the same Slint component and
     // shared snapshot, but their lifecycle controllers own different HWNDs.
@@ -1182,15 +2603,155 @@ fn main() -> Result<(), slint::PlatformError> {
         let notifier = native_tray.notifier();
         flyout::Flyout::new(&window, move || notifier.icon_rect())
     };
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let flyout = {
+        let slot = macos_menu_slot.clone();
+        flyout::Flyout::new(&window, move || {
+            slot.borrow()
+                .as_ref()
+                .and_then(std::rc::Weak::upgrade)
+                .and_then(|manager| manager.icon_rect())
+        })
+    };
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     let flyout = flyout::Flyout::new(&window, || None);
     #[cfg(windows)]
     let hover_preview = {
         let notifier = native_tray.notifier();
         flyout::Flyout::new_with_main(&preview_window, Some(&window), move || notifier.icon_rect())
     };
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let hover_preview = {
+        let slot = macos_menu_slot.clone();
+        flyout::Flyout::new_with_main(&preview_window, Some(&window), move || {
+            slot.borrow()
+                .as_ref()
+                .and_then(std::rc::Weak::upgrade)
+                .and_then(|manager| manager.icon_rect())
+        })
+    };
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     let hover_preview = flyout::Flyout::new_with_main(&preview_window, Some(&window), || None);
+    #[cfg(target_os = "macos")]
+    let macos_hover_slot = Rc::new(RefCell::new(None::<std::rc::Weak<macos_hover::MacosHover>>));
+
+    #[cfg(target_os = "macos")]
+    let macos_hover_controller = {
+        let snapshot = current.clone();
+        let config = config.clone();
+        let locale = locale.clone();
+        macos_hover::MacosHover::new(hover_preview.clone(), &window, move || {
+            apply_latest_to_preview(&snapshot, &config, &locale);
+        })
+    };
+    // AppKit tracking needs Slint's native NSView. A hidden Slint window has
+    // no native handle until realized, so create the preview off-screen and
+    // transparent before installing the status item. warm_up() hides it again
+    // before the event loop can display it.
+    #[cfg(target_os = "macos")]
+    if !qa_isolated {
+        hover_preview.warm_up();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        *macos_hover_slot.borrow_mut() = Some(Rc::downgrade(&macos_hover_controller));
+    }
+
+    #[cfg(target_os = "macos")]
+    let _macos_menu_bar = if !qa_isolated {
+        let hover = macos_hover_controller.clone();
+        let open_flyout = flyout.clone();
+        let open_window = window.as_weak();
+        let open_snapshot = current.clone();
+        let open_config = config.clone();
+        let open_locale = locale.clone();
+        let refresh_request = request_refresh.clone();
+        let settings = settings_window.as_weak();
+        let quit = Rc::new(|| {
+            let _ = slint::quit_event_loop();
+        });
+        let actions = macos_menu_bar::MenuActions {
+            open: Rc::new(move || {
+                apply_latest_to_window(&open_window, &open_snapshot, &open_config, &open_locale);
+                hover.open_full();
+                open_flyout.open_full();
+            }),
+            refresh: {
+                let hover = macos_hover_controller.clone();
+                Rc::new(move || {
+                    let request = refresh_request.clone();
+                    hover.refresh(move || request(RefreshOrigin::Manual));
+                })
+            },
+            settings: Rc::new(move || {
+                if let Some(settings) = settings.upgrade() {
+                    show_settings_centered(&settings);
+                }
+            }),
+            quit: quit.clone(),
+            icon_entered: {
+                let hover = macos_hover_controller.clone();
+                Rc::new(move || hover.icon_entered())
+            },
+            icon_exited: {
+                let hover = macos_hover_controller.clone();
+                Rc::new(move || hover.icon_exited())
+            },
+            preview_entered: {
+                let hover = macos_hover_controller.clone();
+                Rc::new(move || hover.preview_entered())
+            },
+            preview_exited: {
+                let hover = macos_hover_controller.clone();
+                Rc::new(move || hover.preview_exited())
+            },
+            menu_opened: {
+                let hover = macos_hover_controller.clone();
+                Rc::new(move || hover.menu_opened())
+            },
+            menu_closed: {
+                let hover = macos_hover_controller.clone();
+                Rc::new(move |pointer_over_icon| hover.menu_closed(pointer_over_icon))
+            },
+        };
+        let mtm = objc2_foundation::MainThreadMarker::new()
+            .expect("native menu-bar setup must run on the main thread");
+        match macos_menu_bar::MacosMenuBar::new(mtm, actions, lock_locale(&locale)) {
+            Ok(manager) => {
+                *macos_menu_slot.borrow_mut() = Some(Rc::downgrade(&manager));
+                manager.update_from_snapshot(&initial_snapshot, &lock_settings(&config));
+                let manager_weak = Rc::downgrade(&manager);
+                let preview_weak = preview_window.as_weak();
+                if let Err(error) = slint::spawn_local(async move {
+                    use slint::winit_030::WinitWindowAccessor;
+                    let (Some(manager), Some(preview)) =
+                        (manager_weak.upgrade(), preview_weak.upgrade())
+                    else {
+                        return;
+                    };
+                    // This future resolves only after Winit has created the
+                    // native window, which can require an event-loop turn.
+                    if let Err(error) = preview.window().winit_window().await {
+                        eprintln!("MENU_BAR: preview window unavailable: {error}");
+                        return;
+                    }
+                    if let Err(error) = manager.attach_preview_tracking(&preview) {
+                        eprintln!("MENU_BAR: preview tracking unavailable: {error}");
+                    }
+                }) {
+                    eprintln!("MENU_BAR: could not schedule preview tracking: {error}");
+                }
+                Some(manager)
+            }
+            Err(error) => {
+                eprintln!("MENU_BAR: initialization failed: {error}");
+                return Err(slint::PlatformError::OtherError(error.into()));
+            }
+        }
+    } else {
+        None
+    };
+
     window.on_close_flyout({
         let flyout = flyout.clone();
         move || flyout.close()
@@ -1201,7 +2762,20 @@ fn main() -> Result<(), slint::PlatformError> {
     });
     window.on_refresh_finished({
         let hover_preview = hover_preview.clone();
-        move || hover_preview.refresh_finished()
+        #[cfg(target_os = "macos")]
+        let macos_hover_slot = macos_hover_slot.clone();
+        move || {
+            #[cfg(target_os = "macos")]
+            if let Some(controller) = macos_hover_slot
+                .borrow()
+                .as_ref()
+                .and_then(std::rc::Weak::upgrade)
+            {
+                controller.refresh_finished();
+                return;
+            }
+            hover_preview.refresh_finished();
+        }
     });
     window.window().on_close_requested({
         let flyout = flyout.clone();
@@ -1212,16 +2786,37 @@ fn main() -> Result<(), slint::PlatformError> {
     });
     preview_window.window().on_close_requested({
         let hover_preview = hover_preview.clone();
+        #[cfg(target_os = "macos")]
+        let macos_hover_slot = macos_hover_slot.clone();
         move || {
+            #[cfg(target_os = "macos")]
+            if let Some(controller) = macos_hover_slot
+                .borrow()
+                .as_ref()
+                .and_then(std::rc::Weak::upgrade)
+            {
+                controller.close_preview();
+                return slint::CloseRequestResponse::KeepWindowShown;
+            }
             hover_preview.close();
             slint::CloseRequestResponse::HideWindow
         }
     });
-    {
+    #[cfg(target_os = "macos")]
+    if macos_background {
+        // Realize Winit's NSWindow from its event loop. The async handle waiter
+        // attaches AppKit tracking once the native view exists.
+        let hover_preview = hover_preview.clone();
+        slint::Timer::single_shot(Duration::ZERO, move || {
+            hover_preview.warm_up_for_background();
+        });
+    }
+    if !macos_background {
         let flyout = flyout.clone();
         slint::Timer::single_shot(Duration::from_millis(0), move || flyout.warm_up());
     }
-    {
+    #[cfg(not(target_os = "macos"))]
+    if !macos_background {
         let hover_preview = hover_preview.clone();
         slint::Timer::single_shot(Duration::from_millis(0), move || hover_preview.warm_up());
     }
@@ -1362,12 +2957,156 @@ fn main() -> Result<(), slint::PlatformError> {
     let _ = request_refresh;
 
     let cancellation = CancellationToken::new();
+    // System appearance, accent and accessibility changes repaint every window.
+    // Every trigger re-resolves immediately and once more after a short settle
+    // delay (AppKit can publish dependent colours a moment after the change);
+    // an unchanged result repaints nothing. No polling.
+    #[cfg(target_os = "macos")]
+    let _appearance_observation = {
+        let weak_window = window.as_weak();
+        let weak_panel = settings_window.as_weak();
+        let config = config.clone();
+        let locale = locale.clone();
+        let current = current.clone();
+        let refresh: Rc<dyn Fn()> = Rc::new(move || {
+            let settings = lock_settings(&config);
+            if !macos_sync_appearance(&settings) {
+                return;
+            }
+            apply_latest_to_window(&weak_window, &current, &config, &locale);
+            #[cfg(debug_assertions)]
+            if let Some(directory) = QA_SNAPSHOT_DIRECTORY.get() {
+                let light = MACOS_NATIVE_LIGHT.load(Ordering::Acquire);
+                let directory = directory.clone();
+                slint::Timer::single_shot(Duration::from_millis(400), move || {
+                    qa_snapshot_windows(&directory, if light { "light" } else { "dark" });
+                });
+            }
+            if let (Some(panel), Ok(snapshot)) = (weak_panel.upgrade(), current.lock()) {
+                update_settings_window(
+                    &panel,
+                    &settings,
+                    lock_locale(&locale),
+                    system_light(&settings),
+                    &snapshot,
+                    now_unix(),
+                );
+            }
+        });
+        let immediate = Rc::new(slint::Timer::default());
+        let settle = Rc::new(slint::Timer::default());
+        let mtm = objc2_foundation::MainThreadMarker::new()
+            .expect("the UI thread is the macOS main thread");
+        macos_appearance::observe_changes(mtm, move || {
+            eprintln!("APPEARANCE: change signal");
+            for (timer, delay) in [(&immediate, 0), (&settle, 400)] {
+                let refresh = refresh.clone();
+                timer.start(
+                    slint::TimerMode::SingleShot,
+                    Duration::from_millis(delay),
+                    move || refresh(),
+                );
+            }
+        })
+    };
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    if let Some(directory) = args
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--qa-snapshot="))
+    {
+        let directory = PathBuf::from(directory);
+        let _ = std::fs::create_dir_all(&directory);
+        let _ = QA_SNAPSHOT_DIRECTORY.set(directory.clone());
+        show_settings_centered(&settings_window);
+        let probe_fonts = args.iter().any(|arg| arg == "--qa-font-probe");
+        let probe_surface = args.iter().any(|arg| arg == "--qa-surface-probe");
+        let focus_panel = settings_window.as_weak();
+        slint::Timer::single_shot(Duration::from_millis(1500), move || {
+            let light = MACOS_NATIVE_LIGHT.load(Ordering::Acquire);
+            let appearance = if light { "light" } else { "dark" };
+            qa_snapshot_windows(&directory, appearance);
+            if probe_fonts {
+                qa_font_probe();
+            }
+            if probe_surface {
+                qa_surface_probe();
+            }
+            // Keyboard focus: Tab onto the third control and capture it.
+            if let Some(panel) = focus_panel.upgrade() {
+                use slint::platform::{Key, WindowEvent};
+                for _ in 0..3 {
+                    let text: slint::SharedString = Key::Tab.into();
+                    panel
+                        .window()
+                        .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+                    panel
+                        .window()
+                        .dispatch_event(WindowEvent::KeyReleased { text });
+                }
+                eprintln!(
+                    "QA_FOCUS: owner={}",
+                    panel.global::<KeyboardFocus>().get_owner()
+                );
+                let directory = directory.clone();
+                slint::Timer::single_shot(Duration::from_millis(300), move || {
+                    qa_snapshot_windows(&directory, &format!("{appearance}-focus"));
+                });
+            }
+        });
+    }
+    #[cfg(target_os = "macos")]
+    let signal_listener = macos_shutdown::watch_termination_signals(&cancellation)
+        .map_err(|error| slint::PlatformError::OtherError(error.to_string().into()))?;
+
+    #[cfg(target_os = "macos")]
+    let _wake_observation = {
+        let refresh = request_refresh.clone();
+        let resume_timer = Rc::new(slint::Timer::default());
+        let mtm = objc2_foundation::MainThreadMarker::new()
+            .expect("wake observation must be registered on the main thread");
+        macos_wake::observe(mtm, move || {
+            let refresh = refresh.clone();
+            resume_timer.start(
+                slint::TimerMode::SingleShot,
+                Duration::from_secs(10),
+                move || {
+                    eprintln!("RESUME: refreshing quotas after system wake");
+                    let _ = refresh(RefreshOrigin::Resume);
+                },
+            );
+        })
+    };
+
+    // Returning from System Settings: re-read the notification authorization
+    // (no prompt) while the Settings window is open.
+    #[cfg(target_os = "macos")]
+    let _activation_observation = {
+        let settings_weak = settings_window.as_weak();
+        let mtm = objc2_foundation::MainThreadMarker::new()
+            .expect("activation observation must be registered on the main thread");
+        macos_wake::observe_activation(mtm, move || {
+            if settings_weak
+                .upgrade()
+                .is_some_and(|window| window.window().is_visible())
+            {
+                refresh_macos_notification_state();
+            }
+        })
+    };
+
     let worker = if use_live {
-        let provider =
-            CodexRateLimitProvider::new(CodexAppServerClient::new(CodexClientConfig::default()));
+        #[cfg(target_os = "macos")]
+        let provider = macos_codex::MacosCodexRateLimitProvider::new(
+            lock_settings(&config).macos_codex_executable_override,
+        );
+        #[cfg(not(target_os = "macos"))]
+        let codex_config = CodexClientConfig::default();
+        #[cfg(not(target_os = "macos"))]
+        let provider = CodexRateLimitProvider::new(CodexAppServerClient::new(codex_config));
         let worker_snapshot = current.clone();
         let worker_config = config.clone();
         let worker_locale = locale.clone();
+        let worker_alerts = alerts.clone();
         let worker_window = window.as_weak();
         let worker_settings_window = settings_window.as_weak();
         let worker_token = cancellation.clone();
@@ -1384,7 +3123,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     current: worker_snapshot,
                     config: worker_config,
                     locale: worker_locale,
-                    alerts: alerts.clone(),
+                    alerts: worker_alerts,
                     notifier: worker_notifier,
                 },
                 worker_token,
@@ -1397,6 +3136,18 @@ fn main() -> Result<(), slint::PlatformError> {
     } else {
         None
     };
+
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    if qa_notification_sequence {
+        start_qa_notification_sequence(
+            alerts.clone(),
+            current.clone(),
+            config.clone(),
+            locale.clone(),
+            window.as_weak(),
+            settings_window.as_weak(),
+        );
+    }
 
     let countdown_window = window.as_weak();
     let countdown_snapshot = current.clone();
@@ -1411,38 +3162,54 @@ fn main() -> Result<(), slint::PlatformError> {
                 (countdown_window.upgrade(), countdown_snapshot.lock())
             {
                 apply_current_to_both(&window, &snapshot, &countdown_config, &countdown_locale);
-            }
-        },
-    );
-
-    let tray_display_notifier = native_tray.notifier();
-    let tray_display_snapshot = current.clone();
-    let tray_display_config = config.clone();
-    let tray_icon_timer = slint::Timer::default();
-    tray_icon_timer.start(
-        slint::TimerMode::Repeated,
-        Duration::from_secs(1),
-        move || {
-            if let Ok(snapshot) = tray_display_snapshot.lock() {
-                let settings = lock_settings(&tray_display_config);
-                tray_display_notifier.update_icon(
-                    snapshot.tray_values(
-                        settings.codex_enabled,
-                        settings.claude_enabled,
-                        now_unix(),
-                    ),
-                    !system_light(&settings),
-                    settings.warning_threshold,
-                    settings.critical_threshold,
+                #[cfg(target_os = "macos")]
+                macos_menu_bar::MacosMenuBar::update_installed_icon(
+                    &snapshot,
+                    &lock_settings(&countdown_config),
                 );
             }
         },
     );
 
+    #[cfg(windows)]
+    let _tray_icon_timer = {
+        let tray_display_notifier = native_tray.notifier();
+        let tray_display_snapshot = current.clone();
+        let tray_display_config = config.clone();
+        let tray_icon_timer = slint::Timer::default();
+        tray_icon_timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_secs(1),
+            move || {
+                if let Ok(snapshot) = tray_display_snapshot.lock() {
+                    let settings = lock_settings(&tray_display_config);
+                    tray_display_notifier.update_icon(
+                        snapshot.tray_values(
+                            settings.codex_enabled,
+                            settings.claude_enabled,
+                            now_unix(),
+                        ),
+                        !system_light(&settings),
+                        settings.warning_threshold,
+                        settings.critical_threshold,
+                    );
+                }
+            },
+        );
+        tray_icon_timer
+    };
+
+    // Windows-only: reads the DWM accent colour. macOS takes its accent from
+    // NSColor through the appearance backend and never polls.
+    #[cfg(windows)]
     let theme_window = window.as_weak();
+    #[cfg(windows)]
     let theme_preview = preview_window.as_weak();
+    #[cfg(windows)]
     let theme_panel = settings_window.as_weak();
+    #[cfg(windows)]
     let theme_timer = slint::Timer::default();
+    #[cfg(windows)]
     theme_timer.start(
         slint::TimerMode::Repeated,
         Duration::from_secs(2),
@@ -1538,11 +3305,14 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     if qa_isolated {
+        #[cfg(target_os = "macos")]
+        quit_on_macos_window_close(settings_window.window());
         show_settings_centered(&settings_window);
     }
 
-    // The flyout starts hidden: run the loop without showing any window
-    // (ComponentHandle::run() would show the flyout).
+    // Both platform presentations start hidden; Windows shows them from its
+    // tray dispatcher and macOS from the native status-item callbacks.
+    #[cfg(windows)]
     let settings_layout_timer = {
         let panel = settings_window.as_weak();
         let timer = slint::Timer::default();
@@ -1553,7 +3323,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 if let Some(panel) = panel.upgrade() {
                     if panel.window().is_visible() {
                         refresh_settings_layout_if_screen_changed(&panel);
-                        #[cfg(all(windows, debug_assertions))]
+                        #[cfg(debug_assertions)]
                         if QA_GEOMETRY.load(Ordering::Acquire) {
                             log_settings_native_geometry(&panel);
                         }
@@ -1564,13 +3334,98 @@ fn main() -> Result<(), slint::PlatformError> {
         timer
     };
 
+    #[cfg(target_os = "macos")]
+    let worker = Arc::new(Mutex::new(worker));
+    #[cfg(target_os = "macos")]
+    let unregister_quit = macos_shutdown::observe_native_quit(cancellation.clone(), worker.clone());
+
     let result = slint::run_event_loop_until_quit();
+    #[cfg(windows)]
     drop(settings_layout_timer);
+    #[cfg(target_os = "macos")]
+    notifications::shutdown_macos();
+    #[cfg(target_os = "macos")]
+    let worker = {
+        unregister_quit();
+        worker
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+    };
+    stop_live_worker(&cancellation, worker);
+    #[cfg(target_os = "macos")]
+    let _ = signal_listener.join();
+    result
+}
+
+/// Explicit debug-only, single-request QA path. It creates no UI, worker loop,
+/// Claude listener, or periodic refresh; Core owns the one child lifecycle.
+#[cfg(all(target_os = "macos", debug_assertions))]
+fn run_one_shot_codex_qa() -> Result<(), &'static str> {
+    let _instance_guard = match macos_instance::InstanceGuard::acquire(false)
+        .map_err(|_| "instance_lock_unavailable")?
+    {
+        Some(guard) => guard,
+        None => return Err("aum_running"),
+    };
+    let settings = match settings::settings_path() {
+        Some(path) => settings::load(&path).map_err(|_| "settings_unavailable")?,
+        None => AppSettings::default(),
+    };
+    if !settings.codex_enabled {
+        return Err("codex_disabled");
+    }
+    let provider =
+        macos_codex::MacosCodexRateLimitProvider::new(settings.macos_codex_executable_override);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "runtime_unavailable")?;
+    runtime.block_on(async {
+        let cancellation = CancellationToken::new();
+        let request = provider.read_rate_limits(cancellation.clone());
+        tokio::pin!(request);
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .map_err(|_| "signal_unavailable")?;
+        let result = tokio::select! {
+            result = &mut request => result.map(|_| ()),
+            result = tokio::signal::ctrl_c() => {
+                result.map_err(|_| "signal_unavailable")?;
+                cancellation.cancel();
+                tokio::time::timeout(Duration::from_secs(8), &mut request)
+                    .await
+                    .map_err(|_| "cleanup_timeout")?
+                    .map(|_| ())
+            }
+            _ = sigterm.recv() => {
+                cancellation.cancel();
+                tokio::time::timeout(Duration::from_secs(8), &mut request)
+                    .await
+                    .map_err(|_| "cleanup_timeout")?
+                    .map(|_| ())
+            }
+        };
+        result.map_err(|error| match error.code.as_str() {
+            "codex_auth_unavailable" => "authentication_unavailable",
+            "codex_protocol_error" => "protocol_incompatible",
+            "codex_timeout" => "timeout",
+            "codex_provider_error" => "provider_error",
+            _ => "request_failed",
+        })
+    })
+}
+
+fn stop_live_worker(cancellation: &CancellationToken, worker: Option<thread::JoinHandle<()>>) {
     cancellation.cancel();
     if let Some(worker) = worker {
-        let _ = worker.join();
+        // Provider operations observe cancellation and bound their child
+        // cleanup. Join rather than detaching a worker that still owns children.
+        let joined = worker.join();
+        #[cfg(target_os = "macos")]
+        eprintln!("SHUTDOWN: provider worker joined={}", joined.is_ok());
+        #[cfg(not(target_os = "macos"))]
+        let _ = joined;
     }
-    result
 }
 
 /// Debug-only QA trace that separates the native HWND rectangles from Slint's
@@ -1773,9 +3628,21 @@ fn save_setting_change(context: &CallbackContext, change: impl FnOnce(&mut AppSe
     let (config, path, ..) = context;
     let mut updated = lock_settings(config);
     change(&mut updated);
-    if settings::save(path, &updated).is_err() {
+    if let Err(error) = settings::save(path, &updated) {
+        #[cfg(not(target_os = "macos"))]
+        let _ = error;
+        #[cfg(target_os = "macos")]
+        {
+            eprintln!("SETTINGS: change was not saved: {error:#}");
+            if !path.as_os_str().is_empty() {
+                MACOS_SETTINGS_STORAGE.set(MacosSettingsStorage::SaveFailed);
+            }
+            refresh_settings_panel(context);
+        }
         return;
     }
+    #[cfg(target_os = "macos")]
+    MACOS_SETTINGS_STORAGE.set(MacosSettingsStorage::Ready);
     publish_settings(context, updated);
 }
 
@@ -1786,9 +3653,16 @@ fn save_setting_change(context: &CallbackContext, change: impl FnOnce(&mut AppSe
 /// `claude_bridge_listener_enabled` setting. Disabling Claude or the opt-in
 /// stops the listener; neither ever turns the other on.
 fn claude_bridge_wanted(bridge_argument: bool, settings: &AppSettings) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = bridge_argument;
+        settings.claude_enabled && settings.macos_claude_bridge_enabled
+    }
+    #[cfg(not(target_os = "macos"))]
     claude_bridge_wanted_for(packaged::is_packaged(), bridge_argument, settings)
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn claude_bridge_wanted_for(packaged: bool, bridge_argument: bool, settings: &AppSettings) -> bool {
     let opted_in = if packaged {
         settings.claude_bridge_listener_enabled
@@ -1798,10 +3672,12 @@ fn claude_bridge_wanted_for(packaged: bool, bridge_argument: bool, settings: &Ap
     settings.claude_enabled && opted_in
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn exe_bridge_cli_override_active(bridge_argument: bool, settings: &AppSettings) -> bool {
     bridge_argument && settings.exe_claude_bridge_enabled != Some(true)
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn exe_bridge_toggle_state(bridge_argument: bool, settings: &AppSettings) -> (bool, bool) {
     (
         bridge_argument || settings.exe_claude_bridge_enabled.unwrap_or(false),
@@ -1819,6 +3695,7 @@ fn claude_bridge_argument() -> bool {
 /// is session-only and is deliberately not persisted by the Settings control.
 fn toggle_claude_bridge_listener(context: &CallbackContext, bridge_argument: bool) {
     let _mutation = settings_mutation_guard();
+    #[cfg(not(target_os = "macos"))]
     if !packaged::is_packaged()
         && exe_bridge_cli_override_active(bridge_argument, &lock_settings(&context.0))
     {
@@ -1826,6 +3703,11 @@ fn toggle_claude_bridge_listener(context: &CallbackContext, bridge_argument: boo
     }
     let (config, path, _, _, _, _, snapshot) = context;
     let mut updated = lock_settings(config);
+    #[cfg(target_os = "macos")]
+    {
+        updated.macos_claude_bridge_enabled = !updated.macos_claude_bridge_enabled;
+    }
+    #[cfg(not(target_os = "macos"))]
     if packaged::is_packaged() {
         updated.claude_bridge_listener_enabled = !updated.claude_bridge_listener_enabled;
     } else {
@@ -1982,23 +3864,181 @@ fn refresh_settings_panel(context: &CallbackContext) {
     }
 }
 
+/// macOS: this process is the stable AUM bundle and may offer launch at login.
+#[cfg(target_os = "macos")]
+static MACOS_LOGIN_ITEM_AVAILABLE: AtomicBool = AtomicBool::new(false);
+/// Keeps a failed macOS login-item change visible if Settings was closed
+/// before its worker returned. A successful retry clears the notice.
+#[cfg(target_os = "macos")]
+static MACOS_STARTUP_FAILURE_PENDING: AtomicBool = AtomicBool::new(false);
+/// AUM keeps the control looking normal while ServiceManagement finishes.
+/// A second click replaces the queued target; only one native request runs at
+/// a time and the eventual OS state is always reconciled below.
+#[cfg(target_os = "macos")]
+static MACOS_STARTUP_OPTIMISTIC_TARGET: AtomicU8 = AtomicU8::new(0);
+#[cfg(target_os = "macos")]
+static MACOS_STARTUP_QUEUED_TARGET: AtomicU8 = AtomicU8::new(0);
+#[cfg(target_os = "macos")]
+static MACOS_STARTUP_CONFIRMED_STATUS: std::sync::OnceLock<
+    Mutex<Option<autostart::StartupStatus>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "macos")]
+fn encode_macos_startup_target(target: Option<bool>) -> u8 {
+    match target {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn decode_macos_startup_target(value: u8) -> Option<bool> {
+    match value {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_startup_optimistic_target() -> Option<bool> {
+    decode_macos_startup_target(MACOS_STARTUP_OPTIMISTIC_TARGET.load(Ordering::Acquire))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_startup_click_target(
+    queued: Option<bool>,
+    optimistic: Option<bool>,
+    confirmed: Option<bool>,
+) -> Option<bool> {
+    queued.or(optimistic).or(confirmed).map(|enabled| !enabled)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_startup_follow_up(
+    actual: autostart::StartupStatus,
+    queued: Option<bool>,
+) -> Option<autostart::StartupRequest> {
+    queued
+        .filter(|want| *want != actual.enabled && actual.control == autostart::StartupControl::App)
+        .map(autostart::StartupRequest::Set)
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MacosStartupFailureTransition {
+    follow_up: Option<autostart::StartupRequest>,
+    requeued_target: Option<bool>,
+    optimistic_target: Option<bool>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_startup_failure_transition(
+    request: autostart::StartupRequest,
+    queued: Option<bool>,
+    confirmed: Option<autostart::StartupStatus>,
+) -> MacosStartupFailureTransition {
+    match (request, queued) {
+        (autostart::StartupRequest::Set(_), Some(target)) => MacosStartupFailureTransition {
+            follow_up: Some(autostart::StartupRequest::Refresh),
+            requeued_target: Some(target),
+            optimistic_target: Some(target),
+        },
+        _ => MacosStartupFailureTransition {
+            follow_up: None,
+            requeued_target: None,
+            optimistic_target: confirmed.map(|status| status.enabled),
+        },
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_startup_confirmed_status() -> Option<autostart::StartupStatus> {
+    MACOS_STARTUP_CONFIRMED_STATUS
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|status| *status)
+}
+
+#[cfg(target_os = "macos")]
+fn set_macos_startup_confirmed_status(status: autostart::StartupStatus) {
+    if let Ok(mut confirmed) = MACOS_STARTUP_CONFIRMED_STATUS
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+    {
+        *confirmed = Some(status);
+    }
+}
+
+/// The asynchronous sign-in registration controller: the MSIX StartupTask, or
+/// the macOS `SMAppService.mainApp` login item. EXE builds use the HKCU `Run`
+/// value synchronously instead (None).
+fn startup_controller() -> Option<&'static autostart::StartupController> {
+    #[cfg(target_os = "macos")]
+    if MACOS_LOGIN_ITEM_AVAILABLE.load(Ordering::Acquire) {
+        return Some(autostart::macos_controller());
+    }
+    packaged::is_packaged().then(autostart::packaged_controller)
+}
+
 /// Requests submitted at launch: the MSIX startup task is only read, never
 /// changed. EXE builds reconcile their Run value synchronously instead.
+#[cfg(any(not(target_os = "macos"), test))]
 fn launch_startup_request(state: packaged::PackageState) -> Option<autostart::StartupRequest> {
     (state == packaged::PackageState::Packaged).then_some(autostart::StartupRequest::Refresh)
 }
 
-/// UI thread: applies a finished StartupTask request.
+/// UI thread: applies a finished StartupTask (MSIX) or login item (macOS)
+/// request. The system registration is the source of truth.
 fn apply_packaged_startup_result(
     context: &CallbackContext,
     request: autostart::StartupRequest,
     result: autostart::StartupResult,
 ) {
+    #[cfg(target_os = "macos")]
+    let apply_started_at = std::time::Instant::now();
     let _mutation = settings_mutation_guard();
     let (config, path, ..) = context;
     let mut updated = lock_settings(config);
+    #[cfg(target_os = "macos")]
+    let follow_up;
     match &result {
         Ok(status) => {
+            #[cfg(target_os = "macos")]
+            eprintln!("AUTOSTART: login item {request:?} -> {status:?}");
+            #[cfg(target_os = "macos")]
+            {
+                set_macos_startup_confirmed_status(*status);
+                match request {
+                    autostart::StartupRequest::Set(_) => {
+                        MACOS_STARTUP_FAILURE_PENDING.store(false, Ordering::Release);
+                        let queued = decode_macos_startup_target(
+                            MACOS_STARTUP_QUEUED_TARGET.swap(0, Ordering::AcqRel),
+                        );
+                        follow_up = macos_startup_follow_up(*status, queued);
+                        if let Some(autostart::StartupRequest::Set(want)) = follow_up {
+                            MACOS_STARTUP_OPTIMISTIC_TARGET
+                                .store(encode_macos_startup_target(Some(want)), Ordering::Release);
+                        } else {
+                            MACOS_STARTUP_OPTIMISTIC_TARGET.store(0, Ordering::Release);
+                        }
+                    }
+                    autostart::StartupRequest::Refresh => {
+                        let queued = decode_macos_startup_target(
+                            MACOS_STARTUP_QUEUED_TARGET.swap(0, Ordering::AcqRel),
+                        );
+                        follow_up = macos_startup_follow_up(*status, queued);
+                        if let Some(autostart::StartupRequest::Set(want)) = follow_up {
+                            MACOS_STARTUP_OPTIMISTIC_TARGET
+                                .store(encode_macos_startup_target(Some(want)), Ordering::Release);
+                        } else if queued.is_some() {
+                            MACOS_STARTUP_OPTIMISTIC_TARGET.store(0, Ordering::Release);
+                        }
+                    }
+                }
+            }
             updated.launch_at_startup = status.enabled;
             if let autostart::StartupRequest::Set(want) = request {
                 if status.enabled != want {
@@ -2010,19 +4050,102 @@ fn apply_packaged_startup_result(
                 }
             }
         }
-        Err(error) => eprintln!("AUTOSTART: startup task {request:?} failed: {error}"),
+        Err(error) => {
+            eprintln!("AUTOSTART: startup task {request:?} failed: {error}");
+            #[cfg(target_os = "macos")]
+            {
+                MACOS_STARTUP_FAILURE_PENDING.store(true, Ordering::Release);
+                let queued = decode_macos_startup_target(
+                    MACOS_STARTUP_QUEUED_TARGET.swap(0, Ordering::AcqRel),
+                );
+                let transition = macos_startup_failure_transition(
+                    request,
+                    queued,
+                    macos_startup_confirmed_status(),
+                );
+                MACOS_STARTUP_QUEUED_TARGET.store(
+                    encode_macos_startup_target(transition.requeued_target),
+                    Ordering::Release,
+                );
+                MACOS_STARTUP_OPTIMISTIC_TARGET.store(
+                    encode_macos_startup_target(transition.optimistic_target),
+                    Ordering::Release,
+                );
+                follow_up = transition.follow_up;
+            }
+        }
     }
     publish_settings(context, updated);
+    #[cfg(target_os = "macos")]
+    {
+        drop(_mutation);
+        if let Some(request) = follow_up {
+            if !autostart::macos_controller().submit(request) {
+                MACOS_STARTUP_OPTIMISTIC_TARGET.store(0, Ordering::Release);
+                MACOS_STARTUP_FAILURE_PENDING.store(true, Ordering::Release);
+                refresh_settings_panel(context);
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    autostart::trace_macos_timing("result-apply-publish-settings", apply_started_at.elapsed());
 }
 
 fn toggle_autostart(context: &CallbackContext) {
+    #[cfg(target_os = "macos")]
+    let callback_started_at = std::time::Instant::now();
+    #[cfg(target_os = "macos")]
+    let mutation_lock_started_at = std::time::Instant::now();
     let _mutation = settings_mutation_guard();
-    if packaged::is_packaged() {
-        let controller = autostart::packaged_controller();
-        let request = autostart::toggle_request(controller.last().as_ref());
-        if controller.submit(request) {
+    #[cfg(target_os = "macos")]
+    autostart::trace_macos_timing("ui-mutation-lock-wait", mutation_lock_started_at.elapsed());
+    if let Some(controller) = startup_controller() {
+        #[cfg(target_os = "macos")]
+        {
+            let confirmed = controller
+                .last()
+                .and_then(|result| result.ok().map(|status| status.enabled));
+            let Some(want) = macos_startup_click_target(
+                decode_macos_startup_target(MACOS_STARTUP_QUEUED_TARGET.load(Ordering::Acquire)),
+                macos_startup_optimistic_target(),
+                confirmed,
+            ) else {
+                // The row is non-interactive until an initial status read
+                // confirms a state, so this is only a defensive guard.
+                return;
+            };
+            if macos_startup_optimistic_target().is_some() || controller.busy() {
+                MACOS_STARTUP_QUEUED_TARGET
+                    .store(encode_macos_startup_target(Some(want)), Ordering::Release);
+                MACOS_STARTUP_OPTIMISTIC_TARGET
+                    .store(encode_macos_startup_target(Some(want)), Ordering::Release);
+                refresh_settings_panel(context);
+                return;
+            }
+            let request = autostart::StartupRequest::Set(want);
+            MACOS_STARTUP_OPTIMISTIC_TARGET
+                .store(encode_macos_startup_target(Some(want)), Ordering::Release);
+            MACOS_STARTUP_FAILURE_PENDING.store(false, Ordering::Release);
+            let submitted = controller.submit(request);
+            autostart::trace_macos_timing(
+                "click-callback-to-controller-submit",
+                callback_started_at.elapsed(),
+            );
             refresh_settings_panel(context);
+            if !submitted {
+                MACOS_STARTUP_OPTIMISTIC_TARGET.store(0, Ordering::Release);
+                refresh_settings_panel(context);
+            }
+            return;
         }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let request = autostart::toggle_request(controller.last().as_ref());
+            if controller.submit(request) {
+                refresh_settings_panel(context);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
         return;
     }
     let (config, path, ..) = context;
@@ -2133,6 +4256,38 @@ fn startup_row_error() -> StartupRow {
     startup_row(Some(&Err(String::new())), false)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn startup_row_with_pending_error(mut row: StartupRow, pending: bool) -> StartupRow {
+    if pending {
+        row.text = StartupText::Error;
+    }
+    row
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn startup_row_with_optimistic_target(mut row: StartupRow, target: Option<bool>) -> StartupRow {
+    if let Some(enabled) = target {
+        row.enabled = enabled;
+        row.interactive = true;
+        row.busy = false;
+        row.text = StartupText::Normal;
+    }
+    row
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn startup_row_with_confirmed_status(
+    row: StartupRow,
+    confirmed: Option<autostart::StartupStatus>,
+) -> StartupRow {
+    if !row.busy && row.text == StartupText::Error {
+        if let Some(status) = confirmed {
+            return startup_row(Some(&Ok(status)), false);
+        }
+    }
+    row
+}
+
 fn startup_text(labels: &localization::SettingsStrings, text: StartupText) -> &'static str {
     match text {
         StartupText::Normal => labels.startup_description,
@@ -2149,10 +4304,12 @@ fn startup_text(labels: &localization::SettingsStrings, text: StartupText) -> &'
 /// Windows: at launch it is only read (asynchronously, see
 /// `launch_startup_request`), and it is enabled solely by the user's own
 /// toggle. Without confirmed package identity nothing is written either.
+#[cfg(any(not(target_os = "macos"), test))]
 fn launch_reconcile_writes_registration(state: packaged::PackageState) -> bool {
     state == packaged::PackageState::Unpackaged
 }
 
+#[cfg(not(target_os = "macos"))]
 fn reconcile_autostart(config: &SharedSettings, path: &Path) {
     let _mutation = settings_mutation_guard();
     if packaged::is_packaged() {
@@ -2199,11 +4356,17 @@ fn reconcile_autostart(config: &SharedSettings, path: &Path) {
 
 fn publish_settings(context: &CallbackContext, updated: AppSettings) {
     let (config, _path, locale, sender, window, panel, snapshot) = context;
+    // A changed appearance preference re-resolves the native colours first, so
+    // the content below is rendered with the new light/dark state.
+    #[cfg(target_os = "macos")]
+    macos_sync_appearance(&updated);
     if let Ok(mut current) = config.lock() {
         *current = updated.clone();
     }
     let resolved = resolve_locale(&updated);
     tray::set_locale(resolved);
+    #[cfg(target_os = "macos")]
+    macos_menu_bar::MacosMenuBar::installed_set_locale(resolved);
     if let Ok(mut current_locale) = locale.lock() {
         *current_locale = resolved;
     }
@@ -2215,6 +4378,8 @@ fn publish_settings(context: &CallbackContext, updated: AppSettings) {
             current.with_claude_bridge(claude_bridge_wanted(claude_bridge_argument(), &updated));
     }
     if let (Some(window), Ok(snapshot)) = (window.upgrade(), snapshot.lock()) {
+        #[cfg(target_os = "macos")]
+        macos_menu_bar::MacosMenuBar::update_installed_icon(&snapshot, &updated);
         if let Some(panel) = panel.upgrade() {
             update_settings_window(
                 &panel,
@@ -2227,6 +4392,8 @@ fn publish_settings(context: &CallbackContext, updated: AppSettings) {
         }
         apply_current_to_both(&window, &snapshot, config, locale);
     } else if let (Some(panel), Ok(snapshot)) = (panel.upgrade(), snapshot.lock()) {
+        #[cfg(target_os = "macos")]
+        macos_menu_bar::MacosMenuBar::update_installed_icon(&snapshot, &updated);
         update_settings_window(
             &panel,
             &updated,
@@ -2284,7 +4451,7 @@ async fn run_live_workers<P>(
                     if let Some(updated) = updated {
                         if let Ok(mut alert_runtime) = claude_alerts.lock() {
                             let events = alert_runtime.refresh(&updated, &lock_settings(&claude_config), now_unix());
-                            deliver_alerts(&claude_notifier, events, lock_locale(&claude_locale));
+                            deliver_alerts(&claude_notifier, events, lock_locale(&claude_locale), claude_alerts.clone(), claude_snapshot.clone(), claude_config.clone(), claude_settings_window.clone(), claude_locale.clone());
                         }
                         queue_ui_snapshot(claude_window.clone(), claude_settings_window.clone(), claude_snapshot.clone(), claude_config.clone(), claude_locale.clone());
                     }
@@ -2321,7 +4488,7 @@ async fn run_live_workers<P>(
                     if let Some(updated) = updated {
                         if let Ok(mut alert_runtime) = claude_alerts.lock() {
                             let events = alert_runtime.refresh(&updated, &lock_settings(&claude_config), now_unix());
-                            deliver_alerts(&claude_notifier, events, lock_locale(&claude_locale));
+                            deliver_alerts(&claude_notifier, events, lock_locale(&claude_locale), claude_alerts.clone(), claude_snapshot.clone(), claude_config.clone(), claude_settings_window.clone(), claude_locale.clone());
                         }
                         queue_ui_snapshot_for_refresh(
                             claude_window.clone(),
@@ -2347,7 +4514,7 @@ async fn run_live_workers<P>(
         pipe_settings,
         move |settings: &AppSettings| claude_bridge_wanted(claude_bridge_enabled, settings),
         pipe_wait_cancellation,
-        move |listener| run_claude_status_pipe(sender.clone(), listener),
+        move |listener| run_claude_status_bridge(sender.clone(), listener),
         move || {
             if let Ok(mut current) = pipe_snapshot.lock() {
                 *current = current.replace_claude_bridge_error();
@@ -2402,11 +4569,21 @@ async fn refresh_loop<P>(
                 let next = updated_settings.codex_enabled;
                 if next && !enabled {
                     enabled = true;
-                    refresh_codex(&provider, &mut state, &context, &cancellation, None).await;
+                    refresh_codex(
+                        &provider, &mut state, &context, &cancellation, None,
+                        #[cfg(target_os = "macos")]
+                        (&mut enabled, settings.clone()),
+                    ).await;
+                    #[cfg(target_os = "macos")]
+                    interval.reset();
                 } else { enabled = next; }
             },
             _ = interval.tick(), if enabled => {
-                refresh_codex(&provider, &mut state, &context, &cancellation, None).await;
+                refresh_codex(
+                        &provider, &mut state, &context, &cancellation, None,
+                        #[cfg(target_os = "macos")]
+                        (&mut enabled, settings.clone()),
+                    ).await;
             }
             request = refresh_requests.recv() => {
                 if request.is_none() { break; }
@@ -2415,7 +4592,11 @@ async fn refresh_loop<P>(
                     if skip_redundant_resume_refresh(request.origin, state.snapshot().last_success_unix_seconds, now_unix()) {
                         eprintln!("REFRESH: skipped id={} provider=codex reason=already_refreshed_after_resume", request.id);
                     } else {
-                        refresh_codex(&provider, &mut state, &context, &cancellation, Some(request.id)).await;
+                        refresh_codex(
+                            &provider, &mut state, &context, &cancellation, Some(request.id),
+                            #[cfg(target_os = "macos")]
+                            (&mut enabled, settings.clone()),
+                        ).await;
                     }
                     // After sleep the 5-minute tick can be overdue and ready at the
                     // same moment; restarting it here keeps it from repeating the
@@ -2434,19 +4615,60 @@ async fn refresh_loop<P>(
     }
 }
 
+#[cfg(target_os = "macos")]
+async fn read_codex_while_enabled<P: RateLimitProvider>(
+    provider: &P,
+    cancellation: &CancellationToken,
+    mut settings: watch::Receiver<AppSettings>,
+) -> Option<
+    Result<
+        Vec<agent_usage_monitor_core::RateLimitSnapshot>,
+        agent_usage_monitor_core::ProviderError,
+    >,
+> {
+    if !settings.borrow_and_update().codex_enabled || cancellation.is_cancelled() {
+        return None;
+    }
+    let operation_cancel = cancellation.child_token();
+    let operation = provider.read_rate_limits(operation_cancel.clone());
+    tokio::pin!(operation);
+    loop {
+        tokio::select! {
+            result = &mut operation => {
+                return (settings.borrow().codex_enabled && !cancellation.is_cancelled())
+                    .then_some(result);
+            }
+            changed = settings.changed() => {
+                if changed.is_err() || !settings.borrow_and_update().codex_enabled {
+                    operation_cancel.cancel();
+                    let _ = operation.await;
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 async fn refresh_codex<P: RateLimitProvider>(
     provider: &P,
     state: &mut ProviderState,
     context: &WorkerUiContext,
     cancellation: &CancellationToken,
     request_id: Option<u64>,
+    #[cfg(target_os = "macos")] (enabled, settings): (&mut bool, watch::Receiver<AppSettings>),
 ) {
     eprintln!(
         "REFRESH: started id={} provider=codex",
         request_id.map_or_else(|| "background".into(), |id| id.to_string())
     );
     let provider_started = std::time::Instant::now();
+    #[cfg(not(target_os = "macos"))]
     let result = provider.read_rate_limits(cancellation.child_token()).await;
+    #[cfg(target_os = "macos")]
+    let Some(result) = read_codex_while_enabled(provider, cancellation, settings).await else {
+        *enabled = false;
+        return;
+    };
     eprintln!(
         "PROVIDER_LATENCY: codex response_ms={}",
         provider_started.elapsed().as_millis()
@@ -2472,7 +4694,16 @@ async fn refresh_codex<P: RateLimitProvider>(
         if let Ok(mut alert_runtime) = context.alerts.lock() {
             let events =
                 alert_runtime.refresh(&updated, &lock_settings(&context.config), now_unix());
-            deliver_alerts(&context.notifier, events, lock_locale(&context.locale));
+            deliver_alerts(
+                &context.notifier,
+                events,
+                lock_locale(&context.locale),
+                context.alerts.clone(),
+                context.current.clone(),
+                context.config.clone(),
+                context.settings_window.clone(),
+                context.locale.clone(),
+            );
         }
         queue_ui_snapshot(
             context.window.clone(),
@@ -2573,6 +4804,8 @@ fn queue_ui_snapshot_for_refresh(
         };
         let snapshot = snapshot.clone();
         apply_current_to_both(&window, &snapshot, &config, &locale);
+        #[cfg(target_os = "macos")]
+        macos_menu_bar::MacosMenuBar::update_installed_icon(&snapshot, &lock_settings(&config));
         if let Some(id) = refresh_id {
             eprintln!(
                 "CLAUDE_REFRESH: ui_updated request_id={id} propagation_ms={}",
@@ -2602,6 +4835,8 @@ fn update_settings_window(
     snapshot: &adapter::UiSnapshot,
     now: i64,
 ) {
+    #[cfg(target_os = "macos")]
+    let update_started_at = std::time::Instant::now();
     let labels = locale.settings();
     use slint::SharedString;
     let production_distribution = Distribution::current();
@@ -2625,6 +4860,10 @@ fn update_settings_window(
     // The QA preview substitutes About-only values. Preserve actual runtime
     // package identity for every Store-specific Settings control elsewhere.
     window.set_store_build(packaged::is_packaged());
+    #[cfg(target_os = "macos")]
+    let (bridge_toggle_enabled, cli_override_active) =
+        (settings.macos_claude_bridge_enabled, false);
+    #[cfg(not(target_os = "macos"))]
     let (bridge_toggle_enabled, cli_override_active) = if packaged::is_packaged() {
         (settings.claude_bridge_listener_enabled, false)
     } else {
@@ -2634,26 +4873,30 @@ fn update_settings_window(
     window.set_claude_bridge_cli_override(cli_override_active);
     window.set_store_import_available(store_import_available());
     // Visible, not silent: without persistent storage changes cannot be saved.
-    window.set_storage_warning(
-        if settings::storage_available() {
-            ""
-        } else {
-            labels.storage_unavailable
-        }
-        .into(),
-    );
+    #[cfg(target_os = "macos")]
+    let storage_warning = macos_storage_warning(&labels);
+    #[cfg(not(target_os = "macos"))]
+    let storage_warning = if settings::storage_available() {
+        ""
+    } else {
+        labels.storage_unavailable
+    };
+    window.set_storage_warning(storage_warning.into());
     // EXE: one synchronous HKCU `Run` read. MSIX: the StartupTask controller's
     // last result, never a WinRT call on this (UI) thread; a locked task
     // (Windows or policy) is shown with an explanation and is not operable.
-    let startup_row = if QA_ISOLATED.load(Ordering::Acquire) {
+    // macOS without the stable bundle identity has no login item row.
+    let controller = startup_controller();
+    let startup_row = if QA_ISOLATED.load(Ordering::Acquire)
+        || (cfg!(target_os = "macos") && controller.is_none())
+    {
         StartupRow {
             enabled: false,
             interactive: false,
             busy: false,
             text: StartupText::Normal,
         }
-    } else if packaged::is_packaged() {
-        let controller = autostart::packaged_controller();
+    } else if let Some(controller) = controller {
         startup_row(controller.last().as_ref(), controller.busy())
     } else {
         let status = std::env::current_exe()
@@ -2681,6 +4924,20 @@ fn update_settings_window(
             _ => startup_row,
         }
     };
+    #[cfg(target_os = "macos")]
+    let confirmed_startup_status = macos_startup_confirmed_status();
+    #[cfg(target_os = "macos")]
+    let startup_row = startup_row_with_confirmed_status(startup_row, confirmed_startup_status);
+    #[cfg(target_os = "macos")]
+    let optimistic_target = match confirmed_startup_status {
+        Some(status) if status.control != autostart::StartupControl::App => None,
+        _ => macos_startup_optimistic_target(),
+    };
+    #[cfg(target_os = "macos")]
+    let startup_row = startup_row_with_pending_error(
+        startup_row_with_optimistic_target(startup_row, optimistic_target),
+        MACOS_STARTUP_FAILURE_PENDING.load(Ordering::Acquire),
+    );
     window.set_startup_state_known(startup_row.interactive);
     window.set_startup_busy(startup_row.busy);
     window.set_startup_enabled(startup_row.enabled);
@@ -2700,19 +4957,42 @@ fn update_settings_window(
     window.set_theme_kind(adapter::theme_kind(settings.theme_mode, light));
     window.invoke_apply_theme_palette();
     theme::apply_title_bar(window.window(), settings.theme_mode);
-    window.set_theme_options(
-        [
-            SharedString::from(labels.graphite),
-            SharedString::from(labels.navy),
-            SharedString::from(labels.light),
-        ]
-        .into(),
-    );
-    window.set_theme_index(match settings.theme_mode {
-        ThemeMode::Graphite => 0,
-        ThemeMode::BluishDark => 1,
-        ThemeMode::Light => 2,
-    });
+    #[cfg(target_os = "macos")]
+    {
+        // Two native appearances; "System" is an automatic preference.
+        window.set_theme_options(
+            [
+                SharedString::from(labels.macos_appearance_system),
+                SharedString::from(labels.light),
+                SharedString::from(labels.macos_appearance_dark),
+            ]
+            .into(),
+        );
+        window.set_theme_index(
+            match settings::MacosAppearance::resolve(settings.macos_appearance, settings.theme_mode)
+            {
+                settings::MacosAppearance::System => 0,
+                settings::MacosAppearance::Light => 1,
+                settings::MacosAppearance::Dark => 2,
+            },
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        window.set_theme_options(
+            [
+                SharedString::from(labels.graphite),
+                SharedString::from(labels.navy),
+                SharedString::from(labels.light),
+            ]
+            .into(),
+        );
+        window.set_theme_index(match settings.theme_mode {
+            ThemeMode::Graphite => 0,
+            ThemeMode::BluishDark => 1,
+            ThemeMode::Light => 2,
+        });
+    }
     window.set_language_options(
         [
             "Українська".into(),
@@ -2786,7 +5066,14 @@ fn update_settings_window(
         now,
     ));
 
-    let section = |value: &str| SharedString::from(value.to_uppercase());
+    // Windows shows group headings in capitals; macOS keeps sentence case.
+    let section = |value: &str| {
+        if cfg!(target_os = "macos") {
+            SharedString::from(value)
+        } else {
+            SharedString::from(value.to_uppercase())
+        }
+    };
     window.set_title_label(if QA_ISOLATED.load(Ordering::Acquire) {
         format!("{} — QA", labels.title).into()
     } else {
@@ -2803,7 +5090,17 @@ fn update_settings_window(
     window.set_theme_name_label(labels.theme.into());
     window.set_language_name_label(labels.language.into());
     window.set_alerts_title(labels.alerts.into());
-    window.set_alerts_description(labels.alerts_description.into());
+    #[cfg(target_os = "macos")]
+    {
+        render_macos_alerts_row(window, &labels);
+        window.set_duration_setting_visible(false);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        window.set_alerts_description(labels.alerts_description.into());
+        window.set_alerts_error(false);
+        window.set_duration_setting_visible(true);
+    }
     window.set_warning_name_label(labels.warning.into());
     window.set_warning_description(labels.warning_description.into());
     window.set_critical_name_label(labels.critical.into());
@@ -2877,6 +5174,8 @@ fn update_settings_window(
     window.set_claude_source(labels.claude_source.into());
     window.set_legal_note(labels.legal.into());
     window.set_copyright_line(format!("© 2026 Valentyn Fetisov · {}", labels.license).into());
+    #[cfg(target_os = "macos")]
+    autostart::trace_macos_timing("settings-window-render-update", update_started_at.elapsed());
 }
 
 fn configure_about_update_ui(
@@ -3107,6 +5406,7 @@ fn set_update_status_text(
 
 /// Last read Claude Code statusLine state; read when Settings opens, never
 /// on every UI refresh. `None` until the first read.
+#[cfg(not(target_os = "macos"))]
 static STATUSLINE_STATE: std::sync::Mutex<Option<claude_statusline::StatusLineState>> =
     std::sync::Mutex::new(None);
 /// Locale and bridge opt-in used to render the statusLine row (kept from the
@@ -3114,6 +5414,7 @@ static STATUSLINE_STATE: std::sync::Mutex<Option<claude_statusline::StatusLineSt
 static STATUSLINE_CONTEXT: std::sync::Mutex<Option<(Locale, bool)>> = std::sync::Mutex::new(None);
 
 /// Re-reads the Claude Code statusLine setting (read-only, bounded).
+#[cfg(not(target_os = "macos"))]
 fn refresh_statusline_state() {
     let state = claude_statusline::user_settings_path()
         .map(|path| claude_statusline::inspect(&path))
@@ -3125,10 +5426,49 @@ fn refresh_statusline_state() {
 
 /// The command this AUM copy would suggest (None when its path is refused).
 fn bridge_command() -> Result<String, claude_statusline::CommandError> {
-    let directory = std::env::current_exe()
-        .ok()
-        .and_then(|path| path.parent().map(Path::to_path_buf));
-    claude_statusline::suggested_command(packaged::is_packaged(), directory.as_deref())
+    #[cfg(target_os = "macos")]
+    return claude_statusline::suggested_macos_command(
+        std::env::current_exe()
+            .ok()
+            .and_then(|path| resolve_macos_bridge_path(&path))
+            .as_deref()
+            .and_then(Path::parent),
+    );
+    #[cfg(not(target_os = "macos"))]
+    {
+        let directory = std::env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(Path::to_path_buf));
+        claude_statusline::suggested_command(packaged::is_packaged(), directory.as_deref())
+    }
+}
+
+/// Finds the bundled macOS Claude status-line helper from the running app
+/// executable. A native bundle keeps helpers in `Contents/Helpers`; cargo-run
+/// development builds keep it next to the main executable.
+#[cfg(target_os = "macos")]
+fn resolve_macos_bridge_path(executable: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let helper_name = claude_statusline::BRIDGE_EXE.trim_end_matches(".exe");
+    let executable_directory = executable.parent()?;
+    if executable_directory
+        .file_name()
+        .is_some_and(|name| name == "MacOS")
+        && let Some(contents) = executable_directory.parent()
+    {
+        let bundled = contents.join("Helpers").join(helper_name);
+        if std::fs::metadata(&bundled)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+        {
+            return Some(bundled);
+        }
+    }
+
+    let sibling = executable_directory.join(helper_name);
+    std::fs::metadata(&sibling)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+        .then_some(sibling)
 }
 
 /// (text, error, copy offered) for the statusLine row. `command_supported`
@@ -3138,6 +5478,7 @@ fn bridge_command() -> Result<String, claude_statusline::CommandError> {
 /// while EXE also retains the current-process `--enable-claude-bridge` flag.
 /// Another tool's status line is
 /// described generically; its program is never named in the UI.
+#[cfg(any(not(target_os = "macos"), test))]
 fn statusline_row(
     state: &claude_statusline::StatusLineState,
     labels: &localization::SettingsStrings,
@@ -3163,25 +5504,38 @@ fn statusline_row(
 }
 
 fn apply_statusline_row(window: &SettingsWindow) {
-    let Some((locale, bridge_wanted)) = STATUSLINE_CONTEXT.lock().ok().and_then(|c| *c) else {
+    let Some((locale, _bridge_wanted)) = STATUSLINE_CONTEXT.lock().ok().and_then(|c| *c) else {
         return;
     };
     let labels = locale.settings();
     window.set_statusline_label(labels.statusline_title.into());
     window.set_statusline_copy_label(labels.statusline_copy.into());
-    let state = STATUSLINE_STATE.lock().ok().and_then(|state| state.clone());
-    let Some(state) = state else {
-        window.set_statusline_text("".into());
-        window.set_statusline_can_copy(false);
-        return;
+    #[cfg(target_os = "macos")]
+    let (text, error, can_copy) = if bridge_command().is_ok() {
+        (locale.macos_statusline_setup_hint().to_owned(), false, true)
+    } else {
+        (
+            locale.macos_statusline_helper_unavailable().to_owned(),
+            true,
+            false,
+        )
     };
-    let (text, error, can_copy) = statusline_row(
-        &state,
-        &labels,
-        bridge_wanted,
-        bridge_command().is_ok(),
-        packaged::is_packaged(),
-    );
+    #[cfg(not(target_os = "macos"))]
+    let (text, error, can_copy) = {
+        let state = STATUSLINE_STATE.lock().ok().and_then(|state| state.clone());
+        let Some(state) = state else {
+            window.set_statusline_text("".into());
+            window.set_statusline_can_copy(false);
+            return;
+        };
+        statusline_row(
+            &state,
+            &labels,
+            _bridge_wanted,
+            bridge_command().is_ok(),
+            packaged::is_packaged(),
+        )
+    };
     window.set_statusline_text(text.into());
     window.set_statusline_error(error);
     window.set_statusline_can_copy(can_copy);
@@ -3241,6 +5595,8 @@ fn copy_statusline_setting(window: &SettingsWindow) {
 }
 
 fn show_settings_centered(window: &SettingsWindow) {
+    #[cfg(target_os = "macos")]
+    refresh_macos_notification_state();
     if window.window().is_visible() {
         activate_window(window.window());
         return;
@@ -3248,12 +5604,16 @@ fn show_settings_centered(window: &SettingsWindow) {
     if SETTINGS_OPEN_PENDING.swap(true, Ordering::AcqRel) {
         return;
     }
-    refresh_statusline_state();
-    apply_statusline_row(window);
-    // MSIX: the user may have changed the startup task in Windows meanwhile;
-    // re-read it off the UI thread (the toggle waits until the result is in).
-    if packaged::is_packaged()
-        && autostart::packaged_controller().submit(autostart::StartupRequest::Refresh)
+    #[cfg(not(target_os = "macos"))]
+    {
+        refresh_statusline_state();
+        apply_statusline_row(window);
+    }
+    // MSIX / macOS: the user may have changed the registration in the
+    // system settings meanwhile; re-read it off the UI thread (the toggle
+    // waits until the result is in).
+    if startup_controller()
+        .is_some_and(|controller| controller.submit(autostart::StartupRequest::Refresh))
     {
         window.set_startup_busy(true);
     }
@@ -3270,6 +5630,80 @@ fn show_settings_centered(window: &SettingsWindow) {
     });
 }
 
+/// Logical Settings client height on macOS: the tallest page's measured
+/// content height, limited to the display work area below the native title
+/// bar. Content scrolls only when it cannot fit in that space.
+#[cfg(any(target_os = "macos", test))]
+fn macos_settings_client_height(
+    required_content_height: f32,
+    work_area_height: Option<f64>,
+    title_bar_height: f64,
+) -> f32 {
+    let required = required_content_height.ceil().max(1.0);
+    match work_area_height {
+        Some(work) => required.min(((work - title_bar_height).floor() as f32).max(1.0)),
+        None => required,
+    }
+}
+
+/// Fits the Settings client to its measured content. Runs after the window is
+/// shown (native text metrics and the display scale are final only then) and
+/// whenever the measured content height changes. macOS sizing is always
+/// automatic; retained user sizing is a Windows-only behavior.
+#[cfg(target_os = "macos")]
+fn macos_fit_settings_height(window: &SettingsWindow, phase: &str) {
+    let native = macos_flyout::native_client_metrics(window.window());
+    let target = macos_settings_client_height(
+        window.get_required_settings_height(),
+        native.and_then(|metrics| metrics.work_area_height),
+        native.map_or(28.0, |metrics| metrics.title_bar_height),
+    );
+    let scale = window.window().scale_factor().max(0.5);
+    let current = window.window().size().to_logical(scale);
+    let width = if current.width > 0.0 {
+        current.width
+    } else {
+        window.get_default_width()
+    };
+    if (window.get_settings_window_height() - target).abs() > 0.25 {
+        window.set_settings_window_height(target);
+    }
+    if (current.height - target).abs() > 0.25 {
+        window
+            .window()
+            .set_size(slint::LogicalSize::new(width, target));
+        macos_flyout::keep_inside_work_area(window.window());
+    }
+    trace_settings_geometry(window, phase);
+}
+
+/// Native Settings geometry trace (`AUM_TRACE_MENU_BAR`): AppKit frame and
+/// client height against Slint's viewport, content and scroll extent.
+#[cfg(target_os = "macos")]
+fn trace_settings_geometry(window: &SettingsWindow, phase: &str) {
+    if std::env::var_os("AUM_TRACE_MENU_BAR").is_none() {
+        return;
+    }
+    let scale = window.window().scale_factor().max(0.5);
+    let slint_size = window.window().size().to_logical(scale);
+    let native = macos_flyout::native_client_metrics(window.window());
+    macos_flyout::trace(&format!(
+        "settings geometry phase={phase} tab={} slint_scale={scale:.2} slint_client={:.2}x{:.2} native={native:?} viewport={:.2} content={:.2} scroll_extent={:.2} active_required={:.2} required_all={:.2} pages={:.2}/{:.2}/{:.2} window_height_prop={:.2}",
+        window.get_selected_tab(),
+        slint_size.width,
+        slint_size.height,
+        window.get_settings_scroll_viewport_height(),
+        window.get_settings_scroll_content_height(),
+        window.get_settings_scroll_max_extent(),
+        window.get_active_page_required_height(),
+        window.get_required_settings_height(),
+        window.get_general_page_required_height(),
+        window.get_notifications_page_required_height(),
+        window.get_about_page_window_required_height(),
+        window.get_settings_window_height(),
+    ));
+}
+
 fn show_settings_measured(window: &SettingsWindow) {
     #[cfg(windows)]
     let pre_fit_logical_size = window
@@ -3282,6 +5716,11 @@ fn show_settings_measured(window: &SettingsWindow) {
     #[cfg(windows)]
     let opened_with_automatic_size = retained_settings_window_size().is_none();
     let _ = window.show();
+    #[cfg(target_os = "macos")]
+    {
+        macos_restrict_window_buttons(window.window());
+        macos_fit_settings_height(window, "shown");
+    }
     #[cfg(windows)]
     if !install_settings_size_tracker(window.window()) {
         retry_settings_size_tracker(window.as_weak(), 20);
@@ -3296,9 +5735,9 @@ fn show_settings_measured(window: &SettingsWindow) {
         retry_title_bar(window.as_weak(), mode, 20);
     }
     // Native text metrics can settle only after the window is shown. On every
-    // open with an automatic size (no user-selected size retained), remeasure
-    // once and apply the common page height if the user has not resized the
-    // window meanwhile. A user-selected size remains authoritative.
+    // Windows open with an automatic size, remeasure and apply the common page
+    // height if the user has not resized the window meanwhile. Windows retains
+    // explicit user sizing; macOS always uses the measured content height.
     //
     // On Windows, Winit applies `set_size` asynchronously: `Window::size()`
     // keeps the old value until `WindowEvent::Resized` arrives. A size read
@@ -3518,6 +5957,7 @@ fn activate_window(window: &slint::Window) {
     }
 }
 
+#[cfg(any(windows, test))]
 fn settings_geometry(
     requested_width: f32,
     requested_height: f32,
@@ -3575,6 +6015,8 @@ fn recalculate_settings_layout(
     use_common_size: bool,
     center: bool,
 ) -> Option<(f32, f32)> {
+    #[cfg(not(windows))]
+    let _ = center;
     if use_common_size {
         prepare_settings_content_measurement(window);
     }
@@ -3864,6 +6306,12 @@ fn apply_popup_taskbar_style(window: &MainWindow) -> bool {
 }
 
 fn system_light(settings: &AppSettings) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = settings;
+        return MACOS_NATIVE_LIGHT.load(Ordering::Acquire);
+    }
+    #[cfg(not(target_os = "macos"))]
     match settings.theme_mode {
         ThemeMode::Graphite | ThemeMode::BluishDark => false,
         ThemeMode::Light => true,
@@ -3886,6 +6334,19 @@ fn valid_settings_tab(tab: i32) -> bool {
     (0..=2).contains(&tab)
 }
 
+#[cfg(target_os = "macos")]
+fn set_theme(settings: &mut AppSettings, value: &str, locale: Locale) {
+    let labels = locale.settings();
+    // The legacy `theme_mode` is left untouched; the explicit macOS choice wins.
+    settings.macos_appearance = Some(if value == labels.light {
+        settings::MacosAppearance::Light
+    } else if value == labels.macos_appearance_dark {
+        settings::MacosAppearance::Dark
+    } else {
+        settings::MacosAppearance::System
+    });
+}
+#[cfg(not(target_os = "macos"))]
 fn set_theme(settings: &mut AppSettings, value: &str, locale: Locale) {
     let labels = locale.settings();
     settings.theme_mode = if value == labels.graphite {
@@ -3949,11 +6410,414 @@ fn now_unix() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    use agent_usage_monitor_core::{AlertKey, AlertSeverity, AlertWindow};
+
+    #[cfg(target_os = "macos")]
+    use super::resolve_macos_bridge_path;
     use super::{
         AboutPreview, AboutPreviewStatus, Distribution, PhysicalWorkArea, SettingsScreenSignature,
-        UpdateStatus, about_display_distribution, apply_about_preview_status,
-        configure_about_update_ui, settings_geometry, update_checks_allowed,
+        UpdateStatus, about_display_distribution, alert_notification_copy,
+        apply_about_preview_status, configure_about_update_ui, settings_geometry,
+        update_checks_allowed,
     };
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bundled_claude_bridge_resolves_from_contents_helpers() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let bundle = tempfile::tempdir().unwrap();
+        let main_directory = bundle.path().join("Contents/MacOS");
+        let helper_directory = bundle.path().join("Contents/Helpers");
+        std::fs::create_dir_all(&main_directory).unwrap();
+        std::fs::create_dir_all(&helper_directory).unwrap();
+        let main = main_directory.join("agent-usage-monitor");
+        let bundled_helper = helper_directory.join("agent-usage-monitor-claude-bridge");
+        let stale_sibling = main_directory.join("agent-usage-monitor-claude-bridge");
+        std::fs::write(&main, b"main").unwrap();
+        std::fs::write(&bundled_helper, b"helper").unwrap();
+        std::fs::write(&stale_sibling, b"stale development copy").unwrap();
+        std::fs::set_permissions(&bundled_helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&stale_sibling, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(resolve_macos_bridge_path(&main), Some(bundled_helper));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn development_claude_bridge_resolves_beside_cargo_executable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let main = directory.path().join("agent-usage-monitor");
+        let helper = directory.path().join("agent-usage-monitor-claude-bridge");
+        std::fs::write(&main, b"main").unwrap();
+        std::fs::write(&helper, b"helper").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(resolve_macos_bridge_path(&main), Some(helper));
+    }
+
+    fn alert_runtime_snapshot(limits: &[(f64, i64)]) -> super::adapter::UiSnapshot {
+        use agent_usage_monitor_core::{
+            ProviderSnapshot, ProviderStatus, RateLimitSnapshot, RateLimitWindow,
+        };
+
+        super::adapter::UiSnapshot::unavailable().replace_codex(ProviderSnapshot {
+            provider_id: "codex".into(),
+            status: ProviderStatus::Available,
+            version: None,
+            limits: limits
+                .iter()
+                .map(|&(used_percent, reset)| RateLimitSnapshot {
+                    limit_id: None,
+                    limit_name: None,
+                    primary: Some(RateLimitWindow {
+                        used_percent,
+                        window_duration_mins: None,
+                        resets_at: Some(reset),
+                    }),
+                    secondary: None,
+                    plan_type: None,
+                    rate_limit_reached_type: None,
+                })
+                .collect(),
+            last_success_unix_seconds: Some(100),
+            error: None,
+        })
+    }
+
+    fn runtime_alert_severities(alerts: &[super::RuntimeAlert]) -> Vec<AlertSeverity> {
+        alerts
+            .iter()
+            .map(|alert| {
+                #[cfg(target_os = "macos")]
+                let alert = &alert.event;
+                alert.severity
+            })
+            .collect()
+    }
+
+    #[test]
+    fn alert_runtime_duplicate_key_within_one_cycle() {
+        let settings = super::AppSettings {
+            alerts_enabled: true,
+            codex_enabled: true,
+            ..Default::default()
+        };
+        let mut runtime = super::AlertRuntime::new(&settings, None);
+        let snapshot = alert_runtime_snapshot(&[(80.0, 200), (95.0, 200)]);
+        let events = runtime.refresh(&snapshot, &settings, 100);
+        #[cfg(not(target_os = "macos"))]
+        let expected = [AlertSeverity::Warning, AlertSeverity::Critical];
+        #[cfg(target_os = "macos")]
+        let expected = [AlertSeverity::Critical];
+
+        assert_eq!(runtime_alert_severities(&events), expected);
+    }
+
+    #[test]
+    fn alert_runtime_duplicate_key_across_reset() {
+        let settings = super::AppSettings {
+            alerts_enabled: true,
+            codex_enabled: true,
+            ..Default::default()
+        };
+        let mut runtime = super::AlertRuntime::new(&settings, None);
+        let snapshot = alert_runtime_snapshot(&[(95.0, 200), (80.0, 300)]);
+        let events = runtime.refresh(&snapshot, &settings, 100);
+        #[cfg(not(target_os = "macos"))]
+        let expected = [AlertSeverity::Critical, AlertSeverity::Warning];
+        #[cfg(target_os = "macos")]
+        let expected = [AlertSeverity::Warning];
+
+        assert_eq!(runtime_alert_severities(&events), expected);
+    }
+
+    #[test]
+    fn alert_runtime_single_limit_deduplicates_after_acceptance() {
+        let settings = super::AppSettings {
+            alerts_enabled: true,
+            codex_enabled: true,
+            ..Default::default()
+        };
+        let mut runtime = super::AlertRuntime::new(&settings, None);
+        let snapshot = alert_runtime_snapshot(&[(80.0, 200)]);
+        let events = runtime.refresh(&snapshot, &settings, 100);
+        assert_eq!(runtime_alert_severities(&events), [AlertSeverity::Warning]);
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                runtime_alert_severities(&runtime.refresh(&snapshot, &settings, 101)),
+                [AlertSeverity::Warning]
+            );
+            assert!(runtime.mark_accepted(&events[0]));
+        }
+
+        assert!(runtime.refresh(&snapshot, &settings, 102).is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn synthetic_settings_preflight_rejects_bad_language_and_discovery_fallback() {
+        let directory = tempfile::tempdir().unwrap();
+        let fixture = directory.path().canonicalize().unwrap().join("mock-codex");
+        std::fs::write(&fixture, []).unwrap();
+        let path = directory.path().join("settings.json");
+        let mut settings = serde_json::json!({
+            "language": "english",
+            "codex_enabled": true,
+            "claude_enabled": false,
+            "alerts_enabled": false,
+            "macos_codex_executable_override": fixture,
+        });
+        let store = |value: &serde_json::Value| {
+            std::fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
+        };
+
+        store(&settings);
+        assert_eq!(super::validate_synthetic_settings(&path, &fixture), Ok(()));
+        settings["language"] = "en".into();
+        store(&settings);
+        assert_eq!(
+            super::validate_synthetic_settings(&path, &fixture),
+            Err("settings_invalid")
+        );
+        settings["language"] = "english".into();
+        settings["macos_codex_executable_override"] = serde_json::Value::Null;
+        store(&settings);
+        assert_eq!(
+            super::validate_synthetic_settings(&path, &fixture),
+            Err("fixture_override_invalid")
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    struct FixtureCodex {
+        calls: tokio::sync::mpsc::UnboundedSender<()>,
+        wait_for_cancellation: bool,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl agent_usage_monitor_core::RateLimitProvider for FixtureCodex {
+        fn id(&self) -> &'static str {
+            "codex"
+        }
+
+        async fn read_rate_limits(
+            &self,
+            cancellation: tokio_util::sync::CancellationToken,
+        ) -> Result<
+            Vec<agent_usage_monitor_core::RateLimitSnapshot>,
+            agent_usage_monitor_core::ProviderError,
+        > {
+            self.calls.send(()).unwrap();
+            if self.wait_for_cancellation {
+                cancellation.cancelled().await;
+            }
+            Ok(Vec::new())
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn disabling_codex_cancels_and_discards_an_in_flight_result() {
+        let (calls, mut started) = tokio::sync::mpsc::unbounded_channel();
+        let provider = FixtureCodex {
+            calls,
+            wait_for_cancellation: true,
+        };
+        let settings = super::AppSettings {
+            codex_enabled: true,
+            ..Default::default()
+        };
+        let (config, updates) = tokio::sync::watch::channel(settings.clone());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let task = tokio::spawn(async move {
+            super::read_codex_while_enabled(&provider, &cancel, updates).await
+        });
+
+        started.recv().await.unwrap();
+        config
+            .send(super::AppSettings {
+                codex_enabled: false,
+                ..settings
+            })
+            .unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("disable stops the operation")
+            .unwrap();
+        assert!(
+            result.is_none(),
+            "completion after cancellation must be discarded"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn enabling_codex_does_not_consume_an_overdue_interval_tick() {
+        let (calls, mut started) = tokio::sync::mpsc::unbounded_channel();
+        let provider = FixtureCodex {
+            calls,
+            wait_for_cancellation: false,
+        };
+        let settings = super::AppSettings {
+            codex_enabled: false,
+            ..Default::default()
+        };
+        let (config, updates) = tokio::sync::watch::channel(settings.clone());
+        let (_manual, requests) = tokio::sync::mpsc::channel(1);
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let context = super::WorkerUiContext {
+            window: Default::default(),
+            settings_window: Default::default(),
+            current: std::sync::Arc::new(std::sync::Mutex::new(
+                super::adapter::UiSnapshot::unavailable(),
+            )),
+            config: std::sync::Arc::new(std::sync::Mutex::new(settings.clone())),
+            locale: std::sync::Arc::new(std::sync::Mutex::new(super::Locale::En)),
+            alerts: std::sync::Arc::new(std::sync::Mutex::new(super::AlertRuntime::new(
+                &settings, None,
+            ))),
+            notifier: None,
+        };
+        let task = tokio::spawn(super::refresh_loop(
+            provider,
+            context,
+            cancellation.clone(),
+            updates,
+            requests,
+        ));
+        tokio::task::yield_now().await;
+        config
+            .send(super::AppSettings {
+                codex_enabled: true,
+                ..settings
+            })
+            .unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), started.recv())
+            .await
+            .expect("enabling refreshes immediately")
+            .unwrap();
+        let repeated =
+            tokio::time::timeout(std::time::Duration::from_millis(100), started.recv()).await;
+        cancellation.cancel();
+        task.await.unwrap();
+        assert!(
+            repeated.is_err(),
+            "enabling must reset the already-due interval tick"
+        );
+    }
+
+    #[test]
+    fn alert_notification_copy_is_localized_for_all_supported_languages() {
+        let event = agent_usage_monitor_core::AlertEvent {
+            key: AlertKey {
+                provider_id: "codex".into(),
+                window: AlertWindow::FiveHour,
+            },
+            severity: AlertSeverity::Warning,
+            remaining_percent: 20,
+            reset_at: Some(123),
+            popup_duration_seconds: 8,
+        };
+        let expected = [
+            (
+                super::Locale::Uk,
+                "Codex · 5 год · попередження",
+                "Залишилося 20%",
+            ),
+            (
+                super::Locale::En,
+                "Codex · 5-hour limit · warning",
+                "20% remaining",
+            ),
+            (
+                super::Locale::Pl,
+                "Codex · limit 5-godzinny · ostrzeżenie",
+                "Pozostało 20%",
+            ),
+            (
+                super::Locale::Ru,
+                "Codex · лимит на 5 часов · предупреждение",
+                "Осталось 20%",
+            ),
+        ];
+        for (locale, title, message) in expected {
+            assert_eq!(
+                alert_notification_copy(&event, locale),
+                (title.into(), message.into())
+            );
+        }
+    }
+
+    #[test]
+    fn mac_notification_identifiers_distinguish_provider_window_and_severity() {
+        let make = |provider_id: &str, window, severity| agent_usage_monitor_core::AlertEvent {
+            key: AlertKey {
+                provider_id: provider_id.into(),
+                window,
+            },
+            severity,
+            remaining_percent: 20,
+            reset_at: None,
+            popup_duration_seconds: 8,
+        };
+        assert_eq!(
+            super::mac_notification_identifier(&make(
+                "claude",
+                AlertWindow::Weekly,
+                AlertSeverity::Critical
+            )),
+            "aum.claude.weekly.critical"
+        );
+        assert_ne!(
+            super::mac_notification_identifier(&make(
+                "codex",
+                AlertWindow::Weekly,
+                AlertSeverity::Critical
+            )),
+            super::mac_notification_identifier(&make(
+                "claude",
+                AlertWindow::Weekly,
+                AlertSeverity::Critical
+            ))
+        );
+        assert_ne!(
+            super::mac_notification_identifier(&make(
+                "claude",
+                AlertWindow::FiveHour,
+                AlertSeverity::Critical
+            )),
+            super::mac_notification_identifier(&make(
+                "claude",
+                AlertWindow::Weekly,
+                AlertSeverity::Critical
+            ))
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn notification_feedback_persists_authorization_state_but_not_test_results() {
+        use super::notifications::MacNotificationStatus as Status;
+
+        for status in [
+            Status::PermissionPending,
+            Status::PermissionRequired,
+            Status::Denied,
+            Status::BannersDisabled,
+            Status::PresentationDisabled,
+            Status::Unavailable,
+        ] {
+            assert!(super::macos_authorization_feedback(status).is_some());
+        }
+        for status in [Status::Accepted, Status::Failed, Status::Duplicate] {
+            assert!(super::macos_authorization_feedback(status).is_none());
+        }
+    }
 
     #[test]
     fn about_distribution_preview_only_overrides_isolated_display_state() {
@@ -4356,8 +7220,918 @@ mod tests {
         }
     }
 
+    /// The Windows palette is the original one: nothing in the native-theme
+    /// plumbing changes a window that never receives a native palette.
+    #[test]
+    fn windows_theme_colours_and_metrics_are_unchanged_without_a_native_palette() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = MainWindow::new().unwrap();
+        for (kind, window_bg, text) in [
+            (0, (0x20, 0x20, 0x20), (0xf3, 0xf3, 0xf3)),
+            (1, (0x12, 0x19, 0x23), (0xea, 0xf0, 0xf6)),
+            (2, (0xf3, 0xf3, 0xf3), (0x17, 0x17, 0x17)),
+        ] {
+            window.set_theme_kind(kind);
+            window.invoke_apply_theme_palette();
+            let theme = window.global::<Theme>();
+            assert_eq!(
+                theme.get_window_bg(),
+                slint::Color::from_rgb_u8(window_bg.0, window_bg.1, window_bg.2)
+            );
+            assert_eq!(
+                theme.get_text_primary(),
+                slint::Color::from_rgb_u8(text.0, text.1, text.2)
+            );
+            assert!(!theme.get_native_active());
+        }
+        let theme = window.global::<Theme>();
+        assert_eq!(theme.get_radius_card(), 12.0);
+        assert_eq!(theme.get_nav_height(), 40.0);
+        assert_eq!(theme.get_button_height(), 32.0);
+        assert_eq!(theme.get_dropdown_height(), 34.0);
+        let typography = window.global::<Typography>();
+        assert_eq!(typography.get_caption(), 12.0);
+        assert_eq!(typography.get_emphasis(), 14.0);
+        assert_eq!(typography.get_title(), 22.0);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn native_windows() -> (MainWindow, MainWindow, SettingsWindow) {
+        i_slint_backend_testing::init_no_event_loop();
+        let windows = (
+            MainWindow::new().unwrap(),
+            MainWindow::new().unwrap(),
+            SettingsWindow::new().unwrap(),
+        );
+        MACOS_THEME_WINDOWS.with(|state| {
+            *state.borrow_mut() = Some((
+                windows.0.as_weak(),
+                windows.1.as_weak(),
+                windows.2.as_weak(),
+            ));
+        });
+        windows
+    }
+
+    #[cfg(target_os = "macos")]
+    fn named_appearance(dark: bool) -> objc2::rc::Retained<objc2_app_kit::NSAppearance> {
+        // SAFETY: AppKit constants.
+        let name = unsafe {
+            if dark {
+                objc2_app_kit::NSAppearanceNameDarkAqua
+            } else {
+                objc2_app_kit::NSAppearanceNameAqua
+            }
+        };
+        objc2_app_kit::NSAppearance::appearanceNamed(name).unwrap()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_palette_reaches_every_window_and_follows_appearance_changes() {
+        let (main, preview, panel) = native_windows();
+        for dark in [false, true, false] {
+            let resolved = macos_appearance::resolve_in(&named_appearance(dark)).unwrap();
+            macos_push_native(
+                &resolved,
+                adapter::theme_kind(ThemeMode::Graphite, resolved.light),
+            );
+            let expected_bg = resolved.colors.window_background.to_slint();
+            let expected_text = resolved.colors.label.to_slint();
+            for theme_colours in [
+                (
+                    main.global::<Theme>().get_window_bg(),
+                    main.global::<Theme>().get_text_primary(),
+                ),
+                (
+                    preview.global::<Theme>().get_window_bg(),
+                    preview.global::<Theme>().get_text_primary(),
+                ),
+                (
+                    panel.global::<Theme>().get_window_bg(),
+                    panel.global::<Theme>().get_text_primary(),
+                ),
+            ] {
+                assert_eq!(theme_colours, (expected_bg, expected_text), "dark={dark}");
+            }
+            assert!(main.global::<Theme>().get_native_active());
+            assert_eq!(main.get_theme_kind(), if dark { 0 } else { 2 });
+            // Status levels come from the semantic system colours.
+            assert_eq!(
+                main.global::<Theme>().invoke_level_bar(0),
+                resolved.colors.success.to_slint()
+            );
+            assert_eq!(
+                panel.global::<Theme>().invoke_level_bar(2),
+                resolved.colors.error.to_slint()
+            );
+        }
+        // Native metrics replace the Windows ones only while native is active.
+        let theme = main.global::<Theme>();
+        assert_eq!(theme.get_radius_card(), 10.0);
+        assert_eq!(theme.get_dropdown_height(), 24.0);
+        assert_eq!(main.global::<Typography>().get_caption(), 11.0);
+        MACOS_THEME_WINDOWS.with(|state| *state.borrow_mut() = None);
+    }
+
+    /// Semantic `Theme` token resolution: with distinct sentinel colours for
+    /// each palette field, every colour token and level function of the
+    /// `Theme` global must return one of them, so a token that still resolves
+    /// to a Windows literal fails. This does not prove that every component
+    /// binds the right token or that every rendered pixel is native (for
+    /// example the brand mark and provider images are fixed); that part is
+    /// covered by the manual visual inspection.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn every_reachable_theme_token_comes_from_the_native_palette() {
+        use slint::Model;
+        i_slint_backend_testing::init_no_event_loop();
+        let window = MainWindow::new().unwrap();
+        let mut counter = 0u8;
+        let mut next = || {
+            counter += 1;
+            slint::Color::from_argb_u8(255, counter, 200, 100 + counter)
+        };
+        let mut palette = NativePalette::default();
+        macro_rules! sentinel {
+            ($($field:ident),* $(,)?) => { $(palette.$field = next();)* };
+        }
+        sentinel!(
+            window_bg,
+            sidebar_bg,
+            card_bg,
+            popup_bg,
+            input_bg,
+            button_bg,
+            border,
+            input_border,
+            plan_border,
+            track,
+            flyout_divider,
+            hover,
+            pressed,
+            nav_active,
+            nav_active_text,
+            popup_shadow,
+            text_primary,
+            text_secondary,
+            text_muted,
+            text_disabled,
+            accent,
+            focus,
+            toggle_on_track,
+            toggle_on_track_hover,
+            toggle_off_track,
+            toggle_off_track_hover,
+            toggle_off_border,
+            toggle_knob,
+        );
+        let levels = |next: &mut dyn FnMut() -> slint::Color| {
+            slint::ModelRc::new(slint::VecModel::from(
+                (0..4).map(|_| next()).collect::<Vec<_>>(),
+            ))
+        };
+        palette.level_bar = levels(&mut next);
+        palette.level_text = levels(&mut next);
+        palette.level_chip = levels(&mut next);
+        let mut sentinels: Vec<slint::Color> = vec![
+            palette.window_bg,
+            palette.sidebar_bg,
+            palette.card_bg,
+            palette.popup_bg,
+            palette.input_bg,
+            palette.button_bg,
+            palette.border,
+            palette.input_border,
+            palette.plan_border,
+            palette.track,
+            palette.flyout_divider,
+            palette.hover,
+            palette.pressed,
+            palette.nav_active,
+            palette.nav_active_text,
+            palette.popup_shadow,
+            palette.text_primary,
+            palette.text_secondary,
+            palette.text_muted,
+            palette.text_disabled,
+            palette.accent,
+            palette.focus,
+            palette.toggle_on_track,
+            palette.toggle_on_track_hover,
+            palette.toggle_off_track,
+            palette.toggle_off_track_hover,
+            palette.toggle_off_border,
+            palette.toggle_knob,
+        ];
+        for model in [&palette.level_bar, &palette.level_text, &palette.level_chip] {
+            sentinels.extend(model.iter());
+        }
+        window.set_native_appearance(true);
+        window.set_native_palette(palette.clone());
+        window.invoke_apply_theme_palette();
+        let theme = window.global::<Theme>();
+        let mut tokens = vec![
+            ("window-bg", theme.get_window_bg()),
+            ("sidebar-bg", theme.get_sidebar_bg()),
+            ("card-bg", theme.get_card_bg()),
+            ("popup-bg", theme.get_popup_bg()),
+            ("input-bg", theme.get_input_bg()),
+            ("button-bg", theme.get_button_bg()),
+            ("border", theme.get_border()),
+            ("input-border", theme.get_input_border()),
+            ("plan-border", theme.get_plan_border()),
+            ("track", theme.get_track()),
+            ("flyout-divider", theme.get_flyout_divider()),
+            ("hover", theme.get_hover()),
+            ("pressed", theme.get_pressed()),
+            ("nav-active", theme.get_nav_active()),
+            ("nav-active-text", theme.get_nav_active_text()),
+            ("popup-shadow", theme.get_popup_shadow()),
+            ("text-primary", theme.get_text_primary()),
+            ("text-secondary", theme.get_text_secondary()),
+            ("text-muted", theme.get_text_muted()),
+            ("text-disabled", theme.get_text_disabled()),
+            ("accent", theme.get_accent()),
+            ("focus-ring", theme.get_focus_ring()),
+            ("option-hover", theme.get_option_hover()),
+            ("option-hover-text", theme.get_option_hover_text()),
+            ("option-current", theme.get_option_current()),
+            ("toggle-on-track", theme.get_toggle_on_track()),
+            ("toggle-on-track-hover", theme.get_toggle_on_track_hover()),
+            ("toggle-off-track", theme.get_toggle_off_track()),
+            ("toggle-off-track-hover", theme.get_toggle_off_track_hover()),
+            ("toggle-off-border", theme.get_toggle_off_border()),
+            ("toggle-knob", theme.get_toggle_knob()),
+        ];
+        for level in 0..4 {
+            tokens.push(("level-bar", theme.invoke_level_bar(level)));
+            tokens.push(("level-text", theme.invoke_level_text(level)));
+            tokens.push(("level-chip", theme.invoke_level_chip(level)));
+            tokens.push(("legend-dot", theme.invoke_legend_dot(level)));
+        }
+        for (name, colour) in tokens {
+            assert!(
+                sentinels.contains(&colour),
+                "{name} shows a colour that is not part of the native palette: {colour:?}"
+            );
+        }
+        // Menu tokens belong to the Windows-only tray menu, which is never
+        // created on macOS (`TrayMenu::new` is behind `cfg(windows)`).
+    }
+
+    /// Keyboard focus: with native appearance every interactive control is
+    /// reachable with Tab and reports itself; without it (Windows) the focus
+    /// tree is untouched.
+    #[test]
+    fn native_keyboard_focus_is_reachable_only_with_native_appearance() {
+        use slint::platform::{Key, WindowEvent};
+        i_slint_backend_testing::init_no_event_loop();
+        let tab = |window: &SettingsWindow| {
+            let text: slint::SharedString = Key::Tab.into();
+            window
+                .window()
+                .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            window
+                .window()
+                .dispatch_event(WindowEvent::KeyReleased { text });
+        };
+        for native in [false, true] {
+            let panel = SettingsWindow::new().unwrap();
+            panel.set_native_appearance(native);
+            panel.invoke_apply_theme_palette();
+            panel.show().unwrap();
+            let focus = panel.global::<KeyboardFocus>();
+            let mut owners = Vec::new();
+            for _ in 0..8 {
+                tab(&panel);
+                owners.push(focus.get_owner().to_string());
+            }
+            if native {
+                assert!(
+                    owners.iter().any(|owner| owner.starts_with("navigation:")),
+                    "{owners:?}"
+                );
+                assert!(owners.iter().any(|owner| owner == "dropdown"), "{owners:?}");
+                assert!(owners.iter().any(|owner| owner == "switch"), "{owners:?}");
+            } else {
+                assert!(
+                    owners.iter().all(String::is_empty),
+                    "Windows focus tree changed: {owners:?}"
+                );
+            }
+            panel.hide().unwrap();
+        }
+    }
+
+    /// Light and Dark are one design: nothing that affects geometry may depend
+    /// on the appearance. The same content must measure identically with the
+    /// Light and the Dark palette (Usage window and every Settings page).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn layout_is_identical_in_light_and_dark() {
+        i_slint_backend_testing::init_no_event_loop();
+        let measure = |dark: bool| {
+            let resolved = macos_appearance::resolve_in(&named_appearance(dark)).unwrap();
+            let usage = MainWindow::new().unwrap();
+            usage.set_standalone(true);
+            usage.set_native_controls(true);
+            usage.set_native_appearance(true);
+            usage.set_native_palette(resolved.palette());
+            usage.invoke_apply_theme_palette();
+            let panel = SettingsWindow::new().unwrap();
+            panel.set_native_appearance(true);
+            panel.set_native_palette(resolved.palette());
+            panel.invoke_apply_theme_palette();
+            update_settings_window(
+                &panel,
+                &AppSettings::default(),
+                Locale::Uk,
+                !dark,
+                &adapter::UiSnapshot::unavailable(),
+                now_unix(),
+            );
+            (
+                usage.get_flyout_width(),
+                usage.get_flyout_height(),
+                panel.get_required_settings_height(),
+                panel.get_general_page_required_height(),
+                panel.get_about_page_required_height(),
+            )
+        };
+        assert_eq!(measure(false), measure(true));
+    }
+
+    /// The macOS Usage window is the original AUM flyout: same width, same
+    /// cardless layout and the same height for every provider combination
+    /// (a horizontal rectangle, wider than tall).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_usage_window_keeps_the_windows_flyout_proportions() {
+        i_slint_backend_testing::init_no_event_loop();
+        let windows = MainWindow::new().unwrap();
+        let native = MainWindow::new().unwrap();
+        native.set_native_controls(true);
+        native.set_native_appearance(true);
+        let preview = MainWindow::new().unwrap();
+        preview.set_compact(true);
+        preview.set_native_appearance(true);
+        for (codex, claude) in [(true, true), (true, false), (false, true), (false, false)] {
+            for window in [&windows, &native, &preview] {
+                window.set_codex_enabled(codex);
+                window.set_claude_enabled(claude);
+            }
+            // ~9 % wider than the 440 px Windows flyout; Main and the hover
+            // preview share one logical width.
+            assert_eq!(native.get_flyout_width(), 480.0);
+            assert_eq!(native.get_flyout_width(), preview.get_flyout_width());
+            assert!(native.get_flyout_width() > windows.get_flyout_width());
+            assert!(native.get_flyout_width() > native.get_flyout_height());
+            // Statistics content is unchanged: the native toolbar only removes
+            // the Windows top padding (8 px) above the 28 px action row.
+            assert_eq!(
+                windows.get_flyout_height() - native.get_flyout_height(),
+                8.0
+            );
+        }
+    }
+
+    /// The toolbar's right glyph inset equals the native controls' left inset
+    /// and the 28 px action row is centred on the controls.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_toolbar_mirrors_the_traffic_light_inset_and_centre() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = MainWindow::new().unwrap();
+        window.set_native_controls(true);
+        window.set_native_appearance(true);
+        window.set_controls_inset(14.0);
+        window.set_controls_center_y(16.0);
+        window.set_codex_enabled(true);
+        window.set_claude_enabled(false);
+        // Row top = centre - 14; sections start 4 px below the 28 px row.
+        let baseline = {
+            window.set_controls_center_y(14.0);
+            window.get_flyout_height()
+        };
+        window.set_controls_center_y(16.0);
+        assert_eq!(window.get_flyout_height() - baseline, 2.0);
+        assert_eq!(window.get_flyout_width(), 480.0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_toolbar_uses_traffic_light_pitch_without_overlapping_hit_areas() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = MainWindow::new().unwrap();
+        let windows_pitch = window.get_action_pitch();
+        window.set_native_controls(true);
+        window.set_native_appearance(true);
+        window.set_controls_inset(8.0);
+        window.set_controls_pitch(20.0);
+        assert_eq!(windows_pitch, 30.0);
+        assert_eq!(window.get_action_pitch(), 20.0);
+        assert_eq!(window.get_action_width(), 20.0);
+        let right_glyph_edge = window.get_actions_left() + 20.0 + 10.0 + 8.0;
+        assert_eq!(window.get_flyout_width() - right_glyph_edge, 8.0);
+    }
+
+    /// Windows keeps the original flyout and Settings geometry: none of the
+    /// macOS layout tokens apply without native appearance.
+    #[test]
+    fn windows_geometry_tokens_are_unchanged() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = MainWindow::new().unwrap();
+        assert_eq!(window.get_flyout_width(), 440.0);
+        let theme = window.global::<Theme>();
+        assert_eq!(theme.get_settings_sidebar_width(), 200.0);
+        assert_eq!(theme.get_settings_default_width(), 720.0);
+        assert_eq!(theme.get_settings_min_width(), 680.0);
+        assert_eq!(theme.get_nav_top(), 78.0);
+        assert_eq!(theme.get_nav_pitch(), 44.0);
+        assert_eq!(theme.get_page_pad_top(), 28.0);
+        assert_eq!(theme.get_page_pad_side(), 32.0);
+        assert_eq!(theme.get_page_pad_bottom(), 24.0);
+        assert_eq!(theme.get_section_gap(), 20.0);
+        assert_eq!(theme.get_row_min_height(), 54.0);
+        assert_eq!(theme.get_row_tall_height(), 55.0);
+        assert_eq!(theme.get_card_border_width(), 1.0);
+        assert_eq!(theme.get_popup_bg(), theme.get_input_bg());
+    }
+
+    /// Long translated labels must fit in the compact macOS Settings window:
+    /// the page width is the same for every language, and every language
+    /// measures to a window height that still fits a laptop display.
+    #[test]
+    fn macos_settings_height_follows_content_and_caps_at_the_work_area() {
+        // Content that fits: exactly its measured height (rounded up to a
+        // whole point, never padded).
+        assert_eq!(
+            macos_settings_client_height(611.0, Some(1025.0), 28.0),
+            611.0
+        );
+        assert_eq!(
+            macos_settings_client_height(610.2, Some(1025.0), 28.0),
+            611.0
+        );
+        assert_eq!(macos_settings_client_height(611.0, None, 28.0), 611.0);
+        // Content taller than the work area below the native title bar.
+        assert_eq!(
+            macos_settings_client_height(1200.0, Some(1025.0), 28.0),
+            997.0
+        );
+        assert_eq!(
+            macos_settings_client_height(611.0, Some(500.0), 28.0),
+            472.0
+        );
+    }
+
+    /// M6.7 owner QA: General scrolled by 13 pt because the window height was
+    /// measured on the hidden window (598 pt) while the shown page needs
+    /// 611 pt. The fit derived from the measured content leaves no scroll on
+    /// any page, in every language, including after a live language change.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_settings_fit_leaves_no_scroll_on_any_page_or_language() {
+        i_slint_backend_testing::init_no_event_loop();
+        let resolved = macos_appearance::resolve_in(&named_appearance(false)).unwrap();
+        let panel = SettingsWindow::new().unwrap();
+        panel.set_native_appearance(true);
+        panel.set_native_palette(resolved.palette());
+        panel.invoke_apply_theme_palette();
+        let changes = Rc::new(std::cell::Cell::new(0));
+        panel.on_required_height_changed({
+            let changes = changes.clone();
+            move || changes.set(changes.get() + 1)
+        });
+        for locale in [Locale::Uk, Locale::En, Locale::Pl, Locale::Ru] {
+            update_settings_window(
+                &panel,
+                &AppSettings::default(),
+                locale,
+                true,
+                &adapter::UiSnapshot::unavailable(),
+                now_unix(),
+            );
+            let required = panel.get_required_settings_height();
+            let stale = required - 13.0;
+            panel.set_settings_window_height(stale);
+            panel
+                .window()
+                .set_size(slint::LogicalSize::new(720.0, stale));
+            let tallest = (0..3)
+                .max_by(|a, b| {
+                    let height = |tab| {
+                        panel.set_selected_tab(tab);
+                        panel.get_active_page_required_height()
+                    };
+                    height(*a).total_cmp(&height(*b))
+                })
+                .unwrap();
+            panel.set_selected_tab(tallest);
+            assert!(
+                panel.get_settings_scroll_max_extent() > 12.0,
+                "{locale:?}: a stale pre-show height must reproduce the scroll"
+            );
+
+            let target = macos_settings_client_height(required, Some(1025.0), 28.0);
+            panel.set_settings_window_height(target);
+            panel
+                .window()
+                .set_size(slint::LogicalSize::new(720.0, target));
+            for tab in 0..3 {
+                panel.set_selected_tab(tab);
+                assert_eq!(
+                    panel.get_settings_scroll_max_extent(),
+                    0.0,
+                    "{locale:?} tab {tab}: no scroll when the content fits"
+                );
+                assert_eq!(panel.get_settings_scroll_viewport_height(), target);
+                assert!(
+                    panel.get_active_page_required_height() <= target,
+                    "{locale:?} tab {tab}: page fits without extra height"
+                );
+            }
+            assert_eq!(
+                target,
+                required.ceil(),
+                "{locale:?}: no arbitrary extra height"
+            );
+            // A display too short for the content keeps scrolling available.
+            let short = macos_settings_client_height(required, Some(400.0), 28.0);
+            panel
+                .window()
+                .set_size(slint::LogicalSize::new(720.0, short));
+            panel.set_selected_tab(tallest);
+            assert!(panel.get_settings_scroll_max_extent() > 0.0);
+        }
+        // The measured height changed with the language at least once, and
+        // each change is reported so the native window is refitted.
+        slint::platform::update_timers_and_animations();
+        let _ = panel.get_required_settings_height();
+        assert!(changes.get() > 0, "language changes must request a refit");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn compact_settings_fit_every_language() {
+        i_slint_backend_testing::init_no_event_loop();
+        let resolved = macos_appearance::resolve_in(&named_appearance(false)).unwrap();
+        for locale in [Locale::Uk, Locale::En, Locale::Pl, Locale::Ru] {
+            let panel = SettingsWindow::new().unwrap();
+            panel.set_native_appearance(true);
+            panel.set_native_palette(resolved.palette());
+            panel.invoke_apply_theme_palette();
+            update_settings_window(
+                &panel,
+                &AppSettings::default(),
+                locale,
+                true,
+                &adapter::UiSnapshot::unavailable(),
+                now_unix(),
+            );
+            assert_eq!(panel.get_default_width(), 720.0);
+            let height = panel.get_required_settings_height();
+            assert!(height > 400.0 && height < 700.0, "{locale:?}: {height}");
+            assert!(
+                panel.get_default_width() > height,
+                "{locale:?}: not wider than tall"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_offers_exactly_two_appearances_plus_an_automatic_preference() {
+        i_slint_backend_testing::init_no_event_loop();
+        let panel = SettingsWindow::new().unwrap();
+        for locale in [Locale::Uk, Locale::En, Locale::Pl, Locale::Ru] {
+            let labels = locale.settings();
+            let defaults = AppSettings::default();
+            update_settings_window(
+                &panel,
+                &defaults,
+                locale,
+                false,
+                &adapter::UiSnapshot::unavailable(),
+                now_unix(),
+            );
+            use slint::Model;
+            let options: Vec<String> = panel
+                .get_theme_options()
+                .iter()
+                .map(|option| option.to_string())
+                .collect();
+            assert_eq!(
+                options,
+                [
+                    labels.macos_appearance_system,
+                    labels.light,
+                    labels.macos_appearance_dark
+                ]
+            );
+            assert!(
+                !options
+                    .iter()
+                    .any(|option| option == labels.graphite || option == labels.navy)
+            );
+            assert_eq!(
+                panel.get_theme_index(),
+                0,
+                "an untouched profile follows the system"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn selecting_an_appearance_stores_only_the_macos_preference() {
+        let labels = Locale::En.settings();
+        let mut settings = AppSettings::default();
+        for (label, expected) in [
+            (labels.light, settings::MacosAppearance::Light),
+            (
+                labels.macos_appearance_dark,
+                settings::MacosAppearance::Dark,
+            ),
+            (
+                labels.macos_appearance_system,
+                settings::MacosAppearance::System,
+            ),
+            // Legacy Windows labels are not macOS choices and fall back to System.
+            (labels.graphite, settings::MacosAppearance::System),
+        ] {
+            set_theme(&mut settings, label, Locale::En);
+            assert_eq!(settings.macos_appearance, Some(expected), "{label}");
+            // The Windows theme value and its default are never rewritten.
+            assert_eq!(settings.theme_mode, ThemeMode::Graphite);
+        }
+        // Legacy values reach the selector as the matching macOS choice.
+        i_slint_backend_testing::init_no_event_loop();
+        let panel = SettingsWindow::new().unwrap();
+        for (mode, index) in [
+            (ThemeMode::Graphite, 0),
+            (ThemeMode::Light, 1),
+            (ThemeMode::BluishDark, 2),
+        ] {
+            let legacy = AppSettings {
+                theme_mode: mode,
+                ..AppSettings::default()
+            };
+            update_settings_window(
+                &panel,
+                &legacy,
+                Locale::En,
+                false,
+                &adapter::UiSnapshot::unavailable(),
+                now_unix(),
+            );
+            assert_eq!(panel.get_theme_index(), index, "{mode:?}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_preference_pins_or_follows_the_native_appearance() {
+        // A forced preference must resolve to its own appearance regardless of
+        // the system; only `System` leaves the decision to macOS. The
+        // application object is main-thread only, so this checks the mapping
+        // the backend applies.
+        use settings::MacosAppearance::*;
+        for (explicit, legacy, pinned) in [
+            (None, ThemeMode::Graphite, None),
+            (None, ThemeMode::Light, Some(false)),
+            (None, ThemeMode::BluishDark, Some(true)),
+            (Some(Dark), ThemeMode::Light, Some(true)),
+            (Some(Light), ThemeMode::BluishDark, Some(false)),
+            (Some(System), ThemeMode::Light, None),
+        ] {
+            let resolved = settings::MacosAppearance::resolve(explicit, legacy);
+            let dark = match resolved {
+                System => None,
+                Light => Some(false),
+                Dark => Some(true),
+            };
+            assert_eq!(dark, pinned, "{explicit:?} {legacy:?}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_main_close_hides_without_quitting_or_stopping_worker() {
+        i_slint_backend_testing::init_integration_test_with_system_time();
+        let window = MainWindow::new().unwrap();
+        window.show().unwrap();
+        let flyout = flyout::Flyout::new(&window, || None);
+        window.window().on_close_requested({
+            let flyout = flyout.clone();
+            move || {
+                flyout.closed_externally();
+                slint::CloseRequestResponse::HideWindow
+            }
+        });
+        assert!(window.window().is_visible());
+
+        let cancellation = CancellationToken::new();
+        let worker_token = cancellation.clone();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let worker_stopped = stopped.clone();
+        let worker = thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(worker_token.cancelled());
+            worker_stopped.store(true, Ordering::Release);
+        });
+
+        let weak = window.as_weak();
+        slint::Timer::single_shot(Duration::ZERO, move || {
+            weak.unwrap()
+                .window()
+                .dispatch_event(slint::platform::WindowEvent::CloseRequested);
+        });
+        let still_running = stopped.clone();
+        slint::Timer::single_shot(Duration::from_millis(100), move || {
+            assert!(!still_running.load(Ordering::Acquire));
+            let _ = slint::quit_event_loop();
+        });
+        let watchdog = slint::Timer::default();
+        watchdog.start(slint::TimerMode::SingleShot, Duration::from_secs(2), || {
+            let _ = slint::quit_event_loop();
+        });
+        let result = slint::run_event_loop_until_quit();
+        stop_live_worker(&cancellation, Some(worker));
+        result.unwrap();
+        assert!(
+            watchdog.running(),
+            "close must not quit the background application"
+        );
+        assert!(!window.window().is_visible());
+        assert!(stopped.load(Ordering::Acquire));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_state_feedback_is_silent_when_notifications_are_off() {
+        use notifications::MacNotificationStatus as Status;
+        for status in [
+            Status::Accepted,
+            Status::Denied,
+            Status::PermissionRequired,
+            Status::BannersDisabled,
+            Status::PresentationDisabled,
+        ] {
+            assert!(macos_state_feedback(status, false).is_none());
+        }
+        assert!(macos_state_feedback(Status::Accepted, true).is_none());
+        assert!(matches!(
+            macos_state_feedback(Status::Denied, true),
+            Some(MacAuthorizationFeedback::Denied)
+        ));
+        assert!(matches!(
+            macos_state_feedback(Status::PermissionRequestRequired, true),
+            Some(MacAuthorizationFeedback::PermissionRequired)
+        ));
+        assert!(matches!(
+            macos_state_feedback(Status::BannersDisabled, true),
+            Some(MacAuthorizationFeedback::BannersDisabled)
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_system_settings_button_is_offered_only_when_it_can_help() {
+        assert!(macos_feedback_offers_system_settings(
+            MacAuthorizationFeedback::Denied
+        ));
+        assert!(macos_feedback_offers_system_settings(
+            MacAuthorizationFeedback::BannersDisabled
+        ));
+        assert!(macos_feedback_offers_system_settings(
+            MacAuthorizationFeedback::PresentationDisabled
+        ));
+        assert!(!macos_feedback_offers_system_settings(
+            MacAuthorizationFeedback::PermissionPending
+        ));
+        assert!(!macos_feedback_offers_system_settings(
+            MacAuthorizationFeedback::PermissionRequired
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_request_failure_is_distinct_from_user_denial() {
+        use notifications::MacNotificationStatus as Status;
+        assert!(matches!(
+            macos_state_feedback(Status::RequestFailed, true),
+            Some(MacAuthorizationFeedback::RequestFailed)
+        ));
+        assert!(matches!(
+            macos_state_feedback(Status::Denied, true),
+            Some(MacAuthorizationFeedback::Denied)
+        ));
+        let labels = localization::Locale::En.settings();
+        let (failed, failed_error) =
+            macos_authorization_feedback_copy(MacAuthorizationFeedback::RequestFailed, &labels);
+        let (denied, denied_error) =
+            macos_authorization_feedback_copy(MacAuthorizationFeedback::Denied, &labels);
+        assert_ne!(failed, denied);
+        assert!(failed_error && denied_error);
+        assert_eq!(
+            macos_notification_feedback(Status::RequestFailed, &labels),
+            Some((labels.notification_request_failed, true))
+        );
+        assert!(macos_feedback_offers_system_settings(
+            MacAuthorizationFeedback::RequestFailed
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn notification_settings_button_invokes_the_wired_opener() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = SettingsWindow::new().unwrap();
+        let calls = Rc::new(std::cell::Cell::new(0));
+        let counter = calls.clone();
+        wire_open_notification_settings(&window, move || counter.set(counter.get() + 1));
+        window.invoke_open_notification_settings();
+        window.invoke_open_notification_settings();
+        assert_eq!(calls.get(), 2);
+        assert_eq!(
+            MACOS_NOTIFICATION_SETTINGS_URL,
+            "x-apple.systempreferences:com.apple.Notifications-Settings.extension"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_unreadable_settings_are_not_replaced_by_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let invalid = b"{broken settings";
+        std::fs::write(&path, invalid).unwrap();
+
+        let (defaults, write_path, storage) = load_macos_settings(path.clone());
+        assert_eq!(storage, MacosSettingsStorage::Unreadable);
+        assert_eq!(defaults, AppSettings::factory_defaults());
+        assert!(matches!(
+            settings::save(&write_path, &defaults),
+            Err(settings::SettingsError::StorageUnavailable)
+        ));
+        assert_eq!(std::fs::read(path).unwrap(), invalid);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_save_failure_is_shown_and_retained_until_a_retry_succeeds() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = MainWindow::new().unwrap();
+        let panel = SettingsWindow::new().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let parent = directory.path().join("blocked");
+        let path = parent.join("settings.json");
+        std::fs::write(&parent, b"not a directory").unwrap();
+        let settings = AppSettings {
+            language: Language::English,
+            ..Default::default()
+        };
+        let config = Arc::new(Mutex::new(settings.clone()));
+        let locale = Arc::new(Mutex::new(Locale::En));
+        let (sender, _receiver) = watch::channel(settings.clone());
+        let snapshot = Arc::new(Mutex::new(adapter::UiSnapshot::unavailable()));
+        let context =
+            callback_context(&config, &path, &locale, &sender, &window, &panel, &snapshot);
+
+        save_setting_change(&context, |settings| settings.theme_mode = ThemeMode::Light);
+        refresh_settings_panel(&context);
+        assert_eq!(lock_settings(&config), settings);
+        assert_eq!(
+            panel.get_storage_warning(),
+            Locale::En.settings().macos_settings_save_failed
+        );
+
+        std::fs::remove_file(parent).unwrap();
+        save_setting_change(&context, |settings| settings.theme_mode = ThemeMode::Light);
+        assert_eq!(settings::load(&path).unwrap().theme_mode, ThemeMode::Light);
+        assert!(panel.get_storage_warning().is_empty());
+    }
+
+    #[cfg(windows)]
     #[test]
     fn second_common_measurement_fits_content_that_grows_after_initial_layout() {
+        // Model the About note wrapping after its final text lands.
+        assert_second_common_measurement_fits("native text reflow ".repeat(18));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_second_common_measurement_fits_multiline_content() {
+        // Make the content height independent of test-backend font widths.
+        assert_second_common_measurement_fits("Final legal note with more content.\n".repeat(24));
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn assert_second_common_measurement_fits(legal_note: String) {
         i_slint_backend_testing::init_no_event_loop();
         let window = SettingsWindow::new().unwrap();
         // Exercise the update layout kept for a later release (hidden in v0.3.0).
@@ -4377,9 +8151,7 @@ mod tests {
             .window()
             .set_size(slint::LogicalSize::new(720.0, first_measurement));
 
-        // Model text metrics settling after the first measurement: the About
-        // legal note wraps to additional lines only after its final text lands.
-        window.set_legal_note("native text reflow ".repeat(18).into());
+        window.set_legal_note(legal_note.into());
         let settled_required = window.get_required_settings_height();
         assert!(settled_required > first_measurement);
         let (width, common_height) = settings_open_size(720.0, settled_required, None);
@@ -4398,8 +8170,29 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn about_distribution_and_status_layout_is_shared_and_stable() {
+        assert_about_distribution_and_status_layout(apply_about_preview_status);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_about_layout_handles_multiline_status_and_scrolling() {
+        assert_about_distribution_and_status_layout(|window, locale, status| {
+            apply_about_preview_status(window, locale, status);
+            if matches!(status, AboutPreviewStatus::Long) {
+                // Force overflow independently of test-backend font widths.
+                let text = window.get_update_status();
+                window.set_update_status(format!("{text}\n{text}\n{text}\n{text}").into());
+            }
+        });
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn assert_about_distribution_and_status_layout(
+        apply_status: impl Fn(&SettingsWindow, Locale, AboutPreviewStatus),
+    ) {
         i_slint_backend_testing::init_no_event_loop();
         let locales = [Locale::Uk, Locale::En, Locale::Pl, Locale::Ru];
         let distributions = [
@@ -4465,7 +8258,7 @@ mod tests {
                 for status in statuses {
                     configure_about_update_ui(&window, distribution, locale, &UpdateStatus::Idle);
                     if !store {
-                        apply_about_preview_status(&window, locale, status);
+                        apply_status(&window, locale, status);
                     }
                     if store {
                         assert!(!window.get_update_check_available());
@@ -5323,6 +9116,28 @@ mod tests {
         ));
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_bridge_requires_its_own_opt_in_and_enabled_provider() {
+        for claude in [false, true] {
+            for cli in [false, true] {
+                for bridge in [false, true] {
+                    let settings = AppSettings {
+                        claude_enabled: claude,
+                        claude_cli_refresh_enabled: cli,
+                        macos_claude_bridge_enabled: bridge,
+                        claude_bridge_listener_enabled: true,
+                        exe_claude_bridge_enabled: Some(true),
+                        ..AppSettings::default()
+                    };
+                    assert_eq!(claude_bridge_wanted(false, &settings), claude && bridge);
+                    assert_eq!(claude_bridge_wanted(true, &settings), claude && bridge);
+                }
+            }
+        }
+        assert!(!claude_bridge_wanted(false, &AppSettings::default()));
+    }
+
     #[test]
     fn claude_bridge_listener_needs_claude_and_an_explicit_opt_in() {
         let store_settings = |claude_enabled, bridge| AppSettings {
@@ -5487,6 +9302,144 @@ mod tests {
                 labels.startup_checking
             );
         }
+    }
+
+    #[test]
+    fn closed_settings_preserve_startup_failure_feedback_until_retry() {
+        use autostart::{StartupControl, StartupStatus};
+        let actual = Ok(StartupStatus {
+            enabled: false,
+            control: StartupControl::App,
+        });
+        let row = startup_row_with_pending_error(startup_row(Some(&actual), false), true);
+        assert_eq!(row.text, StartupText::Error);
+        assert!(row.interactive, "the OS-reported state remains operable");
+        assert!(!row.enabled);
+
+        let checking = startup_row_with_pending_error(startup_row(Some(&actual), true), true);
+        assert_eq!(checking.text, StartupText::Error);
+        assert!(checking.busy && !checking.interactive);
+    }
+
+    #[test]
+    fn optimistic_startup_target_moves_switch_without_busy_or_disabled_styling() {
+        use autostart::{StartupControl, StartupStatus};
+        let actual = Ok(StartupStatus {
+            enabled: false,
+            control: StartupControl::App,
+        });
+        let checking = startup_row(Some(&actual), true);
+        let optimistic_on = startup_row_with_optimistic_target(checking, Some(true));
+        assert!(optimistic_on.enabled);
+        assert!(optimistic_on.interactive);
+        assert!(!optimistic_on.busy);
+        assert_eq!(optimistic_on.text, StartupText::Normal);
+
+        let confirmed_on = Ok(StartupStatus {
+            enabled: true,
+            control: StartupControl::App,
+        });
+        let optimistic_off =
+            startup_row_with_optimistic_target(startup_row(Some(&confirmed_on), true), Some(false));
+        assert!(!optimistic_off.enabled);
+        assert!(optimistic_off.interactive);
+        assert!(!optimistic_off.busy);
+        assert_eq!(optimistic_off.text, StartupText::Normal);
+    }
+
+    #[test]
+    fn startup_clicks_serialize_latest_target_and_reconcile_with_os_state() {
+        use autostart::{StartupControl, StartupRequest, StartupStatus};
+        let first = macos_startup_click_target(None, None, Some(false));
+        assert_eq!(first, Some(true));
+        let second = macos_startup_click_target(None, first, Some(false));
+        assert_eq!(second, Some(false));
+        let third = macos_startup_click_target(Some(true), Some(false), Some(false));
+        assert_eq!(third, Some(false), "queued desired state takes precedence");
+
+        assert_eq!(
+            macos_startup_follow_up(
+                StartupStatus {
+                    enabled: true,
+                    control: StartupControl::App,
+                },
+                Some(false),
+            ),
+            Some(StartupRequest::Set(false)),
+            "a queued target is run after the confirmed first result"
+        );
+        assert_eq!(
+            macos_startup_follow_up(
+                StartupStatus {
+                    enabled: false,
+                    control: StartupControl::App,
+                },
+                Some(false),
+            ),
+            None,
+            "matching actual state needs no redundant native call"
+        );
+        assert_eq!(
+            macos_startup_follow_up(
+                StartupStatus {
+                    enabled: true,
+                    control: StartupControl::DisabledInWindows,
+                },
+                Some(false),
+            ),
+            None,
+            "OS-controlled state is never overridden"
+        );
+    }
+
+    #[test]
+    fn failed_refresh_clears_queued_retry_and_restores_last_confirmed_state() {
+        use autostart::{StartupControl, StartupRequest, StartupStatus};
+        let confirmed = StartupStatus {
+            enabled: false,
+            control: StartupControl::App,
+        };
+
+        // A failed Set may trigger one status refresh for a queued click.
+        let after_set_failure = macos_startup_failure_transition(
+            StartupRequest::Set(true),
+            Some(false),
+            Some(confirmed),
+        );
+        assert_eq!(after_set_failure.follow_up, Some(StartupRequest::Refresh));
+        assert_eq!(after_set_failure.requeued_target, Some(false));
+        assert_eq!(after_set_failure.optimistic_target, Some(false));
+
+        // If that refresh also fails, it must clear the queue. Handling any
+        // later refresh failure cannot schedule another request.
+        let after_refresh_failure = macos_startup_failure_transition(
+            StartupRequest::Refresh,
+            after_set_failure.requeued_target,
+            Some(confirmed),
+        );
+        assert_eq!(after_refresh_failure.follow_up, None);
+        assert_eq!(after_refresh_failure.requeued_target, None);
+        assert_eq!(after_refresh_failure.optimistic_target, Some(false));
+        let repeated_refresh_failure = macos_startup_failure_transition(
+            StartupRequest::Refresh,
+            after_refresh_failure.requeued_target,
+            Some(confirmed),
+        );
+        assert_eq!(repeated_refresh_failure.follow_up, None);
+        assert_eq!(repeated_refresh_failure.requeued_target, None);
+
+        let error_row = startup_row_with_pending_error(
+            startup_row(Some(&Err("status unavailable".into())), false),
+            true,
+        );
+        let reconciled = startup_row_with_confirmed_status(error_row, Some(confirmed));
+        assert!(!reconciled.enabled);
+        assert!(reconciled.interactive);
+        assert_eq!(
+            startup_row_with_pending_error(reconciled, true).text,
+            StartupText::Error,
+            "the last confirmed switch state is shown with persistent failure feedback"
+        );
     }
 
     /// Fake status-line listener: counts starts, how many run right now (a
@@ -5805,6 +9758,23 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_light_state_follows_the_native_appearance_not_the_legacy_theme() {
+        for light in [true, false] {
+            MACOS_NATIVE_LIGHT.store(light, Ordering::Release);
+            for mode in [ThemeMode::Graphite, ThemeMode::BluishDark, ThemeMode::Light] {
+                let settings = AppSettings {
+                    theme_mode: mode,
+                    ..Default::default()
+                };
+                assert_eq!(system_light(&settings), light, "{mode:?}");
+            }
+        }
+        MACOS_NATIVE_LIGHT.store(false, Ordering::Release);
+    }
+
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn explicit_theme_modes_resolve_without_system_theme_ambiguity() {
         assert!(!system_light(&AppSettings {
@@ -5833,12 +9803,17 @@ mod tests {
     #[test]
     fn appearance_combos_select_persistable_theme_and_language_values() {
         let mut settings = AppSettings::default();
-        set_theme(&mut settings, "Графітова", Locale::Uk);
-        assert_eq!(settings.theme_mode, ThemeMode::Graphite);
-        set_theme(&mut settings, "Синювата темна", Locale::Uk);
-        assert_eq!(settings.theme_mode, ThemeMode::BluishDark);
-        set_theme(&mut settings, "Світла", Locale::Uk);
-        assert_eq!(settings.theme_mode, ThemeMode::Light);
+        // The three Windows themes; macOS has its own two-appearance selector
+        // (see `selecting_an_appearance_stores_only_the_macos_preference`).
+        #[cfg(not(target_os = "macos"))]
+        {
+            set_theme(&mut settings, "Графітова", Locale::Uk);
+            assert_eq!(settings.theme_mode, ThemeMode::Graphite);
+            set_theme(&mut settings, "Синювата темна", Locale::Uk);
+            assert_eq!(settings.theme_mode, ThemeMode::BluishDark);
+            set_theme(&mut settings, "Світла", Locale::Uk);
+            assert_eq!(settings.theme_mode, ThemeMode::Light);
+        }
 
         set_language(&mut settings, "Українська", Locale::En);
         assert_eq!(settings.language, Language::Ukrainian);
