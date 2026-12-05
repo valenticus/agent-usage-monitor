@@ -102,13 +102,24 @@ jobs:
         shell: pwsh
         run: ./packaging/msix/build-msix.ps1 -ValidateManifestOnly
 
-      - name: Ensure Inno Setup is installed
+      # packaging/windows/AgentUsageMonitor.iss needs Inno Setup 6.7.3+; the
+      # runner image and Chocolatey ship 6.7.1. The pinned release asset is
+      # verified against the SHA-256 the publisher lists in its .issig file.
+      - name: Install pinned Inno Setup 6.7.4
         shell: pwsh
+        env:
+          INNO_URL: https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe
+          INNO_SHA256: a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c
         run: |
-          choco upgrade innosetup --no-progress -y
-          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
-          if (-not $iscc) { $iscc = Get-Item "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
-          Write-Host "ISCC: $($iscc.Source ?? $iscc.FullName)"
+          $installer = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.4.exe'
+          Invoke-WebRequest -Uri $env:INNO_URL -OutFile $installer
+          $hash = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne $env:INNO_SHA256) { throw "Inno Setup download hash mismatch: $hash" }
+          $process = Start-Process -FilePath $installer -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Inno Setup installer exited with $($process.ExitCode)" }
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe not found at $iscc" }
+          Write-Host "ISCC: $iscc ($((Get-Item $iscc).VersionInfo.ProductVersion))"
 
       # Unsigned: release binaries, portable ZIP and per-user installer in
       # isolated directories. The script fails on any error, including a
@@ -117,6 +128,7 @@ jobs:
         shell: pwsh
         run: |
           ./packaging/windows/build-installer.ps1 `
+            -Iscc (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe') `
             -OutputDirectory "$env:RUNNER_TEMP\aum-out" `
             -TargetDirectory "$env:RUNNER_TEMP\aum-target"
           if ($LASTEXITCODE -ne 0) { throw "build-installer.ps1 exited with $LASTEXITCODE" }
