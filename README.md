@@ -120,6 +120,16 @@ Requirements: macOS 14 or later (Intel or Apple Silicon), or Windows 10 version 
 
 ### Install on macOS
 
+**With Homebrew:**
+
+```sh
+brew install --cask valenticus/tap/agent-usage-monitor
+```
+
+This installs the official DMG for your Mac's architecture from the [`valenticus/homebrew-tap`](https://github.com/valenticus/homebrew-tap) Cask (not the official `homebrew-cask` repository) and needs macOS 14 or later. A normal `brew uninstall --cask` keeps your settings; add `--zap` to remove them. The Gatekeeper note in step 3 below still applies, because the app is not notarized.
+
+**Manually from the DMG:**
+
 1. Download the DMG for your Mac and check it, for example `shasum -a 256 Agent-Usage-Monitor-0.4.0-macOS-Intel.dmg`, against `SHA256SUMS.txt`.
 2. Open the DMG and drag **Agent Usage Monitor** to **Applications**, then start it. The icon appears in the menu bar; there is no Dock icon.
 3. **Gatekeeper:** the app is not notarized, so macOS may say it cannot verify the app on first launch. To allow just this app, open **System Settings → Privacy & Security** and choose **Open Anyway** for Agent Usage Monitor (or Control-click the app and choose **Open**). Do not disable Gatekeeper. Developer ID signing and notarization are planned for a later release.
