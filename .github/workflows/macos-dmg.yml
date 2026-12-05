@@ -45,6 +45,11 @@ jobs:
         with:
           workspaces: rust -> target
 
+      # build-app.sh builds offline, so fetch the locked dependencies first.
+      - name: Fetch locked workspace dependencies
+        run: cargo fetch --locked
+        working-directory: rust
+
       - name: Clear previous bundle output
         run: rm -rf "rust/target/macos-ci-intel"
 
@@ -80,6 +85,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust -> target
+
+      # build-app.sh builds offline, so fetch the locked dependencies first.
+      - name: Fetch locked workspace dependencies
+        run: cargo fetch --locked
+        working-directory: rust
 
       - name: Clear previous bundle output
         run: rm -rf "rust/target/macos-arm64"
