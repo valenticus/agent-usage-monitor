@@ -1,10 +1,24 @@
 name: Rust CI
 
+# Required-check candidates for pull requests into main (all run on
+# `pull_request`, none is dispatch-only):
+#   windows-x64        Windows x64: fmt, Clippy (-D warnings), tests, release build
+#   windows-packaging  Windows EXE (portable ZIP + Inno Setup installer) and MSIX
+#   macos-intel        macOS Intel, native x86_64 runner: checks, tests, release app
+#   macos-arm64        macOS Apple Silicon, native arm64 runner: checks, tests, release app
+#
+# Every job runs natively on the architecture it names; nothing here is
+# cross-compiled. The macOS jobs assert the runner architecture before
+# building. No signing credentials are used: macOS bundles are ad-hoc signed
+# and Windows packages are unsigned. Developer ID signing, notarization and
+# Microsoft Store signing stay outside public CI.
+
 on:
   push:
     branches:
       - "feat/**"
       - "feature/**"
+      - "integration/**"
   pull_request:
     branches:
       - main
@@ -13,46 +27,17 @@ on:
 permissions:
   contents: read
 
+# One run per event kind and ref, so a manual dispatch never cancels the
+# push or pull-request run that carries the required checks.
 concurrency:
-  group: rust-windows-${{ github.ref }}
+  group: rust-ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  macos-arm64:
-    # Native Apple Silicon runner supplies the Rust target and SDK needed by
-    # the shared macOS packaging workflow; this job only uploads a build artifact.
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: macos-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin
-          components: rustfmt
-
-      - name: Fetch locked workspace dependencies
-        run: cargo fetch --locked
-        working-directory: rust
-
-      - name: Verify formatting
-        run: cargo fmt --all -- --check
-        working-directory: rust
-
-      - name: Build and validate Apple Silicon application bundle
-        run: packaging/macos/build-app.sh --arch arm64 --output-dir rust/target/macos-arm64 --sign-identity -
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: agent-usage-monitor-macos-arm64-${{ github.sha }}
-          path: rust/target/macos-arm64/Agent Usage Monitor Apple Silicon.app/
-          if-no-files-found: error
-          retention-days: 14
-
-  windows:
+  windows-x64:
+    name: windows-x64
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -69,6 +54,45 @@ jobs:
         run: cargo fmt --all --check
         working-directory: rust
 
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        working-directory: rust
+
+      - name: Run tests
+        run: cargo test --workspace --locked
+        working-directory: rust
+
+      - name: Build Windows release application
+        run: cargo build --release --locked -p agent-usage-monitor-ui -j 2
+        working-directory: rust
+
+      - name: Stage runnable application
+        shell: pwsh
+        working-directory: rust
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/agent-usage-monitor.exe dist/agent-usage-monitor.exe
+          Copy-Item ../LICENSE dist/LICENSE
+          Copy-Item ../README.md dist/README.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-usage-monitor-windows-${{ github.sha }}
+          path: rust/dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  windows-packaging:
+    name: windows-packaging
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
       # Static check only: the Store (MSIX) manifest, the identity against the
       # Partner Center package family name, the assets and the package layout,
       # via makepri + makeappx with zero-byte placeholder EXEs. It does not
@@ -78,30 +102,128 @@ jobs:
         shell: pwsh
         run: ./packaging/msix/build-msix.ps1 -ValidateManifestOnly
 
-      - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-        working-directory: rust
-
-      - name: Run tests
-        run: cargo test --workspace
-        working-directory: rust
-
-      - name: Build Windows application
-        run: cargo build -p agent-usage-monitor-ui -j 2
-        working-directory: rust
-
-      - name: Stage runnable application
+      - name: Ensure Inno Setup is installed
         shell: pwsh
-        working-directory: rust
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target/debug/agent-usage-monitor.exe dist/agent-usage-monitor.exe
-          Copy-Item ../LICENSE dist/LICENSE
-          Copy-Item ../README.md dist/README.md
+          choco upgrade innosetup --no-progress -y
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          if (-not $iscc) { $iscc = Get-Item "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
+          Write-Host "ISCC: $($iscc.Source ?? $iscc.FullName)"
+
+      # Unsigned: release binaries, portable ZIP and per-user installer in
+      # isolated directories. The script fails on any error, including a
+      # missing installer (exit code 2), so the EXE path is fully covered.
+      - name: Build and validate the Windows EXE packages (portable ZIP and installer)
+        shell: pwsh
+        run: |
+          ./packaging/windows/build-installer.ps1 `
+            -OutputDirectory "$env:RUNNER_TEMP\aum-out" `
+            -TargetDirectory "$env:RUNNER_TEMP\aum-target"
+          if ($LASTEXITCODE -ne 0) { throw "build-installer.ps1 exited with $LASTEXITCODE" }
 
       - uses: actions/upload-artifact@v4
         with:
-          name: agent-usage-monitor-windows-${{ github.sha }}
-          path: rust/dist/
+          name: agent-usage-monitor-windows-packages-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/aum-out/*.zip
+            ${{ runner.temp }}/aum-out/*.exe
+          if-no-files-found: error
+          retention-days: 14
+
+  macos-intel:
+    name: macos-intel
+    # Native Intel runner (x86_64), not Rosetta and not a cross-build.
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Assert native Intel execution
+        run: test "$(uname -m)" = "x86_64"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+          components: rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+
+      - name: Fetch locked workspace dependencies
+        run: cargo fetch --locked
+        working-directory: rust
+
+      - name: Verify formatting
+        run: cargo fmt --all -- --check
+        working-directory: rust
+
+      - name: Check all targets
+        run: cargo check --workspace --all-targets --locked
+        working-directory: rust
+
+      - name: Run tests
+        run: cargo test --workspace --locked
+        working-directory: rust
+
+      - name: Run packaging tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Build and validate Intel application bundle (ad-hoc signed)
+        run: packaging/macos/build-app.sh --arch x86_64 --output-dir rust/target/macos-ci-intel --sign-identity -
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-usage-monitor-macos-intel-${{ github.sha }}
+          path: rust/target/macos-ci-intel/Agent Usage Monitor.app/
+          if-no-files-found: error
+          retention-days: 14
+
+  macos-arm64:
+    name: macos-arm64
+    # Native Apple Silicon runner (arm64), not a cross-build.
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Assert native Apple Silicon execution
+        run: test "$(uname -m)" = "arm64"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+          components: rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+
+      - name: Fetch locked workspace dependencies
+        run: cargo fetch --locked
+        working-directory: rust
+
+      - name: Verify formatting
+        run: cargo fmt --all -- --check
+        working-directory: rust
+
+      - name: Check all targets
+        run: cargo check --workspace --all-targets --locked
+        working-directory: rust
+
+      - name: Run tests
+        run: cargo test --workspace --locked
+        working-directory: rust
+
+      - name: Run packaging tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Build and validate Apple Silicon application bundle (ad-hoc signed)
+        run: packaging/macos/build-app.sh --arch arm64 --output-dir rust/target/macos-arm64 --sign-identity -
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-usage-monitor-macos-arm64-${{ github.sha }}
+          path: rust/target/macos-arm64/Agent Usage Monitor Apple Silicon.app/
           if-no-files-found: error
           retention-days: 14
