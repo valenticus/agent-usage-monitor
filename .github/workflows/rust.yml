@@ -181,6 +181,11 @@ jobs:
       - name: Run packaging tests
         run: python3 -m unittest discover -s tests -v
 
+      # rust-cache restores target/, including a previous run's bundle; the
+      # build script refuses to replace output it did not just create.
+      - name: Clear previous CI bundle output
+        run: rm -rf "rust/target/macos-ci-intel"
+
       - name: Build and validate Intel application bundle (ad-hoc signed)
         run: packaging/macos/build-app.sh --arch x86_64 --output-dir rust/target/macos-ci-intel --sign-identity -
 
@@ -229,6 +234,11 @@ jobs:
 
       - name: Run packaging tests
         run: python3 -m unittest discover -s tests -v
+
+      # rust-cache restores target/, including a previous run's bundle; the
+      # build script refuses to replace output it did not just create.
+      - name: Clear previous CI bundle output
+        run: rm -rf "rust/target/macos-arm64"
 
       - name: Build and validate Apple Silicon application bundle (ad-hoc signed)
         run: packaging/macos/build-app.sh --arch arm64 --output-dir rust/target/macos-arm64 --sign-identity -
