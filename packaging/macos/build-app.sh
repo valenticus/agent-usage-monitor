@@ -9,18 +9,19 @@ MACOS_MIN_VERSION="14.0"
 SIGNING_IDENTITY="${AUM_SIGNING_IDENTITY:--}"
 QA_NOTIFICATIONS=0
 OUTPUT_EXPLICIT=0
-EXPECTED_ARCHS="${AUM_EXPECTED_ARCHS:-x86_64}"
+ARCH="${AUM_ARCH:-$(uname -m)}"
+EXPECTED_ARCHS="${AUM_EXPECTED_ARCHS:-}"
 EXPECTED_TEAM_ID="K9XMA8AGM9"
 
 usage() {
     cat <<'EOF'
-Usage: packaging/macos/build-app.sh [--qa-notifications] [--output-dir DIR]
+Usage: packaging/macos/build-app.sh [--arch x86_64|arm64] [--qa-notifications]
+       [--output-dir DIR]
        [--sign-identity IDENTITY] [--expected-archs ARCHES]
 
-Builds a native Intel .app from the locked, offline Rust workspace. By default
-it uses an ad-hoc signature; pass an Apple Development identity for local
-notification and LaunchServices QA. Set AUM_SIGNING_IDENTITY to provide the
-identity without a command-line option.
+Builds a macOS .app for Intel or Apple Silicon from the locked, offline Rust
+workspace. The default architecture is the host architecture. By default it
+uses an ad-hoc signature; pass an Apple Development identity for local QA.
 
 --qa-notifications builds a debug-only synthetic alert sequence in a separate
 QA bundle. It never enables provider refresh. The stable bundle identity is
@@ -30,6 +31,11 @@ EOF
 
 while (($#)); do
     case "$1" in
+        --arch)
+            [[ $# -ge 2 ]] || { usage >&2; exit 2; }
+            ARCH="$2"
+            shift 2
+            ;;
         --output-dir)
             [[ $# -ge 2 ]] || { usage >&2; exit 2; }
             OUTPUT_DIR="$2"
@@ -66,7 +72,19 @@ if ((QA_NOTIFICATIONS && !OUTPUT_EXPLICIT)); then
 fi
 
 [[ "$(uname -s)" == Darwin ]] || { echo "macOS packaging requires Darwin." >&2; exit 1; }
-[[ "$(uname -m)" == x86_64 ]] || { echo "This M7.1 workflow builds the Intel x86_64 app only." >&2; exit 1; }
+case "$ARCH" in
+    x86_64) TARGET="x86_64-apple-darwin" ;;
+    arm64|aarch64) ARCH="arm64"; TARGET="aarch64-apple-darwin" ;;
+    *) echo "Unsupported macOS architecture: $ARCH (expected x86_64 or arm64)." >&2; exit 2 ;;
+esac
+if [[ "$ARCH" == "arm64" && "$OUTPUT_DIR" == "$REPO_ROOT/rust/target/macos" ]]; then
+    OUTPUT_DIR="$REPO_ROOT/rust/target/macos-arm64"
+fi
+if [[ -z "$EXPECTED_ARCHS" ]]; then EXPECTED_ARCHS="$ARCH"; fi
+[[ "$EXPECTED_ARCHS" == "$ARCH" ]] || {
+    echo "Expected architecture set '$EXPECTED_ARCHS' must match --arch '$ARCH'." >&2
+    exit 2
+}
 export MACOSX_DEPLOYMENT_TARGET="$MACOS_MIN_VERSION"
 
 OUTPUT_DIR="$(mkdir -p "$OUTPUT_DIR" && cd "$OUTPUT_DIR" && pwd -P)"
@@ -79,6 +97,10 @@ if [[ "$OUTPUT_DIR" == "$PRODUCTION_OUTPUT" && "$SIGNING_IDENTITY" == "-" ]]; th
     echo "The production bundle requires the Apple Development identity for Team $EXPECTED_TEAM_ID." >&2
     exit 1
 fi
+APP_NAME="Agent Usage Monitor.app"
+if [[ "$OUTPUT_DIR" == "$REPO_ROOT/rust/target/macos-arm64" ]]; then
+    APP_NAME="Agent Usage Monitor Apple Silicon.app"
+fi
 
 VERSION="$(cargo metadata --manifest-path "$MANIFEST" --no-deps --format-version 1 --offline \
     | /usr/bin/python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "agent-usage-monitor-ui"))')"
@@ -88,20 +110,20 @@ VERSION="$(cargo metadata --manifest-path "$MANIFEST" --no-deps --format-version
 }
 
 if ((QA_NOTIFICATIONS)); then
-    cargo build --manifest-path "$MANIFEST" --workspace --locked --offline
+    cargo build --manifest-path "$MANIFEST" --workspace --target "$TARGET" --locked --offline
     cargo rustc --manifest-path "$MANIFEST" -p agent-usage-monitor-core \
-        --bin agent-usage-monitor-claude-bridge --locked --offline -- \
+        --bin agent-usage-monitor-claude-bridge --target "$TARGET" --locked --offline -- \
         -C "link-arg=-mmacosx-version-min=$MACOS_MIN_VERSION"
-    BUILD_DIR="$REPO_ROOT/rust/target/debug"
+    BUILD_DIR="$REPO_ROOT/rust/target/$TARGET/debug"
 else
-    cargo build --manifest-path "$MANIFEST" --workspace --release --locked --offline
+    cargo build --manifest-path "$MANIFEST" --workspace --release --target "$TARGET" --locked --offline
     cargo rustc --manifest-path "$MANIFEST" -p agent-usage-monitor-core \
-        --bin agent-usage-monitor-claude-bridge --release --locked --offline -- \
+        --bin agent-usage-monitor-claude-bridge --release --target "$TARGET" --locked --offline -- \
         -C "link-arg=-mmacosx-version-min=$MACOS_MIN_VERSION"
-    BUILD_DIR="$REPO_ROOT/rust/target/release"
+    BUILD_DIR="$REPO_ROOT/rust/target/$TARGET/release"
 fi
 
-APP="$OUTPUT_DIR/Agent Usage Monitor.app"
+APP="$OUTPUT_DIR/$APP_NAME"
 STAGING="$(mktemp -d "$OUTPUT_DIR/.aum-app-build.XXXXXX")"
 ICONSET="$STAGING/AppIcon.iconset"
 trap 'rm -rf "$STAGING"' EXIT
@@ -172,5 +194,5 @@ if [[ -n "${BACKUP:-}" && -d "$BACKUP" ]]; then
     rm -rf "$BACKUP"
 fi
 
-echo "Built $APP (version $VERSION, signing identity: $SIGNING_IDENTITY)"
+echo "Built $APP ($ARCH, version $VERSION, signing identity: $SIGNING_IDENTITY)"
 echo "Bundle identifier: com.valenticus.agent-usage-monitor"
