@@ -710,6 +710,11 @@ end;
 procedure DeinitializeSetup;
 begin
   StopAutoAdvanceTimer;
+  { Canceled or failed Setup: drop the launch guard before the process exits. }
+  if AppMutexHandle <> 0 then begin
+    CloseHandle(AppMutexHandle);
+    AppMutexHandle := 0;
+  end;
 end;
 
 function ParseVersion(const S: String; var A, B, C: Integer): Boolean;
@@ -1084,6 +1089,14 @@ begin
   Result := True;
 end;
 
+procedure ReleaseAumReservation();
+begin
+  if AppMutexHandle <> 0 then begin
+    CloseHandle(AppMutexHandle);
+    AppMutexHandle := 0;
+  end;
+end;
+
 function WaitForAumReservation(AllowWait, UninstallContext: Boolean; var ErrorText: String): Boolean;
 var
   Asked, StillRunning: Boolean;
@@ -1204,6 +1217,37 @@ begin
     else
       MsgBox(CustomMessage('UninstallRunningBlocker'), mbError, MB_OK);
   end;
+end;
+
+{ v0.1.0-v0.2.0 set AppMutex to this same name. Inno appends to the existing
+  uninstall log on upgrade, so an installation first made by one of those
+  versions keeps that utMutexCheck record in unins000.dat, and the uninstaller
+  runs Inno's own AppMutex check right after usAppMutexCheck. That check would
+  find the reservation taken by InitializeUninstall in this very process and
+  report AUM as running until the user cancels. Release the reservation for
+  that check, then take it again at usUninstall, before any file is removed.
+  Abort at usUninstall is supported by Inno and removes nothing. }
+procedure GuardAumUninstallStep(CurUninstallStep: TUninstallStep);
+var
+  Running: Boolean;
+begin
+  if CurUninstallStep = usAppMutexCheck then begin
+    ReleaseAumReservation;
+    exit;
+  end;
+  if CurUninstallStep <> usUninstall then exit;
+  if TryReserveAumMutex() then exit;
+  Running := CheckForMutexes('{#AppMutexName}');
+  Log('AUM reservation could not be taken again at usUninstall (running: ' +
+    IntToStr(Ord(Running)) + ', Win32 error ' + IntToStr(MutexWin32Error) +
+    '); nothing was removed.');
+  if not UninstallSilent then begin
+    if Running then
+      MsgBox(CustomMessage('UninstallRunningBlocker'), mbError, MB_OK)
+    else
+      MsgBox(CustomMessage('UninstallMutexFailure'), mbError, MB_OK);
+  end;
+  Abort;
 end;
 
 { Compact uninstall window with the same brand row as Setup: icon, name and
@@ -1425,6 +1469,8 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   DataDir: String;
 begin
+  { First: may Abort at usUninstall, before anything is saved or removed. }
+  GuardAumUninstallStep(CurUninstallStep);
   if CurUninstallStep = usUninstall then begin
     SaveForeignRunValue();
     exit;
@@ -1453,4 +1499,5 @@ end;
 procedure DeinitializeUninstall();
 begin
   RestoreForeignRunValue();
+  ReleaseAumReservation;
 end;
