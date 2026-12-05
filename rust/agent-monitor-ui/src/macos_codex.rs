@@ -1418,7 +1418,18 @@ mod tests {
         assert_eq!(cached.file_identity, found.file_identity);
         assert_eq!(verifier.1.load(Ordering::SeqCst), 1);
 
-        fs::write(&executable, [0xcf, 0xfa, 0xed, 0xfe, 0x07, 0, 0, 1, 0, 0]).unwrap();
+        // A replacement for the *host* architecture (an x86_64 header is
+        // rejected as incompatible on Apple Silicon) with two extra bytes so
+        // its file identity differs from the cached one.
+        let host_cpu: u32 = if cfg!(target_arch = "x86_64") {
+            0x0100_0007
+        } else {
+            0x0100_000c
+        };
+        let mut replacement = vec![0xcf, 0xfa, 0xed, 0xfe];
+        replacement.extend_from_slice(&host_cpu.to_le_bytes());
+        replacement.extend_from_slice(&[0, 0]);
+        fs::write(&executable, replacement).unwrap();
         let mut permissions = fs::metadata(&executable).unwrap().permissions();
         permissions.set_mode(0o700);
         fs::set_permissions(&executable, permissions).unwrap();
