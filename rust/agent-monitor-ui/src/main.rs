@@ -97,6 +97,7 @@ enum MacAuthorizationFeedback {
     BannersDisabled,
     PresentationDisabled,
     Unavailable,
+    RequestFailed,
 }
 #[cfg(target_os = "macos")]
 static MACOS_NOTIFICATION_AUTH_STATUS: std::sync::Mutex<Option<MacAuthorizationFeedback>> =
@@ -411,6 +412,7 @@ fn macos_notification_feedback(
         Status::BannersDisabled => Some((labels.notification_banners_disabled, false)),
         Status::PresentationDisabled => Some((labels.notification_presentation_disabled, true)),
         Status::Unavailable => Some((labels.notification_unavailable, true)),
+        Status::RequestFailed => Some((labels.notification_request_failed, true)),
         Status::Failed => Some((labels.notification_failed, true)),
         Status::Accepted | Status::PermissionRequestRequired | Status::Duplicate => None,
     }
@@ -428,6 +430,7 @@ fn macos_authorization_feedback(
         Status::BannersDisabled => Some(MacAuthorizationFeedback::BannersDisabled),
         Status::PresentationDisabled => Some(MacAuthorizationFeedback::PresentationDisabled),
         Status::Unavailable => Some(MacAuthorizationFeedback::Unavailable),
+        Status::RequestFailed => Some(MacAuthorizationFeedback::RequestFailed),
         Status::Accepted
         | Status::PermissionRequestRequired
         | Status::Failed
@@ -453,6 +456,144 @@ fn macos_authorization_feedback_copy(
             (labels.notification_presentation_disabled, true)
         }
         MacAuthorizationFeedback::Unavailable => (labels.notification_unavailable, true),
+        MacAuthorizationFeedback::RequestFailed => (labels.notification_request_failed, true),
+    }
+}
+
+/// Sticky feedback worth keeping on screen for the current authorization
+/// state. Nothing is shown while notifications are switched off.
+#[cfg(target_os = "macos")]
+fn macos_state_feedback(
+    status: notifications::MacNotificationStatus,
+    alerts_enabled: bool,
+) -> Option<MacAuthorizationFeedback> {
+    use notifications::MacNotificationStatus as Status;
+    if !alerts_enabled {
+        return None;
+    }
+    match status {
+        Status::PermissionRequired | Status::PermissionRequestRequired => {
+            Some(MacAuthorizationFeedback::PermissionRequired)
+        }
+        other => macos_authorization_feedback(other),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_feedback_offers_system_settings(feedback: MacAuthorizationFeedback) -> bool {
+    matches!(
+        feedback,
+        MacAuthorizationFeedback::Denied
+            | MacAuthorizationFeedback::BannersDisabled
+            | MacAuthorizationFeedback::PresentationDisabled
+            | MacAuthorizationFeedback::RequestFailed
+    )
+}
+
+/// Paints the notification row from the stored authorization feedback.
+#[cfg(target_os = "macos")]
+fn render_macos_alerts_row(window: &SettingsWindow, labels: &localization::SettingsStrings) {
+    let feedback = MACOS_NOTIFICATION_AUTH_STATUS
+        .lock()
+        .ok()
+        .and_then(|status| *status);
+    if let Some(feedback) = feedback {
+        let (text, error) = macos_authorization_feedback_copy(feedback, labels);
+        window.set_alerts_description(text.into());
+        window.set_alerts_error(error);
+        window.set_notification_settings_visible(macos_feedback_offers_system_settings(feedback));
+    } else {
+        window.set_alerts_description(labels.alerts_description.into());
+        window.set_alerts_error(false);
+        window.set_notification_settings_visible(false);
+    }
+    window.set_open_notification_settings_label(labels.open_notification_settings.into());
+}
+
+/// Stores and shows the authorization state read from macOS (Settings
+/// reopened, app activated, or the switch was just turned on/off).
+#[cfg(target_os = "macos")]
+fn apply_macos_authorization_state(
+    window: slint::Weak<SettingsWindow>,
+    locale: SharedLocale,
+    status: notifications::MacNotificationStatus,
+    alerts_enabled: bool,
+) {
+    if let Ok(mut current) = MACOS_NOTIFICATION_AUTH_STATUS.lock() {
+        *current = macos_state_feedback(status, alerts_enabled);
+    }
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(window) = window.upgrade() {
+            let labels = lock_locale(&locale).settings();
+            render_macos_alerts_row(&window, &labels);
+        }
+    });
+}
+
+/// Explicit test notification result. Accepted means macOS took the request;
+/// it cannot tell whether the banner was visible, so the text says so.
+#[cfg(target_os = "macos")]
+fn set_macos_test_feedback(
+    window: slint::Weak<SettingsWindow>,
+    locale: SharedLocale,
+    status: notifications::MacNotificationStatus,
+) {
+    use notifications::MacNotificationStatus as Status;
+    if !matches!(status, Status::Accepted | Status::Duplicate) {
+        set_macos_notification_feedback(window, locale, status);
+        return;
+    }
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(window) = window.upgrade() {
+            let labels = lock_locale(&locale).settings();
+            let text = if status == Status::Accepted {
+                labels.notification_test_sent
+            } else {
+                labels.notification_test_busy
+            };
+            window.set_alerts_description(text.into());
+            window.set_alerts_error(false);
+            window.set_notification_settings_visible(status == Status::Accepted);
+            window.set_open_notification_settings_label(labels.open_notification_settings.into());
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+const MACOS_NOTIFICATION_SETTINGS_URL: &str =
+    "x-apple.systempreferences:com.apple.Notifications-Settings.extension";
+
+#[cfg(target_os = "macos")]
+fn open_macos_notification_settings() {
+    std::thread::spawn(|| {
+        let result = std::process::Command::new("/usr/bin/open")
+            .arg(MACOS_NOTIFICATION_SETTINGS_URL)
+            .status();
+        if matches!(result, Ok(status) if status.success()) {
+            eprintln!("NOTIFY: opened macOS Notification Settings");
+        } else {
+            eprintln!("NOTIFY: could not open macOS Notification Settings");
+        }
+    });
+}
+
+/// Connects the Settings button to `opener` (the real one outside tests).
+#[cfg(target_os = "macos")]
+fn wire_open_notification_settings(window: &SettingsWindow, opener: impl Fn() + 'static) {
+    window.on_open_notification_settings(opener);
+}
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    /// Re-reads the macOS notification authorization without prompting.
+    static MACOS_NOTIFICATION_REFRESH: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+}
+
+#[cfg(target_os = "macos")]
+fn refresh_macos_notification_state() {
+    let refresh = MACOS_NOTIFICATION_REFRESH.with(|slot| slot.borrow().clone());
+    if let Some(refresh) = refresh {
+        refresh();
     }
 }
 
@@ -491,6 +632,13 @@ fn set_macos_notification_feedback(
                 window.set_alerts_description(labels.alerts_description.into());
                 window.set_alerts_error(false);
             }
+            let offers_settings = MACOS_NOTIFICATION_AUTH_STATUS
+                .lock()
+                .ok()
+                .and_then(|current| *current)
+                .is_some_and(macos_feedback_offers_system_settings);
+            window.set_notification_settings_visible(offers_settings);
+            window.set_open_notification_settings_label(labels.open_notification_settings.into());
         }
     });
 }
@@ -1031,7 +1179,7 @@ fn quit_on_macos_window_close(window: &slint::Window) {
 fn load_macos_settings(path: PathBuf) -> (AppSettings, PathBuf, MacosSettingsStorage) {
     if path.as_os_str().is_empty() {
         return (
-            AppSettings::default(),
+            AppSettings::factory_defaults(),
             path,
             MacosSettingsStorage::Unavailable,
         );
@@ -1048,7 +1196,7 @@ fn load_macos_settings(path: PathBuf) -> (AppSettings, PathBuf, MacosSettingsSto
             } else {
                 MacosSettingsStorage::Unavailable
             };
-            (AppSettings::default(), PathBuf::new(), storage)
+            (AppSettings::factory_defaults(), PathBuf::new(), storage)
         }
     }
 }
@@ -2024,12 +2172,91 @@ fn main() -> Result<(), slint::PlatformError> {
             &settings_window,
             &current,
         );
+        #[cfg(target_os = "macos")]
+        let (enable_config, enable_locale, enable_alerts, enable_snapshot, enable_window) = (
+            config.clone(),
+            locale.clone(),
+            alerts.clone(),
+            current.clone(),
+            settings_window.as_weak(),
+        );
         move || {
             save_setting_change(&values, |settings| {
                 settings.alerts_enabled = !settings.alerts_enabled
-            })
+            });
+            #[cfg(target_os = "macos")]
+            {
+                // Turning notifications on is the explicit moment to ask
+                // macOS for permission; turning them off clears the guidance.
+                let enabled = lock_settings(&enable_config).alerts_enabled;
+                if !enabled {
+                    apply_macos_authorization_state(
+                        enable_window.clone(),
+                        enable_locale.clone(),
+                        notifications::MacNotificationStatus::Accepted,
+                        false,
+                    );
+                    return;
+                }
+                let state_window = enable_window.clone();
+                let state_locale = enable_locale.clone();
+                let state_alerts = enable_alerts.clone();
+                let state_snapshot = enable_snapshot.clone();
+                let state_config = enable_config.clone();
+                let pending_window = enable_window.clone();
+                let pending_locale = enable_locale.clone();
+                notifications::request_enable_macos(
+                    move |status| {
+                        apply_macos_authorization_state(
+                            state_window.clone(),
+                            state_locale.clone(),
+                            status,
+                            true,
+                        );
+                        if matches!(
+                            status,
+                            notifications::MacNotificationStatus::Accepted
+                                | notifications::MacNotificationStatus::BannersDisabled
+                        ) {
+                            let _ = slint::invoke_from_event_loop(move || {
+                                recheck_current_macos_alerts(
+                                    state_alerts,
+                                    state_snapshot,
+                                    state_config,
+                                    state_locale,
+                                    state_window,
+                                );
+                            });
+                        }
+                    },
+                    move || {
+                        set_macos_notification_feedback(
+                            pending_window,
+                            pending_locale,
+                            notifications::MacNotificationStatus::PermissionPending,
+                        );
+                    },
+                );
+            }
         }
     });
+    #[cfg(target_os = "macos")]
+    wire_open_notification_settings(&settings_window, open_macos_notification_settings);
+    #[cfg(target_os = "macos")]
+    {
+        let config = config.clone();
+        let locale = locale.clone();
+        let window = settings_window.as_weak();
+        let refresh: Rc<dyn Fn()> = Rc::new(move || {
+            let alerts_enabled = lock_settings(&config).alerts_enabled;
+            let window = window.clone();
+            let locale = locale.clone();
+            notifications::refresh_macos_authorization(move |status| {
+                apply_macos_authorization_state(window, locale, status, alerts_enabled);
+            });
+        });
+        MACOS_NOTIFICATION_REFRESH.with(|slot| *slot.borrow_mut() = Some(refresh));
+    }
     settings_window.on_warning_selected({
         let values = callback_context(
             &config,
@@ -2336,7 +2563,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 labels.test_message.into(),
                 "aum.test".into(),
                 move |status| {
-                    set_macos_notification_feedback(result_window, result_locale, status);
+                    set_macos_test_feedback(result_window, result_locale, status);
                 },
                 move || {
                     let _ = slint::invoke_from_event_loop(move || {
@@ -2847,6 +3074,23 @@ fn main() -> Result<(), slint::PlatformError> {
                     let _ = refresh(RefreshOrigin::Resume);
                 },
             );
+        })
+    };
+
+    // Returning from System Settings: re-read the notification authorization
+    // (no prompt) while the Settings window is open.
+    #[cfg(target_os = "macos")]
+    let _activation_observation = {
+        let settings_weak = settings_window.as_weak();
+        let mtm = objc2_foundation::MainThreadMarker::new()
+            .expect("activation observation must be registered on the main thread");
+        macos_wake::observe_activation(mtm, move || {
+            if settings_weak
+                .upgrade()
+                .is_some_and(|window| window.window().is_visible())
+            {
+                refresh_macos_notification_state();
+            }
         })
     };
 
@@ -4848,18 +5092,7 @@ fn update_settings_window(
     window.set_alerts_title(labels.alerts.into());
     #[cfg(target_os = "macos")]
     {
-        let feedback = MACOS_NOTIFICATION_AUTH_STATUS
-            .lock()
-            .ok()
-            .and_then(|status| *status)
-            .map(|status| macos_authorization_feedback_copy(status, &labels));
-        if let Some((text, error)) = feedback {
-            window.set_alerts_description(text.into());
-            window.set_alerts_error(error);
-        } else {
-            window.set_alerts_description(labels.alerts_description.into());
-            window.set_alerts_error(false);
-        }
+        render_macos_alerts_row(window, &labels);
         window.set_duration_setting_visible(false);
     }
     #[cfg(not(target_os = "macos"))]
@@ -5362,6 +5595,8 @@ fn copy_statusline_setting(window: &SettingsWindow) {
 }
 
 fn show_settings_centered(window: &SettingsWindow) {
+    #[cfg(target_os = "macos")]
+    refresh_macos_notification_state();
     if window.window().is_visible() {
         activate_window(window.window());
         return;
@@ -7737,6 +7972,99 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn macos_state_feedback_is_silent_when_notifications_are_off() {
+        use notifications::MacNotificationStatus as Status;
+        for status in [
+            Status::Accepted,
+            Status::Denied,
+            Status::PermissionRequired,
+            Status::BannersDisabled,
+            Status::PresentationDisabled,
+        ] {
+            assert!(macos_state_feedback(status, false).is_none());
+        }
+        assert!(macos_state_feedback(Status::Accepted, true).is_none());
+        assert!(matches!(
+            macos_state_feedback(Status::Denied, true),
+            Some(MacAuthorizationFeedback::Denied)
+        ));
+        assert!(matches!(
+            macos_state_feedback(Status::PermissionRequestRequired, true),
+            Some(MacAuthorizationFeedback::PermissionRequired)
+        ));
+        assert!(matches!(
+            macos_state_feedback(Status::BannersDisabled, true),
+            Some(MacAuthorizationFeedback::BannersDisabled)
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_system_settings_button_is_offered_only_when_it_can_help() {
+        assert!(macos_feedback_offers_system_settings(
+            MacAuthorizationFeedback::Denied
+        ));
+        assert!(macos_feedback_offers_system_settings(
+            MacAuthorizationFeedback::BannersDisabled
+        ));
+        assert!(macos_feedback_offers_system_settings(
+            MacAuthorizationFeedback::PresentationDisabled
+        ));
+        assert!(!macos_feedback_offers_system_settings(
+            MacAuthorizationFeedback::PermissionPending
+        ));
+        assert!(!macos_feedback_offers_system_settings(
+            MacAuthorizationFeedback::PermissionRequired
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_request_failure_is_distinct_from_user_denial() {
+        use notifications::MacNotificationStatus as Status;
+        assert!(matches!(
+            macos_state_feedback(Status::RequestFailed, true),
+            Some(MacAuthorizationFeedback::RequestFailed)
+        ));
+        assert!(matches!(
+            macos_state_feedback(Status::Denied, true),
+            Some(MacAuthorizationFeedback::Denied)
+        ));
+        let labels = localization::Locale::En.settings();
+        let (failed, failed_error) =
+            macos_authorization_feedback_copy(MacAuthorizationFeedback::RequestFailed, &labels);
+        let (denied, denied_error) =
+            macos_authorization_feedback_copy(MacAuthorizationFeedback::Denied, &labels);
+        assert_ne!(failed, denied);
+        assert!(failed_error && denied_error);
+        assert_eq!(
+            macos_notification_feedback(Status::RequestFailed, &labels),
+            Some((labels.notification_request_failed, true))
+        );
+        assert!(macos_feedback_offers_system_settings(
+            MacAuthorizationFeedback::RequestFailed
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn notification_settings_button_invokes_the_wired_opener() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = SettingsWindow::new().unwrap();
+        let calls = Rc::new(std::cell::Cell::new(0));
+        let counter = calls.clone();
+        wire_open_notification_settings(&window, move || counter.set(counter.get() + 1));
+        window.invoke_open_notification_settings();
+        window.invoke_open_notification_settings();
+        assert_eq!(calls.get(), 2);
+        assert_eq!(
+            MACOS_NOTIFICATION_SETTINGS_URL,
+            "x-apple.systempreferences:com.apple.Notifications-Settings.extension"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn macos_unreadable_settings_are_not_replaced_by_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
@@ -7745,7 +8073,7 @@ mod tests {
 
         let (defaults, write_path, storage) = load_macos_settings(path.clone());
         assert_eq!(storage, MacosSettingsStorage::Unreadable);
-        assert_eq!(defaults, AppSettings::default());
+        assert_eq!(defaults, AppSettings::factory_defaults());
         assert!(matches!(
             settings::save(&write_path, &defaults),
             Err(settings::SettingsError::StorageUnavailable)

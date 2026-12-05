@@ -136,7 +136,57 @@ impl Default for AppSettings {
     }
 }
 
+/// Picks the first supported UI language from macOS-style preferred language
+/// tags (`en-US`, `uk`, `pl-PL`, `ru`...), falling back to English.
+#[cfg(any(target_os = "macos", test))]
+pub fn language_from_preferred<S: AsRef<str>>(preferred: &[S]) -> Language {
+    for tag in preferred {
+        let primary = tag
+            .as_ref()
+            .split(['-', '_'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        match primary.as_str() {
+            "uk" => return Language::Ukrainian,
+            "en" => return Language::English,
+            "pl" => return Language::Polish,
+            "ru" => return Language::Russian,
+            _ => {}
+        }
+    }
+    Language::English
+}
+
+#[cfg(target_os = "macos")]
+fn system_preferred_languages() -> Vec<String> {
+    use objc2_foundation::NSLocale;
+    NSLocale::preferredLanguages()
+        .iter()
+        .map(|tag| tag.to_string())
+        .collect()
+}
+
 impl AppSettings {
+    /// Settings for a profile that has never been saved. Differs from
+    /// [`Default`] (which also fills fields missing from an existing file, so
+    /// upgrades keep their behaviour) on macOS only: notifications start off
+    /// until the user asks for them, and the language follows the system.
+    pub fn factory_defaults() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self {
+                language: language_from_preferred(&system_preferred_languages()),
+                alerts_enabled: false,
+                ..Self::default()
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self::default()
+        }
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.schema_version != 1 {
             return Err("unsupported settings version");
@@ -167,7 +217,7 @@ pub enum SettingsError {
 /// [`settings_directory`]): the defaults are used and nothing is touched.
 pub fn load(path: &Path) -> Result<AppSettings, SettingsError> {
     if path.as_os_str().is_empty() {
-        return Ok(AppSettings::default());
+        return Ok(AppSettings::factory_defaults());
     }
     #[cfg(target_os = "macos")]
     match std::fs::metadata(path) {
@@ -182,14 +232,14 @@ pub fn load(path: &Path) -> Result<AppSettings, SettingsError> {
         Err(error)
             if error.kind() == std::io::ErrorKind::NotFound && path.symlink_metadata().is_err() =>
         {
-            return Ok(AppSettings::default());
+            return Ok(AppSettings::factory_defaults());
         }
         Err(error) => return Err(error.into()),
     }
     let data = match read_bounded(path, SETTINGS_MIGRATION_LIMIT) {
         Ok(data) => data,
         Err(SettingsError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(AppSettings::default());
+            return Ok(AppSettings::factory_defaults());
         }
         Err(error) => return Err(error),
     };
@@ -632,6 +682,57 @@ fn read_bounded(path: &Path, maximum_bytes: u64) -> Result<Vec<u8>, SettingsErro
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn preferred_language_picks_first_supported_else_english() {
+        assert_eq!(
+            language_from_preferred(&["uk-UA", "en"]),
+            Language::Ukrainian
+        );
+        assert_eq!(
+            language_from_preferred(&["de-DE", "pl_PL"]),
+            Language::Polish
+        );
+        assert_eq!(language_from_preferred(&["RU"]), Language::Russian);
+        assert_eq!(language_from_preferred(&["en-GB"]), Language::English);
+        assert_eq!(language_from_preferred(&["de-DE", "fr"]), Language::English);
+        assert_eq!(language_from_preferred::<&str>(&[]), Language::English);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_factory_defaults_start_quiet_and_keep_other_defaults() {
+        let factory = AppSettings::factory_defaults();
+        assert!(!factory.alerts_enabled);
+        assert!(!factory.launch_at_startup);
+        assert!(factory.codex_enabled && factory.claude_enabled);
+        assert!(!factory.claude_cli_refresh_enabled);
+        assert!(!factory.macos_claude_bridge_enabled);
+        assert_eq!(factory.macos_appearance, None);
+        // Fields missing from an existing file keep the historical defaults.
+        assert!(AppSettings::default().alerts_enabled);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn existing_macos_settings_keep_saved_choices() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, br#"{"language":"ukrainian","alerts_enabled":true}"#).unwrap();
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.language, Language::Ukrainian);
+        assert!(loaded.alerts_enabled);
+        std::fs::write(&path, br#"{"language":"english","alerts_enabled":false}"#).unwrap();
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.language, Language::English);
+        assert!(!loaded.alerts_enabled);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn non_macos_factory_defaults_are_unchanged() {
+        assert_eq!(AppSettings::factory_defaults(), AppSettings::default());
+    }
+
     use super::*;
 
     #[test]
@@ -721,7 +822,7 @@ mod tests {
             .unwrap()
             .join(SETTINGS_FILE);
         assert!(!path.parent().unwrap().exists());
-        assert_eq!(load(&path).unwrap(), AppSettings::default());
+        assert_eq!(load(&path).unwrap(), AppSettings::factory_defaults());
         let chosen = AppSettings {
             theme_mode: ThemeMode::Light,
             codex_enabled: false,
@@ -968,7 +1069,7 @@ mod tests {
     fn without_storage_nothing_is_read_or_saved() {
         // The empty path stands for "no persistent storage".
         let none = Path::new("");
-        assert_eq!(load(none).unwrap(), AppSettings::default());
+        assert_eq!(load(none).unwrap(), AppSettings::factory_defaults());
         assert!(matches!(
             save(none, &AppSettings::default()),
             Err(SettingsError::StorageUnavailable)

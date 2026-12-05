@@ -66,6 +66,9 @@ pub enum MacNotificationStatus {
     BannersDisabled,
     PresentationDisabled,
     Unavailable,
+    /// The native permission request itself failed (error, or dismissed
+    /// without any decision); the user has not denied anything.
+    RequestFailed,
     Failed,
     Duplicate,
 }
@@ -247,6 +250,21 @@ fn mac_status_for_settings(
             MacNotificationStatus::BannersDisabled
         }
         MacNotificationAction::Deliver => MacNotificationStatus::PresentationDisabled,
+    }
+}
+
+/// Outcome of a permission request that did not grant access, decided from
+/// the authorization state macOS reports afterwards: only a recorded denial is
+/// a user denial. An error with nothing decided is a failed request.
+#[cfg(target_os = "macos")]
+fn mac_status_after_unsuccessful_request(current: MacNotificationStatus) -> MacNotificationStatus {
+    match current {
+        MacNotificationStatus::Denied => MacNotificationStatus::Denied,
+        MacNotificationStatus::Accepted
+        | MacNotificationStatus::BannersDisabled
+        | MacNotificationStatus::PresentationDisabled => current,
+        MacNotificationStatus::Unavailable => MacNotificationStatus::Unavailable,
+        _ => MacNotificationStatus::RequestFailed,
     }
 }
 
@@ -447,8 +465,10 @@ pub fn request_test_macos(
                             }
                         });
                     } else {
-                        reservation
-                            .finish(|| complete_mac(&completion, MacNotificationStatus::Denied));
+                        check_macos_authorization(false, move |status, _| {
+                            let result = mac_status_after_unsuccessful_request(status);
+                            reservation.finish(|| complete_mac(&completion, result));
+                        });
                     }
                 },
                 move || complete_once(&permission_pending),
@@ -457,6 +477,50 @@ pub fn request_test_macos(
         other => {
             reservation.finish(|| complete_mac(&completion, other));
         }
+    });
+}
+
+/// Read-only authorization snapshot for Settings. Never prompts and never
+/// schedules anything; used when Settings opens or the app becomes active.
+#[cfg(target_os = "macos")]
+pub fn refresh_macos_authorization(
+    completion: impl FnOnce(MacNotificationStatus) + Send + 'static,
+) {
+    if !has_main_bundle_identity() {
+        completion(MacNotificationStatus::Unavailable);
+        return;
+    }
+    check_macos_authorization(false, move |status, _| completion(status));
+}
+
+/// Explicit user action: the notifications switch was turned on. This is the
+/// only non-test path that may show the system permission prompt, and it
+/// schedules no notification. `pending` fires when the prompt is shown.
+#[cfg(target_os = "macos")]
+pub fn request_enable_macos(
+    completion: impl FnOnce(MacNotificationStatus) + Send + 'static,
+    pending: impl FnOnce() + Send + 'static,
+) {
+    if !has_main_bundle_identity() {
+        completion(MacNotificationStatus::Unavailable);
+        return;
+    }
+    check_macos_authorization(true, move |status, _| match status {
+        MacNotificationStatus::PermissionRequestRequired => {
+            request_macos_authorization(
+                move |granted| {
+                    if granted {
+                        check_macos_authorization(false, move |status, _| completion(status));
+                    } else {
+                        check_macos_authorization(false, move |status, _| {
+                            completion(mac_status_after_unsuccessful_request(status));
+                        });
+                    }
+                },
+                pending,
+            );
+        }
+        other => completion(other),
     });
 }
 
@@ -1184,6 +1248,35 @@ fn wide(value: &str) -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unsuccessful_permission_request_is_denial_only_when_macos_recorded_one() {
+        use MacNotificationStatus as S;
+        assert_eq!(mac_status_after_unsuccessful_request(S::Denied), S::Denied);
+        // An error with nothing decided (still not determined) is not a denial.
+        assert_eq!(
+            mac_status_after_unsuccessful_request(S::PermissionRequired),
+            S::RequestFailed
+        );
+        assert_eq!(
+            mac_status_after_unsuccessful_request(S::PermissionRequestRequired),
+            S::RequestFailed
+        );
+        assert_eq!(
+            mac_status_after_unsuccessful_request(S::Unavailable),
+            S::Unavailable
+        );
+        // Authorized after all (error raced with a grant): report the real state.
+        assert_eq!(
+            mac_status_after_unsuccessful_request(S::Accepted),
+            S::Accepted
+        );
+        assert_eq!(
+            mac_status_after_unsuccessful_request(S::BannersDisabled),
+            S::BannersDisabled
+        );
+    }
     use super::*;
 
     #[test]

@@ -1596,6 +1596,8 @@ export component SettingsWindow inherits Window {
     in property <bool> startup-busy: false;
     in property <bool> alerts-enabled: true;
     in property <bool> alerts-error: false;
+    in property <bool> notification-settings-visible: false;
+    in property <string> open-notification-settings-label: "";
     in property <bool> duration-setting-visible: true;
     in property <bool> exhausted-alerts-enabled: true;
     in property <bool> include-weekly: true;
@@ -1765,6 +1767,7 @@ export component SettingsWindow inherits Window {
     callback critical-selected(string);
     callback duration-selected(string);
     callback toggle-alerts();
+    callback open-notification-settings();
     callback toggle-exhausted-alerts();
     callback toggle-weekly();
     callback toggle-codex();
@@ -2177,6 +2180,12 @@ export component SettingsWindow inherits Window {
                         horizontal-stretch: 1;
                         text: root.display-label;
                     }
+                    if root.notification-settings-visible: SettingsButton {
+                        small: true;
+                        text: root.open-notification-settings-label;
+                        clicked => { root.open-notification-settings(); }
+                    }
+                    if root.notification-settings-visible: Rectangle { width: 8px; }
                     SettingsButton {
                         small: true;
                         text: root.show-test-label;
