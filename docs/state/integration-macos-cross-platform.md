@@ -51,6 +51,11 @@ The `pull_request` event itself has not been exercised (no pull request was open
 ## Local validation on the merged tree (Intel macOS 15.8.1)
 `cargo fmt --all -- --check` clean; `cargo test --workspace --locked --offline`: **436 passed, 0 failed** (57 Core + 3 bridge + 376 UI; one interactive lifecycle test ignored by default); Python packaging tests 6/6. The earlier macOS release-candidate DMGs and checksums were not touched or overwritten (CI artifacts use new names; DMGs live only under `rust/target`).
 
+## Pull request and branch protection
+- PR [#20](https://github.com/valenticus/agent-usage-monitor/pull/20) `integration/macos-cross-platform` → `main`, open, **not merged** (awaits coordinator approval). It uses a merge commit; do not squash or rebase, which would rewrite the signed history.
+- First `pull_request`-event run [47554393282](https://github.com/valenticus/agent-usage-monitor/actions/runs/47554393282) at `b181259`: `windows-x64` ✓, `windows-packaging` ✓, `macos-intel` ✓, `macos-arm64` ✓ (the same four also passed in the push run 47554364010). The `pull_request` trigger is therefore verified, not just the push trigger.
+- `main` branch protection (none existed before; no rulesets) now requires the status checks `windows-x64`, `windows-packaging`, `macos-intel` and `macos-arm64` (GitHub Actions app), and blocks force pushes and branch deletion. Not added because they were not requested: required reviews, "up to date" strictness (`strict: false`) and admin enforcement (`enforce_admins: false`, so the owner can still merge or fix in an emergency; enable it with `gh api -X POST repos/valenticus/agent-usage-monitor/branches/main/protection/enforce_admins`).
+
 ## Independent audit (Codex, audited commit `ffa5849`)
 Verdict: **PASS WITH CONDITIONS, no confirmed integration defects.** The conditions were not itemized in the message that recorded the verdict; they are read here as the runtime QA limitations listed below, which remain open and are not claimed as verified. Changes after the audited commit: `930dda0` (CI only: builds and uploads the unsigned MSIX from the packaging job's binaries) and state/documentation edits; no production code changed.
 
