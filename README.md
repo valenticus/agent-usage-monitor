@@ -20,7 +20,7 @@ A small Windows tray and macOS menu bar app that shows remaining quota, reset co
   <img src="https://get.microsoft.com/images/en-us%20dark.svg" alt="Download Agent Usage Monitor from Microsoft Store" width="200">
 </a>
 
-<img src="assets/hero.png" alt="Agent Usage Monitor: Settings in Light and Bluish Dark themes with the tray window">
+<img src="assets/hero.png" width="900" alt="Agent Usage Monitor: Codex and Claude Code usage limits always in sight, on Windows and macOS">
 
 </div>
 
@@ -49,51 +49,51 @@ AUM is built with **Rust** and **Slint**. It is an independent community project
 
 ## Screenshots
 
-### Tray window
+Every picture shows Windows (system title bar) and macOS (traffic-light window buttons) side by side where both apply. The interface is the same Slint UI on both.
 
-The compact preview appears on hover; the full window opens on double-click or from the tray menu.
+### One window for Codex and Claude
 
-<img src="assets/tray.png" alt="Compact hover preview and full tray window in dark and light themes">
+The 5-hour and weekly limits of both providers with reset timers, in dark and light.
 
-<table>
-<tr>
-<td width="50%"><img src="assets/main-dark.png" alt="Full tray window, Bluish Dark theme"></td>
-<td width="50%"><img src="assets/main-light.png" alt="Full tray window, Light theme"></td>
-</tr>
-<tr>
-<td align="center">Bluish Dark</td>
-<td align="center">Light</td>
-</tr>
-</table>
+<img src="assets/main-dark.png" width="800" alt="Full window with Codex and Claude 5-hour and weekly limits, dark theme, on Windows and macOS">
+
+<img src="assets/main-light.png" width="800" alt="Full window with Codex and Claude 5-hour and weekly limits, light theme, on Windows and macOS">
+
+### Limits at a glance from the tray
+
+Rest the pointer on the tray icon (Windows) or menu bar item (macOS) for a compact preview. Double-click the tray icon on Windows, or click the menu bar item on macOS, for the full window with refresh and settings.
+
+<img src="assets/tray.png" width="800" alt="Compact hover preview and full window on Windows and macOS">
 
 ### Themes
 
-<img src="assets/themes.png" alt="Settings in Bluish Dark, Graphite and Light themes">
+Graphite, Bluish Dark and Light on Windows; Dark and Light on macOS.
+
+<img src="assets/themes.png" width="800" alt="Settings in Bluish Dark, Graphite and Light themes on Windows and Dark and Light on macOS">
 
 ### Settings
 
-<table>
-<tr>
-<td width="50%"><img src="assets/settings-dark.png" alt="General settings, Bluish Dark theme"></td>
-<td width="50%"><img src="assets/settings-light.png" alt="General settings, Light theme"></td>
-</tr>
-<tr>
-<td align="center">General · Bluish Dark</td>
-<td align="center">General · Light</td>
-</tr>
-<tr>
-<td width="50%"><img src="assets/notifications.png" alt="Notification settings with a Windows test notification"></td>
-<td width="50%"><img src="assets/about.png" alt="About page with connection status"></td>
-</tr>
-<tr>
-<td align="center">Notifications</td>
-<td align="center">About</td>
-</tr>
-</table>
+Theme, language, launch at sign-in and providers in one place.
+
+<img src="assets/settings-dark.png" width="640" alt="General settings in a dark theme on Windows and macOS: theme, language, launch at sign-in and providers">
+
+<img src="assets/settings-light.png" width="640" alt="General settings in the light theme on Windows and macOS">
+
+### Notifications
+
+Warning and critical thresholds, exhausted-limit and weekly-limit alerts, and a test notification.
+
+<img src="assets/notifications.png" width="640" alt="Notification settings with thresholds and a Windows test notification, plus the macOS settings window">
+
+### Private by design
+
+<img src="assets/about.png" width="640" alt="About page with Codex and Claude connection status on Windows and macOS">
 
 ### Languages
 
-<img src="assets/languages.png" alt="Settings and tray window in Ukrainian, English, Polish and Russian">
+Ukrainian, English, Polish and Russian.
+
+<img src="assets/languages.png" width="800" alt="Settings and tray window in Ukrainian, English, Polish and Russian on Windows and macOS">
 
 ## macOS
 
