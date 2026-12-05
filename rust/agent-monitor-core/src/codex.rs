@@ -61,6 +61,12 @@ enum ClientError {
     Cleanup,
     #[error("Codex app-server returned an invalid response")]
     Protocol,
+    #[cfg(target_os = "macos")]
+    #[error("Codex authentication is unavailable")]
+    Authentication,
+    #[cfg(target_os = "macos")]
+    #[error("Codex app-server returned a provider error")]
+    Provider,
 }
 
 impl From<ClientError> for ProviderError {
@@ -77,6 +83,10 @@ impl From<ClientError> for ProviderError {
             ClientError::SpawnOsError(_) => "codex_spawn_os_error",
             ClientError::Cleanup => "codex_cleanup_error",
             ClientError::Protocol => "codex_protocol_error",
+            #[cfg(target_os = "macos")]
+            ClientError::Authentication => "codex_auth_unavailable",
+            #[cfg(target_os = "macos")]
+            ClientError::Provider => "codex_provider_error",
         };
         let code = match value {
             ClientError::SpawnOsError(code) => format!("codex_spawn_os_{code}"),
@@ -120,6 +130,10 @@ impl CodexAppServerClient {
         &self,
         cancellation: CancellationToken,
     ) -> Result<Vec<RateLimitSnapshot>, ClientError> {
+        #[cfg(target_os = "macos")]
+        if cancellation.is_cancelled() {
+            return Err(ClientError::Cancelled);
+        }
         let executable =
             resolve_executable(&self.config.executable).ok_or(ClientError::NotFound)?;
         let mut command = app_server_command(&executable)?;
@@ -343,6 +357,15 @@ fn resolve_npm_codex_binary(_npm_dir: &Path) -> Option<String> {
     None
 }
 
+#[cfg(target_os = "macos")]
+async fn terminate_child(child: &mut Child) -> Result<(), ClientError> {
+    crate::finish_macos_process_group(child)
+        .await
+        .map_err(|_| ClientError::Process)?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
 async fn terminate_child(child: &mut Child) -> Result<(), ClientError> {
     match child.try_wait().map_err(|_| ClientError::Process)? {
         Some(_) => Ok(()),
@@ -426,8 +449,29 @@ async fn read_response(
         if id.as_u64() != Some(expected_id) {
             return Err(ClientError::Protocol);
         }
-        if value.get("error").is_some() {
-            return Err(ClientError::Protocol);
+        if let Some(error) = value.get("error") {
+            #[cfg(target_os = "macos")]
+            let failure = {
+                let description = error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if ["auth", "login", "log in", "credential", "sign in"]
+                    .iter()
+                    .any(|needle| description.contains(needle))
+                {
+                    ClientError::Authentication
+                } else {
+                    ClientError::Provider
+                }
+            };
+            #[cfg(not(target_os = "macos"))]
+            let failure = {
+                let _ = error;
+                ClientError::Protocol
+            };
+            return Err(failure);
         }
         return value.get("result").cloned().ok_or(ClientError::Protocol);
     }
@@ -501,7 +545,7 @@ fn parse_snapshot(
 
 #[cfg(test)]
 mod tests {
-    use super::{CodexAppServerClient, CodexClientConfig, parse_codex_limits};
+    use super::{CodexAppServerClient, CodexClientConfig, ProviderError, parse_codex_limits};
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
 
@@ -690,6 +734,17 @@ mod tests {
         assert_eq!(error.code, "codex_unavailable");
     }
 
+    #[tokio::test]
+    async fn server_authentication_errors_are_sanitized_and_classified() {
+        let input = r#"{"id":2,"error":{"code":"unauthorized","message":"Please log in with your account"}}"#;
+        let mut lines = tokio::io::BufReader::new(input.as_bytes());
+        let error = super::read_response(&mut lines, 2).await.unwrap_err();
+        #[cfg(target_os = "macos")]
+        assert_eq!(ProviderError::from(error).code, "codex_auth_unavailable");
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(ProviderError::from(error).code, "codex_protocol_error");
+    }
+
     #[cfg(all(windows, target_arch = "x86_64"))]
     #[test]
     fn resolves_official_npm_native_codex_before_cmd_shim() {
@@ -767,6 +822,118 @@ mod tests {
         cancellation.cancel();
         assert_eq!(task.await.unwrap().unwrap_err().code, "codex_cancelled");
         mock.assert_child_exited().await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn cancellation_reaps_an_exited_leader_and_stops_its_descendant() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // The guard releases the fixture even if an assertion fails. The
+        // descendant also has a finite lifetime if the test process dies.
+        struct ReleaseFixture(std::path::PathBuf);
+        impl Drop for ReleaseFixture {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, []);
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while std::time::Instant::now() < deadline {
+                    let pid = std::fs::read_to_string(self.0.with_file_name("descendant"))
+                        .ok()
+                        .and_then(|value| value.trim().parse::<libc::pid_t>().ok());
+                    // SAFETY: signal zero only checks the fixture PID.
+                    if !pid.is_some_and(|pid| unsafe { libc::kill(pid, 0) == 0 }) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("codex");
+        let _release = ReleaseFixture(directory.path().join("release"));
+        std::fs::write(
+            &executable,
+            r#"#!/bin/sh
+dir=${0%/*}
+printf '%s\n' "$$" > "$dir/leader"
+IFS= read -r init || exit 1
+printf '{"id":1,"result":{}}\n'
+IFS= read -r notice || exit 1
+IFS= read -r limits || exit 1
+(
+    for i in $(/usr/bin/jot 300); do
+        [ ! -e "$dir/release" ] || exit
+        /bin/sleep 0.1
+    done
+) &
+printf '%s\n' "$!" > "$dir/descendant"
+exit 0
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let client = CodexAppServerClient::new(super::CodexClientConfig {
+            executable: executable.to_str().unwrap().into(),
+            request_timeout: Duration::from_secs(30),
+            cleanup_timeout: Duration::from_secs(2),
+        });
+        let token = CancellationToken::new();
+        let _cancel_on_failure = token.clone().drop_guard();
+        let worker_token = token.clone();
+        let refresh = tokio::spawn(async move { client.read_rate_limits(worker_token).await });
+        let (leader, descendant) = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let read_pid = |name| {
+                    std::fs::read_to_string(directory.path().join(name))
+                        .ok()
+                        .and_then(|value| value.trim().parse::<u32>().ok())
+                };
+                if let (Some(leader), Some(descendant)) =
+                    (read_pid("leader"), read_pid("descendant"))
+                    && crate::process_tools::macos_child_has_exited(leader).unwrap()
+                {
+                    break (leader, descendant);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("fixture did not reach an exited leader with a running descendant");
+        let alive = |pid| {
+            // SAFETY: signal zero only checks whether the fixture PID exists.
+            unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+        };
+        assert!(alive(leader), "the leader must still be unreaped");
+        assert!(alive(descendant), "the descendant must survive the leader");
+        token.cancel();
+        assert_eq!(refresh.await.unwrap().unwrap_err().code, "codex_cancelled");
+        assert!(!alive(leader), "the leader must be reaped");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while alive(descendant) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the descendant survived cancellation");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn already_cancelled_operation_does_not_launch_cli() {
+        let mock = MockServer::new("ok");
+        let client = CodexAppServerClient::new(mock.config(Duration::from_secs(2)));
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        assert_eq!(
+            client
+                .read_rate_limits(cancellation)
+                .await
+                .unwrap_err()
+                .code,
+            "codex_cancelled"
+        );
+        assert!(!mock.pid_file.exists());
     }
 
     /// Folder names with spaces and characters cmd.exe treats specially

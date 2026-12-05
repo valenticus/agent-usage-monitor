@@ -31,6 +31,12 @@ pub(crate) enum ClaudeRefreshEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClaudeRefreshFailure {
     CliMissing,
+    InvalidOverride,
+    PermissionDenied,
+    UntrustedExecutable,
+    UnsupportedExecutable,
+    IncompatibleCli,
+    DiscoveryFailure,
     SpawnFailure,
     NonzeroExit,
     Timeout,
@@ -45,6 +51,12 @@ impl ClaudeRefreshFailure {
     pub(crate) fn category(self) -> &'static str {
         match self {
             Self::CliMissing => "cli_missing",
+            Self::InvalidOverride => "invalid_override",
+            Self::PermissionDenied => "permission_denied",
+            Self::UntrustedExecutable => "untrusted_executable",
+            Self::UnsupportedExecutable => "unsupported_executable",
+            Self::IncompatibleCli => "incompatible_cli",
+            Self::DiscoveryFailure => "discovery_failure",
             Self::SpawnFailure => "spawn_failure",
             Self::NonzeroExit => "nonzero_exit",
             Self::Timeout => "timeout",
@@ -58,6 +70,12 @@ impl ClaudeRefreshFailure {
 
     pub(crate) fn from_category(category: &str) -> Option<Self> {
         Some(match category {
+            "untrusted_executable" => Self::UntrustedExecutable,
+            "invalid_override" => Self::InvalidOverride,
+            "permission_denied" => Self::PermissionDenied,
+            "unsupported_executable" => Self::UnsupportedExecutable,
+            "incompatible_cli" => Self::IncompatibleCli,
+            "discovery_failure" => Self::DiscoveryFailure,
             "spawn_failure" => Self::SpawnFailure,
             "nonzero_exit" => Self::NonzeroExit,
             "timeout" => Self::Timeout,
@@ -65,6 +83,7 @@ impl ClaudeRefreshFailure {
             "unrecognized_format" => Self::UnrecognizedFormat,
             "no_quota_values" => Self::NoQuotaValues,
             "process_io_failure" => Self::ProcessIoFailure,
+            "cancelled" => Self::Cancelled,
             _ => return None,
         })
     }
@@ -73,6 +92,7 @@ impl ClaudeRefreshFailure {
 /// Error text when no Claude CLI is resolved (the refresh fails closed).
 const CLI_NOT_FOUND: &str = "Claude CLI not found on PATH";
 
+#[cfg(not(target_os = "macos"))]
 pub async fn refresh_once(
     cancel: &CancellationToken,
     request_id: Option<u64>,
@@ -90,6 +110,19 @@ pub async fn refresh_once(
     run_command(command, TIMEOUT, cancel, request_id, observed_at).await
 }
 
+#[cfg(target_os = "macos")]
+async fn refresh_once_with_discovery(
+    discovery: &crate::macos_claude::MacosClaudeDiscovery,
+    cancel: &CancellationToken,
+    request_id: Option<u64>,
+    observed_at: i64,
+) -> Result<ClaudeUsageSnapshot, ClaudeRefreshFailure> {
+    let executable = discovery.resolve(cancel.clone()).await?;
+    let command =
+        claude_command(Some(executable)).map_err(|_| ClaudeRefreshFailure::IncompatibleCli)?;
+    run_command(command, TIMEOUT, cancel, request_id, observed_at).await
+}
+
 /// Arguments of the only Claude CLI command AUM runs. Constant, and free of
 /// characters that `cmd.exe` would interpret.
 const CLAUDE_ARGUMENTS: [&str; 3] = ["-p", "--no-session-persistence", "/usage"];
@@ -103,38 +136,53 @@ const CLAUDE_ARGUMENTS: [&str; 3] = ["-p", "--no-session-persistence", "/usage"]
 /// * Nothing found, another file type, or no verified `cmd.exe`: an error, and
 ///   no process is started.
 fn claude_command(resolved: Option<std::path::PathBuf>) -> Result<Command, String> {
-    if !cfg!(windows) {
+    #[cfg(target_os = "macos")]
+    {
+        let executable = resolved.ok_or(CLI_NOT_FOUND)?;
+        if !executable.is_absolute() {
+            return Err("Claude CLI path is not absolute".into());
+        }
+        let mut command = Command::new(executable);
+        command.args(CLAUDE_ARGUMENTS);
+        return Ok(command);
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
         let mut command = Command::new("claude");
         command.args(CLAUDE_ARGUMENTS);
         return Ok(command);
     }
-    let executable = resolved.ok_or(CLI_NOT_FOUND)?;
-    if !executable.is_absolute() {
-        return Err("Claude CLI path is not absolute".into());
-    }
-    let extension = executable
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(str::to_ascii_lowercase);
-    match extension.as_deref() {
-        Some("exe") => {
-            let mut command = Command::new(executable);
-            command.args(CLAUDE_ARGUMENTS);
-            Ok(command)
+    #[cfg(windows)]
+    {
+        let executable = resolved.ok_or(CLI_NOT_FOUND)?;
+        if !executable.is_absolute() {
+            return Err("Claude CLI path is not absolute".into());
         }
-        #[cfg(windows)]
-        Some("cmd") => {
-            use std::os::windows::process::CommandExt;
-            let line = cmd_shim_command_line(&executable)?;
-            let mut command = Command::new(agent_usage_monitor_core::system_tool_path("cmd.exe")?);
-            // Passed verbatim: Rust's argument quoting is not cmd.exe's.
-            command.as_std_mut().raw_arg(line);
-            Ok(command)
+        let extension = executable
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase);
+        match extension.as_deref() {
+            Some("exe") => {
+                let mut command = Command::new(executable);
+                command.args(CLAUDE_ARGUMENTS);
+                Ok(command)
+            }
+            #[cfg(windows)]
+            Some("cmd") => {
+                use std::os::windows::process::CommandExt;
+                let line = cmd_shim_command_line(&executable)?;
+                let mut command =
+                    Command::new(agent_usage_monitor_core::system_tool_path("cmd.exe")?);
+                // Passed verbatim: Rust's argument quoting is not cmd.exe's.
+                command.as_std_mut().raw_arg(line);
+                Ok(command)
+            }
+            _ => Err(format!(
+                "unsupported Claude CLI file type: {}",
+                executable.display()
+            )),
         }
-        _ => Err(format!(
-            "unsupported Claude CLI file type: {}",
-            executable.display()
-        )),
     }
 }
 
@@ -179,10 +227,17 @@ async fn run_command(
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         command.as_std_mut().creation_flags(CREATE_NO_WINDOW);
     }
+    #[cfg(target_os = "macos")]
+    command.process_group(0);
+    #[cfg(target_os = "macos")]
+    if cancel.is_cancelled() {
+        return Err(ClaudeRefreshFailure::Cancelled);
+    }
     let cli_started = std::time::Instant::now();
     let mut child = command
         .spawn()
         .map_err(|_| ClaudeRefreshFailure::SpawnFailure)?;
+    #[cfg(not(target_os = "macos"))]
     let pid = child.id();
     let mut stdout = child
         .stdout
@@ -196,10 +251,17 @@ async fn run_command(
         let operation = async {
             let mut out = Vec::new();
             let mut err = Vec::new();
+            #[cfg(target_os = "macos")]
+            let exit = async {
+                agent_usage_monitor_core::observe_macos_child_exit(&mut child).await?;
+                agent_usage_monitor_core::finish_macos_process_group(&mut child).await
+            };
+            #[cfg(not(target_os = "macos"))]
+            let exit = child.wait();
             let (out_result, err_result, status) = tokio::join!(
                 stdout.read_to_end(&mut out),
                 stderr.read_to_end(&mut err),
-                child.wait()
+                exit
             );
             out_result?;
             err_result?;
@@ -211,12 +273,28 @@ async fn run_command(
             result = tokio::time::timeout(timeout, &mut operation) => Some(result),
         }
     };
+    #[cfg(target_os = "macos")]
+    if !matches!(&result, Some(Ok(Ok(_)))) {
+        // Preserve the refresh outcome if the subsequent cleanup also fails.
+        match tokio::time::timeout(
+            Duration::from_secs(2),
+            agent_usage_monitor_core::finish_macos_process_group(&mut child),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => eprintln!("CLAUDE_REFRESH: process cleanup failed: {error}"),
+            Err(_) => eprintln!("CLAUDE_REFRESH: process cleanup exceeded 2 seconds"),
+        }
+    }
     let (stdout, _stderr, status) = match result {
         None => {
+            #[cfg(not(target_os = "macos"))]
             terminate_tree(pid, &mut child).await;
             return Err(ClaudeRefreshFailure::Cancelled);
         }
         Some(Err(_)) => {
+            #[cfg(not(target_os = "macos"))]
             terminate_tree(pid, &mut child).await;
             return Err(ClaudeRefreshFailure::Timeout);
         }
@@ -308,7 +386,7 @@ async fn terminate_tree(pid: Option<u32>, child: &mut tokio::process::Child) {
     let _ = child.wait().await;
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 async fn terminate_tree(_pid: Option<u32>, child: &mut tokio::process::Child) {
     let _ = child.kill().await;
     let _ = child.wait().await;
@@ -320,18 +398,43 @@ pub async fn run(
     refresh_requests: tokio::sync::mpsc::Receiver<ManualRefreshRequest>,
     cancellation: CancellationToken,
 ) {
-    run_with_intervals(
-        settings,
-        sender,
-        refresh_requests,
-        cancellation,
-        REFRESH_INTERVAL,
-        FAILURE_COOLDOWN,
-        |cancel, request_id, observed_at| {
-            Box::pin(async move { refresh_once(&cancel, request_id, observed_at).await })
-        },
-    )
-    .await;
+    #[cfg(target_os = "macos")]
+    {
+        let discovery = std::sync::Arc::new(crate::macos_claude::MacosClaudeDiscovery::new(
+            settings.borrow().macos_claude_executable_override.clone(),
+        ));
+        run_with_intervals(
+            settings,
+            sender,
+            refresh_requests,
+            cancellation,
+            REFRESH_INTERVAL,
+            FAILURE_COOLDOWN,
+            move |cancel, request_id, observed_at| {
+                let discovery = discovery.clone();
+                Box::pin(async move {
+                    refresh_once_with_discovery(&discovery, &cancel, request_id, observed_at).await
+                })
+            },
+        )
+        .await;
+        return;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        run_with_intervals(
+            settings,
+            sender,
+            refresh_requests,
+            cancellation,
+            REFRESH_INTERVAL,
+            FAILURE_COOLDOWN,
+            |cancel, request_id, observed_at| {
+                Box::pin(async move { refresh_once(&cancel, request_id, observed_at).await })
+            },
+        )
+        .await;
+    }
 }
 
 type RefreshFuture =
@@ -346,6 +449,32 @@ enum WaitResult {
 }
 
 async fn run_with_intervals<F>(
+    settings: tokio::sync::watch::Receiver<crate::settings::AppSettings>,
+    sender: tokio::sync::mpsc::Sender<ClaudeRefreshEvent>,
+    refresh_requests: tokio::sync::mpsc::Receiver<ManualRefreshRequest>,
+    cancellation: CancellationToken,
+    refresh_interval: Duration,
+    failure_cooldown: Duration,
+    refresh: F,
+) where
+    F: FnMut(CancellationToken, Option<u64>, i64) -> RefreshFuture,
+{
+    run_with_intervals_observed(
+        settings,
+        sender,
+        refresh_requests,
+        cancellation,
+        refresh_interval,
+        failure_cooldown,
+        refresh,
+        || {},
+    )
+    .await;
+}
+
+// Keep the worker's independent channels, timings and test observer explicit.
+#[allow(clippy::too_many_arguments)]
+async fn run_with_intervals_observed<F, H>(
     mut settings: tokio::sync::watch::Receiver<crate::settings::AppSettings>,
     sender: tokio::sync::mpsc::Sender<ClaudeRefreshEvent>,
     mut refresh_requests: tokio::sync::mpsc::Receiver<ManualRefreshRequest>,
@@ -353,8 +482,10 @@ async fn run_with_intervals<F>(
     refresh_interval: Duration,
     failure_cooldown: Duration,
     mut refresh: F,
+    mut timer_registered: H,
 ) where
     F: FnMut(CancellationToken, Option<u64>, i64) -> RefreshFuture,
+    H: FnMut(),
 {
     let mut pending_manual = None;
     // Wall-clock time of the last successful CLI refresh (failures leave it).
@@ -398,6 +529,7 @@ async fn run_with_intervals<F>(
                 &cancellation,
                 &mut refresh_requests,
                 remaining,
+                &mut timer_registered,
             )
             .await
             {
@@ -492,7 +624,15 @@ async fn run_with_intervals<F>(
                 failure_cooldown
             }
         };
-        match wait_for_next(&mut settings, &cancellation, &mut refresh_requests, delay).await {
+        match wait_for_next(
+            &mut settings,
+            &cancellation,
+            &mut refresh_requests,
+            delay,
+            &mut timer_registered,
+        )
+        .await
+        {
             WaitResult::Manual(request) => pending_manual = Some(request),
             WaitResult::Elapsed | WaitResult::Disabled => {}
             WaitResult::Cancelled => break,
@@ -500,18 +640,29 @@ async fn run_with_intervals<F>(
     }
 }
 
-async fn wait_for_next(
+async fn wait_for_next<H: FnMut()>(
     settings: &mut tokio::sync::watch::Receiver<crate::settings::AppSettings>,
     cancellation: &CancellationToken,
     refresh_requests: &mut tokio::sync::mpsc::Receiver<ManualRefreshRequest>,
     duration: Duration,
+    timer_registered: &mut H,
 ) -> WaitResult {
     let sleep = tokio::time::sleep(duration);
     tokio::pin!(sleep);
+    let mut registration_reported = false;
+    let registered_sleep = std::future::poll_fn(|context| {
+        let result = sleep.as_mut().poll(context);
+        if !registration_reported {
+            registration_reported = true;
+            timer_registered();
+        }
+        result
+    });
+    tokio::pin!(registered_sleep);
     loop {
         tokio::select! {
             _ = cancellation.cancelled() => return WaitResult::Cancelled,
-            _ = &mut sleep => return WaitResult::Elapsed,
+            _ = &mut registered_sleep => return WaitResult::Elapsed,
             request = refresh_requests.recv() => {
                 return request.map_or(WaitResult::Cancelled, WaitResult::Manual);
             }
@@ -535,7 +686,7 @@ fn now_unix() -> i64 {
 mod tests {
     use super::{
         ClaudeRefreshEvent, ClaudeRefreshFailure, ManualRefreshRequest, RefreshFuture, run_command,
-        run_with_intervals,
+        run_with_intervals, run_with_intervals_observed,
     };
     use agent_usage_monitor_core::parse_claude_cli_usage;
     use std::sync::{
@@ -561,6 +712,114 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(failure, ClaudeRefreshFailure::SpawnFailure);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn cancellation_stops_a_cli_descendant() {
+        let directory = tempfile::tempdir().unwrap();
+        let pids = directory.path().join("pids");
+        let mut command = Command::new("/bin/sh");
+        // The descendant does not depend on the leader. If the test panics,
+        // dropping the directory releases both processes even without a signal.
+        command.args([
+            "-c",
+            r#"(
+                for i in $(/usr/bin/jot 300); do
+                    [ -d "$1" ] || exit
+                    /bin/sleep 0.1
+                done
+            ) &
+            printf '%s %s\n' "$$" "$!" > "$1/pids"
+            wait"#,
+            "mock-claude",
+        ]);
+        command.arg(directory.path());
+
+        let cancellation = CancellationToken::new();
+        let _cancel_on_failure = cancellation.clone().drop_guard();
+        let worker_token = cancellation.clone();
+        let refresh = tokio::spawn(async move {
+            run_command(command, Duration::from_secs(15), &worker_token, None, 100).await
+        });
+        let (leader, descendant) = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(pids) = std::fs::read_to_string(&pids)
+                    && let Some((leader, descendant)) = pids.trim().split_once(' ')
+                    && let (Ok(leader), Ok(descendant)) =
+                        (leader.parse::<u32>(), descendant.parse::<u32>())
+                {
+                    break (leader, descendant);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("mock descendant did not start");
+        async fn exists(pid: u32) -> bool {
+            Command::new("/bin/kill")
+                .args(["-0", &pid.to_string()])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await
+                .expect("could not probe mock PID")
+                .success()
+        }
+        assert!(exists(leader).await);
+        assert!(exists(descendant).await);
+        cancellation.cancel();
+        assert_eq!(
+            refresh.await.unwrap().unwrap_err(),
+            ClaudeRefreshFailure::Cancelled
+        );
+        assert!(!exists(leader).await, "mock leader was not reaped");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while exists(descendant).await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("mock descendant survived cancellation");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn closing_output_early_does_not_kill_successful_cli() {
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "printf 'Current session: 8%% used\\n'; exec 1>&- 2>&-; /bin/sleep 0.1; exit 0",
+        ]);
+        let snapshot = run_command(
+            command,
+            Duration::from_secs(5),
+            &CancellationToken::new(),
+            None,
+            100,
+        )
+        .await
+        .unwrap();
+        assert_eq!(snapshot.five_hour.unwrap().used_percent, Some(8.0));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn successful_leader_exit_closes_descendant_output_pipes() {
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "printf 'Current session: 8%% used\n'; /bin/sleep 10 & exit 0",
+        ]);
+        let snapshot = run_command(
+            command,
+            Duration::from_secs(5),
+            &CancellationToken::new(),
+            None,
+            100,
+        )
+        .await
+        .unwrap();
+        assert_eq!(snapshot.five_hour.unwrap().used_percent, Some(8.0));
     }
 
     #[cfg(windows)]
@@ -778,7 +1037,7 @@ mod tests {
         task.await.unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn failed_refresh_uses_cooldown_before_retrying() {
         let enabled = crate::settings::AppSettings {
             claude_cli_refresh_enabled: true,
@@ -786,11 +1045,12 @@ mod tests {
         };
         let (_settings_tx, settings_rx) = watch::channel(enabled);
         let (sender, mut receiver) = mpsc::channel(2);
+        let (timer_sender, mut timer_receiver) = mpsc::unbounded_channel();
         let (_request_sender, request_receiver) = mpsc::channel(1);
         let cancellation = CancellationToken::new();
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = calls.clone();
-        let task = tokio::spawn(run_with_intervals(
+        let task = tokio::spawn(run_with_intervals_observed(
             settings_rx,
             sender,
             request_receiver,
@@ -801,6 +1061,9 @@ mod tests {
                 observed.fetch_add(1, Ordering::SeqCst);
                 Box::pin(async { Err(ClaudeRefreshFailure::NonzeroExit) }) as RefreshFuture
             },
+            move || {
+                let _ = timer_sender.send(());
+            },
         ));
         assert!(matches!(
             receiver.recv().await,
@@ -809,10 +1072,33 @@ mod tests {
                 ..
             })
         ));
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        // The worker has polled and registered the cooldown Sleep before the
+        // test advances Tokio's clock.
+        timer_receiver.recv().await.unwrap();
+        let cooldown_started = tokio::time::Instant::now();
+        tokio::time::advance(Duration::from_millis(79)).await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        assert!(calls.load(Ordering::SeqCst) >= 2);
+        assert!(receiver.try_recv().is_err());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        for _ in 0..10 {
+            if calls.load(Ordering::SeqCst) == 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            tokio::time::Instant::now(),
+            cooldown_started + Duration::from_millis(80),
+            "Tokio must not auto-advance past the tested cooldown boundary"
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(ClaudeRefreshEvent::Failed {
+                failure: ClaudeRefreshFailure::NonzeroExit,
+                ..
+            })
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
         cancellation.cancel();
         task.await.unwrap();
     }

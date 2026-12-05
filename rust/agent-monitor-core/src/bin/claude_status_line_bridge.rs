@@ -31,9 +31,17 @@ fn main() -> ExitCode {
                 BridgeError::MonitorUnavailable => {
                     (EXIT_MONITOR_UNAVAILABLE, "AUM monitor is unavailable")
                 }
+                #[cfg(target_os = "macos")]
+                BridgeError::PipeConnectionFailure => {
+                    (EXIT_PIPE_CONNECTION_FAILED, "AUM socket connection failed")
+                }
+                #[cfg(not(target_os = "macos"))]
                 BridgeError::PipeConnectionFailure => {
                     (EXIT_PIPE_CONNECTION_FAILED, "AUM pipe connection failed")
                 }
+                #[cfg(target_os = "macos")]
+                BridgeError::Delivery => (EXIT_DELIVERY_FAILED, "AUM socket delivery failed"),
+                #[cfg(not(target_os = "macos"))]
                 BridgeError::Delivery => (EXIT_DELIVERY_FAILED, "AUM pipe delivery failed"),
                 BridgeError::Internal => (EXIT_INTERNAL_ERROR, "bridge internal error"),
             };

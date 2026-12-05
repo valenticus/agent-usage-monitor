@@ -1,0 +1,331 @@
+//! Shared low-level validation and bounded process execution for macOS CLI discovery.
+//! Provider-specific precedence, identity policy, and cache decisions stay in
+//! the respective provider modules.
+
+use std::ffi::OsString;
+use std::fs;
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct FileIdentity {
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified_seconds: i64,
+    modified_nanoseconds: i64,
+    mode: u32,
+    owner: u32,
+    changed_seconds: i64,
+    changed_nanoseconds: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DirectoryTrustError {
+    PermissionDenied,
+    Untrusted,
+}
+
+impl FileIdentity {
+    pub(super) fn read(path: &Path) -> Option<Self> {
+        let metadata = fs::metadata(path).ok()?;
+        Some(Self::from_metadata(&metadata))
+    }
+
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.len(),
+            modified_seconds: metadata.mtime(),
+            modified_nanoseconds: metadata.mtime_nsec(),
+            mode: metadata.mode(),
+            owner: metadata.uid(),
+            changed_seconds: metadata.ctime(),
+            changed_nanoseconds: metadata.ctime_nsec(),
+        }
+    }
+}
+
+/// The identity comes from the same file descriptor as the bounded read.
+pub(super) fn read_extension_metadata(
+    path: &Path,
+    limit: u64,
+) -> std::io::Result<(Vec<u8>, FileIdentity)> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    let uid = unsafe { libc::geteuid() };
+    let invalid = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid extension metadata",
+        )
+    };
+    if !metadata.is_file()
+        || metadata.len() > limit
+        || metadata.mode() & 0o022 != 0
+        || (metadata.uid() != uid && metadata.uid() != 0)
+    {
+        return Err(invalid());
+    }
+    let identity = FileIdentity::from_metadata(&metadata);
+    let mut bytes = Vec::new();
+    (&file).take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit || FileIdentity::from_metadata(&file.metadata()?) != identity {
+        return Err(invalid());
+    }
+    Ok((bytes, identity))
+}
+
+pub(super) fn extension_metadata_matches(path: &Path, expected: Option<&FileIdentity>) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => {
+            expected == Some(&FileIdentity::from_metadata(&metadata))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => expected.is_none(),
+        _ => false,
+    }
+}
+
+pub(super) fn trusted_directory(directory: &Path) -> bool {
+    directory_trust(directory).is_ok()
+}
+
+pub(super) fn directory_trust(directory: &Path) -> Result<(), DirectoryTrustError> {
+    let canonical = fs::canonicalize(directory).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::PermissionDenied {
+            DirectoryTrustError::PermissionDenied
+        } else {
+            DirectoryTrustError::Untrusted
+        }
+    })?;
+    let uid = unsafe { libc::geteuid() };
+    let mut current = Some(canonical.as_path());
+    while let Some(path) = current {
+        let metadata = fs::symlink_metadata(path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                DirectoryTrustError::PermissionDenied
+            } else {
+                DirectoryTrustError::Untrusted
+            }
+        })?;
+        let mode = metadata.mode();
+        if (metadata.uid() != uid && metadata.uid() != 0) || mode & 0o022 != 0 {
+            return Err(DirectoryTrustError::Untrusted);
+        }
+        current = path.parent();
+    }
+    Ok(())
+}
+
+pub(super) fn current_architecture() -> &'static str {
+    if cfg!(target_arch = "x86_64") {
+        "x86_64"
+    } else {
+        "arm64"
+    }
+}
+
+pub(super) fn macho_architectures(path: &Path) -> std::io::Result<Vec<&'static str>> {
+    let mut file = fs::File::open(path)?;
+    let mut bytes = vec![0u8; 8 + 32 * 32];
+    let length = file.read(&mut bytes)?;
+    bytes.truncate(length);
+    if bytes.len() < 8 {
+        return Ok(Vec::new());
+    }
+    let le = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    let be = u32::from_be_bytes(bytes[0..4].try_into().unwrap());
+    let mut result = Vec::new();
+    if matches!(le, 0xfeedface | 0xfeedfacf) {
+        add_arch(
+            &mut result,
+            i32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+        );
+    } else if matches!(be, 0xfeedface | 0xfeedfacf) {
+        add_arch(
+            &mut result,
+            i32::from_be_bytes(bytes[4..8].try_into().unwrap()),
+        );
+    } else if matches!(be, 0xcafebabe | 0xcafebabf) {
+        let count = u32::from_be_bytes(bytes[4..8].try_into().unwrap()).min(32) as usize;
+        let stride = if be == 0xcafebabf { 32 } else { 20 };
+        for index in 0..count {
+            let offset = 8 + index * stride;
+            if offset + 4 > bytes.len() {
+                break;
+            }
+            add_arch(
+                &mut result,
+                i32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()),
+            );
+        }
+    } else if matches!(le, 0xbebafeca | 0xbfbafeca) {
+        let count = u32::from_le_bytes(bytes[4..8].try_into().unwrap()).min(32) as usize;
+        let stride = if le == 0xbfbafeca { 32 } else { 20 };
+        for index in 0..count {
+            let offset = 8 + index * stride;
+            if offset + 4 > bytes.len() {
+                break;
+            }
+            add_arch(
+                &mut result,
+                i32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()),
+            );
+        }
+    }
+    Ok(result)
+}
+
+fn add_arch(result: &mut Vec<&'static str>, cpu: i32) {
+    let architecture = match cpu {
+        0x01000007 => "x86_64",
+        0x0100000c => "arm64",
+        _ => return,
+    };
+    if !result.contains(&architecture) {
+        result.push(architecture);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BoundedCommandFailure {
+    Cancelled,
+    DiscoveryDeadline,
+    CommandDeadline,
+    Spawn,
+    ProcessState,
+    Reap,
+}
+
+/// Runs a discovery helper in its own process group. The exited leader remains
+/// unreaped until its group has been signalled, avoiding a reused-PID race.
+pub(super) fn run_bounded_command(
+    program: &Path,
+    args: &[OsString],
+    cancellation: &CancellationToken,
+    discovery_deadline: Instant,
+    command_timeout: Duration,
+) -> Result<ExitStatus, BoundedCommandFailure> {
+    run_bounded_command_with_options(
+        program,
+        args,
+        cancellation,
+        discovery_deadline,
+        command_timeout,
+        &[],
+        None,
+        false,
+    )
+}
+
+pub(super) fn run_bounded_command_with_options(
+    program: &Path,
+    args: &[OsString],
+    cancellation: &CancellationToken,
+    discovery_deadline: Instant,
+    command_timeout: Duration,
+    environment: &[(OsString, OsString)],
+    current_directory: Option<&Path>,
+    clear_environment: bool,
+) -> Result<ExitStatus, BoundedCommandFailure> {
+    if cancellation.is_cancelled() {
+        return Err(BoundedCommandFailure::Cancelled);
+    }
+    if Instant::now() >= discovery_deadline {
+        return Err(BoundedCommandFailure::DiscoveryDeadline);
+    }
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    if clear_environment {
+        command.env_clear();
+    }
+    command.envs(environment.iter().cloned());
+    if let Some(directory) = current_directory {
+        command.current_dir(directory);
+    }
+    let mut child = command.spawn().map_err(|_| BoundedCommandFailure::Spawn)?;
+    let pid = child.id();
+    let deadline = Instant::now()
+        .checked_add(command_timeout)
+        .unwrap_or(discovery_deadline)
+        .min(discovery_deadline);
+    loop {
+        match child_has_exited_unreaped(pid) {
+            Ok(true) => {
+                // SAFETY: WNOWAIT keeps the group leader's PID reserved until
+                // its dedicated process group has been terminated.
+                unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
+                return child.wait().map_err(|_| BoundedCommandFailure::Reap);
+            }
+            Ok(false) => {}
+            Err(_) => {
+                terminate_group(&mut child, pid);
+                return Err(BoundedCommandFailure::ProcessState);
+            }
+        }
+        if cancellation.is_cancelled() {
+            terminate_group(&mut child, pid);
+            return Err(BoundedCommandFailure::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            terminate_group(&mut child, pid);
+            return Err(if Instant::now() >= discovery_deadline {
+                BoundedCommandFailure::DiscoveryDeadline
+            } else {
+                BoundedCommandFailure::CommandDeadline
+            });
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn child_has_exited_unreaped(pid: u32) -> std::io::Result<bool> {
+    loop {
+        // SAFETY: waitid observes this process's child without reaping it.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            // SAFETY: waitid initialized the siginfo value.
+            return Ok(unsafe { info.si_pid() } != 0);
+        }
+        let failure = std::io::Error::last_os_error();
+        if failure.kind() != std::io::ErrorKind::Interrupted {
+            return Err(failure);
+        }
+    }
+}
+
+fn terminate_group(child: &mut std::process::Child, pid: u32) {
+    // SAFETY: this child was spawned with process_group(0), and no wait has
+    // reaped its leader, so the negative PID still names its dedicated group.
+    let result = unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
+    if result != 0 {
+        let failure = std::io::Error::last_os_error();
+        if failure.raw_os_error() != Some(libc::ESRCH) {
+            let _ = child.kill();
+        }
+    }
+    let _ = child.wait();
+}

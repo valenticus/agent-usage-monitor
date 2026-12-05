@@ -17,10 +17,711 @@
 //! name and logo. Nothing is registered, no explicit AUMID is set (it would
 //! override the package identity) and the default notifier is used.
 
+#[cfg(target_os = "macos")]
+use objc2::define_class;
+#[cfg(target_os = "macos")]
+use objc2_foundation::{NSObject, NSObjectProtocol};
+#[cfg(target_os = "macos")]
+use objc2_user_notifications::{
+    UNAlertStyle, UNNotificationPresentationOptions, UNNotificationSettings,
+    UNUserNotificationCenterDelegate,
+};
+
+#[cfg(windows)]
 pub const APP_USER_MODEL_ID: &str = "Valenticus.AgentUsageMonitor";
+#[cfg(windows)]
 pub const DISPLAY_NAME: &str = "AgentUsageMonitor";
+#[cfg(windows)]
 const ICON_FILE: &str = "notification-icon.png";
+#[cfg(windows)]
 const ICON_SIZE: u32 = 256;
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MacAuthorization {
+    NotDetermined,
+    Denied,
+    Authorized,
+    Provisional,
+    Ephemeral,
+    Unavailable,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MacNotificationAction {
+    Deliver,
+    RequestPermission,
+    Suppress,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacNotificationStatus {
+    Accepted,
+    PermissionPending,
+    PermissionRequestRequired,
+    PermissionRequired,
+    Denied,
+    BannersDisabled,
+    PresentationDisabled,
+    Unavailable,
+    /// The native permission request itself failed (error, or dismissed
+    /// without any decision); the user has not denied anything.
+    RequestFailed,
+    Failed,
+    Duplicate,
+}
+
+#[cfg(target_os = "macos")]
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements and the class has no ivars or Drop impl.
+    #[unsafe(super = NSObject)]
+    #[thread_kind = objc2::MainThreadOnly]
+    #[name = "AUMUserNotificationDelegate"]
+    struct MacNotificationDelegate;
+
+    // SAFETY: NSObjectProtocol has no safety requirements.
+    unsafe impl NSObjectProtocol for MacNotificationDelegate {}
+
+    // SAFETY: This optional callback matches Apple's Objective-C protocol signature.
+    unsafe impl UNUserNotificationCenterDelegate for MacNotificationDelegate {
+        #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
+        fn user_notification_center_will_present_notification_with_completion_handler(
+            &self,
+            center: &objc2_user_notifications::UNUserNotificationCenter,
+            _notification: &objc2_user_notifications::UNNotification,
+            completion_handler: &block2::DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
+        ) {
+            let completion_handler = completion_handler.copy();
+            let settings_handler =
+                block2::RcBlock::new(move |settings: std::ptr::NonNull<UNNotificationSettings>| {
+                    let settings = unsafe { settings.as_ref() };
+                    let options = mac_foreground_options(
+                        mac_authorization(settings.authorizationStatus()),
+                        settings.alertSetting()
+                            == objc2_user_notifications::UNNotificationSetting::Enabled,
+                        settings.alertStyle(),
+                        settings.notificationCenterSetting()
+                            == objc2_user_notifications::UNNotificationSetting::Enabled,
+                        mac_sound_enabled(settings.soundSetting()),
+                    );
+                    completion_handler.call((options,));
+                });
+            center.getNotificationSettingsWithCompletionHandler(&settings_handler);
+        }
+    }
+);
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    // UNUserNotificationCenter.delegate is weak. Keep its delegate strongly owned on
+    // the main thread for the full event-loop lifetime.
+    static MACOS_NOTIFICATION_DELEGATE: std::cell::RefCell<Option<objc2::rc::Retained<MacNotificationDelegate>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(target_os = "macos")]
+type InFlightSet = std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
+
+#[cfg(target_os = "macos")]
+static MACOS_IN_FLIGHT: std::sync::OnceLock<InFlightSet> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "macos")]
+struct NotificationReservation {
+    identifier: String,
+    in_flight: InFlightSet,
+}
+
+#[cfg(target_os = "macos")]
+impl NotificationReservation {
+    fn acquire(identifier: &str, in_flight: InFlightSet) -> Option<Self> {
+        let inserted = in_flight
+            .lock()
+            .is_ok_and(|mut ids| reserve_notification_in(&mut ids, identifier));
+        inserted.then(|| Self {
+            identifier: identifier.to_owned(),
+            in_flight,
+        })
+    }
+
+    fn finish<T>(self, completion: impl FnOnce() -> T) -> T {
+        let result = completion();
+        drop(self);
+        result
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for NotificationReservation {
+    fn drop(&mut self) {
+        if let Ok(mut ids) = self.in_flight.lock() {
+            ids.remove(&self.identifier);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_in_flight_set() -> InFlightSet {
+    MACOS_IN_FLIGHT
+        .get_or_init(|| std::sync::Arc::new(std::sync::Mutex::new(Default::default())))
+        .clone()
+}
+
+#[cfg(target_os = "macos")]
+fn install_macos_notification_delegate(
+    center: &objc2_user_notifications::UNUserNotificationCenter,
+) -> bool {
+    use objc2::MainThreadOnly;
+    use objc2::rc::Retained;
+    use objc2::runtime::ProtocolObject;
+    use objc2_foundation::MainThreadMarker;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    MACOS_NOTIFICATION_DELEGATE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            let allocated = MacNotificationDelegate::alloc(mtm);
+            // SAFETY: NSObject's inherited init initializes this ivar-free subclass.
+            let delegate: Retained<MacNotificationDelegate> =
+                unsafe { objc2::msg_send![allocated, init] };
+            *slot = Some(delegate);
+        }
+        if let Some(delegate) = slot.as_ref() {
+            center.setDelegate(Some(ProtocolObject::from_ref(&**delegate)));
+            true
+        } else {
+            false
+        }
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn mac_notification_action(
+    authorization: MacAuthorization,
+    explicitly_requested: bool,
+) -> MacNotificationAction {
+    match authorization {
+        MacAuthorization::Authorized
+        | MacAuthorization::Provisional
+        | MacAuthorization::Ephemeral => MacNotificationAction::Deliver,
+        MacAuthorization::NotDetermined if explicitly_requested => {
+            MacNotificationAction::RequestPermission
+        }
+        MacAuthorization::NotDetermined
+        | MacAuthorization::Denied
+        | MacAuthorization::Unavailable => MacNotificationAction::Suppress,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mac_authorization(status: objc2_user_notifications::UNAuthorizationStatus) -> MacAuthorization {
+    use objc2_user_notifications::UNAuthorizationStatus as Status;
+    match status {
+        Status::NotDetermined => MacAuthorization::NotDetermined,
+        Status::Denied => MacAuthorization::Denied,
+        Status::Authorized => MacAuthorization::Authorized,
+        Status::Provisional => MacAuthorization::Provisional,
+        Status::Ephemeral => MacAuthorization::Ephemeral,
+        _ => MacAuthorization::Unavailable,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mac_status_for_settings(
+    authorization: MacAuthorization,
+    explicitly_requested: bool,
+    alerts_enabled: bool,
+    notification_center_enabled: bool,
+) -> MacNotificationStatus {
+    match mac_notification_action(authorization, explicitly_requested) {
+        MacNotificationAction::RequestPermission => {
+            MacNotificationStatus::PermissionRequestRequired
+        }
+        MacNotificationAction::Suppress => match authorization {
+            MacAuthorization::Denied => MacNotificationStatus::Denied,
+            MacAuthorization::Unavailable => MacNotificationStatus::Unavailable,
+            MacAuthorization::NotDetermined => MacNotificationStatus::PermissionRequired,
+            _ => MacNotificationStatus::Unavailable,
+        },
+        MacNotificationAction::Deliver if alerts_enabled => MacNotificationStatus::Accepted,
+        MacNotificationAction::Deliver if notification_center_enabled => {
+            MacNotificationStatus::BannersDisabled
+        }
+        MacNotificationAction::Deliver => MacNotificationStatus::PresentationDisabled,
+    }
+}
+
+/// Outcome of a permission request that did not grant access, decided from
+/// the authorization state macOS reports afterwards: only a recorded denial is
+/// a user denial. An error with nothing decided is a failed request.
+#[cfg(target_os = "macos")]
+fn mac_status_after_unsuccessful_request(current: MacNotificationStatus) -> MacNotificationStatus {
+    match current {
+        MacNotificationStatus::Denied => MacNotificationStatus::Denied,
+        MacNotificationStatus::Accepted
+        | MacNotificationStatus::BannersDisabled
+        | MacNotificationStatus::PresentationDisabled => current,
+        MacNotificationStatus::Unavailable => MacNotificationStatus::Unavailable,
+        _ => MacNotificationStatus::RequestFailed,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mac_status_is_schedulable(status: MacNotificationStatus) -> bool {
+    matches!(
+        status,
+        MacNotificationStatus::Accepted | MacNotificationStatus::BannersDisabled
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn mac_scheduling_result(
+    authorization_status: MacNotificationStatus,
+    scheduling_accepted: bool,
+) -> MacNotificationStatus {
+    if scheduling_accepted {
+        authorization_status
+    } else {
+        MacNotificationStatus::Failed
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mac_foreground_options(
+    authorization: MacAuthorization,
+    alerts_enabled: bool,
+    alert_style: UNAlertStyle,
+    notification_center_enabled: bool,
+    sound_enabled: bool,
+) -> UNNotificationPresentationOptions {
+    if !matches!(
+        authorization,
+        MacAuthorization::Authorized | MacAuthorization::Provisional | MacAuthorization::Ephemeral
+    ) {
+        return UNNotificationPresentationOptions::empty();
+    }
+    let mut options = UNNotificationPresentationOptions::empty();
+    if alerts_enabled {
+        match alert_style {
+            UNAlertStyle::Banner => options |= UNNotificationPresentationOptions::Banner,
+            UNAlertStyle::Alert => {
+                #[allow(deprecated)]
+                {
+                    options |= UNNotificationPresentationOptions::Alert;
+                }
+            }
+            _ => {}
+        }
+    }
+    if notification_center_enabled {
+        options |= UNNotificationPresentationOptions::List;
+    }
+    if sound_enabled {
+        options |= UNNotificationPresentationOptions::Sound;
+    }
+    options
+}
+
+/// Installs the delegate before app work begins. Must be called from the main
+/// thread while the Slint event loop is alive.
+#[cfg(target_os = "macos")]
+pub fn initialize_macos() -> bool {
+    use objc2_user_notifications::UNUserNotificationCenter;
+
+    if !has_main_bundle_identity() {
+        return false;
+    }
+    install_macos_notification_delegate(&UNUserNotificationCenter::currentNotificationCenter())
+}
+
+/// Detaches an installed delegate before releasing AUM's strong ownership.
+#[cfg(target_os = "macos")]
+pub fn shutdown_macos() {
+    if objc2_foundation::MainThreadMarker::new().is_some() {
+        clear_macos_notification_delegate(|| {
+            objc2_user_notifications::UNUserNotificationCenter::currentNotificationCenter()
+                .setDelegate(None);
+        });
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn clear_macos_notification_delegate(detach: impl FnOnce()) {
+    let installed = MACOS_NOTIFICATION_DELEGATE.with(|slot| slot.borrow_mut().take());
+    if let Some(_delegate) = installed {
+        detach();
+    }
+}
+
+/// Delivers only when the system has already authorized alerts. Rejected
+/// requests report failure without committing the shared AlertEngine candidate.
+#[cfg(target_os = "macos")]
+pub fn show_macos<Recheck: FnOnce()>(
+    title: String,
+    message: String,
+    identifier: String,
+    scope: String,
+    completion: impl FnOnce(MacNotificationStatus) -> Option<Recheck> + Send + 'static,
+) {
+    if !has_main_bundle_identity() {
+        let _ = completion(MacNotificationStatus::Unavailable);
+        return;
+    }
+    let Some(reservation) = NotificationReservation::acquire(&scope, macos_in_flight_set()) else {
+        let _ = completion(MacNotificationStatus::Duplicate);
+        return;
+    };
+    check_macos_authorization(false, move |status, sound_enabled| {
+        if mac_status_is_schedulable(status) {
+            schedule_macos_notification(
+                &title,
+                &message,
+                &identifier,
+                sound_enabled,
+                move |result| {
+                    let result =
+                        mac_scheduling_result(status, result == MacNotificationStatus::Accepted);
+                    if let Some(recheck) = reservation.finish(|| completion(result)) {
+                        recheck();
+                    }
+                },
+            );
+        } else {
+            let _ = reservation.finish(|| completion(status));
+        }
+    });
+}
+
+/// Explicit Settings action: the only path allowed to request authorization.
+/// The callback reports scheduling acceptance, not user-visible delivery.
+#[cfg(target_os = "macos")]
+pub fn request_test_macos(
+    title: String,
+    message: String,
+    identifier: String,
+    completion: impl FnOnce(MacNotificationStatus) + Send + 'static,
+    authorized: impl FnOnce() + Send + 'static,
+    permission_pending: impl FnOnce() + Send + 'static,
+) {
+    let completion = std::sync::Arc::new(std::sync::Mutex::new(Some(
+        Box::new(completion) as Box<dyn FnOnce(MacNotificationStatus) + Send>
+    )));
+    let authorized = std::sync::Arc::new(std::sync::Mutex::new(Some(
+        Box::new(authorized) as Box<dyn FnOnce() + Send>
+    )));
+    let permission_pending = std::sync::Arc::new(std::sync::Mutex::new(Some(Box::new(
+        permission_pending,
+    )
+        as Box<dyn FnOnce() + Send>)));
+    if !has_main_bundle_identity() {
+        complete_mac(&completion, MacNotificationStatus::Unavailable);
+        return;
+    }
+    let Some(reservation) = NotificationReservation::acquire(&identifier, macos_in_flight_set())
+    else {
+        complete_mac(&completion, MacNotificationStatus::Duplicate);
+        return;
+    };
+    check_macos_authorization(true, move |status, sound_enabled| match status {
+        MacNotificationStatus::Accepted | MacNotificationStatus::BannersDisabled => {
+            schedule_macos_notification(
+                &title,
+                &message,
+                &identifier,
+                sound_enabled,
+                move |result| {
+                    let result =
+                        mac_scheduling_result(status, result == MacNotificationStatus::Accepted);
+                    reservation.finish(|| complete_mac(&completion, result));
+                    complete_once(&authorized);
+                },
+            );
+        }
+        MacNotificationStatus::PermissionRequestRequired => {
+            request_macos_authorization(
+                move |granted| {
+                    if granted {
+                        check_macos_authorization(false, move |status, sound_enabled| {
+                            if mac_status_is_schedulable(status) {
+                                schedule_macos_notification(
+                                    &title,
+                                    &message,
+                                    &identifier,
+                                    sound_enabled,
+                                    move |result| {
+                                        let result = mac_scheduling_result(
+                                            status,
+                                            result == MacNotificationStatus::Accepted,
+                                        );
+                                        reservation.finish(|| complete_mac(&completion, result));
+                                        complete_once(&authorized);
+                                    },
+                                );
+                            } else {
+                                reservation.finish(|| complete_mac(&completion, status));
+                                complete_once(&authorized);
+                            }
+                        });
+                    } else {
+                        check_macos_authorization(false, move |status, _| {
+                            let result = mac_status_after_unsuccessful_request(status);
+                            reservation.finish(|| complete_mac(&completion, result));
+                        });
+                    }
+                },
+                move || complete_once(&permission_pending),
+            );
+        }
+        other => {
+            reservation.finish(|| complete_mac(&completion, other));
+        }
+    });
+}
+
+/// Read-only authorization snapshot for Settings. Never prompts and never
+/// schedules anything; used when Settings opens or the app becomes active.
+#[cfg(target_os = "macos")]
+pub fn refresh_macos_authorization(
+    completion: impl FnOnce(MacNotificationStatus) + Send + 'static,
+) {
+    if !has_main_bundle_identity() {
+        completion(MacNotificationStatus::Unavailable);
+        return;
+    }
+    check_macos_authorization(false, move |status, _| completion(status));
+}
+
+/// Explicit user action: the notifications switch was turned on. This is the
+/// only non-test path that may show the system permission prompt, and it
+/// schedules no notification. `pending` fires when the prompt is shown.
+#[cfg(target_os = "macos")]
+pub fn request_enable_macos(
+    completion: impl FnOnce(MacNotificationStatus) + Send + 'static,
+    pending: impl FnOnce() + Send + 'static,
+) {
+    if !has_main_bundle_identity() {
+        completion(MacNotificationStatus::Unavailable);
+        return;
+    }
+    check_macos_authorization(true, move |status, _| match status {
+        MacNotificationStatus::PermissionRequestRequired => {
+            request_macos_authorization(
+                move |granted| {
+                    if granted {
+                        check_macos_authorization(false, move |status, _| completion(status));
+                    } else {
+                        check_macos_authorization(false, move |status, _| {
+                            completion(mac_status_after_unsuccessful_request(status));
+                        });
+                    }
+                },
+                pending,
+            );
+        }
+        other => completion(other),
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn check_macos_authorization(
+    explicitly_requested: bool,
+    callback: impl FnOnce(MacNotificationStatus, bool) + Send + 'static,
+) {
+    use objc2_user_notifications::{UNNotificationSettings, UNUserNotificationCenter};
+
+    let callback = std::sync::Arc::new(std::sync::Mutex::new(Some(
+        Box::new(callback) as Box<dyn FnOnce(MacNotificationStatus, bool) + Send>
+    )));
+    let block = block2::RcBlock::new(move |settings: std::ptr::NonNull<UNNotificationSettings>| {
+        let settings = unsafe { settings.as_ref() };
+        let authorization = mac_authorization(settings.authorizationStatus());
+        let alerts_enabled =
+            settings.alertSetting() == objc2_user_notifications::UNNotificationSetting::Enabled;
+        let alerts_enabled = alerts_enabled && settings.alertStyle() != UNAlertStyle::None;
+        let notification_center_enabled = settings.notificationCenterSetting()
+            == objc2_user_notifications::UNNotificationSetting::Enabled;
+        let sound_enabled = mac_sound_enabled(settings.soundSetting());
+        let status = mac_status_for_settings(
+            authorization,
+            explicitly_requested,
+            alerts_enabled,
+            notification_center_enabled,
+        );
+        complete_once_with(&callback, status, sound_enabled);
+    });
+    UNUserNotificationCenter::currentNotificationCenter()
+        .getNotificationSettingsWithCompletionHandler(&block);
+}
+
+#[cfg(target_os = "macos")]
+fn mac_sound_enabled(setting: objc2_user_notifications::UNNotificationSetting) -> bool {
+    setting == objc2_user_notifications::UNNotificationSetting::Enabled
+}
+
+#[cfg(target_os = "macos")]
+fn request_macos_authorization(
+    completion: impl FnOnce(bool) + Send + 'static,
+    pending: impl FnOnce() + Send + 'static,
+) {
+    use objc2::runtime::Bool;
+    use objc2_foundation::NSError;
+    use objc2_user_notifications::{UNAuthorizationOptions, UNUserNotificationCenter};
+
+    static REQUEST_PENDING: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    if !begin_permission_request(&REQUEST_PENDING, pending) {
+        return;
+    }
+    let completion = std::sync::Arc::new(std::sync::Mutex::new(Some(
+        Box::new(completion) as Box<dyn FnOnce(bool) + Send>
+    )));
+    let completion_for_system = completion.clone();
+    let response = block2::RcBlock::new(move |granted: Bool, error: *mut NSError| {
+        REQUEST_PENDING.store(false, std::sync::atomic::Ordering::Release);
+        complete_bool(&completion_for_system, granted.as_bool() && error.is_null());
+    });
+    UNUserNotificationCenter::currentNotificationCenter()
+        .requestAuthorizationWithOptions_completionHandler(
+            UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
+            &response,
+        );
+}
+
+#[cfg(target_os = "macos")]
+fn try_begin_permission_request(pending: &std::sync::atomic::AtomicBool) -> bool {
+    pending
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_ok()
+}
+
+#[cfg(target_os = "macos")]
+fn begin_permission_request(
+    pending: &std::sync::atomic::AtomicBool,
+    on_started: impl FnOnce(),
+) -> bool {
+    if !try_begin_permission_request(pending) {
+        return false;
+    }
+    on_started();
+    true
+}
+
+#[cfg(target_os = "macos")]
+fn complete_bool(
+    completion: &std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce(bool) + Send>>>>,
+    result: bool,
+) {
+    if let Ok(mut slot) = completion.lock()
+        && let Some(callback) = slot.take()
+    {
+        callback(result);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn complete_mac(
+    completion: &std::sync::Arc<
+        std::sync::Mutex<Option<Box<dyn FnOnce(MacNotificationStatus) + Send>>>,
+    >,
+    status: MacNotificationStatus,
+) {
+    if let Ok(mut slot) = completion.lock()
+        && let Some(callback) = slot.take()
+    {
+        callback(status);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn complete_once(completion: &std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>) {
+    if let Ok(mut slot) = completion.lock()
+        && let Some(callback) = slot.take()
+    {
+        callback();
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn complete_once_with(
+    completion: &std::sync::Arc<
+        std::sync::Mutex<Option<Box<dyn FnOnce(MacNotificationStatus, bool) + Send>>>,
+    >,
+    status: MacNotificationStatus,
+    sound_enabled: bool,
+) {
+    if let Ok(mut slot) = completion.lock()
+        && let Some(callback) = slot.take()
+    {
+        callback(status, sound_enabled);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn reserve_notification_in(
+    in_flight: &mut std::collections::HashSet<String>,
+    identifier: &str,
+) -> bool {
+    in_flight.insert(identifier.to_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn has_main_bundle_identity() -> bool {
+    use objc2_foundation::NSBundle;
+    NSBundle::mainBundle()
+        .bundleIdentifier()
+        .is_some_and(|identifier| identifier.length() > 0)
+}
+
+#[cfg(target_os = "macos")]
+fn schedule_macos_notification(
+    title: &str,
+    message: &str,
+    identifier: &str,
+    sound_enabled: bool,
+    completion: impl FnOnce(MacNotificationStatus) + Send + 'static,
+) {
+    use objc2_foundation::{NSError, NSString};
+    use objc2_user_notifications::{
+        UNMutableNotificationContent, UNNotificationRequest, UNNotificationSound,
+        UNUserNotificationCenter,
+    };
+
+    let content = UNMutableNotificationContent::new();
+    content.setTitle(&NSString::from_str(title));
+    content.setBody(&NSString::from_str(message));
+    content.setSound(
+        sound_enabled
+            .then(|| UNNotificationSound::defaultSound())
+            .as_deref(),
+    );
+    let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
+        &NSString::from_str(identifier),
+        &content,
+        None,
+    );
+    let callback = std::sync::Arc::new(std::sync::Mutex::new(Some(
+        Box::new(completion) as Box<dyn FnOnce(MacNotificationStatus) + Send>
+    )));
+    let callback_for_system = callback.clone();
+    let completion = block2::RcBlock::new(move |error: *mut NSError| {
+        if error.is_null() {
+            eprintln!("NOTIFY: macOS notification scheduling accepted");
+            complete_mac(&callback_for_system, MacNotificationStatus::Accepted);
+        } else {
+            eprintln!("NOTIFY: macOS notification scheduling rejected");
+            complete_mac(&callback_for_system, MacNotificationStatus::Failed);
+        }
+    });
+    UNUserNotificationCenter::currentNotificationCenter()
+        .addNotificationRequest_withCompletionHandler(&request, Some(&completion));
+}
 
 /// Declares the app identity for this process and the current user. Safe to
 /// call on every start: the registry values and PNG are rewritten in place.
@@ -119,6 +820,7 @@ pub fn show(title: &str, message: &str, duration_seconds: u16, tag: &str) -> Res
 
 /// Stable short tag for a notification title (FNV-1a), so a repeated alert
 /// or Test replaces its previous toast rather than piling up.
+#[cfg(any(windows, test))]
 pub fn tag_for(title: &str) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in title.bytes() {
@@ -128,6 +830,317 @@ pub fn tag_for(title: &str) -> String {
     format!("aum-{hash:016x}")
 }
 
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::{
+        MacAuthorization, MacNotificationAction, MacNotificationStatus, NotificationReservation,
+        begin_permission_request, mac_authorization, mac_foreground_options,
+        mac_notification_action, mac_scheduling_result, mac_sound_enabled, mac_status_for_settings,
+        reserve_notification_in,
+    };
+    use agent_usage_monitor_core::{
+        AlertEngine, AlertEngineState, AlertSettings, ProviderSnapshot, ProviderStatus,
+        RateLimitSnapshot, RateLimitWindow,
+    };
+    use objc2_user_notifications::{UNAlertStyle, UNAuthorizationStatus, UNNotificationSetting};
+    use std::collections::HashSet;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn notification_shutdown_skips_native_service_when_startup_did_not_install_delegate() {
+        super::clear_macos_notification_delegate(|| {
+            panic!("shutdown must not look up the native service without an installed delegate");
+        });
+    }
+
+    #[test]
+    fn permission_prompt_is_available_only_from_an_explicit_test_action() {
+        assert_eq!(
+            mac_notification_action(MacAuthorization::NotDetermined, false),
+            MacNotificationAction::Suppress
+        );
+        assert_eq!(
+            mac_notification_action(MacAuthorization::NotDetermined, true),
+            MacNotificationAction::RequestPermission
+        );
+    }
+
+    #[test]
+    fn granted_denied_and_unavailable_permission_states_fail_closed() {
+        for state in [
+            MacAuthorization::Authorized,
+            MacAuthorization::Provisional,
+            MacAuthorization::Ephemeral,
+        ] {
+            assert_eq!(
+                mac_notification_action(state, false),
+                MacNotificationAction::Deliver
+            );
+        }
+        for state in [MacAuthorization::Denied, MacAuthorization::Unavailable] {
+            assert_eq!(
+                mac_notification_action(state, true),
+                MacNotificationAction::Suppress
+            );
+        }
+    }
+
+    #[test]
+    fn maps_native_permission_states_without_requesting_or_mutating_them() {
+        assert_eq!(
+            mac_authorization(UNAuthorizationStatus::NotDetermined),
+            MacAuthorization::NotDetermined
+        );
+        assert_eq!(
+            mac_authorization(UNAuthorizationStatus::Denied),
+            MacAuthorization::Denied
+        );
+        assert_eq!(
+            mac_authorization(UNAuthorizationStatus::Authorized),
+            MacAuthorization::Authorized
+        );
+        assert_eq!(
+            mac_authorization(UNAuthorizationStatus::Provisional),
+            MacAuthorization::Provisional
+        );
+        assert_eq!(
+            mac_authorization(UNAuthorizationStatus::Ephemeral),
+            MacAuthorization::Ephemeral
+        );
+        assert_eq!(
+            mac_authorization(UNAuthorizationStatus(-1)),
+            MacAuthorization::Unavailable
+        );
+    }
+
+    #[test]
+    fn permission_transitions_only_accept_authorized_alerts() {
+        assert_eq!(
+            mac_status_for_settings(MacAuthorization::NotDetermined, false, false, false),
+            MacNotificationStatus::PermissionRequired
+        );
+        assert_eq!(
+            mac_status_for_settings(MacAuthorization::NotDetermined, true, false, false),
+            MacNotificationStatus::PermissionRequestRequired
+        );
+        assert_eq!(
+            mac_status_for_settings(MacAuthorization::Denied, true, true, true),
+            MacNotificationStatus::Denied
+        );
+        assert_eq!(
+            mac_status_for_settings(MacAuthorization::Unavailable, false, true, true),
+            MacNotificationStatus::Unavailable
+        );
+        assert_eq!(
+            mac_status_for_settings(MacAuthorization::Authorized, false, true, true),
+            MacNotificationStatus::Accepted
+        );
+        assert_eq!(
+            mac_status_for_settings(MacAuthorization::Authorized, false, false, true),
+            MacNotificationStatus::BannersDisabled
+        );
+        assert_eq!(
+            mac_status_for_settings(MacAuthorization::Authorized, false, false, false),
+            MacNotificationStatus::PresentationDisabled
+        );
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn foreground_presentation_follows_authorization_and_os_channels() {
+        use objc2_user_notifications::UNNotificationPresentationOptions as Options;
+
+        assert_eq!(
+            mac_foreground_options(
+                MacAuthorization::Authorized,
+                true,
+                UNAlertStyle::Banner,
+                true,
+                true,
+            ),
+            Options::Banner | Options::List | Options::Sound
+        );
+        assert_eq!(
+            mac_foreground_options(
+                MacAuthorization::Authorized,
+                false,
+                UNAlertStyle::None,
+                true,
+                false,
+            ),
+            Options::List
+        );
+        assert_eq!(
+            mac_foreground_options(
+                MacAuthorization::Authorized,
+                true,
+                UNAlertStyle::Banner,
+                false,
+                false,
+            ),
+            Options::Banner
+        );
+        assert_eq!(
+            mac_foreground_options(
+                MacAuthorization::Authorized,
+                false,
+                UNAlertStyle::None,
+                false,
+                false,
+            ),
+            Options::empty()
+        );
+        assert_eq!(
+            mac_foreground_options(
+                MacAuthorization::Denied,
+                true,
+                UNAlertStyle::Banner,
+                true,
+                true,
+            ),
+            Options::empty()
+        );
+        assert_eq!(
+            mac_foreground_options(
+                MacAuthorization::Authorized,
+                true,
+                UNAlertStyle::Alert,
+                true,
+                false,
+            ),
+            Options::Alert | Options::List
+        );
+    }
+
+    #[test]
+    fn scheduling_result_keeps_authorization_feedback_separate_from_acceptance() {
+        assert_eq!(
+            mac_scheduling_result(MacNotificationStatus::Accepted, true),
+            MacNotificationStatus::Accepted
+        );
+        assert_eq!(
+            mac_scheduling_result(MacNotificationStatus::BannersDisabled, true),
+            MacNotificationStatus::BannersDisabled
+        );
+        assert_eq!(
+            mac_scheduling_result(MacNotificationStatus::Accepted, false),
+            MacNotificationStatus::Failed
+        );
+    }
+
+    #[test]
+    fn duplicate_scheduling_is_suppressed_until_the_in_flight_slot_is_released() {
+        let mut in_flight = HashSet::new();
+        assert!(reserve_notification_in(&mut in_flight, "codex.five-hour"));
+        assert!(!reserve_notification_in(&mut in_flight, "codex.five-hour"));
+        in_flight.remove("codex.five-hour");
+        assert!(reserve_notification_in(&mut in_flight, "codex.five-hour"));
+    }
+
+    #[test]
+    fn accepted_state_commits_before_reservation_release_and_cancel_releases() {
+        let in_flight = std::sync::Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let reservation = NotificationReservation::acquire("codex.five-hour", in_flight.clone())
+            .expect("first request reserves its key");
+        let provider = ProviderSnapshot {
+            provider_id: "codex".into(),
+            status: ProviderStatus::Available,
+            version: None,
+            limits: vec![RateLimitSnapshot {
+                limit_id: None,
+                limit_name: None,
+                primary: Some(RateLimitWindow {
+                    used_percent: 80.0,
+                    window_duration_mins: None,
+                    resets_at: Some(200),
+                }),
+                secondary: None,
+                plan_type: None,
+                rate_limit_reached_type: None,
+            }],
+            last_success_unix_seconds: Some(100),
+            error: None,
+        };
+        let mut alerts = AlertEngine::new(AlertSettings::default(), AlertEngineState::default())
+            .expect("default alert settings are valid");
+        let candidate = alerts
+            .candidates(std::slice::from_ref(&provider), 100)
+            .remove(0);
+        let mut after_release = reservation.finish(|| {
+            assert!(alerts.mark_accepted(&candidate));
+            assert!(
+                NotificationReservation::acquire("codex.five-hour", in_flight.clone()).is_none()
+            );
+            || {
+                assert!(
+                    alerts
+                        .candidates(std::slice::from_ref(&provider), 101)
+                        .is_empty()
+                );
+                assert!(
+                    NotificationReservation::acquire("codex.five-hour", in_flight.clone())
+                        .is_some()
+                );
+            }
+        });
+        after_release();
+
+        let rejected = NotificationReservation::acquire("codex.weekly", in_flight.clone())
+            .expect("rejected request still reserves until its callback runs");
+        rejected.finish(|| {
+            assert!(NotificationReservation::acquire("codex.weekly", in_flight.clone()).is_none());
+        });
+        assert!(NotificationReservation::acquire("codex.weekly", in_flight.clone()).is_some());
+
+        let cancelled = NotificationReservation::acquire("claude.weekly", in_flight.clone())
+            .expect("request reserves before the callback arrives");
+        assert!(NotificationReservation::acquire("claude.weekly", in_flight.clone()).is_none());
+        drop(cancelled);
+        assert!(NotificationReservation::acquire("claude.weekly", in_flight).is_some());
+    }
+
+    #[test]
+    fn delayed_native_callback_keeps_the_alert_key_reserved_until_completion() {
+        let in_flight = std::sync::Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let reservation = NotificationReservation::acquire("codex.weekly", in_flight.clone())
+            .expect("request reserves before native callback");
+        assert!(NotificationReservation::acquire("codex.weekly", in_flight.clone()).is_none());
+        let mut callback_ran = false;
+        reservation.finish(|| {
+            callback_ran = true;
+            assert!(NotificationReservation::acquire("codex.weekly", in_flight.clone()).is_none());
+        });
+        assert!(callback_ran);
+        assert!(NotificationReservation::acquire("codex.weekly", in_flight).is_some());
+    }
+
+    #[test]
+    fn concurrent_permission_requests_are_coalesced() {
+        let pending = AtomicBool::new(false);
+        let mut pending_feedback_count = 0;
+        assert!(begin_permission_request(&pending, || {
+            pending_feedback_count += 1
+        }));
+        assert!(!begin_permission_request(&pending, || {
+            pending_feedback_count += 1
+        }));
+        assert_eq!(pending_feedback_count, 1);
+        pending.store(false, std::sync::atomic::Ordering::Release);
+        assert!(begin_permission_request(&pending, || {
+            pending_feedback_count += 1
+        }));
+        assert_eq!(pending_feedback_count, 2);
+    }
+
+    #[test]
+    fn notification_sound_follows_the_system_sound_setting() {
+        assert!(mac_sound_enabled(UNNotificationSetting::Enabled));
+        assert!(!mac_sound_enabled(UNNotificationSetting::Disabled));
+        assert!(!mac_sound_enabled(UNNotificationSetting(-1)));
+    }
+}
+
+#[cfg(any(windows, test))]
 fn escape_xml(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for character in value.chars() {
@@ -235,6 +1248,35 @@ fn wide(value: &str) -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unsuccessful_permission_request_is_denial_only_when_macos_recorded_one() {
+        use MacNotificationStatus as S;
+        assert_eq!(mac_status_after_unsuccessful_request(S::Denied), S::Denied);
+        // An error with nothing decided (still not determined) is not a denial.
+        assert_eq!(
+            mac_status_after_unsuccessful_request(S::PermissionRequired),
+            S::RequestFailed
+        );
+        assert_eq!(
+            mac_status_after_unsuccessful_request(S::PermissionRequestRequired),
+            S::RequestFailed
+        );
+        assert_eq!(
+            mac_status_after_unsuccessful_request(S::Unavailable),
+            S::Unavailable
+        );
+        // Authorized after all (error raced with a grant): report the real state.
+        assert_eq!(
+            mac_status_after_unsuccessful_request(S::Accepted),
+            S::Accepted
+        );
+        assert_eq!(
+            mac_status_after_unsuccessful_request(S::BannersDisabled),
+            S::BannersDisabled
+        );
+    }
     use super::*;
 
     #[test]
