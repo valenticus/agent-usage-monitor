@@ -142,6 +142,24 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      # The real (unsigned) Store upload package from the same release
+      # binaries. Partner Center signs Store submissions; the package is not
+      # installable on a normal PC without a locally trusted test certificate,
+      # which public CI never has.
+      - name: Build the unsigned MSIX package from the same binaries
+        shell: pwsh
+        run: |
+          ./packaging/msix/build-msix.ps1 -SkipBuild `
+            -TargetDirectory "$env:RUNNER_TEMP\aum-target" `
+            -OutputDirectory "$env:RUNNER_TEMP\aum-msix"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-usage-monitor-msix-unsigned-${{ github.sha }}
+          path: ${{ runner.temp }}/aum-msix/*.msix
+          if-no-files-found: error
+          retention-days: 14
+
   macos-intel:
     name: macos-intel
     # Native Intel runner (x86_64), not Rosetta and not a cross-build.
