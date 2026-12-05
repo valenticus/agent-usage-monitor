@@ -85,6 +85,19 @@ These are explicit, accepted limitations of the merge; none is claimed as verifi
 - Windows: the MSIX job is static validation only (no signing, install or runtime); installer install/upgrade/uninstall and Store runtime are not exercised by CI; the Windows runtime was not re-QA'd on this integration branch beyond the unchanged Windows CI.
 - Cross-platform: no combined Windows+macOS manual smoke test of the merged branch.
 
+## Merge into `main` (2026-12-05)
+- PR [#20](https://github.com/valenticus/agent-usage-monitor/pull/20) merged with a **merge commit only** (no squash, no rebase), guarded by `--match-head-commit 8e08c735af56e410d524fb5b556f0aae32e29399`. Final `main` = `eb1b8cd04f461ba8eed82f5ac32cfab0bc246a6c`, parents `3e8545f` (previous `main`) and `8e08c73` (PR head); GitHub reports the merge commit as verified. Its tree (`e5dedd9`) is identical to the PR head's tree.
+- Original signed history preserved: `5368a87` (first macOS commit), `6b95500` (`feat/macos` head) and `8e08c73` are all ancestors of `main`. Source branches `integration/macos-cross-platform` and `feat/macos` are intentionally kept (not deleted). Screenshots untouched; no release published.
+- Pre-merge verification: PR head `8e08c73`, 0 behind `main`, `MERGEABLE`/`CLEAN`; all four required checks green on both the push run and the `pull_request` run for that head (previous head `efdcffa` was also green on both).
+- CI after the merge: none runs on `main` itself (the workflow triggers on `feat/**`, `feature/**`, `integration/**` pushes, pull requests into `main` and manual dispatch), so there is no separate post-merge run. Coverage is the PR runs on a tree identical to `main`. Future changes to `main` are gated by the four required checks.
+
+## Branch protection on `main` (final)
+- Required status checks (`app_id` 15368 = GitHub Actions): `windows-x64`, `windows-packaging`, `macos-intel`, `macos-arm64`; **strict (branch must be up to date): on**.
+- **`enforce_admins`: on** (administrators are bound by the rules).
+- Force pushes: blocked. Deletion: blocked. Required pull-request reviews: none (unchanged). Push restrictions: none (unchanged).
+- Consequence: documentation-only changes also need a pull request with the four checks green; this document was updated through such a PR.
+
 ## Next actions
-- PR #20 merged into `main` with a merge commit only (details in the post-merge record). Source branches `integration/macos-cross-platform` and `feat/macos` are kept for now.
-- Owner runtime QA of the listed limitations; re-sign/rebuild release artifacts only on a separate release decision. No release has been published.
+- Owner runtime QA of the accepted limitations above (visible banners, Notification Settings click, logout/login, Apple Silicon GUI, Gatekeeper, Windows installer/Store runtime, combined smoke).
+- Delete `integration/macos-cross-platform` and `feat/macos` only when the coordinator says so.
+- Release signing, notarization and Store submission remain separate, owner-approved steps. No release has been published.

@@ -1,7 +1,7 @@
 name: Rust CI
 
-# Required-check candidates for pull requests into main (all run on
-# `pull_request`, none is dispatch-only):
+# Required checks for pull requests into main (all run on `pull_request` and
+# again on every push to main; none is dispatch-only):
 #   windows-x64        Windows x64: fmt, Clippy (-D warnings), tests, release build
 #   windows-packaging  Windows EXE (portable ZIP + Inno Setup installer) and MSIX
 #   macos-intel        macOS Intel, native x86_64 runner: checks, tests, release app
@@ -16,6 +16,7 @@ name: Rust CI
 on:
   push:
     branches:
+      - main
       - "feat/**"
       - "feature/**"
       - "integration/**"
