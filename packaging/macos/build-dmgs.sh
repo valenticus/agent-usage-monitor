@@ -10,6 +10,8 @@ ARM_APP="$TARGET_ROOT/macos-arm64/Agent Usage Monitor Apple Silicon.app"
 OUTPUT_DIR="$TARGET_ROOT/macos-dmg"
 VENV="$TARGET_ROOT/dmgbuild-venv"
 EXPECTED_TEAM="K9XMA8AGM9"
+# The Intel bundle is normally Apple Development signed for this team. CI has no
+# signing identity: pass --intel-team - to accept an ad-hoc signed Intel bundle.
 APP_NAME="Agent Usage Monitor.app"
 # Finder layout (points, content-view coordinates). Both DMGs share it.
 WIN_W=520; WIN_H=280; ICON_SIZE=96; ICON_Y=130
@@ -43,6 +45,7 @@ usage() {
     cat <<'EOF2'
 Usage: packaging/macos/build-dmgs.sh [--intel-app PATH] [--arm64-app PATH]
                                      [--output-dir DIR] [--intel-only]
+                                     [--intel-team TEAM_ID|-]
                                      [--volume-suffix LABEL]
 
 Builds Intel and Apple Silicon DMGs from already validated application bundles
@@ -59,6 +62,15 @@ while (($#)); do
         --arm64-app) [[ $# -ge 2 ]] || { usage >&2; exit 2; }; ARM_APP="$2"; shift 2 ;;
         --output-dir) [[ $# -ge 2 ]] || { usage >&2; exit 2; }; OUTPUT_DIR="$2"; shift 2 ;;
         --intel-only) BUILD_ARM=false; shift ;;
+        --intel-team)
+            [[ $# -ge 2 ]] || { usage >&2; exit 2; }
+            [[ "$2" == "-" || "$2" =~ ^[A-Z0-9]{10}$ ]] || {
+                echo "Intel team must be a 10-character Team ID or - (ad-hoc)." >&2
+                exit 2
+            }
+            EXPECTED_TEAM="$2"
+            shift 2
+            ;;
         --volume-suffix)
             [[ $# -ge 2 ]] || { usage >&2; exit 2; }
             [[ "$2" =~ ^[A-Za-z0-9-]+$ ]] || {
