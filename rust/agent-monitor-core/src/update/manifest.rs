@@ -115,7 +115,7 @@ pub struct Artifact {
 pub struct Manifest {
     pub channel: TrustChannel,
     pub key_id: KeyId,
-    /// The key-status statement this manifest was issued under.
+    /// The key-status statement this manifest is published with: it must equal the `statement_id` of the statement it is verified under (exact binding; every release has its own statement).
     pub key_status_id: u64,
     pub version: Version,
     pub sequence: u64,

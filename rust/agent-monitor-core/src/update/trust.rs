@@ -493,8 +493,9 @@ impl VerifiedManifest {
 /// Verifies `release-manifest.json` with the release key `status` authorises.
 ///
 /// The signature is checked over the exact bytes **before** anything is parsed.
-/// The signing key must be listed in the statement, not revoked, valid at the
-/// manifest's `published_at`, and the manifest must reference a statement id
+/// manifest's `published_at`, and the manifest's `key_status_id` must **equal**
+/// the id of `status`: every release carries its own statement, so a manifest
+/// is never valid under an older or a newer one.
 /// that is not newer than `status`.
 pub fn verify_manifest(
     document: &[u8],
@@ -530,7 +531,7 @@ pub fn verify_manifest(
     if manifest.key_id != signature.key_id {
         return Err(TrustError::InvalidField("key_id"));
     }
-    if manifest.key_status_id > s.statement_id {
+    if manifest.key_status_id != s.statement_id {
         return Err(TrustError::StatusIdMismatch);
     }
     if manifest.published_at < release_key.not_before {

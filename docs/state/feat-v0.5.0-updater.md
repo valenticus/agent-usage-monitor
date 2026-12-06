@@ -38,8 +38,15 @@
 - Key-status TTL is 365 days (final owner decision): exact 365 days accepted, +1 s rejected; every release creates a new key-status (new monotonic `statement_id`); expired statements block updating only. The release tooling is not implemented, its requirements are in `docs/update-key-management.md` section 5.
 - `evaluate_offer` re-checks the key-status against the current `TrustState` and clock (`accept_status`); replays, older/conflicting statements, revoked-key revival and stale statements are rejected; state never goes down on failures.
 - `PackageVerifier` failure is terminal; `finish` after any error cannot succeed.
-- Trust model: only public root `B` embedded; `P` via the `B`-signed key-status; production anchors empty. Numbering: F9.2 core and security, F9.3 interface and notifications.
+- Trust model: only public root `B` embedded; `P` via the `B`-signed key-status; production anchors empty. Numbering: see the approved F9.1-F9.8 list below.
 
+## Trust remediation round 2 (audit of e8ab881: P1 replay, P2 recovery; architecture section 20)
+- P1: `verify_manifest` requires `manifest.key_status_id == statement_id` (exact); `evaluate_offer` also checks the manifest's status digest and id against the supplied statement and re-checks the statement against the persisted `TrustState`; an old manifest cannot be reused after the state moved on or after recovery. Release tooling contract: each release = new key-status + manifest with that exact id (`docs/update-key-management.md` section 5).
+- P2: high-water marks are lowered only when accepting a strictly newer `statement_id` (signed by root B); same id + same digest is idempotent and resets nothing; lower id or same id with another digest is `StatusReplay`; revoked keys/versions are never forgotten; no downgrade is enabled.
+- Tests: new `update/binding_tests.rs` (11 tests); two older tests adjusted to the stricter rules. Roadmap fixed to the approved list (below).
+
+## Roadmap (approved, final)
+F9.1 Аудит наявного механізму; F9.2 Спільне ядро оновлень та безпека; F9.3 Інтерфейс та сповіщення; F9.4 Windows Installer; F9.5 Windows Portable; F9.6 macOS Intel та ARM64; F9.7 Microsoft Store та Homebrew; F9.8 Інтеграційне тестування та реліз.
 ## Decisions taken in F9.2 (for review)
 - `factory_defaults()` now sets the update choice on Windows as well; the old test "non-macOS factory defaults == default" became "differ only in the update choice". Other defaults are unchanged.
 - Notice-only channels (Homebrew, Unmanaged) with an unset choice get `Disabled` (no invitation, no network); only self-updating channels get `NeedsInvitation`. Closing the invitation without an answer will be stored as `Some(false)` (F9.7).
@@ -47,13 +54,13 @@
 
 ## Limitations / risks (not verified)
 - macOS code paths (`detect()` on macOS, the macOS tests of `update_channel.rs`) are verified only by CI; Intel/ARM runtime, Gatekeeper, Caskroom layout, permission continuity stay F9.6 QA items. Homebrew layout can be observed in a dispatch-only CI job later.
-- `detect()` and `update_consent` are unused until F9.7 (module-level `allow(dead_code)`); a corrupt or unreadable macOS settings file falls back to `factory_defaults()` (choice `Some(true)`) with storage disabled — the storage gate now blocks automatic checks in that state (remediation).
+- `detect()` and `update_consent` are unused until F9.3 (module-level `allow(dead_code)`); a corrupt or unreadable macOS settings file falls back to `factory_defaults()` (choice `Some(true)`) with storage disabled — the storage gate now blocks automatic checks in that state (remediation).
 - Windows real-registry and installed-folder detection is tested through injected facts only; a run on a real installation belongs to F9.4.
 
 ## Remaining in F9.2 / next
 1. Review of this branch, CI results of the four jobs.
 2. F9.2 follow-up if wanted: wiring `detect()` into About text without enabling checks (needs UI scope).
-3. Remaining in F9.2: download transport (WinHTTP/macOS), persistence of `TrustState`, release tooling and key ceremony; then F9.3 interface and notifications, F9.4–F9.6 adapters, F9.8 integration.
+3. Remaining in F9.2: download transport (WinHTTP/macOS), persistence of `TrustState`, release tooling and key ceremony; then F9.3 interface and notifications, F9.4 Windows Installer, F9.5 Windows Portable, F9.6 macOS, F9.7 Store and Homebrew notices, F9.8 integration and release.
 
 ## Git state
-- Base `origin/main` 6cf697d; branch `feat/v0.5.0-updater`. Commits: docs finalize (8ccdaba), F9.2 foundation (9b97def), audit remediation (8f65381), remediation round 2 (9ac5e5f, test fixes 206e879 and 77f132b), classifier override made private (final API remediation). Draft PR, not merged.
+- Base `origin/main` 6cf697d; branch `feat/v0.5.0-updater`. Commits: docs finalize (8ccdaba), F9.2 foundation (9b97def), audit remediation (8f65381), remediation round 2 (9ac5e5f, test fixes 206e879 and 77f132b), classifier override made private (final API remediation), signed manifest and trust (5ab59a0), trust hardening (e8ab881), manifest binding (ix(update): bind manifests to current trust status). Draft PR, not merged.

@@ -353,12 +353,16 @@ fn key_status_replay_and_clock_rollback_are_rejected() {
 }
 
 #[test]
-fn a_manifest_may_not_claim_a_newer_statement_than_the_one_it_is_checked_with() {
+fn a_manifest_must_name_exactly_the_statement_it_is_checked_with() {
     assert_eq!(
         manifest_result(|v| v["key_status_id"] = json!(6)).err(),
         Some(TrustError::StatusIdMismatch)
     );
-    assert!(manifest_result(|v| v["key_status_id"] = json!(3)).is_ok());
+    assert_eq!(
+        manifest_result(|v| v["key_status_id"] = json!(3)).err(),
+        Some(TrustError::StatusIdMismatch),
+        "an older statement id is no longer accepted either"
+    );
     assert_eq!(
         manifest_result(|v| v["published_at"] = json!(NOW + 7200)).err(),
         Some(TrustError::ManifestFromFuture)
@@ -880,8 +884,10 @@ fn sequence_rollback_replay_floor_and_ceiling_are_enforced() {
         .err(),
         Some(OfferRejected::SequenceBelowFloor)
     );
-    // A poisoned persisted sequence is recovered by the statement's ceiling.
+    // A poisoned persisted sequence is recovered only by a strictly newer
+    // statement (id 5 here, over a state that last saw id 4).
     let poisoned = TrustState {
+        statement_id: 4,
         sequence_high: 9_000_000,
         manifest_digest: Some(sha_hex(b"x")),
         ..state.clone()
@@ -912,6 +918,8 @@ fn version_ceiling_version_rollback_and_revocations_are_enforced() {
         Some(OfferRejected::VersionRollback)
     );
     let poisoned = TrustState {
+        statement_id: 4,
+        statement_digest: Some(sha_hex(b"older statement")),
         version_high: Some("99.0.0".into()),
         ..none.clone()
     };

@@ -20,6 +20,8 @@ pub mod state;
 pub mod trust;
 
 #[cfg(test)]
+mod binding_tests;
+#[cfg(test)]
 mod hardening_tests;
 #[cfg(test)]
 mod testkit;

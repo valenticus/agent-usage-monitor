@@ -173,18 +173,23 @@ impl TrustState {
         next.statement_issued_at = s.issued_at;
         next.statement_digest = Some(status.digest().to_string());
         next.last_seen_unix = self.last_seen_unix.max(now_unix);
-        // A mark above the signed ceiling cannot come from a legitimate
-        // release: it is discarded (not merely clamped), so a poisoned mark
-        // recovers.
-        if next.sequence_high > s.sequence_ceiling {
-            next.sequence_high = 0;
-            next.manifest_digest = None;
-        }
-        if self
-            .version_high()
-            .is_some_and(|high| high > s.version_ceiling)
-        {
-            next.version_high = None;
+        // Recovery: only a **strictly newer** statement (signed by the root key
+        // `B`, verified before it got here) may discard marks above its own
+        // signed ceilings. Accepting the same statement again is idempotent and
+        // never resets marks. Revoked keys and revoked versions are never
+        // forgotten, and discarding a mark never allows a downgrade (the
+        // offered version must still exceed the installed one).
+        if s.statement_id > self.statement_id {
+            if next.sequence_high > s.sequence_ceiling {
+                next.sequence_high = 0;
+                next.manifest_digest = None;
+            }
+            if self
+                .version_high()
+                .is_some_and(|high| high > s.version_ceiling)
+            {
+                next.version_high = None;
+            }
         }
         for revoked in &s.revoked_key_ids {
             if !next.revoked_key_ids.iter().any(|id| id == revoked.as_str()) {
@@ -200,8 +205,12 @@ impl TrustState {
 pub enum OfferRejected {
     /// The manifest or the key-status statement is missing.
     MissingTrustMetadata,
-    /// The manifest was verified against a different statement than `status`.
+    /// The manifest was verified against a different statement than `status`
+    /// (digest differs).
     StatusMismatch,
+    /// The manifest's `key_status_id` is not the id of `status`: a manifest is
+    /// valid only together with the one statement issued with its release.
+    ManifestStatusMismatch,
     InvalidState,
     /// The statement is older than, or conflicts with, what was already
     /// verified (a replay of an earlier `VerifiedKeyStatus`).
@@ -279,6 +288,9 @@ pub fn evaluate_offer(inputs: OfferInputs<'_>) -> Result<Offer, OfferRejected> {
     };
     if verified.status_digest() != status.digest() {
         return Err(OfferRejected::StatusMismatch);
+    }
+    if verified.manifest().key_status_id != status.status().statement_id {
+        return Err(OfferRejected::ManifestStatusMismatch);
     }
     // The statement is re-checked against the current state and clock: a
     // `VerifiedKeyStatus` obtained earlier may be stale, replayed or expired.

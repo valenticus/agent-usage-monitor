@@ -165,7 +165,9 @@ fn statement(id: u64) -> VerifiedKeyStatus {
 }
 
 fn manifest_for(status: &VerifiedKeyStatus) -> VerifiedManifest {
-    let (doc, sig) = signed_manifest(&manifest_value());
+    let mut value = manifest_value();
+    value["key_status_id"] = json!(status.status().statement_id);
+    let (doc, sig) = signed_manifest(&value);
     verify_manifest(&doc, &sig, status, &anchors(), NOW).unwrap()
 }
 
