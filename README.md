@@ -8,19 +8,19 @@
 
 A small Windows tray and macOS menu bar app that shows remaining quota, reset countdowns and low-limit alerts for your AI coding assistants.
 
-[![Latest release: v0.4.0](https://img.shields.io/badge/Release-v0.4.0-15243D?style=flat-square)](https://github.com/valenticus/agent-usage-monitor/releases/tag/v0.4.0)
+[![Latest release: v0.4.1](https://img.shields.io/badge/Release-v0.4.1-15243D?style=flat-square)](https://github.com/valenticus/agent-usage-monitor/releases/tag/v0.4.1)
 [![License: MIT](https://img.shields.io/badge/License-MIT-15243D?style=flat-square)](LICENSE)
 ![Platform: Windows and macOS](https://img.shields.io/badge/Platform-Windows%2010%2B%20x64%20%C2%B7%20macOS%2014%2B-15243D?style=flat-square)
 ![Rust](https://img.shields.io/badge/Rust-Slint-15243D?style=flat-square)
 ![Languages](https://img.shields.io/badge/UI-UA%20·%20EN%20·%20PL%20·%20RU-15243D?style=flat-square)
 
-**[Latest release: v0.4.0](https://github.com/valenticus/agent-usage-monitor/releases/tag/v0.4.0)** · [All releases](https://github.com/valenticus/agent-usage-monitor/releases) · [Microsoft Store](https://apps.microsoft.com/detail/9N20DHG8SSS1) · [Report an issue](https://github.com/valenticus/agent-usage-monitor/issues)
+**[Latest release: v0.4.1](https://github.com/valenticus/agent-usage-monitor/releases/tag/v0.4.1)** · [All releases](https://github.com/valenticus/agent-usage-monitor/releases) · [Microsoft Store](https://apps.microsoft.com/detail/9N20DHG8SSS1) · [Report an issue](https://github.com/valenticus/agent-usage-monitor/issues)
 
 <a href="https://get.microsoft.com/installer/download/9N20DHG8SSS1?referrer=appbadge">
   <img src="https://get.microsoft.com/images/en-us%20dark.svg" alt="Download Agent Usage Monitor from Microsoft Store" width="200">
 </a>
 
-<img src="assets/hero.png" alt="Agent Usage Monitor: Settings in Light and Bluish Dark themes with the tray window">
+<img src="assets/hero.png" width="900" alt="Agent Usage Monitor: Codex and Claude Code usage limits always in sight, on Windows and macOS">
 
 </div>
 
@@ -44,77 +44,77 @@ AUM is built with **Rust** and **Slint**. It is an independent community project
 - **Languages:** Ukrainian, English, Polish and Russian.
 - **Launch at sign-in:** optional start in the tray when you sign in to Windows.
 - **macOS menu bar:** a native status item with the same two-column quota icon, hover preview, full window and an Open / Refresh / Settings / Exit menu. Light and Dark follow the system (or can be pinned), and notifications start off on a fresh macOS profile.
-- **App updates:** Microsoft Store manages updates to the MSIX edition. For installer and portable editions, download newer releases from [GitHub Releases](https://github.com/valenticus/agent-usage-monitor/releases). The in-app GitHub release checker is **not available in v0.4.0**: its controls and all automatic application-update checks are disabled. This does not affect automatic refresh of Codex and Claude usage limits.
+- **App updates:** Microsoft Store manages updates to the MSIX edition. For installer and portable editions, download newer releases from [GitHub Releases](https://github.com/valenticus/agent-usage-monitor/releases). The in-app GitHub release checker is **not available in v0.4.1**: its controls and all automatic application-update checks are disabled. This does not affect automatic refresh of Codex and Claude usage limits.
 - **Local-first:** settings and alert state stay in your user profile. AUM does not store provider credentials and does not change your agent settings.
 
 ## Screenshots
 
-### Tray window
+Every picture shows Windows (system title bar) and macOS (traffic-light window buttons) side by side where both apply. The interface is the same Slint UI on both.
 
-The compact preview appears on hover; the full window opens on double-click or from the tray menu.
+### One window for Codex and Claude
 
-<img src="assets/tray.png" alt="Compact hover preview and full tray window in dark and light themes">
+The 5-hour and weekly limits of both providers with reset timers, in dark and light.
 
-<table>
-<tr>
-<td width="50%"><img src="assets/main-dark.png" alt="Full tray window, Bluish Dark theme"></td>
-<td width="50%"><img src="assets/main-light.png" alt="Full tray window, Light theme"></td>
-</tr>
-<tr>
-<td align="center">Bluish Dark</td>
-<td align="center">Light</td>
-</tr>
-</table>
+<img src="assets/main-dark.png" width="800" alt="Full window with Codex and Claude 5-hour and weekly limits, dark theme, on Windows and macOS">
+
+<img src="assets/main-light.png" width="800" alt="Full window with Codex and Claude 5-hour and weekly limits, light theme, on Windows and macOS">
+
+### Limits at a glance from the tray
+
+Rest the pointer on the tray icon (Windows) or menu bar item (macOS) for a compact preview. Double-click the tray icon on Windows, or click the menu bar item on macOS, for the full window with refresh and settings.
+
+<img src="assets/tray.png" width="800" alt="Compact hover preview and full window on Windows and macOS">
 
 ### Themes
 
-<img src="assets/themes.png" alt="Settings in Bluish Dark, Graphite and Light themes">
+Graphite, Bluish Dark and Light on Windows; Dark and Light on macOS.
+
+<img src="assets/themes.png" width="800" alt="Settings in Bluish Dark, Graphite and Light themes on Windows and Dark and Light on macOS">
 
 ### Settings
 
-<table>
-<tr>
-<td width="50%"><img src="assets/settings-dark.png" alt="General settings, Bluish Dark theme"></td>
-<td width="50%"><img src="assets/settings-light.png" alt="General settings, Light theme"></td>
-</tr>
-<tr>
-<td align="center">General · Bluish Dark</td>
-<td align="center">General · Light</td>
-</tr>
-<tr>
-<td width="50%"><img src="assets/notifications.png" alt="Notification settings with a Windows test notification"></td>
-<td width="50%"><img src="assets/about.png" alt="About page with connection status"></td>
-</tr>
-<tr>
-<td align="center">Notifications</td>
-<td align="center">About</td>
-</tr>
-</table>
+Theme, language, launch at sign-in and providers in one place.
+
+<img src="assets/settings-dark.png" width="640" alt="General settings in a dark theme on Windows and macOS: theme, language, launch at sign-in and providers">
+
+<img src="assets/settings-light.png" width="640" alt="General settings in the light theme on Windows and macOS">
+
+### Notifications
+
+Warning and critical thresholds, exhausted-limit and weekly-limit alerts, and a test notification.
+
+<img src="assets/notifications.png" width="640" alt="Notification settings with thresholds and a Windows test notification, plus the macOS settings window">
+
+### Private by design
+
+<img src="assets/about.png" width="640" alt="About page with Codex and Claude connection status on Windows and macOS">
 
 ### Languages
 
-<img src="assets/languages.png" alt="Settings and tray window in Ukrainian, English, Polish and Russian">
+Ukrainian, English, Polish and Russian.
+
+<img src="assets/languages.png" width="800" alt="Settings and tray window in Ukrainian, English, Polish and Russian on Windows and macOS">
 
 ## macOS
 
 A native macOS build (macOS 14 or later; Intel and Apple Silicon) shares the Rust core, Slint interface, settings schema and localization with Windows. Native integration (menu bar, appearance, notifications, Codex discovery for Finder-launched apps) lives in separate macOS-only modules.
 
-- **Status:** [v0.4.0](https://github.com/valenticus/agent-usage-monitor/releases/tag/v0.4.0) is the first official macOS release, with a DMG for Intel and one for Apple Silicon. CI builds and tests both natively on every pull request. The DMGs are **not notarized** by Apple (no Developer ID signing yet), so macOS Gatekeeper may warn on first launch; see [Install on macOS](#install-on-macos).
+- **Status:** macOS support began with [v0.4.0](https://github.com/valenticus/agent-usage-monitor/releases/tag/v0.4.0), the first official macOS release. The current release, [v0.4.1](https://github.com/valenticus/agent-usage-monitor/releases/tag/v0.4.1), has a DMG for Intel and one for Apple Silicon, both ad-hoc signed. CI builds and tests both natively on every pull request. The DMGs are **not notarized** by Apple (no Developer ID signing yet), so macOS Gatekeeper may warn on first launch; see [Install on macOS](#install-on-macos).
 - **Build from source:** see [Build from source](#build-from-source). `packaging/macos/build-app.sh` creates the `.app` bundle and `packaging/macos/build-dmgs.sh` the DMGs.
 - **Privacy and opt-in:** Claude integration stays off until you enable it in Settings; AUM never reads Claude credentials or transcripts.
 - **Verification:** what CI covers, what was checked by hand and what is still unverified is listed in [docs/testing.md](docs/testing.md).
 
 ## Download and install
 
-Download from **[GitHub Releases](https://github.com/valenticus/agent-usage-monitor/releases/tag/v0.4.0)**; each release lists SHA-256 checksums in `SHA256SUMS.txt`. Windows users can also install from the **[Microsoft Store](https://apps.microsoft.com/detail/9N20DHG8SSS1)**, which is updated separately and may not yet offer the newest version.
+Download from **[GitHub Releases](https://github.com/valenticus/agent-usage-monitor/releases/tag/v0.4.1)**; each release lists SHA-256 checksums in `SHA256SUMS.txt`. Windows users can also install from the **[Microsoft Store](https://apps.microsoft.com/detail/9N20DHG8SSS1)**, which is updated separately and may not yet offer the newest version.
 
-| Platform | v0.4.0 download |
+| Platform | v0.4.1 download |
 | --- | --- |
-| macOS, Apple Silicon | [`Agent-Usage-Monitor-0.4.0-macOS-Apple-Silicon.dmg`](https://github.com/valenticus/agent-usage-monitor/releases/download/v0.4.0/Agent-Usage-Monitor-0.4.0-macOS-Apple-Silicon.dmg) |
-| macOS, Intel | [`Agent-Usage-Monitor-0.4.0-macOS-Intel.dmg`](https://github.com/valenticus/agent-usage-monitor/releases/download/v0.4.0/Agent-Usage-Monitor-0.4.0-macOS-Intel.dmg) |
-| Windows x64, installer | [`AgentUsageMonitor-0.4.0-win-x64-setup.exe`](https://github.com/valenticus/agent-usage-monitor/releases/download/v0.4.0/AgentUsageMonitor-0.4.0-win-x64-setup.exe) |
-| Windows x64, portable | [`AgentUsageMonitor-0.4.0-win-x64-portable.zip`](https://github.com/valenticus/agent-usage-monitor/releases/download/v0.4.0/AgentUsageMonitor-0.4.0-win-x64-portable.zip) |
-| Checksums | [`SHA256SUMS.txt`](https://github.com/valenticus/agent-usage-monitor/releases/download/v0.4.0/SHA256SUMS.txt) |
+| macOS, Apple Silicon | [`Agent-Usage-Monitor-0.4.1-macOS-Apple-Silicon.dmg`](https://github.com/valenticus/agent-usage-monitor/releases/download/v0.4.1/Agent-Usage-Monitor-0.4.1-macOS-Apple-Silicon.dmg) |
+| macOS, Intel | [`Agent-Usage-Monitor-0.4.1-macOS-Intel.dmg`](https://github.com/valenticus/agent-usage-monitor/releases/download/v0.4.1/Agent-Usage-Monitor-0.4.1-macOS-Intel.dmg) |
+| Windows x64, installer | [`AgentUsageMonitor-0.4.1-win-x64-setup.exe`](https://github.com/valenticus/agent-usage-monitor/releases/download/v0.4.1/AgentUsageMonitor-0.4.1-win-x64-setup.exe) |
+| Windows x64, portable | [`AgentUsageMonitor-0.4.1-win-x64-portable.zip`](https://github.com/valenticus/agent-usage-monitor/releases/download/v0.4.1/AgentUsageMonitor-0.4.1-win-x64-portable.zip) |
+| Checksums | [`SHA256SUMS.txt`](https://github.com/valenticus/agent-usage-monitor/releases/download/v0.4.1/SHA256SUMS.txt) |
 
 Requirements: macOS 14 or later (Intel or Apple Silicon), or Windows 10 version 1809 or later (x64).
 
@@ -130,7 +130,7 @@ This installs the official DMG for your Mac's architecture from the [`valenticus
 
 **Manually from the DMG:**
 
-1. Download the DMG for your Mac and check it, for example `shasum -a 256 Agent-Usage-Monitor-0.4.0-macOS-Intel.dmg`, against `SHA256SUMS.txt`.
+1. Download the DMG for your Mac and check it, for example `shasum -a 256 Agent-Usage-Monitor-0.4.1-macOS-Intel.dmg`, against `SHA256SUMS.txt`.
 2. Open the DMG and drag **Agent Usage Monitor** to **Applications**, then start it. The icon appears in the menu bar; there is no Dock icon.
 3. **Gatekeeper:** the app is not notarized, so macOS may say it cannot verify the app on first launch. To allow just this app, open **System Settings → Privacy & Security** and choose **Open Anyway** for Agent Usage Monitor (or Control-click the app and choose **Open**). Do not disable Gatekeeper. Developer ID signing and notarization are planned for a later release.
 4. Notifications are off on a fresh profile; turn them on in Settings, and macOS will ask for permission then. **Launch at login** is an optional Settings switch.
@@ -139,15 +139,15 @@ This installs the official DMG for your Mac's architecture from the [`valenticus
 
 #### Windows installer (recommended)
 
-For the v0.4.0 release, the installer is named `AgentUsageMonitor-0.4.0-win-x64-setup.exe`. Run the setup wizard and launch **Agent Usage Monitor**. Installation is per-user; administrator access is not normally required. Installing over an earlier version upgrades it in place and keeps your settings.
+For the v0.4.1 release, the installer is named `AgentUsageMonitor-0.4.1-win-x64-setup.exe`. Run the setup wizard and launch **Agent Usage Monitor**. Installation is per-user; administrator access is not normally required. Installing over an earlier version upgrades it in place and keeps your settings.
 
 The installer can create Start Menu and optional desktop shortcuts. AUM can optionally start when you sign in to Windows. Uninstalling the application can preserve your settings for a future reinstall.
 
-The installer and the executables are not code-signed yet. Windows SmartScreen may therefore show "Windows protected your PC" for a newly downloaded file. Before running it, compare the file's SHA-256 checksum with the one on the release page (for example `Get-FileHash .\AgentUsageMonitor-0.4.0-win-x64-setup.exe` in PowerShell). If it matches, **More info → Run anyway** runs this one file; SmartScreen stays on for everything else.
+The installer and the executables are not code-signed yet. Windows SmartScreen may therefore show "Windows protected your PC" for a newly downloaded file. Before running it, compare the file's SHA-256 checksum with the one on the release page (for example `Get-FileHash .\AgentUsageMonitor-0.4.1-win-x64-setup.exe` in PowerShell). If it matches, **More info → Run anyway** runs this one file; SmartScreen stays on for everything else.
 
 #### Portable ZIP
 
-For the v0.4.0 release, the archive is named `AgentUsageMonitor-0.4.0-win-x64-portable.zip`. Extract the archive and run `agent-usage-monitor.exe`.
+For the v0.4.1 release, the archive is named `AgentUsageMonitor-0.4.1-win-x64-portable.zip`. Extract the archive and run `agent-usage-monitor.exe`.
 
 The archive contains the main executable, the optional `agent-usage-monitor-claude-bridge.exe`, LICENSE, and documentation. The bridge executable does not need to be launched manually just to open AUM.
 
@@ -166,7 +166,7 @@ For manual bridge setup, see [Claude status-line documentation](docs/claude-stat
 - Usage information depends on what Codex and Claude Code expose locally. Providers may be unavailable or return incomplete or stale data.
 - Live updates through Claude Code's status line are optional and require one-time manual setup. Enabling Claude monitoring alone does not configure this integration. Both the MSIX and EXE editions have a saved **Live updates from Claude Code** toggle in Settings (off by default); the EXE also accepts `--enable-claude-bridge` as a command-line override.
 - Notifications follow Windows notification settings and focus policies. The installed version integrates with Windows more completely than a portable launch.
-- In-app application-update checking is disabled in v0.4.0, including startup and automatic requests. This is separate from background refresh of agent usage limits. Microsoft Store updates MSIX packages; GitHub installer and portable users can check [Releases](https://github.com/valenticus/agent-usage-monitor/releases) manually. The retained, currently inactive checker is described in [update checker privacy and limitations](docs/update-checker.md).
+- In-app application-update checking is disabled in v0.4.1, including startup and automatic requests. This is separate from background refresh of agent usage limits. Microsoft Store updates MSIX packages; GitHub installer and portable users can check [Releases](https://github.com/valenticus/agent-usage-monitor/releases) manually. The retained, currently inactive checker is described in [update checker privacy and limitations](docs/update-checker.md).
 - This is an independent community project, not an official product of OpenAI or Anthropic.
 - Claude and Codex are trademarks of their respective owners. The provider marks shown in the app identify each provider only; they are not covered by the MIT license (see [brand asset notes](docs/design/brand-assets.md)).
 
