@@ -479,7 +479,6 @@ fn inno_install_location() -> InnoRegistration {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_usage_monitor_core::update::classify_with;
 
     const INSTALLER_SCRIPT: &str = include_str!("../../../packaging/windows/AgentUsageMonitor.iss");
     const INFO_PLIST_TEMPLATE: &str = include_str!("../../../packaging/macos/Info.plist.in");
@@ -629,9 +628,9 @@ mod tests {
         )
     }
 
-    /// Evidence rules as F9.6 will apply them (policy on).
+    /// Production classification (native macOS self-update is off until F9.6).
     fn classify_mac_facts(facts: MacFacts) -> Channel {
-        classify_with(&mac_evidence(facts), true)
+        classify(&mac_evidence(facts))
     }
 
     fn mac_evidence(facts: MacFacts) -> ChannelEvidence {
@@ -781,8 +780,8 @@ mod tests {
         let empty = [probe_dir().path().to_path_buf()];
         for arch in [MacArch::Intel, MacArch::Arm64] {
             let facts = mac_facts(&exe, &empty, Some(data.path()), arch);
-            // Perfect DMG evidence: the evidence rules say yes, the policy says no.
-            assert_ne!(classify_mac_facts(facts), Channel::Unmanaged);
+            // Perfect DMG evidence is gathered; the policy still says no.
+            assert_eq!(facts.direct_install_evidence, Fact::Yes);
             let production = classify(&mac_evidence(facts));
             assert_eq!(production, Channel::Unmanaged);
             assert!(!production.may_replace_files());
@@ -809,9 +808,12 @@ mod tests {
         assert_eq!(facts.bundle_id_matches, Fact::Yes);
         assert_eq!(facts.direct_install_evidence, Fact::Yes);
         assert_eq!(facts.parent_writable, Fact::Yes);
-        assert_eq!(classify_mac_facts(facts), Channel::MacDmgArm64);
+        // Complete proof of a DMG install is gathered, yet production never
+        // self-updates on macOS before F9.6 (the rules themselves are tested in core).
+        assert_eq!(facts.homebrew_evidence, Fact::No);
+        assert_eq!(classify_mac_facts(facts), Channel::Unmanaged);
         let facts = mac_facts(&exe, &caskroom, Some(data.path()), MacArch::Intel);
-        assert_eq!(classify_mac_facts(facts), Channel::MacDmgIntel);
+        assert_eq!(classify_mac_facts(facts), Channel::Unmanaged);
     }
 
     #[test]

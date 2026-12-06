@@ -16,7 +16,7 @@ pub mod state;
 
 pub use channel::{
     Channel, ChannelEvidence, Fact, MacArch, MacFacts, NATIVE_MACOS_SELF_UPDATE, PackageIdentity,
-    Platform, WindowsFacts, classify, classify_with,
+    Platform, WindowsFacts, classify,
 };
 pub use consent::{UpdateConsent, update_consent};
 pub use journal::{

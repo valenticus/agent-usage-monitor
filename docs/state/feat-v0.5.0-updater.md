@@ -25,7 +25,7 @@
 - P2 root ancestors: `resolve_checked` checks every component; `from_canonical` resolves OS aliases once; link/junction/missing/unreadable ancestors fail closed.
 - TOCTOU: `resolve_checked` returns `PathSnapshot` (a snapshot, not a guarantee); acceptance gate for F9.4-F9.6 requires handle-relative no-follow operations.
 - Unique transactions: `TxId` in every staging/backup name and in the journal; reuse refused; foreign leftovers are never adopted (`Journal::owns`, `leftover_action`).
-- Local checks (Windows): fmt, clippy `-D warnings`, `git diff --check`, `cargo test --workspace --locked` green: core 134, ui 272, bridge 3 + 1 integration (410 total). macOS target `cargo check` clean; macOS tests are CI-only.
+- Final API remediation: `classify_with` is private (not exported); `classify()` is the only public classifier; two `compile_fail` doctests prove the override is unreachable from outside the module. Local checks green: core 134, ui 272, bridge 3 + 1 integration, doctests 2. macOS target `cargo check` clean; macOS tests are CI-only.
 
 ## Decisions taken in F9.2 (for review)
 - `factory_defaults()` now sets the update choice on Windows as well; the old test "non-macOS factory defaults == default" became "differ only in the update choice". Other defaults are unchanged.
@@ -43,4 +43,4 @@
 3. F9.3 manifest/signature/transport (D1 crates), then F9.4–F9.8 per the architecture plan.
 
 ## Git state
-- Base `origin/main` 6cf697d; branch `feat/v0.5.0-updater`. Commits: docs finalize (8ccdaba), F9.2 foundation (9b97def), audit remediation (8f65381), remediation round 2 (next commit). Draft PR, not merged.
+- Base `origin/main` 6cf697d; branch `feat/v0.5.0-updater`. Commits: docs finalize (8ccdaba), F9.2 foundation (9b97def), audit remediation (8f65381), remediation round 2 (9ac5e5f, test fixes 206e879 and 77f132b), classifier override made private (final API remediation). Draft PR, not merged.

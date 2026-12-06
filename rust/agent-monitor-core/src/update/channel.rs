@@ -142,14 +142,26 @@ pub struct ChannelEvidence {
 /// and integrate the Homebrew postflight, without relying on a marker alone.
 pub const NATIVE_MACOS_SELF_UPDATE: bool = false;
 
-/// Classifies with the production policy (`NATIVE_MACOS_SELF_UPDATE`).
+/// The only public entry point for channel classification. It always applies
+/// the production policy (`NATIVE_MACOS_SELF_UPDATE`); there is no public way
+/// to override that policy.
+///
+/// ```compile_fail
+/// // The test-only override is private to this module and not re-exported.
+/// use agent_usage_monitor_core::update::classify_with;
+/// ```
+///
+/// ```compile_fail
+/// use agent_usage_monitor_core::update::channel::classify_with;
+/// ```
 pub fn classify(evidence: &ChannelEvidence) -> Channel {
     classify_with(evidence, NATIVE_MACOS_SELF_UPDATE)
 }
 
-/// Classification with an explicit macOS policy. Production code must call
-/// `classify`; this exists so the evidence rules stay testable for F9.6.
-pub fn classify_with(evidence: &ChannelEvidence, native_macos_self_update: bool) -> Channel {
+/// Classification with an explicit macOS policy. **Private on purpose**: only
+/// `classify` (fixed production policy) and this module's tests can reach it,
+/// so the evidence rules stay testable for F9.6 without a public bypass.
+fn classify_with(evidence: &ChannelEvidence, native_macos_self_update: bool) -> Channel {
     match evidence.package {
         PackageIdentity::Packaged => return Channel::Msix,
         PackageIdentity::Unknown => return Channel::Unknown,

@@ -432,7 +432,7 @@ A repeat audit of `8f65381` left four open findings. The storage gate, the setti
 
 ### 17.1 macOS: no native self-update before F9.6 (P1)
 
-- `channel::NATIVE_MACOS_SELF_UPDATE = false`. The production `classify()` can therefore **never** return `MacDmgIntel`/`MacDmgArm64`: positive Homebrew evidence gives `Homebrew`, everything else on macOS gives `Unmanaged`. `classify_with(evidence, true)` exists only so the evidence rules stay testable for F9.6; production code must not call it.
+- `channel::NATIVE_MACOS_SELF_UPDATE = false`. The production `classify()` can therefore **never** return `MacDmgIntel`/`MacDmgArm64`: positive Homebrew evidence gives `Homebrew`, everything else on macOS gives `Unmanaged`. `classify_with` is a private function used only by `classify` and by the module's own tests (the rules stay testable for F9.6); it is not exported, and two `compile_fail` doctests guard that.
 - No DMG marker can allow a replacement on its own. The marker is untrusted input (a plain file that can be forged, stale, copied or left over from an earlier install).
 - Strict marker parser (`parse_install_marker`): exact keys `channel` and `bundle`; a duplicate key (same or different value, any order), an unknown key, a malformed line, a missing/unknown channel or a `dmg` marker without a bundle makes the whole marker `Unreadable`. Neither the first nor the last value is trusted. Unreadable marker means Homebrew evidence `Unknown`, direct evidence never `Yes`, so `Unmanaged`.
 - Positive Homebrew evidence (Caskroom folder or a valid Homebrew marker) always wins, also over a valid DMG marker for the same bundle path (DMG replaced by `brew install --cask --appdir=<same dir>`).
