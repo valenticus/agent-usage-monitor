@@ -1,0 +1,155 @@
+name: macOS DMGs
+
+# Builds the Intel and Apple Silicon DMGs on GitHub-hosted macOS runners, with
+# the repository's existing packaging scripts (build-app.sh, build-dmgs.sh) and
+# no changes to the application or the DMG layout. Run it from the Actions tab
+# or with: gh workflow run macos-dmg.yml --ref <branch>
+#
+# Signing: CI holds no signing identity and no secrets. Both bundles are
+# ad-hoc signed. The v0.4.0 Intel DMG was signed with an Apple Development
+# certificate on a developer Mac; that certificate cannot be used here, so this
+# workflow's Intel DMG is ad-hoc signed like the Apple Silicon one. Neither DMG
+# is Developer ID signed or notarized.
+#
+# Each bundle is built on a native runner (no Rosetta, no cross-build). The DMGs
+# are assembled in a third job from the two validated bundles.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/macos-dmg.yml"
+      - "packaging/macos/**"
+
+permissions:
+  contents: read
+
+jobs:
+  bundle-intel:
+    name: bundle-intel
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Assert native Intel execution
+        run: test "$(uname -m)" = "x86_64"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+
+      # build-app.sh builds offline, so fetch the locked dependencies first.
+      - name: Fetch locked workspace dependencies
+        run: cargo fetch --locked
+        working-directory: rust
+
+      - name: Clear previous bundle output
+        run: rm -rf "rust/target/macos-ci-intel"
+
+      - name: Build and validate Intel application bundle (ad-hoc signed)
+        run: packaging/macos/build-app.sh --arch x86_64 --output-dir rust/target/macos-ci-intel --sign-identity -
+
+      # A plain artifact upload would drop permissions and symlinks; ditto
+      # keeps the bundle byte-for-byte usable.
+      - name: Archive the bundle
+        run: /usr/bin/ditto -c -k --keepParent "rust/target/macos-ci-intel/Agent Usage Monitor.app" bundle-intel.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aum-macos-bundle-intel-${{ github.sha }}
+          path: bundle-intel.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  bundle-arm64:
+    name: bundle-arm64
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Assert native Apple Silicon execution
+        run: test "$(uname -m)" = "arm64"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+
+      # build-app.sh builds offline, so fetch the locked dependencies first.
+      - name: Fetch locked workspace dependencies
+        run: cargo fetch --locked
+        working-directory: rust
+
+      - name: Clear previous bundle output
+        run: rm -rf "rust/target/macos-arm64"
+
+      - name: Build and validate Apple Silicon application bundle (ad-hoc signed)
+        run: packaging/macos/build-app.sh --arch arm64 --output-dir rust/target/macos-arm64 --sign-identity -
+
+      - name: Archive the bundle
+        run: /usr/bin/ditto -c -k --keepParent "rust/target/macos-arm64/Agent Usage Monitor Apple Silicon.app" bundle-arm64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aum-macos-bundle-arm64-${{ github.sha }}
+          path: bundle-arm64.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  dmg:
+    name: dmg
+    needs: [bundle-intel, bundle-arm64]
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: aum-macos-bundle-intel-${{ github.sha }}
+          path: bundles/intel
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: aum-macos-bundle-arm64-${{ github.sha }}
+          path: bundles/arm64
+
+      - name: Unpack the bundles
+        run: |
+          mkdir -p rust/target/macos-ci-intel rust/target/macos-arm64
+          /usr/bin/ditto -x -k bundles/intel/bundle-intel.zip rust/target/macos-ci-intel
+          /usr/bin/ditto -x -k bundles/arm64/bundle-arm64.zip rust/target/macos-arm64
+          ls rust/target/macos-ci-intel rust/target/macos-arm64
+
+      - name: Build and verify both DMGs
+        run: |
+          packaging/macos/build-dmgs.sh \
+            --intel-app "rust/target/macos-ci-intel/Agent Usage Monitor.app" \
+            --arm64-app "rust/target/macos-arm64/Agent Usage Monitor Apple Silicon.app" \
+            --intel-team - \
+            --output-dir rust/target/macos-dmg
+
+      - name: List the DMGs
+        run: |
+          ls -l rust/target/macos-dmg
+          cat rust/target/macos-dmg/*.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aum-macos-dmgs-${{ github.sha }}
+          path: |
+            rust/target/macos-dmg/*.dmg
+            rust/target/macos-dmg/*.dmg.sha256
+          if-no-files-found: error
+          retention-days: 14
