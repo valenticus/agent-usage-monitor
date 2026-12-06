@@ -6,15 +6,15 @@ Status: **procedure only. No production key exists and none may be generated unt
 
 | Key | Role | Where its public half lives | Private half |
 | --- | --- | --- | --- |
-| `P` (primary release key) | Signs `release-manifest.json` | Embedded in the application | Offline signing machine/hardware token; used per release |
-| `B` (backup/root key) | Signs `key-status.json`; authorises or revokes release keys; can authorise a successor `P2` | Embedded in the application | Cold storage; used only for statements, rotation, recovery |
+| `P` (primary release key) | Signs `release-manifest.json` | **Not embedded.** Delivered to clients inside the `B`-signed `key-status.json` | Local, offline signing machine/hardware token; used per release |
+| `B` (root key) | Signs `key-status.json`; authorises or revokes release keys; can authorise a successor `P2` | **The only key embedded in the production binary** (public half) | Local, cold storage; used for every release's key-status statement, rotation and recovery |
 | Test keys `T1`, `T2` | Development and CI fixtures only | `cfg(test)` / explicit non-release build feature; never in a release binary | Committed test fixtures are allowed **only** for keys that are labelled test and rejected by production builds |
 
 Key ID = the first 8 bytes of SHA-256 of the 32-byte public key, hex. Algorithm: Ed25519 (pure signatures, no pre-hashing). The signed payload starts with the context `AUM-UPDATE-MANIFEST-v1` (manifest) or `AUM-UPDATE-KEYSTATUS-v1` (statement) and carries `channel: production|test`.
 
 ## 2. Offline generation ceremony (when approved)
 
-1. Use a machine that is offline for the whole ceremony (fresh OS boot from read-only media, or a dedicated laptop with networking disabled). Generate with a small purpose-built tool added in F9.3 (`tools/` in this repository, built from source with `--locked`, hash of the binary recorded), not an ad-hoc script. The tool prints only the public key, key ID and a fingerprint; the private key is written encrypted (passphrase-protected, a modern KDF) straight to the target media.
+1. Use a machine that is offline for the whole ceremony (fresh OS boot from read-only media, or a dedicated laptop with networking disabled). Generate with a small purpose-built tool added later in the F9.2 stage (`tools/` in this repository, built from source with `--locked`, hash of the binary recorded), not an ad-hoc script. The tool prints only the public key, key ID and a fingerprint; the private key is written encrypted (passphrase-protected, a modern KDF) straight to the target media.
 2. Generate `P` and `B` in separate sessions. Never generate both on the same media.
 3. Record the public keys, key IDs and fingerprints on paper and in the repository documentation (public data only).
 4. Do a **sign-and-verify drill** with a throwaway payload before the keys are used for anything, then wipe the session.
@@ -30,16 +30,21 @@ Key ID = the first 8 bytes of SHA-256 of the 32-byte public key, hex. Algorithm:
 
 1. Build the release assets from the tagged commit; compute SHA-256 and sizes.
 2. Generate the manifest (reproducible tool, no network), review it by eye (version, URLs, hashes), then sign it on the offline machine with `P`; transfer only the `.sig` back.
-3. Verify the signature with the embedded public key using the release verification tool, then attach `release-manifest.json`, `.sig` and the current `key-status.json` (+ its signature) to the draft GitHub Release.
+3. **Sign a new `key-status.json` with `B`** (mandatory step of every release, see section 5), then verify both signatures with the release verification tool and the embedded `B`, and attach `release-manifest.json`, its `.sig`, `key-status.json` and its `.sig` to the draft GitHub Release.
 4. Publish only after a dry-run of the updater against the draft in a disposable profile (F9.8).
 
-## 5. Key status statement cadence
+## 5. Key status statement: one per release, 365 days
 
-`B` signs a new `key-status.json` **quarterly**: `valid_until` = issue + 120 days, reminder at issue + 90 days (rationale in the architecture document, section 13.1). Each statement has a higher `statement_id` than the previous one.
+Final owner decision (supersedes the earlier 120-day/quarterly plan):
+
+- **Every release creates a new `key-status.json`** with a new, monotonic `statement_id` (strictly higher than every earlier one) and `valid_until` = the moment of signing + **365 days** at most (`MAX_STATUS_VALIDITY_SECONDS`; 365 days exactly is accepted, one second more is rejected by the verifier). There is no separate periodic re-signing.
+- An expired statement **blocks installing updates only**; AUM itself keeps working. A new valid statement (the next release, or an incident statement) restores updating without reinstalling.
+- Signing the statement is part of the **mandatory release ceremony**; the private keys `B` and `P` stay local with the owner and never enter CI, the repository, chat or cloud storage.
+- **Requirements for the future release tooling (not implemented yet):** it must (a) produce `key-status.json` and `release-manifest.json` bytes with the formats of section 10, (b) refuse to sign a statement whose `statement_id` is not higher than the last published one or whose validity exceeds 365 days, (c) refuse a manifest whose `key_status_id`, `sequence`, version or key do not fit the statement it is published with, (d) sign only on the offline machine and only through `signing_input()`, (e) verify every produced signature with the verifier crate (including a release-profile build) before anything is attached to a release, (f) run entirely offline and write no secret to disk unencrypted or to any log.
 
 ## 6. Rotation
 
-- **Planned `P` rotation** (for example yearly or on staff change): generate `P2`; `B` signs a statement authorising `P2` with `not_before`; the next release embeds `P2`; after one overlap period `B` revokes `P`.
+- **Planned `P` rotation** (for example yearly or on staff change): generate `P2`; `B` signs a statement authorising `P2` with `not_before`, which delivers the public `P2` to clients (no new binary needed); after one overlap period `B` revokes `P`. A revoked key can never be authorised again by a later statement.
 - **Planned `B` rotation:** a release signed by `P` that embeds `B2` and is itself accompanied by a statement signed by `B` authorising the change; one overlap release carries both.
 
 ## 7. Compromise and loss
@@ -63,4 +68,4 @@ Once per year, and before the first production release: restore `P` and `B` from
 
 ## 10. Implemented formats (F9.2 verifier)
 
-The verifier in `rust/agent-monitor-core/src/update/trust.rs` fixes the formats this procedure signs: the signed message is `CONTEXT ":" channel "\n" document` (exact file bytes), the detached `.sig` is `<key_id>:<128 hex>`, and `key-status.json` carries each authorised release key as `{key_id, public_key, not_before}` together with `revoked_key_ids`, `version_ceiling`, `sequence_floor`, `sequence_ceiling`, `statement_id`, `issued_at`, `valid_until`. The application embeds only `B`; `P` reaches clients through the `B`-signed statement (architecture section 18.2). The ceremony tool must use `signing_input()` from that module. `PRODUCTION_ROOT_KEYS` is empty until the ceremony; the `B` public key is added there in a reviewed commit.
+The verifier in `rust/agent-monitor-core/src/update/trust.rs` fixes the formats this procedure signs: the signed message is `CONTEXT ":" channel "\n" document` (exact file bytes), the detached `.sig` is `<key_id>:<128 hex>`, and `key-status.json` carries each authorised release key as `{key_id, public_key, not_before}` together with `revoked_key_ids`, `version_ceiling`, `sequence_floor`, `sequence_ceiling`, `statement_id`, `issued_at`, `valid_until`. The production application embeds only the public root key `B`; `P` reaches clients through the `B`-signed statement (architecture section 18.2). The ceremony tool must use `signing_input()` from that module. `PRODUCTION_ROOT_KEYS` is empty until the ceremony; the `B` public key is added there in a reviewed commit.

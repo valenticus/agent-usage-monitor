@@ -315,7 +315,7 @@ fn an_expired_or_future_key_status_is_rejected() {
 fn key_status_replay_and_clock_rollback_are_rejected() {
     let (doc, sig) = signed_status(&status_value());
     let good = verify_key_status(&doc, &sig, &anchors(), NOW, &TrustState::default()).unwrap();
-    let after = TrustState::default().after_status(&good, NOW);
+    let after = TrustState::default().accept_status(&good, NOW).unwrap();
     assert!(verify_key_status(&doc, &sig, &anchors(), NOW + 10, &after).is_ok());
     let (old_doc, old_sig) = status_with(|v| v["statement_id"] = json!(4));
     assert_eq!(

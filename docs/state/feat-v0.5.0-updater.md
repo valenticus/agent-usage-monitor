@@ -27,12 +27,18 @@
 - Unique transactions: `TxId` in every staging/backup name and in the journal; reuse refused; foreign leftovers are never adopted (`Journal::owns`, `leftover_action`).
 - Final API remediation: `classify_with` is private (not exported); `classify()` is the only public classifier; two `compile_fail` doctests prove the override is unreachable from outside the module. Local checks green: core 134, ui 272, bridge 3 + 1 integration, doctests 2. macOS target `cargo check` clean; macOS tests are CI-only.
 
-## Signed manifest and trust verification (F9.2.2-F9.2.4, F9.2.6, part of F9.2.7; architecture section 18)
+## Signed manifest and trust verification (F9.2; architecture section 18)
 - Dependencies: `ed25519-dalek 2.2.0` and `sha2 0.10.9` (verify-only, minimal features), plus `semver` declared in Core (already in the lockfile via the UI). OSV audit: one advisory (RUSTSEC-2026-0620, AVX-512 backend, nightly only) not applicable to stable builds.
 - New Core modules: `manifest` (typed strict schema 1), `trust` (Ed25519 verification, key-status, domain separation, replay), `artifact` (channel to artifact, MSIX/Homebrew/Unmanaged/Unknown never select, macOS refused before F9.6), `package` (streaming size/SHA-256), `rollback` (pure anti-downgrade and `TrustState`).
 - Production trust anchors are empty (no production key exists); test keys exist only under `cfg(test)`.
-- Open for the owner: confirm that only `B` is embedded and `P` is delivered through the `B`-signed key status (documented deviation, section 18.2).
+- Final owner decision: only public root `B` is embedded; `P` is delivered through the `B`-signed key status (section 18.2).
 - Not implemented (unchanged roadmap): transport, persistence of `TrustState`, file adapters, UI, signing tool, key ceremony.
+
+## Security remediation of the signed-manifest work (audit: 3 x P1, 1 x P2; architecture section 19)
+- Key-status TTL is 365 days (final owner decision): exact 365 days accepted, +1 s rejected; every release creates a new key-status (new monotonic `statement_id`); expired statements block updating only. The release tooling is not implemented, its requirements are in `docs/update-key-management.md` section 5.
+- `evaluate_offer` re-checks the key-status against the current `TrustState` and clock (`accept_status`); replays, older/conflicting statements, revoked-key revival and stale statements are rejected; state never goes down on failures.
+- `PackageVerifier` failure is terminal; `finish` after any error cannot succeed.
+- Trust model: only public root `B` embedded; `P` via the `B`-signed key-status; production anchors empty. Numbering: F9.2 core and security, F9.3 interface and notifications.
 
 ## Decisions taken in F9.2 (for review)
 - `factory_defaults()` now sets the update choice on Windows as well; the old test "non-macOS factory defaults == default" became "differ only in the update choice". Other defaults are unchanged.
@@ -47,7 +53,7 @@
 ## Remaining in F9.2 / next
 1. Review of this branch, CI results of the four jobs.
 2. F9.2 follow-up if wanted: wiring `detect()` into About text without enabling checks (needs UI scope).
-3. F9.3 manifest/signature/transport (D1 crates), then F9.4–F9.8 per the architecture plan.
+3. Remaining in F9.2: download transport (WinHTTP/macOS), persistence of `TrustState`, release tooling and key ceremony; then F9.3 interface and notifications, F9.4–F9.6 adapters, F9.8 integration.
 
 ## Git state
 - Base `origin/main` 6cf697d; branch `feat/v0.5.0-updater`. Commits: docs finalize (8ccdaba), F9.2 foundation (9b97def), audit remediation (8f65381), remediation round 2 (9ac5e5f, test fixes 206e879 and 77f132b), classifier override made private (final API remediation). Draft PR, not merged.

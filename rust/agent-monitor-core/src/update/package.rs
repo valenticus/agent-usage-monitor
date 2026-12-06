@@ -33,11 +33,18 @@ impl std::fmt::Display for PackageError {
 impl std::error::Error for PackageError {}
 
 /// Incremental verifier for transports that deliver chunks.
+///
+/// **Failure is terminal.** The first error (too long, a size overflow, a
+/// failed finish) puts the verifier into a failed state that nothing can
+/// undo: every later `update` returns that same first error without touching
+/// the hash, and `finish` can never return success. A new attempt needs a new
+/// verifier.
 pub struct PackageVerifier {
     expected_size: u64,
     expected_sha256: [u8; 32],
     seen: u64,
     hasher: Sha256,
+    failed: Option<PackageError>,
 }
 
 impl PackageVerifier {
@@ -48,23 +55,42 @@ impl PackageVerifier {
             expected_sha256: artifact.sha256,
             seen: 0,
             hasher: Sha256::new(),
+            failed: None,
         }
     }
 
+    /// True once any error occurred; it never becomes false again.
+    pub fn is_failed(&self) -> bool {
+        self.failed.is_some()
+    }
+
+    fn fail(&mut self, error: PackageError) -> PackageError {
+        // Keep the first error: later calls report the original cause.
+        self.failed.get_or_insert(error).clone()
+    }
+
     pub fn update(&mut self, chunk: &[u8]) -> Result<(), PackageError> {
-        let seen = self
+        if let Some(error) = &self.failed {
+            return Err(error.clone());
+        }
+        let Some(seen) = self
             .seen
             .checked_add(chunk.len() as u64)
-            .ok_or(PackageError::TooLong)?;
-        if seen > self.expected_size {
-            return Err(PackageError::TooLong);
-        }
+            .filter(|seen| *seen <= self.expected_size)
+        else {
+            return Err(self.fail(PackageError::TooLong));
+        };
         self.hasher.update(chunk);
         self.seen = seen;
         Ok(())
     }
 
-    pub fn finish(self) -> Result<(), PackageError> {
+    /// Success only for a verifier that never failed, received exactly the
+    /// declared number of bytes and whose SHA-256 matches.
+    pub fn finish(mut self) -> Result<(), PackageError> {
+        if let Some(error) = self.failed.take() {
+            return Err(error);
+        }
         if self.seen != self.expected_size {
             return Err(PackageError::TooShort);
         }

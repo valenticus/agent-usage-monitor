@@ -33,15 +33,18 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::manifest::{self, MAX_MANIFEST_BYTES, Manifest, ManifestError, parse_release_version};
-use super::rollback::TrustState;
+use super::rollback::{StatusRejected, TrustState};
 
 pub const KEY_STATUS_SCHEMA: u32 = 1;
 pub const MAX_STATUS_BYTES: usize = 16 * 1024;
 pub const MAX_SIGNATURE_FILE_BYTES: usize = 256;
 pub const MAX_RELEASE_KEYS: usize = 8;
 pub const MAX_REVOKED_KEYS: usize = 32;
-/// A statement may not be valid for longer than this (policy is 120 days).
-pub const MAX_STATUS_VALIDITY_SECONDS: i64 = 400 * 24 * 3600;
+/// Maximum validity of a key-status statement: exactly 365 days. Every release
+/// is accompanied by a new statement (new monotonic `statement_id`) signed for
+/// 365 days from the moment of signing; an expired statement blocks updates
+/// (never the application) until a newer valid one is verified.
+pub const MAX_STATUS_VALIDITY_SECONDS: i64 = 365 * 24 * 3600;
 /// Tolerated difference between the local clock and a signed time.
 pub const CLOCK_SKEW_SECONDS: i64 = 3600;
 
@@ -158,6 +161,8 @@ pub enum TrustError {
     StatusExpired,
     StatusReplay,
     ClockRolledBack,
+    /// The statement authorises a release key that was revoked before.
+    RevokedKeyAuthorised,
     /// The persisted trust state is damaged.
     InvalidState,
     KeyNotAuthorised,
@@ -445,22 +450,15 @@ pub fn verify_key_status(
     let status = parse_key_status(document, anchors.channel)?;
     let digest = sha256_hex(document);
 
-    if now_unix < state.last_seen_unix.saturating_sub(CLOCK_SKEW_SECONDS) {
-        return Err(TrustError::ClockRolledBack);
-    }
-    if now_unix < status.issued_at.saturating_sub(CLOCK_SKEW_SECONDS) {
-        return Err(TrustError::StatusFromFuture);
-    }
-    if now_unix >= status.valid_until {
-        return Err(TrustError::StatusExpired);
-    }
-    if status.statement_id < state.statement_id
-        || status.issued_at < state.statement_issued_at
-        || (status.statement_id == state.statement_id
-            && state.statement_digest.as_deref() != Some(digest.as_str()))
-    {
-        return Err(TrustError::StatusReplay);
-    }
+    state
+        .check_status(&status, &digest, now_unix)
+        .map_err(|rejected| match rejected {
+            StatusRejected::ClockRolledBack => TrustError::ClockRolledBack,
+            StatusRejected::FromFuture => TrustError::StatusFromFuture,
+            StatusRejected::Expired => TrustError::StatusExpired,
+            StatusRejected::Replay => TrustError::StatusReplay,
+            StatusRejected::KeyRevival => TrustError::RevokedKeyAuthorised,
+        })?;
     Ok(VerifiedKeyStatus { status, digest })
 }
 
