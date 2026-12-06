@@ -765,22 +765,25 @@ mod tests {
 
     #[test]
     fn a_missing_or_unreadable_ancestor_fails_closed() {
-        let dir = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        // Canonical base: on macOS the temp folder sits below the /var alias, which
+        // would be reported as a link before the missing component is reached.
+        let base = std::fs::canonicalize(temp.path()).unwrap();
         let name = TxName::new("x").unwrap();
         // The root itself is missing: never silently accepted.
-        let missing = TransactionRoot::new(&dir.path().join("gone")).unwrap();
+        let missing = TransactionRoot::new(&base.join("gone")).unwrap();
         assert_eq!(missing.resolve_checked(&name), Err(PathError::Io));
         // An ancestor is missing.
-        let deep = TransactionRoot::new(&dir.path().join("gone").join("tx")).unwrap();
+        let deep = TransactionRoot::new(&base.join("gone").join("tx")).unwrap();
         assert_eq!(deep.resolve_checked(&name), Err(PathError::Io));
         // An ancestor is a file, so the path below it cannot be inspected.
-        let file = dir.path().join("file");
+        let file = base.join("file");
         std::fs::write(&file, b"x").unwrap();
         let under_file = TransactionRoot::new(&file.join("tx")).unwrap();
         assert_eq!(under_file.resolve_checked(&name), Err(PathError::Io));
         // from_canonical of a missing root fails instead of guessing.
         assert_eq!(
-            TransactionRoot::from_canonical(&dir.path().join("gone")),
+            TransactionRoot::from_canonical(&base.join("gone")),
             Err(PathError::Io)
         );
     }
