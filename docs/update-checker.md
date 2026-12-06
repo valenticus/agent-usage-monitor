@@ -17,3 +17,7 @@ The checker compares SemVer precedence (build metadata is ignored), rejects prer
 ## Limitations
 
 Phase 1 provides discovery and a release-page link only. It does not validate or download assets, check checksums/signatures, launch an installer, self-replace, or call Store update APIs. The automatic opt-in and check timestamps use existing settings storage and follow the app's distribution-specific data folder. A manual check may be repeated by the user; automatic requests remain limited by the persisted 24-hour schedule.
+
+## Phase 2 plan
+
+The audit of this module and the architecture of the one-click updater (target v0.5.0) are in [F-9 Phase 2: audit and architecture](f9-updater-architecture.md). This Phase 1 checker stays disabled (`APP_UPDATES_ENABLED = false`) and is to be replaced, not activated.

@@ -1,0 +1,397 @@
+# F-9 Phase 2: audit and architecture of the one-click updater (target v0.5.0)
+
+Status: **audit and plan only (F9.1)**. No updater code is written, the old checker stays disabled, the version stays 0.4.1. Everything below was read from the repository at `origin/main` 6cf697d (v0.4.1 + docs) unless marked **unverified** or **decision needed**.
+
+## 1. Approved requirements (R1–R14)
+
+R1 Installer, Portable, macOS Intel and ARM64 DMG update with one click. R2 Automatic check every 24 h, ON by default for new profiles that have their own updater. R3 Never overwrite saved explicit user settings. R4 The user is notified of a new version and confirms once. R5 After confirmation everything is automatic: download, verify, install, restart. R6 A compact window shows real progress. R7 No fully invisible install. R8 No auto-download toggle. R9 Keep all settings and permission/opt-in states. R10 Microsoft Store updates MSIX, Homebrew updates Homebrew. R11 AUM never replaces Store or Homebrew files. R12 Signed release manifest, package verification, SHA-256, downgrade protection, recovery after failure. R13 One Windows binary for all distributions and the existing cross-platform rules. R14 UA, EN, PL, RU and all themes (Graphite, BluishDark, Light; macOS native Light/Dark).
+
+## 2. F9.1.1 Existing F-9 Phase 1 inventory
+
+Phase 1 was added in `39ef66e` (2026-11-24, PR #6, "feat(updates): add GitHub release checking") and hidden in `a20b91e` (2026-11-29).
+
+| Area | Location | Notes |
+| --- | --- | --- |
+| Checker core | `rust/agent-monitor-ui/src/update_checker.rs` (515 lines) | `Distribution`, `UpdateInfo`, `CheckError`, `UpdateStatus`, SemVer compare, scheduling math, WinHTTP transport (`platform::get`), 9 unit tests. |
+| Wiring | `main.rs` (~L190, 1901–1902, 2361–2520, 5183–5405) | `update_checks_allowed`, manual callback, 60 s repeating timer + 3 s startup single-shot, `request_update_check` thread, `record_automatic_check_attempt`, `configure_about_update_ui`. |
+| Settings | `settings.rs` L93–97, 125–127, 455–457 | `automatic_update_checks_enabled: bool`, `last_update_check_success_unix`, `last_automatic_update_check_attempt_unix`. `sanitize_import` resets them for the Store import. |
+| UI | `ui/main.slint` (Settings → About) | check button, release button, status line, auto toggle, gated by `updates-ui-visible`. |
+| Strings | `localization.rs` | `update_*` keys in UA/EN/PL/RU (check, checking, available, current, offline, http, invalid, timeout, store, unknown, release, auto, auto_description). |
+| Docs | `docs/update-checker.md`, README L47, L169 | Describe discovery-only Phase 1 and its disabled state. |
+| Tests | 9 in `update_checker::tests`, plus `main.rs` tests `unreleased_app_updates_are_hidden_and_never_run`, `hidden_update_block_takes_no_space_in_about`, `isolated_qa_blocks_update_network_actions`, About layout tests. | `cargo test -p agent-usage-monitor-ui update`: **13 passed** (run during this audit). |
+
+Dependencies: `semver = "1"`, `serde_json`, `windows-sys` feature `Win32_Networking_WinHttp`. No crypto, no archive, no HTTP crate. Phase 1 is Windows-only at transport level (`#[cfg(not(windows))] get()` returns `Offline`).
+
+Reuse assessment:
+
+| Piece | Verdict |
+| --- | --- |
+| SemVer comparison (`cmp_precedence`, prerelease rejection) | Reuse, move into the shared core. |
+| `automatic_check_due` (success + attempt timestamps, 5 min clock-skew tolerance, failed attempts wait 24 h) | Reuse unchanged. Well tested. |
+| Overall-deadline budget helper (`remaining_timeout_ms`) | Reuse for the manifest request. |
+| WinHTTP request code | Reuse the approach (system proxy, no redirects by default, overall deadline, size cap) but it is a one-shot GET into a `Vec`. Needs streaming to a file, progress, cancellation and a redirect allow-list for assets. Rewrite as `transport`. |
+| `Distribution` and detection | Reuse the idea, **replace the logic** (section 5). |
+| `parse_latest_release` (GitHub API JSON) | Replace. The signed manifest becomes the only source of truth. The API response must not be trusted for versions or URLs. |
+| `UpdateStatus` / `CheckError` | Extend into a state machine (section 6). |
+| Settings fields | Keep the timestamps. The bool is **not reusable as is** (section 4, finding S1). |
+| UI block, localization keys | Reuse the About block and the strings. The progress window and the consent text are new (4 languages). |
+
+## 3. F9.1.2 Why the checker is disabled in v0.4.1
+
+Evidence chain:
+
+1. `39ef66e` (v0.3.0 development, 2026-11-24): Phase 1 added as discovery only: no asset download, no checksum or signature validation, no installer launch. The branch state file `docs/state/feat-v0.3.0.md` L23 records the missing Phase 2 explicitly (publisher-verified assets, download UX, user-confirmed installer handoff, Store pathway, "no self-replacement should be assumed").
+2. `a20b91e` (2026-11-29, "fix(settings): hide unreleased application update controls"): commit message and `docs/state/feat-v0.3.0-compact-installer.md` state "Application update checks are not part of v0.3.0" and "the feature never shipped (absent in v0.1.1/v0.2.0)". The mechanism is the compile-time constant `update_checker::APP_UPDATES_ENABLED = false` (L10). It hides all Settings controls and gates `update_checks_allowed`, so no manual, startup or 24 h check runs even if `automatic_update_checks_enabled` was saved as true.
+3. `c61a885`: the About feature line was reworded so "updates automatically" is not read as application updates.
+4. `48768b3`, then README L47/L169 for v0.3.0 → v0.4.1: documented as "disabled", manual download from GitHub Releases.
+
+**Root cause:** a product-scope decision, not a defect. The feature was unfinished (discovery without any trust chain or install path) and a "check and open a web page" feature was judged not worth shipping with privacy implications. No bug, crash or security incident is recorded in Git, docs or state files. The repository does not record a more detailed owner rationale than "unreleased / unfinished". Do **not** flip `APP_UPDATES_ENABLED`: the old code path would call the GitHub API, would be ON-able by the stale `true` bool, and would offer only a release-page link.
+
+## 4. F9.1.3 Behaviour audit of the Phase 1 code
+
+| Topic | Finding | Severity |
+| --- | --- | --- |
+| Scheduling | 60 s repeating Slint timer + 3 s startup single-shot; `automatic_check_due` correct (24 h from last success, failures wait 24 h from last automatic attempt, future timestamps beyond 5 min are ignored). Timer lives in the settings window scope in `main`, only when `!demo_mode`. Fine. | OK |
+| Timestamps | Saved as Unix seconds under `SETTINGS_MUTATION_LOCK` and `settings::save`. A save error is only logged. Backward clock changes beyond the tolerance re-trigger a check (acceptable). | OK |
+| **S1 settings default** | `automatic_update_checks_enabled` has no `skip_serializing_if`, so **every `settings.json` written by v0.3.0, v0.3.x, v0.4.0 and v0.4.1 contains `"automatic_update_checks_enabled": false`, which the user never chose** (the UI was hidden). Files from v0.1.x/v0.2.0 lack it. A plain `bool` cannot tell "explicit false" from "not chosen". R2 + R3 therefore cannot be met with this field. A tri-state (`Option<bool>`, the precedent is `exe_claude_bridge_enabled`) is required. | **High (design blocker)** |
+| Network transport | Windows: WinHTTP automatic proxy, HTTPS only, `WINHTTP_OPTION_REDIRECT_POLICY_NEVER`, per-phase timeout derived from one 20 s budget. Non-Windows: stub returning `Offline`. Hence **macOS has no transport at all**. | Gap |
+| Response limit | 1 MiB hard cap on the body (good for a manifest). No limit exists for assets because none are downloaded. | OK / gap |
+| User-Agent | `WinHttpOpen` agent string `AgentUsageMonitor update checker`: no version. Add `AgentUsageMonitor/<version>`. No other headers; no identifiers sent. | Minor |
+| Rate limits | Uses `api.github.com/.../releases/latest` unauthenticated: 60 requests/hour per IP, shared behind NAT. A 24 h schedule is fine, but corporate NATs can see HTTP 403. Prefer the `releases/latest/download/<manifest>` redirect (no API quota). | Medium |
+| Redirects | Redirects are disabled. Release asset URLs redirect to `objects.githubusercontent.com`; the downloader needs a controlled redirect policy (HTTPS only, host allow-list, max 5). | Design |
+| SemVer | `semver` crate; prerelease tags rejected, build metadata ignored. Draft/prerelease flags rejected. Does **not** implement downgrade protection against a stale/replayed answer (no persisted high-water mark). | Gap |
+| Cancellation | None. The check runs on a detached `thread::spawn` with an in-flight `AtomicBool`; WinHTTP is blocking. App exit during a check just ends the process. Acceptable for a 20 s metadata call, **not** for multi-MB downloads. | Gap |
+| Error handling | Distinct Offline/Http/Timeout/Invalid states mapped to localized text. A **failed automatic request does not show anything** except the About status; there is no user notification path. | Gap |
+| QA isolation | `qa_isolated` blocks network checks; preserved as an invariant for Phase 2. | OK |
+| Tests | 9 + 4 UI tests pass. No test covers transport, TLS, redirect, partial body or cancellation (WinHTTP is not mockable as written). | Gap |
+
+## 5. F9.1.4 Runtime distribution detection
+
+One binary (`packaged::state()` from `GetCurrentPackageFullName`) is correct and stays. Phase 1 detection for the rest is **too weak for a component that overwrites files**:
+
+| Distribution | Current detection | Problems | Phase 2 rule |
+| --- | --- | --- | --- |
+| MSIX | `PackageState::Packaged` | Reliable. | Never self-update; Store text only. Unchanged. |
+| Unknown (identity query failed) | `PackageState::Unknown` | Reliable fail-closed. | Check allowed? **No** install and no network by default; show nothing actionable. |
+| Windows Installer | `unins000.exe` next to the exe | Inno's file name can differ, can be deleted by the user, can exist beside a copied EXE, and a missing file silently turns the install into "Portable". | Require **both** the Inno uninstall key `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{AppId}_is1` (AppId from `AgentUsageMonitor.iss` L39, `PrivilegesRequired=lowest` so HKCU) with `InstallLocation` equal to the canonical exe directory **and** `unins000.exe` present. Installer = both. |
+| Windows Portable | Everything unpackaged without `unins000.exe` | Includes `cargo run` / `target\debug` builds, copies of the installed EXE, and broken installs. A swap updater would corrupt those. | Portable = unpackaged **and** not Installer **and** a conservative portable-layout check: exe name `agent-usage-monitor.exe`, no `target\` ancestor, a writable directory (probe by creating and deleting a uniquely named temp file in the directory), not under `%ProgramFiles%`/`WindowsApps`. Anything else = `Unmanaged` (notify with release link, no self-update). |
+| macOS DMG | Not detected. On macOS `packaged::state()` is always `Unpackaged` and `unins000.exe` is absent, so Phase 1 would label every Mac "GitHub Portable". | Must be fixed before any macOS update. | Bundle path ends with `.app`, `CFBundleIdentifier == com.valenticus.agent-usage-monitor`, canonical path not inside a Homebrew Caskroom, parent directory writable by the user (usually `/Applications`), not on a read-only volume or `/Volumes/<dmg>` (running from the mounted image), not translocated (`/private/var/folders/.../AppTranslocation/`). |
+| Homebrew | Not detected | See below. | `Homebrew` ⇒ notify-only with `brew upgrade --cask valenticus/tap/agent-usage-monitor`; never replace files. |
+| Dev/CI/QA | Treated as Portable | Updater would run on developer builds | `Unmanaged` when `qa_isolated`, `--demo`, or a path outside the expected layout. |
+
+**Homebrew detection reliability (investigated, partly unverifiable from Windows).**
+
+- Facts verified from `valenticus/homebrew-tap` (read-only): a Cask `agent-usage-monitor` exists with an `app "Agent Usage Monitor.app"` stanza installing the **same ad-hoc DMG** into `/Applications`, `livecheck strategy :github_latest`, and `uninstall quit: com.valenticus.agent-usage-monitor`. The tap's cask is at **0.4.0 while v0.4.1 is the latest release**, so Homebrew lags the release; a Homebrew user must not be nagged into a self-update that Homebrew would then fight (Homebrew believes 0.4.0 is installed and `brew upgrade` would reinstall over a self-updated app).
+- Nothing in the bundle itself marks it as a Homebrew install. The installed app is an ordinary copy in `/Applications`. The only evidence is outside the bundle: `<prefix>/Caskroom/agent-usage-monitor/<version>/` (prefixes `/opt/homebrew` on Apple Silicon, `/usr/local` on Intel; `$HOMEBREW_PREFIX` is not trusted because a GUI app does not inherit shell environment).
+- **Unverified (needs a real Mac):** exact Caskroom layout for an `app`-stanza cask in the current Homebrew (a staged copy or a symlink back to the app) and its behaviour with `--appdir`.
+- Failure modes: (a) custom prefix or `--appdir`; (b) a user installs via Homebrew and later drags a newer DMG over it, leaving a stale Caskroom directory; (c) a user removed the Cask but a Caskroom leftover remains; (d) Caskroom unreadable.
+- **Rule:** classify as Homebrew when the Caskroom directory for the token exists in `/opt/homebrew` or `/usr/local` (stale evidence is acceptable: the cost of a false positive is only "notify, do not self-replace"). The asymmetric-error rule applies to every channel: **when a channel cannot be proven to be self-managed, AUM does not replace files.** Optionally the tap can add a `postflight` marker file later (outside this repository; owner decision).
+
+## 6. F9.1.5 Proposed architecture
+
+### 6.1 Module layout (Core stays free of UI)
+
+`AGENTS.md` keeps provider protocols in Core and UI behaviour in the Slint crate. The updater is neither a provider nor UI, and the Windows/Slint crate currently owns the Phase 1 code. Proposal: a new **platform-independent, UI-free module set in `agent-monitor-core`** (feature `update` or module `update::`, pure Rust, no Windows/AppKit API) and platform adapters in the UI crate behind `cfg`:
+
+- Core `update::manifest`: manifest schema, canonical JSON, Ed25519 verification, SemVer, downgrade/rollback rules, asset selection per platform key.
+- Core `update::policy`: scheduling, state machine, retry/backoff, journal format.
+- Core `update::verify`: streaming SHA-256, size checks.
+- Core traits `Transport` (manifest GET, streaming download with progress and cancel) and `Installer`.
+- UI crate adapters: `update_windows_installer`, `update_windows_portable`, `update_macos_dmg`, `update_channel` (detection), `update_window` (Slint progress window), `transport_winhttp`, `transport_macos`.
+- Single binary: `agent-usage-monitor.exe --apply-update <journal>` is a **mode of the same exe** (R13), copied to a temp location before it replaces its own directory. The existing second EXE `claude_status_line_bridge.exe` is part of the replaced set and must be listed in the manifest.
+
+### 6.2 State machine
+
+`Idle → Checking → Available(info) → Confirmed → Downloading(bytes/total) → Verifying → Preparing → WaitingForExit → Installing → Restarting → Done`, with `Failed(kind)` and `RolledBack` terminals. Cancel is allowed up to `Preparing`. Each transition is persisted in a small journal (`update-journal.json`, atomic write, in the distribution's data folder) so an interrupted run is recoverable. The notification of an available version and the single confirmation are the only user decisions; failures never re-prompt in a loop (an attempt per version per 24 h).
+
+### 6.3 Signed release manifest and key management
+
+- Format: `release-manifest.json` plus detached `release-manifest.json.sig` attached to the GitHub Release; fields `schema`, `version`, `sequence` (monotonic integer), `published_at`, `min_supported_version`, `notes_url`, `assets[]` (`platform` ∈ `win-x64-installer | win-x64-portable | macos-arm64-dmg | macos-x86_64-dmg`, `name`, `url`, `size`, `sha256`, plus for macOS `bundle_id`, `bundle_version`), `revoked_versions[]`.
+- Signature: **Ed25519** over the exact bytes of the manifest file, verified in Rust with `ed25519-dalek` + `sha2` (both pure Rust, no system crypto, identical on all four targets). **D1 approved** (see section 10): verify-only, no signing code in the application.
+- Keys: public keys **embedded in the binary** (primary + backup key, each with a key id). The private key is held offline by the owner (hardware token or offline machine) and is **never in CI or the repository** (consistent with `AGENTS.md`: no signing identities in public CI). Signing is a manual, owner-approved release step, like Developer ID/notarization. Rotation: a release signed by the old key may carry a new `next_keys` set; the backup key signs an emergency rotation. A compromised key requires a manual reinstall release: the old binaries cannot be revoked remotely. Document that.
+- **Downgrade/replay protection:** accept only `version > current` (SemVer precedence) **and** `sequence >= persisted_high_water` **and** not in `revoked_versions`; persist the highest seen verified `sequence`/version. Optional `expires_at` is rejected for now (clock-trust problems; a freeze attack only delays updates). **`sequence` and `revoked_versions` do not protect against a compromised signing key**; see section 13 for the compromise policy.
+- Asset URLs must match `https://github.com/valenticus/agent-usage-monitor/releases/download/v<version>/<name>` exactly after parsing; the host allow-list for redirects is `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com` (verify the current host list during F9.3).
+- A GitHub account compromise can replace both assets and the manifest but **not** sign them: the Ed25519 key is the root of trust. SHA-256 alone is integrity, not authenticity.
+- The existing release process already publishes `SHA256SUMS.txt` (v0.4.1 assets list it). The manifest supersedes it for the updater; `SHA256SUMS.txt` remains for humans.
+
+### 6.4 Bootstrap from v0.4.1
+
+v0.4.1 has no updater and cannot be changed. **v0.5.0 must be installed manually once** (installer over the existing install, DMG, or Homebrew). The embedded keys ship with v0.5.0, so the first self-update is v0.5.0 → v0.5.1. README, release notes (4 languages) and the v0.4.1 README line must say so. The manifest for v0.5.0 itself is still generated (it is the first signed entry and seeds the sequence), but nobody on 0.4.1 can consume it. Keep the legacy API checker permanently off.
+
+### 6.5 Windows Installer (Inno Setup, visible unattended)
+
+- Inno modes: `/SILENT` shows the progress window and no wizard pages; `/VERYSILENT` is invisible and is **ruled out by R7**. Combine `/SILENT /SUPPRESSMSGBOXES /NORESTART /NOCANCEL /SP- /LOG=<file>` and `/DIR` is not passed so the installed location is kept (upgrade by the same `AppId`, `PrivilegesRequired=lowest`, no UAC).
+- The existing script already supports silent runs (`WizardSilent` branches in `AgentUsageMonitor.iss` L566, 666, 1196, 1385) and **does not relaunch the app in silent mode** (L1385 returns when `WizardSilent`), so AUM's helper must relaunch it itself after Setup exits successfully. `CloseApplications=no` and the custom `Local\AgentUsageMonitor.Setup`/`Singleton` mutex logic means Setup waits for AUM to exit (`WaitForAumReservation(not WizardSilent, …)`: **in silent mode `AllowWait` is false**, so by reading the script Setup appears to fail instead of waiting if AUM is still running; not yet run). Therefore the flow must be: AUM downloads and verifies → starts the helper (the same exe in `--apply-update` mode, copied to a temp folder) → AUM exits and releases the mutex → helper waits for the mutex, runs Setup `/SILENT`, relaunches AUM. **Unverified:** exact interplay of the installer migration code in silent mode (bridge opt-in preservation, `installer_migration.rs`), to be proven in F9.4 with real runs.
+- Two windows are shown: AUM's compact progress window (download, verify) and then Inno's own progress window (install). The user sees real progress in both. **D2 approved with a condition:** the two windows are strictly sequential, never simultaneous: AUM closes its download window and exits (this is also required to release the single-instance mutex) before the helper starts Setup, and no extra confirmation is shown in the normal path.
+- Rollback: Inno rolls back a failed file copy via its uninstall log; it does **not** recover from a killed Setup. The helper therefore snapshots `{app}` (the two EXEs, a few MB) to `{data}\update\backup-<version>\` before starting Setup, records it in the journal, and after a failed/aborted Setup restores it and relaunches the old version.
+- Authenticode: the Windows packages are unsigned (`AGENTS.md`), so the signed manifest + SHA-256 are the only publisher proof. Files written by AUM do not carry Mark-of-the-Web, so SmartScreen does not trigger. No change to Windows signing is proposed.
+
+### 6.6 Windows Portable (Rust helper with rollback)
+
+Windows lets a running EXE be **renamed** but not overwritten. Flow: download the portable ZIP, verify manifest signature, size and SHA-256, extract to `<dir>\.aum-update\<version>\` (zip-slip protection: reject absolute paths, `..`, drive letters, duplicates, entries beyond the manifest list; expected files only: `agent-usage-monitor.exe`, `claude_status_line_bridge.exe`, `LICENSE`, `README.md`), verify the extracted EXE hashes listed in the manifest, then: AUM exits, the helper (copy in temp) renames each current file to `*.old`, moves the new files in, starts the new version with a `--post-update <journal>` argument; on a failed launch within a timeout (new process does not mark the journal healthy) the helper restores every `*.old` and relaunches the old version. `*.old` files are deleted by the next successful start. Portable settings live in `%APPDATA%\Agent Usage Monitor` and are untouched. If the directory is not writable → `Unmanaged` behaviour (release link). The `claude_status_line_bridge.exe` may be locked by a running Claude Code (see the Inno comment L214–216): the helper must retry briefly and then roll back instead of leaving a mixed version pair.
+
+### 6.7 macOS: Sparkle vs native updater
+
+| Criterion | Sparkle 2 | Native Rust adapter (recommended) |
+| --- | --- | --- |
+| Shared signed-manifest, downgrade rules, one trust root | No: separate appcast + its own EdDSA key; second manifest format and key management | Yes: same manifest and Ed25519 key as Windows |
+| Compact AUM progress window in 4 languages and all themes (R6, R14) | Sparkle's own UI; limited theming; Sparkle ships its own localisations | Same Slint window and strings as Windows |
+| Fit with the build | Needs the Sparkle framework + XPC helpers embedded in the bundle, Objective-C bridging from Rust, changes to `packaging/macos/build-app.sh`, `validate-app.sh` and ad-hoc signing of nested code; larger bundle | Pure Rust + existing `objc2` usage |
+| Ad-hoc/unnotarized app | Works with EdDSA only, but nested-framework ad-hoc signing and Gatekeeper behaviour is **unverified** and a risk | Own verification; no Apple trust either way |
+| Maturity / swap edge cases (running app, permissions, relaunch) | Mature | We must implement and test it (this is the main cost) |
+| Cask/Store exclusion (R10, R11) | Needs custom suppression | Detection is ours anyway |
+
+Recommendation: **native adapter, no Sparkle.** Flow: download the arch-specific DMG, verify signature/size/SHA-256, `hdiutil attach -readonly -nobrowse -noautoopen -noverify` (SHA-256 was already verified) into a private mountpoint, find `Agent Usage Monitor*.app`, check `CFBundleIdentifier`, `CFBundleShortVersionString == manifest version`, `LSMinimumSystemVersion`, architecture slice, `codesign --verify --deep --strict`, copy with `ditto` to a sibling staging path in the **same directory** as the installed app, detach; the helper (after AUM quits) renames the old `.app` to `.app.old`, renames the new one in, `open`s it, and restores on failure. Not writable (`/Applications` owned by another user) or running from the DMG volume → `Unmanaged`.
+
+macOS-specific risks (all **unverified, need real Macs and are explicit QA limitations**): (1) the app is ad-hoc signed and not notarized, so each build has a different code hash: confirm the bundle-ID-keyed notification permission, the login item (`SMAppService`) and the Claude bridge opt-in survive a replacement; (2) **D3 approved: macOS security mechanisms are preserved and AUM never removes or clears a quarantine attribute.** This leaves an open question (section 14, Q1): a process that does not opt in to quarantine writes files without the attribute, so Gatekeeper is simply not triggered; if a quarantined, non-notarized app is launched it triggers the Open Anyway flow, which breaks one-click. AUM neither adds nor removes the attribute and the owner must confirm that reading; (3) `hdiutil` and `ditto` are existing build-time tools, using them at runtime is new.
+
+### 6.8 Settings model (resolves S1)
+
+Add additive fields, **keep `schema_version = 1`** (a bump would make v0.4.1 reject the file on rollback, because `validate()` rejects any version except 1):
+
+- `update_checks_choice: Option<bool>`: `None` = never chosen; set only by the user (new About toggle).
+- Keep the two timestamps. Keep the legacy bool serialised for downgrade safety but ignore it.
+- Effective value: `Some(v)` wins; `None` ⇒ default for the profile: **new profile** (no settings file) ⇒ ON where the distribution has its own updater (R2); **existing profile with a file** ⇒ **decision needed D4**. Recommendation: one first-run, localized consent card in v0.5.0 ("AUM can check for updates once a day. Check automatically?" with default focus on Yes; the answer is written as `Some(...)`), because the ignorable stale `false` makes silent ON a network behaviour change for users who never opted in, and R3 forbids reading that `false` as a choice. Until answered, nothing contacts GitHub.
+- Profile that is Store, Homebrew, Unknown or Unmanaged never contacts GitHub and never shows the toggle (as Phase 1 for Store).
+- `sanitize_import` (Store ← EXE import) keeps resetting these to unset.
+- macOS `factory_defaults` and Windows defaults stay platform-deliberate; the update default is expressed in `factory_defaults`, not in `Default` (so files fall back to `None`).
+- Test fixtures to add: v0.1.x file (field missing), v0.3–0.4.1 file with `false`, explicit `Some(false)`, import/sanitize.
+
+### 6.9 Interrupted update behaviour
+
+| Interruption | Detection | Recovery |
+| --- | --- | --- |
+| Network lost / killed during download | Partial file `*.part` + journal `Downloading` | Next run discards or resumes with `Range` (resume optional, not required); never installs a `*.part`. |
+| Crash after verification, before swap | Journal `Preparing` | Re-verify the staged files; require a fresh user confirmation (R4) before continuing. |
+| Kill during Setup (Installer) | Journal `Installing`, backup present, installed exe SHA-256 ≠ both expected hashes | Restore the backup, relaunch the old version, record `RolledBack`, do not retry that version for 24 h. |
+| Kill during portable/macOS swap | `*.old` / `.app.old` present | Restore on next start (first thing in `main`, before the single-instance guard) or from the helper. |
+| New version fails to start | Journal never reaches `Healthy` within 30 s after the relaunch | Helper restores the previous version. |
+| Power loss | As above; atomic renames and journal writes via temp + rename | As above. |
+
+All recovery runs before any network activity and before provider refreshes.
+
+### 6.10 Security risks and blockers
+
+1. **S1** tri-state setting (design blocker, section 4).
+2. **No signing key exists yet** and key custody is an owner decision (D1/D5). Without it F9.3 cannot ship.
+3. Unsigned binaries: authenticity rests only on the manifest key; SmartScreen/Gatekeeper do not help.
+4. macOS trust model and permission continuity unverified (6.7); needs real Mac QA.
+5. Homebrew cask lags (0.4.0 vs 0.4.1) and Caskroom layout is unverified.
+6. `CloseApplications=no` + silent-mode mutex behaviour may require installer script changes (touching `AgentUsageMonitor.iss` risks regressions in the uninstall guard; the existing tests under `packaging/windows/tests/` and `installer_migration` tests must keep passing).
+7. Windows `claude_status_line_bridge.exe` locking by Claude Code.
+8. Zip-slip, path canonicalisation, symlink/junction on macOS, TOCTOU between verification and swap (stage inside a directory only AUM writes; re-hash immediately before the swap).
+9. Rate limit/NAT, captive portals returning HTML (handled: signature check fails closed).
+10. Privacy: request exposes IP and a UA string only; no identifiers (keep, document).
+11. A bad release signed by a legitimate key cannot be recalled except by `revoked_versions` + a newer release; plan an emergency procedure.
+
+## 7. Owner decisions (resolved)
+
+| ID | Decision | Status |
+| --- | --- | --- |
+| D1 | `ed25519-dalek`, `sha2`, `zip`; minimise dependencies, pin versions, check licences. | **Approved.** Findings in section 10. |
+| D2 | Sequential hand-off from the AUM download window to Inno's visible progress; never two windows at once; no extra confirmation in the normal path. | **Approved.** |
+| D3 | Preserve macOS security mechanisms; never remove quarantine to bypass Gatekeeper. | **Approved**, one open question (Q1, section 14). |
+| D4 | New profile: automatic check ON. Legacy profile where a system-default `false` cannot be told from an explicit refusal: one-time invitation. Explicit choices kept. | **Approved.** Exact rules in section 11. |
+| D5 | Primary + backup Ed25519 keys; no production key yet; separate test keys for development; written offline procedure. | **Approved.** Procedure: [update-key-management.md](update-key-management.md). |
+| D6 | Homebrew tap `postflight` marker. | **Deferred to F9.6.** The marker is an additional signal only, never a permission to replace files. |
+| D7 | Is `AgentUsageMonitor.iss` modified for updates. | **Approved: existing Inno Setup, no `.iss` change at this stage.** Behaviour is confirmed finally in F9.4. |
+| D8 | Signing model. | **Decided: `P` signs the release manifest; `B` is the root that manages trust, revocation and rotation. No 2-of-2 per release.** TTL, replay and recovery are justified in section 13.1. No production key is generated. |
+| Q1 | macOS quarantine. | **Decided: AUM neither adds nor removes quarantine to bypass system protection. Real behaviour is verified in F9.6 runtime QA. One-click on macOS is not guaranteed until that is confirmed.** |
+
+## 8. F9.1.6 Staged plan, dependencies and acceptance criteria (F9.2–F9.8)
+
+| Stage | Scope | Depends on | Acceptance criteria |
+| --- | --- | --- | --- |
+| **F9.2** Settings, detection, update core skeleton | Tri-state setting + migration tests, `update` Core module (manifest types, SemVer, policy, journal), channel detection (`Installer`, `Portable`, `Msix`, `MacDmg`, `Homebrew`, `Unmanaged`, `Unknown`), remove API-JSON path, keep `APP_UPDATES_ENABLED` semantic replaced by runtime policy; **no network yet**. | D1, D4 | Fixtures for old/new settings keep every other field byte-for-byte; defaults per platform unchanged (`factory_defaults` tests); detection table-driven tests on Windows and macOS CI; clippy `-D warnings` on all four jobs; QA isolation still blocks network. |
+| **F9.3** Manifest, signing, transport | Ed25519 verification, manifest generator + offline signing script (no key in repo/CI), WinHTTP streaming transport (redirect allow-list, caps, cancel, progress), macOS transport, downgrade high-water mark, release-process doc. | F9.2, D1, D5 | Tests: bad signature, wrong key, truncated/oversized body, HTML captive portal, redirect to a foreign host, replayed older manifest, equal version, prerelease, SHA-256 mismatch, size mismatch, cancel mid-download; 20 s manifest budget preserved; one transport test per OS in CI. |
+| **F9.4** Windows Installer adapter | Helper mode of the same exe, backup, `/SILENT` Setup run, relaunch, rollback. | F9.3, D2, D7 | Real run on a disposable profile: v0.5.0 → test v0.5.1 keeps `settings.json`, autostart, bridge opt-in, shortcuts; failure injection (kill Setup, corrupt installer, locked bridge EXE) ends with the old version running; Store copy untouched. |
+| **F9.5** Windows Portable adapter | ZIP extraction safety, rename swap, rollback, `*.old` cleanup. | F9.3 | Zip-slip fixtures; read-only folder ⇒ `Unmanaged`; locked file ⇒ rollback; portable settings untouched; second copy elsewhere unaffected. |
+| **F9.6** macOS adapter | Detection (DMG vs Homebrew vs read-only), DMG verification, `.app` swap, relaunch, rollback, per-arch asset. | F9.3, D3 | CI: unit tests on both macOS runners (native); manual limitation list: real Intel and Apple Silicon update, permissions/login item/bridge/notification continuity, Gatekeeper, Homebrew layout. |
+| **F9.7** UI, localisation, themes | Consent card, notification/banner, compact progress window, About block, error states. | F9.2 (can run parallel to F9.4–6 against a fake backend) | UA/EN/PL/RU strings, no clipped text at all four locales × Graphite/BluishDark/Light (+ macOS Light/Dark), Slint layout tests like the existing About tests, keyboard and screen-reader names, window respects DPI. |
+| **F9.8** Integration, docs, release readiness | End-to-end matrix, README/privacy docs (4 languages), release notes, bootstrap note, version bump to 0.5.0, release-manifest pipeline dry run. | F9.4–F9.7 | Full matrix below green; CI green on `windows-x64`, `windows-packaging`, `macos-intel`, `macos-arm64`; every non-CI item listed as an explicit limitation in the branch state file, never claimed verified. |
+
+### QA matrix
+
+Rows are scenarios; columns are channels. A = automated (unit/CI), M = manual on real machine, N/A = not applicable, L = documented limitation (cannot be verified in CI).
+
+| Scenario | Win Installer | Win Portable | MSIX | macOS Intel DMG | macOS ARM DMG | Homebrew |
+| --- | --- | --- | --- | --- | --- | --- |
+| Channel detection correct | A + M | A + M | A + M | A + L | A + L | A + L |
+| Never self-updates | N/A | N/A | A + M | N/A | N/A | A + L |
+| Fresh profile: auto check ON | A | A | N/A | A | A | N/A |
+| Existing profile: no overwrite of explicit choice | A | A | N/A | A | A | N/A |
+| 24 h schedule, restart, clock skew | A | A | N/A | A | A | N/A |
+| Notification + single confirmation | M | M | N/A | L | L | N/A |
+| Download progress real, cancel | A + M | A + M | N/A | A + L | A + L | N/A |
+| Signature/SHA/size failure fail-closed | A | A | N/A | A | A | N/A |
+| Downgrade/replay rejected | A | A | N/A | A | A | N/A |
+| Settings, autostart, bridge opt-in preserved | M | M | N/A | L | L | N/A |
+| Interrupted update recovery | M | M | N/A | L | L | N/A |
+| Failed start → rollback | M | M | N/A | L | L | N/A |
+| Offline / proxy / captive portal | A + M | A + M | N/A | L | L | N/A |
+| UA/EN/PL/RU × all themes layout | A | A | N/A | A | A | N/A |
+| Single binary / no second EXE added | A | A | A | N/A | N/A | N/A |
+| `--demo` and QA isolation make no network call | A | A | A | A | A | A |
+
+## 9. Out of scope for F9.1
+
+Implementation, activating `APP_UPDATES_ENABLED`, version bump, release, merge, and any change to production code, installer scripts, packaging or CI.
+
+## 10. D1 dependency review (ed25519-dalek, sha2, zip)
+
+Probed in a scratch crate outside the repository with `rust-version = 1.85` (resolver 3 picks MSRV-compatible versions); the workspace was not touched. `rustc` here is 1.99.1; workspace MSRV stays 1.85.
+
+| Crate | Resolved | Licence | MSRV | Notes |
+| --- | --- | --- | --- | --- |
+| `ed25519-dalek` | 2.2.0 (3.0.0 exists; not MSRV-resolved) | BSD-3-Clause | 1.81 | Use `default-features = false, features = ["std"]`: **verification only**, no `rand_core`, no signing/keygen feature, no `fast`. |
+| `sha2` | 0.10.9 (0.11.0 exists) | MIT OR Apache-2.0 | n/a | `default-features = false, features = ["std"]`. |
+| `zip` | 7.3.0 (7.4.0 needs Rust 1.88, rejected) | MIT | 1.83 | `default-features = false, features = ["deflate-flate2"]`: no bzip2/zstd/aes/lzma/time. Pin with `=`; re-check on every bump because zip's path-handling is security relevant. |
+
+New transitive crates (about 20): `curve25519-dalek` (BSD-3-Clause), `curve25519-dalek-derive`, `ed25519`, `signature`, `subtle` (BSD-3-Clause), `zeroize`, `digest`, `crypto-common`, `block-buffer`, `generic-array`, `typenum`, `cpufeatures`, `cfg-if`, `typed-path`, `indexmap`, `hashbrown`, `equivalent`, `memchr`. `flate2`, `crc32fast`, `miniz_oxide`, `syn`, `quote`, `proc-macro2` are already in `rust/Cargo.lock` (via the existing PNG/SVG stack). All licences are permissive (MIT, Apache-2.0, BSD-3-Clause, Unlicense) and compatible with the project's MIT licence; a `THIRD-PARTY` note for BSD-3-Clause crates (copyright notice in binary distributions) must be added in F9.3. **Not verified:** a `cargo deny`/`cargo audit` run (tools not installed here); add it as a one-off check in F9.3 before the dependencies land.
+
+Rules: add the crates only in F9.3 (F9.2 needs none), keep `Cargo.lock` committed, `--locked` in CI is unchanged, pin `zip` exactly, and put the three crates behind the Core crate so the UI crate does not depend on them directly. `sha2` and `ed25519-dalek` must compile on `windows-x64` and both macOS runners; this is checked by CI.
+
+## 11. D4, D6, D7 and the channel policy: exact content
+
+### 11.1 D4 settings rules (replaces the loose wording in 6.8)
+
+Fields (additive, `schema_version` stays 1): `update_checks_choice: Option<bool>` with `skip_serializing_if = "Option::is_none"`; the legacy `automatic_update_checks_enabled` stays serialised and is mirrored (`true` iff the choice is `Some(true)`) so a rollback to 0.4.1 reads a sane file; the two timestamps stay.
+
+| Situation at load | Interpretation | Effect |
+| --- | --- | --- |
+| No settings file (brand-new profile) | `factory_defaults()` sets `Some(true)` | Auto check ON on channels that update themselves. No invitation. |
+| File without the update fields (v0.1.x, v0.2.0) | Never chosen | One-time invitation. |
+| File with legacy bool `false` and no `update_checks_choice` (v0.3.0–v0.4.1 wrote it automatically) | Not an explicit refusal | One-time invitation. |
+| File with legacy bool `true` and no choice | Only a development build or a manual edit can have written it, so it is deliberate | Treated as `Some(true)`, migrated, no invitation. |
+| `update_checks_choice` present | Explicit | Kept as is. |
+| Import into the Store build (`sanitize_import`) | Resets to unset | No network on MSIX anyway. |
+
+The invitation is a single localized card shown once after startup, only for a self-updating channel and not in `--demo` or QA isolation. **No network request is made before it is answered.** Yes ⇒ `Some(true)`; No ⇒ `Some(false)`; closing it without answering ⇒ `Some(false)` and the About toggle stays available. The card is never shown a second time. A manual check is always possible and does not depend on the choice. Persisting uses the existing `SETTINGS_MUTATION_LOCK` + atomic save path.
+
+### 11.2 Channel policy (item 5: fail closed)
+
+Self-replacement happens only on **positive evidence** of a self-managed channel. Any doubt downgrades the channel one step toward "do nothing".
+
+| Channel | Evidence required | Network | Self-replacement |
+| --- | --- | --- | --- |
+| `WindowsInstaller` | confirmed unpackaged **and** HKCU Inno uninstall key `{11666F0A-E4E2-413E-B875-2472A4EFDB84}_is1` with `InstallLocation` equal to the canonical exe directory **and** `unins000.exe` there | yes | yes |
+| `WindowsPortable` | confirmed unpackaged, not Installer, exe named `agent-usage-monitor.exe`, no `target`/`Program Files`/`WindowsApps` path, directory write probe passes | yes | yes |
+| `MacDmg` | `.app` bundle, bundle ID `com.valenticus.agent-usage-monitor`, not Homebrew, not translocated, not on a read-only or `/Volumes` image, parent directory writable by the user | yes | yes |
+| `Homebrew` | Caskroom directory for the cask in `/opt/homebrew` or `/usr/local` (or a future marker) | yes (notice only) | **never** |
+| `Msix` | package identity | **no** | **never** |
+| `Unmanaged` (positive evidence of nothing, or a failed probe, dev/QA build, unwritable folder) | any non-matching unpackaged state | notice only after the user choice | **never** |
+| `Unknown` (package identity query failed) | `PackageState::Unknown` | **no** | **never** |
+
+`classify()` returns the least-privileged channel when two rules disagree (for example Inno key present but `InstallLocation` differs ⇒ `Unmanaged`). The apply step re-runs detection immediately before touching any file and aborts on any change.
+
+### 11.3 D6: Homebrew `postflight` marker (exact content; deferred to F9.6)
+
+What it is: a stanza added to the cask in `valenticus/homebrew-tap` (a separate repository, outside this one) such as `postflight do ... end` that, as the installing user, writes a small file, for example `~/Library/Application Support/Agent Usage Monitor/install-channel` containing `homebrew\n`, and a matching line in the cask's `zap trash` list (the directory is already in `zap`). AUM would treat the file as an extra Homebrew signal, never as a permission to self-update.
+
+Why: the Caskroom check covers only the two default prefixes; a custom prefix or `--appdir` would be missed (a false negative means AUM could replace a Homebrew-managed app, which R11 forbids).
+
+Cost and risks: a change to another repository and to a user data folder; a stale marker after the user later replaces the Cask install with a DMG (then AUM only refuses to self-update, a safe error); it must not be created by AUM itself. **Not needed for F9.2 and not a blocker**: the fail-closed rule already protects the common case. Related, independent finding: the tap cask is at 0.4.0 while v0.4.1 is current; bumping it is a release-process task for the owner, not this work.
+
+Decision: deferred to F9.6; the marker may only strengthen the Homebrew classification, never allow self-replacement.
+
+### 11.4 D7: modifying `AgentUsageMonitor.iss` (exact content)
+
+The question is whether F9.4 may change the installer script to support updates, for example a `/UPDATE` custom parameter, a silent-mode mutex wait, a silent relaunch after success, a machine-readable result file. Facts from the script: `CloseApplications=no`, a custom `Local\AgentUsageMonitor.Setup` mutex and AUM `Singleton` guard; `WaitForAumReservation(not WizardSilent, ...)` does not wait in silent mode; no relaunch in silent mode (L1385); migration markers under the registry key `{#MigrationKey}`.
+
+Decision: **the existing Inno Setup is used and the script is not modified at this stage** (final behaviour confirmed in F9.4). The helper (a) waits for AUM to exit and release the mutex before starting Setup so no wait is needed, (b) uses only standard Inno switches (`/SILENT /SUPPRESSMSGBOXES /NORESTART /NOCANCEL /SP- /LOG=<file>`), (c) interprets Inno's documented exit codes (0 success; other codes map to failure/rollback) and the log, (d) relaunches AUM itself. Reason: the new Setup is what runs, but the **old** updater defines the command line; freezing it to standard switches means any future script change stays compatible, and it avoids regression risk in the uninstall-guard logic that v0.4.1 had to fix. If F9.4 failure injection proves a silent-mode problem that the helper cannot absorb, a backward-compatible script change is raised as a separate owner decision, with the existing installer tests (`packaging/windows/tests/`, `installer_migration` tests) kept green.
+
+## 12. Windows Installer rollback: what must be restored (item 3)
+
+Copying the two EXEs is **not** a rollback. State that an Inno upgrade touches (from `AgentUsageMonitor.iss` and Inno's behaviour):
+
+| State | Written by | In a plain EXE copy? |
+| --- | --- | --- |
+| `{app}`: `agent-usage-monitor.exe`, `claude_status_line_bridge.exe`, `LICENSE`, `README.md`, `aum.ico` | Setup | partly |
+| `{app}\unins000.exe`, `unins000.dat` (uninstall log), `unins000.msg` | Inno | **no** |
+| `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{11666F0A-…}_is1` (DisplayVersion, InstallLocation, UninstallString, QuietUninstallString, estimated size, Inno's own `Inno Setup:` values) | Inno | **no** |
+| Start Menu shortcut with the AppUserModelID (conditional `ShouldCreateStartMenuShortcut`) | Setup | **no** |
+| Migration marker key `{#MigrationKey}` (`State`, `InstallExe`, `BridgeOptIn`; existing markers are terminal) | Setup | **no** |
+| `HKCU\...\Run` autostart value, `HKCU\Software\Classes\AppUserModelId\…` | the app at runtime; Setup never writes the Run value except the legacy (<0.3.0) migration path | no (verify only) |
+| `%APPDATA%\Agent Usage Monitor\settings.json` | the app | not touched by Setup; must stay untouched |
+
+Proposed transaction (helper, journalled, idempotent):
+
+1. **Snapshot** to `%APPDATA%\Agent Usage Monitor\update\backup-<from-version>\` (never inside `{app}`): every file in `{app}` including `unins000.*` with a SHA-256 list; a type-preserving export of all values of the `_is1` key and of `{#MigrationKey}`; the Start Menu `.lnk`; the Run value (read only, for verification).
+2. Run Setup `/SILENT …` after AUM has exited. Inno itself rolls back an in-process failure of its install steps, but the script comment (L216) states that replacement at reboot/atomic rollback is not promised, and **a killed Setup is not recovered by Inno**.
+3. **Verify** after Setup: exit code, expected SHA-256 of both new EXEs from the signed manifest, `_is1` `DisplayVersion` equals the manifest version, `InstallLocation` unchanged.
+4. Relaunch the new AUM; it reports `Healthy` in the journal within 30 s (provider workers started, tray created). Otherwise, or on any failed verification: **restore** files first (write to temp names, then rename into place), then registry values (also deleting values that did not exist in the snapshot), then the shortcut; verify hashes and values; relaunch the old version; journal `RolledBack`; no retry of that version for 24 h.
+5. After `Healthy` the snapshot is kept until the next successful start of the new version, then deleted. Rollback after a *successful* Setup is possible only because step 1 captured the uninstall metadata too.
+
+Why this is feasible but not "proven": all restored state is per-user (`PrivilegesRequired=lowest`), small (a few MB) and fully enumerable. What cannot be promised: a power loss exactly while the helper restores (mitigated by the journal making restore resumable on the next start, before any other activity), antivirus locks, and Setup behaviours not yet observed (silent-mode migration code). F9.4 must therefore include failure injection (kill Setup mid-copy, kill the helper mid-restore, corrupt installer, locked `claude_status_line_bridge.exe`, no disk space, read-only `{app}` file) on a disposable profile, and these results gate the Windows Installer channel. **Rejected alternative:** the helper copying files itself and patching `DisplayVersion` (bypasses the uninstall log and the migration logic and breaks on any future `[Files]` change).
+
+Also: restoring an `unins000.dat` snapshot from an installation made by v0.1.x–v0.2.x re-creates the old running-app uninstall problem fixed in v0.4.1; that state already existed before the update, so it is restored faithfully, not introduced.
+
+## 13. Key compromise policy (item 4)
+
+Threat: an attacker holding the release signing key can sign any manifest. `sequence`, `revoked_versions` and SemVer rules are **all authored by the signer**, so they provide no protection against that attacker (they can even be abused: a manifest with `sequence = 2^63` or `version = 99.0.0` freezes every client that accepted it, a denial of service).
+
+Policy (TUF-style separation of duties; details in [update-key-management.md](update-key-management.md)):
+
+1. **Two roles.** `P` (primary) signs release manifests. `B` (backup, kept offline and separate) is the **root authority**: it signs the *key status statement* and can authorise or revoke release keys. Both public keys are embedded in the binary.
+2. **Key status statement** (`key-status.json`, signed by `B`): `statement_id` (monotonic), `issued_at`, `valid_until`, authorised release key IDs with `not_before`, revoked key IDs, and `version_ceiling` (the highest version any manifest may carry). The updater fetches it with every check, verifies it with the embedded `B`, persists the highest `statement_id`, and **refuses to install** when the statement is missing, older than the persisted one, or expired. Since installing requires the network anyway, this fail-closed requirement costs nothing.
+3. **Revocation of `P`:** `B` publishes a new statement revoking `P`'s key ID and authorising `P2`. Clients that fetch it stop trusting `P` immediately, without a new release. A manifest must be signed by a key authorised in the newest persisted statement and must not exceed `version_ceiling`.
+4. **Anti-freeze:** `sequence` is trusted only up to the ceiling in the statement, and a `B`-signed statement may lower the persisted high-water marks (`sequence_floor`) to recover from a poisoned sequence or version.
+5. **Residual risk, stated plainly:** (a) a client that has not yet seen a revocation statement still trusts `P`; an attacker who also controls the release origin (GitHub account compromise) can replay an *old* valid statement until it expires, so the exposure is bounded by `valid_until`; plan 120 days validity with a statement signed quarterly (reminder at 90 days), so `B` comes online four times a year; shorter validity means more frequent ceremonies. (b) Compromise of `B` itself cannot be revoked remotely: recovery is a manual reinstall of a release with new embedded roots (Store and Homebrew users get it through their channels), announced on the repository, README and release notes in four languages. (c) A signature from a compromised `P` made *before* detection stays valid for clients that have not seen the statement.
+6. **D8 decided:** no 2-of-2 per release; `B` stays offline between statements.
+7. **Domain separation and test keys:** the signed payload includes the fixed context `AUM-UPDATE-MANIFEST-v1` and `channel: "production" | "test"`. Release binaries embed **no** test key and reject `channel: "test"`; test keys exist only in `cfg(test)`/an explicit non-release build feature. Test-signed manifests can never validate in a production build, and CI never holds production material.
+8. **Incident response** (revoke, ceiling, announce, rotate, post-mortem) is in the procedure document.
+
+### 13.1 Key-status TTL, replay protection and recovery (D8)
+
+**TTL.** `valid_until` = `issued_at` + 120 days; `B` re-signs every 90 days. Reasoning: the statement is the only freshness proof for the key set, and a replay of an old statement is possible only while it is valid, so the TTL is the upper bound of the exposure after a revocation for a victim whose origin is under attacker control. Shorter TTLs shrink that bound but force `B` online more often (a cold, rarely touched key is safer offline); 90 days gives four ceremonies a year and 30 days of slack for a missed one. An incident statement may carry a much shorter `valid_until` (for example 14 days) because it is issued with `B` already online.
+
+**At expiry** the updater fails closed for install and download but still allows the notify-only message with a manual-download link, so users are told to update by hand instead of being stranded silently.
+
+**Replay protection:** (a) `statement_id` is monotonic and persisted; an equal or lower id with different content is rejected; (b) the client also persists the highest `issued_at` and the latest local time it has seen, and refuses a statement whose `issued_at` is older than that high-water mark, so rolling the local clock back does not revive an expired statement; (c) a forward clock error only expires a statement early (safe, fail closed); (d) a statement is bound to `channel` and the context string, so a test statement never validates in production; (e) the manifest must reference the `statement_id` it was issued under and a manifest older than the persisted statement's `not_before` for its signing key is rejected.
+
+**Recovery:** missed ceremony ⇒ `B` signs a new statement, clients recover on their next check without any action; `P` compromised ⇒ revocation statement (section 13 rule 3); poisoned high-water marks ⇒ `sequence_floor` and `version_ceiling`; `B` lost or leaked ⇒ manual reinstall release with new embedded roots (cannot be done remotely). The step-by-step version is in [update-key-management.md](update-key-management.md) section 7.
+
+## 14. Homebrew and macOS DMG: real QA blockers (item 6)
+
+What CI **can** do (GitHub's `macos-15-intel` and `macos-15` runners are native and have Homebrew preinstalled; the existing jobs already run there): `hdiutil attach/detach` of a test DMG, `ditto`, `codesign --verify` of an ad-hoc bundle, the swap/rollback logic on a temp `.app`, bundle ID/version/arch checks, detection logic with fixture directories, and (in a dispatch-only job, **not** in the PR gate) `brew install --cask` from the tap to **observe the real Caskroom layout and `--appdir` behaviour**. That removes the Homebrew layout uncertainty without a physical Mac. It does contact the production tap and the v0.4.x DMG download, so it must run only as a deliberate manual workflow.
+
+What CI **cannot** do, and therefore stays an explicit limitation in the branch state file (never claimed verified):
+
+| # | Blocker | Why |
+| --- | --- | --- |
+| B1 | Notification permission, login item (`SMAppService`) and Claude bridge opt-in surviving the replacement of an ad-hoc signed, non-notarized bundle | Needs a real GUI login session, system prompts and a reboot/logout cycle. |
+| B2 | Gatekeeper/quarantine behaviour of the swapped-in app (Q1 below) | Needs a real downloaded-and-quarantined copy and the Privacy & Security UI. |
+| B3 | App Translocation (a freshly downloaded app run from `~/Downloads` is read-only and randomised) | Detection must refuse self-update there; behaviour only observable on a real Mac. |
+| B4 | Apple Silicon GUI runtime (the `macos-15` VM has no usable interactive session) | Already listed as a project limitation. |
+| B5 | `/Applications` ownership/permissions for standard (non-admin) users and managed Macs | Needs real user accounts. |
+| B6 | Visible banner, menu-bar progress window, real clicks, focus | GUI automation is not available. |
+| B7 | A published test channel (test-signed manifest + two test DMGs of different versions) | Must be built in F9.3/F9.6; needs the test key and a local/test HTTP origin. |
+| B8 | Custom Homebrew prefix / `--appdir` on a real machine | Only the default prefixes can be exercised on runners. |
+| B9 | Real network conditions (proxy, captive portal, VPN) on macOS | The transport is new on macOS. |
+
+**Q1 (decided; verified in F9.6):** the owner decided that AUM neither adds nor removes the attribute for the purpose of bypassing system protection and that one-click on macOS is not promised until runtime QA confirms it. The analysis below stays as the reason. D3 forbids removing quarantine. A process that does not opt in to quarantine writes files **without** the attribute, so a swapped-in app is not assessed by Gatekeeper; a quarantined, non-notarized app would instead hit the Open Anyway flow and break "one click". Options: (i) AUM neither adds nor removes the attribute and relies on its own Ed25519 chain (consistent with D3, recommended); (ii) AUM adds quarantine to what it downloads, which means macOS one-click is impossible until the app is Developer ID signed and notarized (a manual owner step per `AGENTS.md`). F9.6 must observe the real behaviour (including option (ii) outcomes) before any one-click claim is made in documentation or the UI.
+
+## 15. Implementation scope for F9.2
+
+Goal: settings model, channel detection and the platform-independent policy skeleton, **without network, crypto, UI or installer changes**. `APP_UPDATES_ENABLED` stays `false`; nothing contacts GitHub and nothing is shown to users.
+
+In scope:
+
+1. `settings.rs`: `update_checks_choice: Option<bool>` (additive, `skip_serializing_if`), mirror into the legacy bool, `factory_defaults()` sets `Some(true)` (all platforms; the macOS-specific defaults stay as they are), `Default` leaves `None`; `sanitize_import` resets it; helper `update_consent(&AppSettings, channel, qa, demo) -> {Disabled, Enabled, NeedsInvitation, NotApplicable}` per section 11.1. `schema_version` unchanged.
+2. New module `update_channel.rs` (UI crate): `Channel` enum and `detect()` per section 11.2, with pure classification functions fed by small injectable probes (registry read, directory probe, path facts) so every row is unit-testable; Windows probes behind `cfg(windows)`, macOS probes behind `cfg(target_os = "macos")`; no AppKit in shared code. The old `update_checker::Distribution` stays until F9.7 and gets a mapping from `Channel`.
+3. New Core module `update/` (no Windows/AppKit API, no new crates; `semver` moves/duplicates as a dependency of Core): `UpdateState` (the section 6.2 state machine as a pure type with a transition function), `Policy` (reuse `automatic_check_due` logic moved verbatim with its tests), journal data types with serde, atomic-write helper and a pure `recover(journal) -> RecoveryAction` function. No manifest parsing (it must only happen after signature verification, F9.3).
+4. Docs: update `docs/update-checker.md` and the state file.
+
+Out of scope for F9.2: dependencies from D1, transport, manifest/signature code, UI (invitation card included; the decision function is there, the card is F9.7), installer script changes, version bump, any behaviour change in the shipped app.
+
+Acceptance criteria:
+
+- Settings fixtures: file without update fields, file with legacy `false`, with legacy `true`, with `Some(false)`, with `Some(true)`, brand-new profile, Store import. Every other field is byte-for-byte unchanged by a load/save round trip; unknown-field and downgrade (rollback to 0.4.1 reading the new file) tests pass; `validate()` still accepts schema 1 only.
+- Existing platform defaults unchanged (`factory_defaults` tests on macOS, `Default` on Windows); no macOS code reachable from Windows builds and vice versa.
+- Channel tests (table-driven, both OS CI jobs): each row of 11.2, conflicting evidence picks the less privileged channel, dev/QA/demo ⇒ `Unmanaged`, `PackageState::Unknown` ⇒ `Unknown`, MSIX ⇒ no network.
+- Consent tests: no network decision is possible while `NeedsInvitation`; explicit choices never overwritten; legacy `true` migrated.
+- Recovery tests: every journal state in 6.9 maps to the expected `RecoveryAction`.
+- `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` green on `windows-x64`, `macos-intel`, `macos-arm64`; `windows-packaging` unaffected and still green. The 13 existing update tests still pass.
+- No production behaviour change is observable (`APP_UPDATES_ENABLED` still `false`; no new network, file or registry access at startup).
+
+Dependencies: none new. Open items that do not block F9.2: D6, D7 recommendations, D8, Q1 (blocks F9.6 only), key ceremony (blocks F9.3 production signing, not development).
