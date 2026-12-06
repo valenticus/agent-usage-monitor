@@ -425,3 +425,48 @@ The journal is untrusted input. It no longer stores free paths: `staged`/`backup
 - No macOS install can be classified as self-updating until the F9.6 marker exists; this is intentional.
 - File adapters do not exist; the `resolve_checked` obligation is a contract for F9.4+.
 - macOS code paths are verified by CI only; Homebrew custom-prefix, Gatekeeper and permission continuity are F9.6 runtime QA.
+
+## 17. F9.2 remediation, round 2 (supersedes sections 16.1 and 16.4 where they differ)
+
+A repeat audit of `8f65381` left four open findings. The storage gate, the settings mirror and the per-phase failure kinds were accepted and are unchanged.
+
+### 17.1 macOS: no native self-update before F9.6 (P1)
+
+- `channel::NATIVE_MACOS_SELF_UPDATE = false`. The production `classify()` can therefore **never** return `MacDmgIntel`/`MacDmgArm64`: positive Homebrew evidence gives `Homebrew`, everything else on macOS gives `Unmanaged`. `classify_with(evidence, true)` exists only so the evidence rules stay testable for F9.6; production code must not call it.
+- No DMG marker can allow a replacement on its own. The marker is untrusted input (a plain file that can be forged, stale, copied or left over from an earlier install).
+- Strict marker parser (`parse_install_marker`): exact keys `channel` and `bundle`; a duplicate key (same or different value, any order), an unknown key, a malformed line, a missing/unknown channel or a `dmg` marker without a bundle makes the whole marker `Unreadable`. Neither the first nor the last value is trusted. Unreadable marker means Homebrew evidence `Unknown`, direct evidence never `Yes`, so `Unmanaged`.
+- Positive Homebrew evidence (Caskroom folder or a valid Homebrew marker) always wins, also over a valid DMG marker for the same bundle path (DMG replaced by `brew install --cask --appdir=<same dir>`).
+- A DMG marker naming another bundle path (moved/copied app, stale record) is `direct_install_evidence = No`.
+
+**F9.6 requirements (mandatory, not done here):** implement reliable provenance detection that does not rely on a marker alone (for example a combination of the bundle's receipt/quarantine-free origin, code-signature identity and install location checks plus the marker), verify channel changes in both directions (DMG to Homebrew and back, including the same `--appdir`), integrate and test the Homebrew `postflight` marker (D6) and only then turn `NATIVE_MACOS_SELF_UPDATE` on, with a test that fails if it is turned on without these checks.
+
+### 17.2 Ancestor validation of the transaction root (P2)
+
+`TransactionRoot::resolve_checked` now walks **every** component from the volume root down to the resolved name with `symlink_metadata`. A symbolic link, junction or reparse point anywhere is `LinkOrReparsePoint`; a missing or unreadable ancestor (including the root itself), or any error other than "only the final element does not exist yet", is `Io` (fail closed). Legitimate operating-system aliases (macOS `/var` to `/private/var`, a redirected Windows profile folder) are handled **once**, when the application establishes the root: `TransactionRoot::from_canonical` canonicalizes an existing root (Windows `\\?\X:\` prefix stripped; any other verbatim, UNC or device form refused) and keeps only the canonical path. After that no component may be a link, so a later swap of the root or of any ancestor is detected. `TransactionRoot::new` stays purely lexical and is not an alias-resolving constructor.
+
+Tests: link in the final element, in the root, in the immediate ancestor, in a remote ancestor, a real Windows junction (`mklink /J`, no privilege needed), replacement of the root after set-up, missing and file-as-directory ancestors, alias resolution through `from_canonical`, and a plain valid path. Symlink tests are skipped (and say so) only when the machine cannot create links; on this Windows machine none was skipped.
+
+### 17.3 TOCTOU contract (acceptance gate for F9.4-F9.6)
+
+`resolve_checked` returns a `PathSnapshot`, not a `PathBuf`: a check at one instant, usable for diagnostics and as input to a race-free operation, **not** proof that a later `std::fs` call is safe. It narrows the window and detects planted links; it does not close it.
+
+**Acceptance gate (F9.4 installer adapter, F9.5 portable helper, F9.6 macOS):** a file adapter is not accepted unless every operation inside the transaction root is race-free by construction:
+
+- macOS: open the root once (`O_DIRECTORY | O_NOFOLLOW`), then `openat`/`renameat`/`unlinkat`/`fstatat(AT_SYMLINK_NOFOLLOW)` relative to that descriptor.
+- Windows: open the root once and operate relative to its handle (`NtCreateFile` with `RootDirectory`, or `CreateFileW` with `FILE_FLAG_OPEN_REPARSE_POINT`), then confirm the final handle path (`GetFinalPathNameByHandleW`) is still below the root.
+- Or another mechanism whose strength is justified in the PR and tested with a race harness. Plain path-based `std::fs` calls on a previously checked path do not pass the gate.
+
+The adapters (and the dependencies they might need, for example `rustix` or `windows-sys` features) are not part of F9.2.
+
+### 17.4 Unique transaction ids (P2)
+
+- `TxId` is 32 lowercase hex digits (128 bits, never all-zero), generated by the adapter from the OS random source at the start of an attempt (`TxId::from_bytes`); the core has no RNG and adds no dependency.
+- Staging and backup names are `staged|backup-<channel>-<version>-<tx_id>`; the journal stores `tx_id` and validation requires every recorded name to match it. Journals with a missing, malformed, foreign or traversal id, or with names built for another id, are rejected.
+- `Journal::begin` refuses to reuse the previous journal's id; a retry of the same target version gets a new id, hence new folders.
+- `Journal::owns(name)` and `recovery::leftover_action` define adoption: only the names recorded in the journal are `Own`; any other folder, including one left by an earlier attempt to the same version, or any folder when there is no journal, is `DiscardNeverReuse`. Recovery decisions (`RestoreBackupAndRelaunchOld`, `DiscardStagingAndIdle`) refer only to the journal's own folders.
+
+### 17.5 Residual risks and deferred requirements
+
+- F9.4-F9.6: all race-free file operations (gate above), real adapters, real `TxId` generation, discarding foreign leftovers, symlink behaviour on real volumes (network, OneDrive/known-folder redirection, APFS firmlinks) and a race test harness.
+- F9.6: provenance beyond a marker, channel-change verification, Homebrew postflight, then enabling `NATIVE_MACOS_SELF_UPDATE`.
+- macOS tests run only in CI; the macOS target was cross-checked with `cargo check` locally.

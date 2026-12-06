@@ -134,7 +134,22 @@ pub struct ChannelEvidence {
     pub platform: Platform,
 }
 
+/// Native macOS self-update classification is **forbidden until F9.6**.
+///
+/// No DMG marker (nothing writes one yet, and a file can be forged, stale or
+/// copied) may by itself allow self-replacement. F9.6 must first implement a
+/// reliable provenance check, verify channel changes (DMG to Homebrew and back)
+/// and integrate the Homebrew postflight, without relying on a marker alone.
+pub const NATIVE_MACOS_SELF_UPDATE: bool = false;
+
+/// Classifies with the production policy (`NATIVE_MACOS_SELF_UPDATE`).
 pub fn classify(evidence: &ChannelEvidence) -> Channel {
+    classify_with(evidence, NATIVE_MACOS_SELF_UPDATE)
+}
+
+/// Classification with an explicit macOS policy. Production code must call
+/// `classify`; this exists so the evidence rules stay testable for F9.6.
+pub fn classify_with(evidence: &ChannelEvidence, native_macos_self_update: bool) -> Channel {
     match evidence.package {
         PackageIdentity::Packaged => return Channel::Msix,
         PackageIdentity::Unknown => return Channel::Unknown,
@@ -145,7 +160,7 @@ pub fn classify(evidence: &ChannelEvidence) -> Channel {
     }
     match evidence.platform {
         Platform::Windows(facts) => classify_windows(&facts),
-        Platform::MacOs(facts) => classify_macos(&facts),
+        Platform::MacOs(facts) => classify_macos(&facts, native_macos_self_update),
         Platform::Other => Channel::Unmanaged,
     }
 }
@@ -164,13 +179,18 @@ fn classify_windows(w: &WindowsFacts) -> Channel {
     }
 }
 
-fn classify_macos(m: &MacFacts) -> Channel {
+fn classify_macos(m: &MacFacts, native_self_update: bool) -> Channel {
     if m.bundle_is_app != Fact::Yes || m.bundle_id_matches != Fact::Yes {
         return Channel::Unmanaged;
     }
     // Homebrew evidence always wins, even next to a direct-install marker.
     if m.homebrew_evidence == Fact::Yes {
         return Channel::Homebrew;
+    }
+    // Positive Homebrew evidence is handled above; every other macOS state is
+    // notice-only until F9.6 enables native self-update.
+    if !native_self_update {
+        return Channel::Unmanaged;
     }
     // Not Homebrew is not the same as DMG: both must be positively established.
     if m.homebrew_evidence != Fact::No || m.direct_install_evidence != Fact::Yes {
@@ -192,6 +212,11 @@ fn classify_macos(m: &MacFacts) -> Channel {
 mod tests {
     use super::*;
     use Fact::{No, Unknown, Yes};
+
+    /// Evidence rules with the F9.6 policy on; production `classify` is below.
+    fn classify(evidence: &ChannelEvidence) -> Channel {
+        classify_with(evidence, true)
+    }
 
     fn win(
         name: Fact,
@@ -298,6 +323,26 @@ mod tests {
         let mut evidence = mac_evidence(mac(MacArch::Arm64));
         evidence.dev_or_qa = true;
         assert_eq!(classify(&evidence), Channel::Unmanaged);
+    }
+
+    #[test]
+    fn production_policy_forbids_native_macos_self_update_until_f9_6() {
+        const { assert!(!NATIVE_MACOS_SELF_UPDATE) };
+        for arch in [MacArch::Intel, MacArch::Arm64] {
+            // Perfect DMG evidence still never self-updates in production.
+            let evidence = mac_evidence(mac(arch));
+            assert_eq!(super::classify(&evidence), Channel::Unmanaged);
+            assert!(!super::classify(&evidence).self_updating());
+            assert!(!super::classify(&evidence).may_replace_files());
+            assert!(classify_with(&evidence, true).self_updating());
+            // Positive Homebrew evidence keeps priority under both policies.
+            let brew = mac_evidence(MacFacts {
+                homebrew_evidence: Yes,
+                ..mac(arch)
+            });
+            assert_eq!(super::classify(&brew), Channel::Homebrew);
+            assert_eq!(classify_with(&brew, true), Channel::Homebrew);
+        }
     }
 
     #[test]

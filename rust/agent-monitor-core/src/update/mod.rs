@@ -15,20 +15,20 @@ pub mod recovery;
 pub mod state;
 
 pub use channel::{
-    Channel, ChannelEvidence, Fact, MacArch, MacFacts, PackageIdentity, Platform, WindowsFacts,
-    classify,
+    Channel, ChannelEvidence, Fact, MacArch, MacFacts, NATIVE_MACOS_SELF_UPDATE, PackageIdentity,
+    Platform, WindowsFacts, classify, classify_with,
 };
 pub use consent::{UpdateConsent, update_consent};
 pub use journal::{
     BackupRecord, Journal, JournalError, JournalPhase, MAX_JOURNAL_BYTES, can_begin_transaction,
 };
 pub use paths::{
-    PathError, TransactionRoot, TxName, expected_backup_name, expected_staged_name,
-    is_link_or_reparse,
+    PathError, PathSnapshot, TransactionRoot, TxId, TxName, expected_backup_name,
+    expected_staged_name, is_link_or_reparse,
 };
 pub use policy::{
     AUTOMATIC_CHECK_INTERVAL, CheckBlocked, MAX_ATTEMPTS, StorageHealth, automatic_check_due,
     automatic_check_gate, retry_blocked, run_automatic_check, version_retry_blocked,
 };
-pub use recovery::{RecoveryAction, RecoveryFacts, recover};
+pub use recovery::{LeftoverAction, RecoveryAction, RecoveryFacts, leftover_action, recover};
 pub use state::{FailureKind, TransitionError, UpdateEvent, UpdateState, transition};

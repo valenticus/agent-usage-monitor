@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use super::channel::Channel;
 use super::paths::{
-    PathError, TxName, expected_backup_name, expected_staged_name, validate_version,
+    PathError, TxId, TxName, expected_backup_name, expected_staged_name, validate_version,
 };
 use super::policy::retry_blocked;
 use super::state::FailureKind;
@@ -99,6 +99,9 @@ pub struct BackupRecord {
 pub struct Journal {
     pub schema_version: u32,
     pub channel: Channel,
+    /// Unique id of this attempt; part of every staging and backup name, so no
+    /// attempt can pick up another attempt's leftovers.
+    pub tx_id: TxId,
     pub from_version: String,
     pub to_version: String,
     pub phase: JournalPhase,
@@ -189,9 +192,14 @@ impl Journal {
         channel: Channel,
         from_version: &str,
         to_version: &str,
+        tx_id: TxId,
         now_unix: i64,
     ) -> Result<Journal, JournalError> {
         can_begin_transaction(previous)?;
+        // A fresh attempt never reuses the id (hence the folders) of the last one.
+        if previous.is_some_and(|previous| previous.tx_id == tx_id) {
+            return Err(JournalError::Invalid("transaction id reused"));
+        }
         let mut attempt = 1;
         if let Some(previous) = previous
             && previous.channel == channel
@@ -206,6 +214,7 @@ impl Journal {
         }
         let journal = Journal {
             schema_version: JOURNAL_SCHEMA,
+            tx_id,
             channel,
             from_version: from_version.to_string(),
             to_version: to_version.to_string(),
@@ -226,21 +235,26 @@ impl Journal {
         channel: Channel,
         from_version: &str,
         to_version: &str,
+        tx_id: TxId,
         now_unix: i64,
     ) -> Result<Journal, JournalError> {
-        Journal::begin(None, channel, from_version, to_version, now_unix)
+        Journal::begin(None, channel, from_version, to_version, tx_id, now_unix)
     }
 
     /// Records the staging folder using the one name this journal may use.
     pub fn record_staged(&mut self) -> Result<(), JournalError> {
-        self.staged = Some(expected_staged_name(self.channel, &self.to_version)?);
+        self.staged = Some(expected_staged_name(
+            self.channel,
+            &self.to_version,
+            &self.tx_id,
+        )?);
         Ok(())
     }
 
     /// Records the backup folder using the one name this journal may use.
     pub fn record_backup(&mut self, complete: bool) -> Result<(), JournalError> {
         self.backup = Some(BackupRecord {
-            location: expected_backup_name(self.channel, &self.from_version)?,
+            location: expected_backup_name(self.channel, &self.from_version, &self.tx_id)?,
             complete,
         });
         Ok(())
@@ -310,6 +324,17 @@ impl Journal {
         Ok(())
     }
 
+    /// True only for the staging and backup folders of **this** attempt. Any
+    /// other folder is a leftover of another transaction and must never be
+    /// adopted, resumed or restored from.
+    pub fn owns(&self, name: &TxName) -> bool {
+        self.staged.as_ref() == Some(name)
+            || self
+                .backup
+                .as_ref()
+                .is_some_and(|record| record.location == *name)
+    }
+
     pub fn backup_complete(&self) -> bool {
         self.backup.as_ref().is_some_and(|backup| backup.complete)
     }
@@ -321,8 +346,8 @@ impl Journal {
         validate_version(&self.from_version)?;
         validate_version(&self.to_version)?;
         // Also fails for channels that never own transaction folders.
-        let staged = expected_staged_name(self.channel, &self.to_version)?;
-        let backup = expected_backup_name(self.channel, &self.from_version)?;
+        let staged = expected_staged_name(self.channel, &self.to_version, &self.tx_id)?;
+        let backup = expected_backup_name(self.channel, &self.from_version, &self.tx_id)?;
         if self.staged.as_ref().is_some_and(|name| *name != staged) {
             return Err(JournalError::Invalid(
                 "staging name does not match the journal",
@@ -438,8 +463,17 @@ mod tests {
     use super::*;
     use crate::update::policy::{MAX_ATTEMPTS, VERSION_RETRY_BACKOFF_SECONDS};
 
+    fn id(n: u8) -> TxId {
+        TxId::from_bytes([n; 16]).unwrap()
+    }
+
+    /// A fresh id for an attempt that starts at `now` (distinct from `id(1..)`).
+    fn fresh(now: i64) -> TxId {
+        id(0x80 | (now & 0x7f) as u8)
+    }
+
     fn journal() -> Journal {
-        Journal::new(Channel::WindowsInstaller, "0.5.0", "0.5.1", 1_000).unwrap()
+        Journal::new(Channel::WindowsInstaller, "0.5.0", "0.5.1", id(1), 1_000).unwrap()
     }
 
     fn happy_path() -> Journal {
@@ -756,6 +790,7 @@ mod tests {
                     },
                     "0.5.0",
                     "0.5.1",
+                    id(1),
                     1
                 ),
                 Err(JournalError::Path(PathError::ChannelNotSelfUpdating))
@@ -804,6 +839,7 @@ mod tests {
                 Channel::WindowsInstaller,
                 "0.5.0",
                 "0.5.2",
+                id(2),
                 5
             ),
             Err(JournalError::UnfinishedTransaction)
@@ -824,7 +860,14 @@ mod tests {
     fn retry_policy_follows_the_recorded_failure() {
         let day = VERSION_RETRY_BACKOFF_SECONDS;
         let start = |previous: &Journal, now: i64, to: &str| {
-            Journal::begin(Some(previous), Channel::WindowsInstaller, "0.5.0", to, now)
+            Journal::begin(
+                Some(previous),
+                Channel::WindowsInstaller,
+                "0.5.0",
+                to,
+                fresh(now),
+                now,
+            )
         };
         // A failed download is transient: retry at once, attempt counted.
         let download = failed(FailureKind::Download, |_| {});
@@ -863,5 +906,93 @@ mod tests {
                 .attempt,
             1
         );
+    }
+
+    #[test]
+    fn names_carry_the_attempt_id_and_repeat_attempts_get_distinct_folders() {
+        let mut first = journal();
+        first.record_staged().unwrap();
+        first.record_backup(true).unwrap();
+        first.fail(FailureKind::Download, 1_001).unwrap();
+        // A retry of the same target version starts a new attempt.
+        let mut second = Journal::begin(
+            Some(&first),
+            Channel::WindowsInstaller,
+            "0.5.0",
+            "0.5.1",
+            id(2),
+            1_002,
+        )
+        .unwrap();
+        second.record_staged().unwrap();
+        second.record_backup(true).unwrap();
+        assert_ne!(first.staged, second.staged);
+        assert_ne!(first.backup, second.backup);
+        assert!(
+            first
+                .staged
+                .as_ref()
+                .unwrap()
+                .as_str()
+                .ends_with(first.tx_id.as_str())
+        );
+        // Each attempt owns only its own folders.
+        assert!(first.owns(first.staged.as_ref().unwrap()));
+        assert!(!first.owns(second.staged.as_ref().unwrap()));
+        assert!(!second.owns(first.backup.as_ref().map(|b| &b.location).unwrap()));
+    }
+
+    #[test]
+    fn a_new_attempt_may_not_reuse_the_previous_transaction_id() {
+        let mut previous = journal();
+        previous.fail(FailureKind::Download, 1_001).unwrap();
+        assert!(matches!(
+            Journal::begin(
+                Some(&previous),
+                Channel::WindowsInstaller,
+                "0.5.0",
+                "0.5.1",
+                previous.tx_id.clone(),
+                1_002,
+            ),
+            Err(JournalError::Invalid("transaction id reused"))
+        ));
+    }
+
+    #[test]
+    fn a_journal_with_a_foreign_or_missing_attempt_id_is_rejected() {
+        let good = happy_path();
+        // Names built for another attempt of the same versions do not match.
+        let other = crate::update::paths::TxId::from_bytes([0x55; 16]).unwrap();
+        let foreign_staged =
+            crate::update::paths::expected_staged_name(good.channel, &good.to_version, &other)
+                .unwrap();
+        let bytes = with_field(&good, |v| v["staged"] = foreign_staged.as_str().into());
+        assert!(matches!(
+            Journal::parse(&bytes),
+            Err(JournalError::Invalid(_))
+        ));
+        let foreign_backup =
+            crate::update::paths::expected_backup_name(good.channel, &good.from_version, &other)
+                .unwrap();
+        let bytes = with_field(&good, |v| {
+            v["backup"]["location"] = foreign_backup.as_str().into()
+        });
+        assert!(matches!(
+            Journal::parse(&bytes),
+            Err(JournalError::Invalid(_))
+        ));
+        // Changing only the id orphans the recorded names.
+        let bytes = with_field(&good, |v| v["tx_id"] = other.as_str().into());
+        assert!(Journal::parse(&bytes).is_err());
+        // Missing, malformed, empty, traversal and uppercase ids never parse.
+        let bytes = with_field(&good, |v| {
+            v.as_object_mut().unwrap().remove("tx_id");
+        });
+        assert!(Journal::parse(&bytes).is_err());
+        for bad in ["", "../x", "0", &"A".repeat(32), &"0".repeat(32)] {
+            let bytes = with_field(&good, |v| v["tx_id"] = bad.into());
+            assert!(Journal::parse(&bytes).is_err(), "{bad:?}");
+        }
     }
 }

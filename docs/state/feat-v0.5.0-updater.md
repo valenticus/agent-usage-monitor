@@ -20,6 +20,13 @@
 - P2 State machine: one permitted failure kind per phase, mismatches rejected, retry policy and recovery aligned.
 - Local checks after remediation (Windows): fmt, clippy `-D warnings`, `cargo test --workspace --locked`, `git diff --check` green. macOS tests are CI-only.
 
+## Remediation round 2 (repeat audit of 8f65381; architecture section 17)
+- P1 macOS: `NATIVE_MACOS_SELF_UPDATE = false`; production `classify()` never returns a DMG channel; Homebrew evidence wins; strict marker parser (duplicates, conflicts, unknown keys and garbage are `Unreadable`). F9.6 must add real provenance detection (not a marker alone), channel-change verification and the Homebrew postflight before enabling it.
+- P2 root ancestors: `resolve_checked` checks every component; `from_canonical` resolves OS aliases once; link/junction/missing/unreadable ancestors fail closed.
+- TOCTOU: `resolve_checked` returns `PathSnapshot` (a snapshot, not a guarantee); acceptance gate for F9.4-F9.6 requires handle-relative no-follow operations.
+- Unique transactions: `TxId` in every staging/backup name and in the journal; reuse refused; foreign leftovers are never adopted (`Journal::owns`, `leftover_action`).
+- Local checks (Windows): fmt, clippy `-D warnings`, `git diff --check`, `cargo test --workspace --locked` green: core 134, ui 272, bridge 3 + 1 integration (410 total). macOS target `cargo check` clean; macOS tests are CI-only.
+
 ## Decisions taken in F9.2 (for review)
 - `factory_defaults()` now sets the update choice on Windows as well; the old test "non-macOS factory defaults == default" became "differ only in the update choice". Other defaults are unchanged.
 - Notice-only channels (Homebrew, Unmanaged) with an unset choice get `Disabled` (no invitation, no network); only self-updating channels get `NeedsInvitation`. Closing the invitation without an answer will be stored as `Some(false)` (F9.7).
@@ -36,4 +43,4 @@
 3. F9.3 manifest/signature/transport (D1 crates), then F9.4–F9.8 per the architecture plan.
 
 ## Git state
-- Base `origin/main` 6cf697d; branch `feat/v0.5.0-updater`. Commits: docs finalize (8ccdaba), F9.2 foundation (9b97def), audit remediation (next commit). Draft PR, not merged.
+- Base `origin/main` 6cf697d; branch `feat/v0.5.0-updater`. Commits: docs finalize (8ccdaba), F9.2 foundation (9b97def), audit remediation (8f65381), remediation round 2 (next commit). Draft PR, not merged.

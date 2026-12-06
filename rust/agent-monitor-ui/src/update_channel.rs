@@ -282,14 +282,25 @@ pub enum InstallMarker {
     Homebrew,
 }
 
+/// Strict marker parser. Any duplicate key, unknown key, malformed line,
+/// missing or unknown channel, or a `dmg` marker without a bundle is
+/// `Unreadable`: neither the first nor the last value is trusted.
 pub fn parse_install_marker(text: &str) -> InstallMarker {
-    let (mut channel, mut bundle) = (None, None);
+    let (mut channel, mut bundle): (Option<&str>, Option<&str>) = (None, None);
     for line in text.lines() {
-        match line.split_once('=') {
-            Some(("channel", value)) if channel.is_none() => channel = Some(value.trim()),
-            Some(("bundle", value)) if bundle.is_none() => bundle = Some(value.trim()),
-            _ => {}
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
         }
+        let slot = match line.split_once('=') {
+            Some(("channel", value)) => (&mut channel, value.trim()),
+            Some(("bundle", value)) => (&mut bundle, value.trim()),
+            _ => return InstallMarker::Unreadable,
+        };
+        if slot.0.is_some() {
+            return InstallMarker::Unreadable;
+        }
+        *slot.0 = Some(slot.1);
     }
     match (channel, bundle) {
         (Some("homebrew"), _) => InstallMarker::Homebrew,
@@ -468,6 +479,7 @@ fn inno_install_location() -> InnoRegistration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_usage_monitor_core::update::classify_with;
 
     const INSTALLER_SCRIPT: &str = include_str!("../../../packaging/windows/AgentUsageMonitor.iss");
     const INFO_PLIST_TEMPLATE: &str = include_str!("../../../packaging/macos/Info.plist.in");
@@ -617,12 +629,17 @@ mod tests {
         )
     }
 
+    /// Evidence rules as F9.6 will apply them (policy on).
     fn classify_mac_facts(facts: MacFacts) -> Channel {
-        classify(&ChannelEvidence {
+        classify_with(&mac_evidence(facts), true)
+    }
+
+    fn mac_evidence(facts: MacFacts) -> ChannelEvidence {
+        ChannelEvidence {
             package: PackageIdentity::Unpackaged,
             dev_or_qa: false,
             platform: Platform::MacOs(facts),
-        })
+        }
     }
 
     fn mf(exe: &Path, roots: &[PathBuf], arch: MacArch) -> MacFacts {
@@ -635,6 +652,141 @@ mod tests {
 
     fn marker_text(bundle: &Path) -> String {
         format!("channel=dmg\nbundle={}\n", bundle.display())
+    }
+
+    #[test]
+    fn marker_parser_rejects_duplicates_conflicts_and_garbage() {
+        use InstallMarker::*;
+        let dmg = |b: &str| Dmg {
+            bundle: b.to_string(),
+        };
+        assert_eq!(
+            parse_install_marker("channel=dmg\nbundle=/A.app\n"),
+            dmg("/A.app")
+        );
+        assert_eq!(
+            parse_install_marker("# note\n\n channel = homebrew \n"),
+            Unreadable,
+            "keys are exact: no spaces around the key"
+        );
+        assert_eq!(parse_install_marker("channel=homebrew\n# c\n"), Homebrew);
+        let unreadable = [
+            // Duplicate channel, same or different value, in either order.
+            "channel=dmg\nchannel=dmg\nbundle=/A.app\n",
+            "channel=dmg\nchannel=homebrew\nbundle=/A.app\n",
+            "channel=homebrew\nchannel=dmg\nbundle=/A.app\n",
+            "channel=homebrew\nchannel=homebrew\n",
+            // Duplicate or conflicting bundle: neither first nor last wins.
+            "channel=dmg\nbundle=/A.app\nbundle=/B.app\n",
+            "channel=dmg\nbundle=/A.app\nbundle=/A.app\n",
+            // Unknown key, malformed line, missing channel, empty bundle.
+            "channel=dmg\nbundle=/A.app\nextra=1\n",
+            "channel=dmg\nbundle=/A.app\ngarbage\n",
+            "bundle=/A.app\n",
+            "channel=dmg\nbundle=\n",
+            "channel=dmg\n",
+            "channel=\n",
+            "channel=pkg\n",
+            "",
+        ];
+        for text in unreadable {
+            assert_eq!(parse_install_marker(text), Unreadable, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn dmg_marker_in_the_same_appdir_loses_to_homebrew_evidence() {
+        // Homebrew took over the very same bundle location the DMG marker names.
+        let root = probe_dir();
+        let exe = make_bundle(root.path(), &plist(MACOS_BUNDLE_ID));
+        let bundle = macos_bundle_root(&exe).unwrap();
+        let data = probe_dir();
+        write_marker(data.path(), &marker_text(&bundle));
+        let prefix = probe_dir();
+        std::fs::create_dir_all(prefix.path().join(HOMEBREW_CASK_TOKEN)).unwrap();
+        let facts = mac_facts(
+            &exe,
+            &[prefix.path().to_path_buf()],
+            Some(data.path()),
+            MacArch::Arm64,
+        );
+        assert_eq!(facts.direct_install_evidence, Fact::Yes);
+        assert_eq!(facts.homebrew_evidence, Fact::Yes);
+        assert_eq!(classify_mac_facts(facts), Channel::Homebrew);
+        assert_eq!(classify(&mac_evidence(facts)), Channel::Homebrew);
+    }
+
+    #[test]
+    fn homebrew_custom_prefix_marker_wins_over_a_stale_dmg_record() {
+        let root = probe_dir();
+        let exe = make_bundle(root.path(), &plist(MACOS_BUNDLE_ID));
+        let data = probe_dir();
+        // A custom prefix leaves the default Caskroom folders empty; the cask's
+        // own marker is the only trace.
+        write_marker(data.path(), "channel=homebrew\n");
+        let empty = [probe_dir().path().to_path_buf()];
+        let facts = mac_facts(&exe, &empty, Some(data.path()), MacArch::Intel);
+        assert_eq!(facts.homebrew_evidence, Fact::Yes);
+        assert_eq!(classify_mac_facts(facts), Channel::Homebrew);
+    }
+
+    #[test]
+    fn stale_dmg_marker_for_another_bundle_path_is_unmanaged() {
+        let root = probe_dir();
+        let exe = make_bundle(root.path(), &plist(MACOS_BUNDLE_ID));
+        let data = probe_dir();
+        write_marker(
+            data.path(),
+            "channel=dmg\nbundle=/Applications/Agent Usage Monitor.app\n",
+        );
+        let empty = [probe_dir().path().to_path_buf()];
+        let facts = mac_facts(&exe, &empty, Some(data.path()), MacArch::Arm64);
+        assert_eq!(facts.direct_install_evidence, Fact::No);
+        assert_eq!(classify_mac_facts(facts), Channel::Unmanaged);
+    }
+
+    #[test]
+    fn duplicate_and_conflicting_marker_files_are_unreadable_on_disk() {
+        let root = probe_dir();
+        let exe = make_bundle(root.path(), &plist(MACOS_BUNDLE_ID));
+        let bundle = macos_bundle_root(&exe).unwrap();
+        let empty = [probe_dir().path().to_path_buf()];
+        for text in [
+            format!("channel=dmg\nchannel=dmg\nbundle={}\n", bundle.display()),
+            format!(
+                "channel=dmg\nchannel=homebrew\nbundle={}\n",
+                bundle.display()
+            ),
+            format!("channel=dmg\nbundle={}\nbundle=/x.app\n", bundle.display()),
+        ] {
+            let data = probe_dir();
+            write_marker(data.path(), &text);
+            assert_eq!(
+                read_install_marker(Some(data.path())),
+                InstallMarker::Unreadable
+            );
+            let facts = mac_facts(&exe, &empty, Some(data.path()), MacArch::Arm64);
+            assert_ne!(facts.direct_install_evidence, Fact::Yes);
+            assert_eq!(classify_mac_facts(facts), Channel::Unmanaged);
+        }
+    }
+
+    #[test]
+    fn production_classification_never_self_updates_on_macos_before_f9_6() {
+        let root = probe_dir();
+        let exe = make_bundle(root.path(), &plist(MACOS_BUNDLE_ID));
+        let bundle = macos_bundle_root(&exe).unwrap();
+        let data = probe_dir();
+        write_marker(data.path(), &marker_text(&bundle));
+        let empty = [probe_dir().path().to_path_buf()];
+        for arch in [MacArch::Intel, MacArch::Arm64] {
+            let facts = mac_facts(&exe, &empty, Some(data.path()), arch);
+            // Perfect DMG evidence: the evidence rules say yes, the policy says no.
+            assert_ne!(classify_mac_facts(facts), Channel::Unmanaged);
+            let production = classify(&mac_evidence(facts));
+            assert_eq!(production, Channel::Unmanaged);
+            assert!(!production.may_replace_files());
+        }
     }
 
     #[test]
@@ -691,14 +843,14 @@ mod tests {
         let cases = [
             // The recorded bundle is another location (moved or copied app).
             (marker_text(&other), Channel::Unmanaged),
-            // A Homebrew marker, even with a DMG line alongside.
+            // A Homebrew marker; a contradictory one is unreadable, never trusted.
             ("channel=homebrew\n".to_string(), Channel::Homebrew),
             (
                 format!(
                     "channel=homebrew\nchannel=dmg\nbundle={}\n",
                     bundle.display()
                 ),
-                Channel::Homebrew,
+                Channel::Unmanaged,
             ),
             // Malformed, partial, unknown channel, empty, binary.
             ("channel=dmg\n".to_string(), Channel::Unmanaged),
