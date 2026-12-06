@@ -75,19 +75,19 @@ Graphite, Bluish Dark and Light on Windows; Dark and Light on macOS.
 
 Theme, language, launch at sign-in and providers in one place.
 
-<img src="assets/settings-dark.png" width="640" alt="General settings in a dark theme on Windows and macOS: theme, language, launch at sign-in and providers">
+<img src="assets/settings-dark.png" width="800" alt="General settings in a dark theme on Windows and macOS: theme, language, launch at sign-in and providers">
 
-<img src="assets/settings-light.png" width="640" alt="General settings in the light theme on Windows and macOS">
+<img src="assets/settings-light.png" width="800" alt="General settings in the light theme on Windows and macOS">
 
 ### Notifications
 
 Warning and critical thresholds, exhausted-limit and weekly-limit alerts, and a test notification.
 
-<img src="assets/notifications.png" width="640" alt="Notification settings with thresholds and a Windows test notification, plus the macOS settings window">
+<img src="assets/notifications.png" width="800" alt="Notification settings with thresholds and a Windows test notification, plus the macOS settings window">
 
 ### Private by design
 
-<img src="assets/about.png" width="640" alt="About page with Codex and Claude connection status on Windows and macOS">
+<img src="assets/about.png" width="800" alt="About page with Codex and Claude connection status on Windows and macOS">
 
 ### Languages
 
