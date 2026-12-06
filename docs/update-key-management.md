@@ -60,3 +60,7 @@ Once per year, and before the first production release: restore `P` and `B` from
 ## 9. Development keys
 
 `T1`/`T2` are generated with the same tool, are labelled `channel: test`, are accepted only by non-release builds, and may be stored in the repository's test fixtures. A test in CI asserts that a release-profile build rejects every test-signed fixture and embeds no test public key.
+
+## 10. Implemented formats (F9.2 verifier)
+
+The verifier in `rust/agent-monitor-core/src/update/trust.rs` fixes the formats this procedure signs: the signed message is `CONTEXT ":" channel "\n" document` (exact file bytes), the detached `.sig` is `<key_id>:<128 hex>`, and `key-status.json` carries each authorised release key as `{key_id, public_key, not_before}` together with `revoked_key_ids`, `version_ceiling`, `sequence_floor`, `sequence_ceiling`, `statement_id`, `issued_at`, `valid_until`. The application embeds only `B`; `P` reaches clients through the `B`-signed statement (architecture section 18.2). The ceremony tool must use `signing_input()` from that module. `PRODUCTION_ROOT_KEYS` is empty until the ceremony; the `B` public key is added there in a reviewed commit.

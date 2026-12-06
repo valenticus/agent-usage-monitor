@@ -27,6 +27,13 @@
 - Unique transactions: `TxId` in every staging/backup name and in the journal; reuse refused; foreign leftovers are never adopted (`Journal::owns`, `leftover_action`).
 - Final API remediation: `classify_with` is private (not exported); `classify()` is the only public classifier; two `compile_fail` doctests prove the override is unreachable from outside the module. Local checks green: core 134, ui 272, bridge 3 + 1 integration, doctests 2. macOS target `cargo check` clean; macOS tests are CI-only.
 
+## Signed manifest and trust verification (F9.2.2-F9.2.4, F9.2.6, part of F9.2.7; architecture section 18)
+- Dependencies: `ed25519-dalek 2.2.0` and `sha2 0.10.9` (verify-only, minimal features), plus `semver` declared in Core (already in the lockfile via the UI). OSV audit: one advisory (RUSTSEC-2026-0620, AVX-512 backend, nightly only) not applicable to stable builds.
+- New Core modules: `manifest` (typed strict schema 1), `trust` (Ed25519 verification, key-status, domain separation, replay), `artifact` (channel to artifact, MSIX/Homebrew/Unmanaged/Unknown never select, macOS refused before F9.6), `package` (streaming size/SHA-256), `rollback` (pure anti-downgrade and `TrustState`).
+- Production trust anchors are empty (no production key exists); test keys exist only under `cfg(test)`.
+- Open for the owner: confirm that only `B` is embedded and `P` is delivered through the `B`-signed key status (documented deviation, section 18.2).
+- Not implemented (unchanged roadmap): transport, persistence of `TrustState`, file adapters, UI, signing tool, key ceremony.
+
 ## Decisions taken in F9.2 (for review)
 - `factory_defaults()` now sets the update choice on Windows as well; the old test "non-macOS factory defaults == default" became "differ only in the update choice". Other defaults are unchanged.
 - Notice-only channels (Homebrew, Unmanaged) with an unset choice get `Disabled` (no invitation, no network); only self-updating channels get `NeedsInvitation`. Closing the invitation without an answer will be stored as `Some(false)` (F9.7).

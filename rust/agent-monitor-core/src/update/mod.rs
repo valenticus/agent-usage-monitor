@@ -6,14 +6,25 @@
 //! Windows or AppKit API; native probes and adapters live in the UI crate.
 //! See `docs/f9-updater-architecture.md`.
 
+pub mod artifact;
 pub mod channel;
 pub mod consent;
 pub mod journal;
+pub mod manifest;
+pub mod package;
 pub mod paths;
 pub mod policy;
 pub mod recovery;
+pub mod rollback;
 pub mod state;
+pub mod trust;
 
+#[cfg(test)]
+mod testkit;
+#[cfg(test)]
+mod trust_tests;
+
+pub use artifact::{SelectError, SelectedArtifact, artifact_key_for, select_artifact};
 pub use channel::{
     Channel, ChannelEvidence, Fact, MacArch, MacFacts, NATIVE_MACOS_SELF_UPDATE, PackageIdentity,
     Platform, WindowsFacts, classify,
@@ -22,6 +33,11 @@ pub use consent::{UpdateConsent, update_consent};
 pub use journal::{
     BackupRecord, Journal, JournalError, JournalPhase, MAX_JOURNAL_BYTES, can_begin_transaction,
 };
+pub use manifest::{
+    Arch, Artifact, ArtifactKey, Distribution, MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES, Manifest,
+    ManifestError, Platform as ArtifactPlatform, RELEASE_URL_PREFIX, parse_release_version,
+};
+pub use package::{PackageError, PackageVerifier, verify_reader};
 pub use paths::{
     PathError, PathSnapshot, TransactionRoot, TxId, TxName, expected_backup_name,
     expected_staged_name, is_link_or_reparse,
@@ -31,4 +47,9 @@ pub use policy::{
     automatic_check_gate, retry_blocked, run_automatic_check, version_retry_blocked,
 };
 pub use recovery::{LeftoverAction, RecoveryAction, RecoveryFacts, leftover_action, recover};
+pub use rollback::{Offer, OfferInputs, OfferRejected, TrustState, evaluate_offer};
 pub use state::{FailureKind, TransitionError, UpdateEvent, UpdateState, transition};
+pub use trust::{
+    KeyId, KeyStatus, SignatureFile, SignedKind, TrustAnchors, TrustChannel, TrustError,
+    VerifiedKeyStatus, VerifiedManifest, signing_input, verify_key_status, verify_manifest,
+};

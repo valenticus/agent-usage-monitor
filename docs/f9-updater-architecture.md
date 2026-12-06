@@ -470,3 +470,53 @@ The adapters (and the dependencies they might need, for example `rustix` or `win
 - F9.4-F9.6: all race-free file operations (gate above), real adapters, real `TxId` generation, discarding foreign leftovers, symlink behaviour on real volumes (network, OneDrive/known-folder redirection, APFS firmlinks) and a race test harness.
 - F9.6: provenance beyond a marker, channel-change verification, Homebrew postflight, then enabling `NATIVE_MACOS_SELF_UPDATE`.
 - macOS tests run only in CI; the macOS target was cross-checked with `cargo check` locally.
+
+## 18. Signed manifest and trust verification (F9.2.2 to F9.2.4, F9.2.6, part of F9.2.7)
+
+Pure Core code, **verify-only**: no network, no download transport, no file installation, no UI, `APP_UPDATES_ENABLED = false`, version 0.4.1. Naming note: the owner's brief calls this sub-step "F9.2.x"; section 8 of this document lists the same work under F9.3 (manifest, signing) and the stage table is unchanged.
+
+### 18.1 Dependencies and audit
+
+| Crate | Version | Features | Licence | MSRV | Notes |
+| --- | --- | --- | --- | --- | --- |
+| `ed25519-dalek` | 2.2.0 (3.x exists; not MSRV-resolved) | `default-features = false, features = ["std"]` | BSD-3-Clause | 1.81 | Verification only: no `rand_core`, no key generation, no `fast`; weak keys and non-canonical signatures are rejected (`verify_strict`, `is_weak`). |
+| `sha2` | 0.10.9 | `default-features = false, features = ["std"]` | MIT OR Apache-2.0 | n/a | |
+| `semver` | 1.x | default | MIT OR Apache-2.0 | n/a | **Not a new package**: already a dependency of the UI crate and in `Cargo.lock`; Core now declares it too (planned in section 15). Used for the strict release-version rules. |
+
+Compiled transitive crates (checked with `cargo tree --target all`): `curve25519-dalek 4.1.3`, `curve25519-dalek-derive`, `ed25519 2.2.3`, `signature`, `digest`, `block-buffer`, `crypto-common`, `generic-array`, `typenum`, `cpufeatures`, `cfg-if`, `subtle`, `zeroize`, `fiat-crypto`. `Cargo.lock` additionally lists optional crates of those packages (`der`, `pkcs8`, `spki`, `base64ct`, `const-oid`, `rand_core`, `getrandom`) that are **not compiled** with these features. `zip` is not added (F9.5).
+
+Security audit: `cargo audit` and `cargo deny` are not installed here, so every compiled crate/version was queried against the OSV database (which includes the RustSec advisories) over `https://api.osv.dev` (only crate names and versions are sent). Result: no advisory for any of them except **RUSTSEC-2026-0620** (`curve25519-dalek` 1.1.0 to 5.0.0, AVX-512 backend): it needs a nightly compiler (4.x) with the AVX-512 backend and a CPU with `avx512ifma`; the project builds with the stable toolchain only, so it is **not affected**, and the worst case described for `ed25519-dalek` is a valid signature appearing invalid, which fails closed. The fix (5.1.0) needs `ed25519-dalek` 3.x, which does not resolve with the MSRV; revisit when the MSRV moves. Re-run the audit (`cargo audit`) in CI/release prep (F9.8).
+
+### 18.2 Trust model (D5/D8)
+
+- `B` (root) is the only embedded trust anchor (`TrustAnchors`, **empty in production until the owner's key ceremony**: every production verification fails with `NoTrustedRoot`). Test anchors can only be built under `cfg(test)`; no test key is a production anchor.
+- `B` signs `key-status.json`: `statement_id`, `issued_at`, `valid_until` (at most 400 days; policy is 120), the authorised release keys (`key_id`, `public_key`, `not_before`), `revoked_key_ids`, `version_ceiling`, `sequence_floor`, `sequence_ceiling`. The key id is **derived** from the public key (first 8 bytes of SHA-256) and checked, never trusted as stated. A key cannot be authorised and revoked in one statement.
+- `P` (release key) signs `release-manifest.json`. A manifest verifies only against a key listed in a verified, unexpired statement, not revoked there, with `published_at >= not_before`, `key_status_id <= statement_id`, and not from the future (1 h skew).
+- **Documented deviation to confirm:** sections 6.3/13 say both `P` and `B` are embedded. The implementation embeds only `B` and delivers `P` (public key plus validity) through the `B`-signed statement. Security is equivalent (`B` authorises `P` either way) and rotation/revocation of `P` needs no new binary; embedding `P` as well can be added later without a format change. Owner confirmation requested.
+- Replay and freshness: `TrustState` (persisted by the caller later) keeps the highest `statement_id`, its `issued_at` and digest, the latest local time seen, and the manifest marks. An older id, an equal id with other content, an older `issued_at` or a local clock that went backwards (> 1 h) is rejected; a clock that is too far ahead only expires the statement (fail closed). A damaged state is rejected.
+- Statement missing, expired or unverifiable means nothing is offered (`evaluate_offer` returns `MissingTrustMetadata`). The notify-only fallback of section 13.1 remains a UI/F9.7 matter.
+
+### 18.3 Signing format (one unambiguous form)
+
+Message = `CONTEXT ":" channel "\n" document-bytes`, with `CONTEXT` = `AUM-UPDATE-MANIFEST-v1` or `AUM-UPDATE-KEYSTATUS-v1` and `channel` = `production` or `test`. The document is the **exact file bytes** (no canonicalization): the verifier verifies, then parses, the same bytes. The detached signature file is one line `<key_id 16 hex>:<signature 128 hex>` plus an optional final newline (`SignatureFile`). `signing_input()` is public so the offline tool (ceremony) builds the identical message. Ed25519 pure signatures, `verify_strict`. Domain separation covers document kind and channel; the document also repeats `channel` and verification requires it to match the anchors.
+
+### 18.4 Release manifest (`release-manifest.json`, schema 1)
+
+Typed, `deny_unknown_fields`, duplicate fields rejected (serde), at most 64 KiB, no floats or negatives. Fields: `schema`, `channel`, `key_id`, `key_status_id`, `version` (strict SemVer, no build metadata, canonical spelling), `sequence` (>= 1), `published_at` (Unix seconds), `artifacts[]` (1 to 8) with `platform` (`windows`|`macos`), `arch` (`x86_64`|`arm64`), `distribution` (`installer`|`portable`|`dmg`), `name` (a validated single path component with the extension of its distribution), `url`, `size` (1 byte to 1 GiB), `sha256` (64 lowercase hex), and `revoked_versions[]` (at most 256, no duplicates, never the manifest's own version). Only four combinations exist: Windows x86_64 installer, Windows x86_64 portable, macOS x86_64 DMG, macOS arm64 DMG. Duplicate artifacts or names are rejected. The URL must equal exactly `https://github.com/valenticus/agent-usage-monitor/releases/download/v<version>/<name>`. The parser is not public: a `Manifest` exists only inside a `VerifiedManifest`.
+
+### 18.5 Artifact selection and package verification
+
+`select_artifact(&VerifiedManifest, Channel)`: Windows Installer to the setup `.exe`, Windows Portable to the `.zip`, macOS Intel/arm64 to the matching `.dmg`; `Msix`, `Homebrew`, `Unmanaged`, `Unknown` select nothing (`NotSelfUpdating`). The macOS channels are additionally refused (`NativeMacosDisabled`) while `NATIVE_MACOS_SELF_UPDATE` is false, so a hand-built channel value cannot bypass the F9.6 ban; the macOS mapping is tested through a private policy switch. A `SelectedArtifact` can only come from a verified manifest, and only it starts a `PackageVerifier`/`verify_reader` (streaming SHA-256 in 64 KiB chunks, never the whole package in memory; an over-long stream is stopped when the first extra byte arrives; short, long and hash mismatches are distinct errors).
+
+### 18.6 Anti-downgrade policy (`rollback::evaluate_offer`)
+
+Pure and fail closed. Rejects: missing manifest or statement, a manifest verified under a different statement, a damaged state, the installed version (`AlreadyCurrent`), lower versions (`Downgrade`), versions below the highest verified one (`VersionRollback`), versions above the statement's `version_ceiling`, prereleases for a stable install, versions revoked by this or any earlier manifest, sequences above the ceiling, below the floor, below the persisted mark (`SequenceRollback`) or equal with different content (`SequenceReplayConflict`). Persisted marks above the statement's ceilings are discarded, which is how a poisoned `sequence`/version recovers (section 13 rule 4). The returned `next_state` is what the caller persists. No persistence or file operation is implemented.
+
+### 18.7 Residual risks and what remains
+
+- No production keys; `PRODUCTION_ROOT_KEYS` is empty by design, so nothing can verify in a release build until the owner's ceremony (blocks F9.8, not development).
+- A compromised `P` signing before a revocation is seen, and a compromised `B`, are bounded only as described in section 13.
+- Persistence of `TrustState`, the journal-to-manifest link (journal records the target version and `tx_id`; binding to the manifest digest is F9.4), key-status/manifest fetch, redirect allow-list, the WinHTTP/macOS transports and the 20 s budget (F9.3 transport) are **not implemented**; the download transport, file adapters and UI follow the roadmap unchanged.
+- Offline signing/ceremony tool and manifest generator (`tools/`) are not written; tests sign with test keys only.
+- The 3rd-party notice for BSD-3-Clause crates (`curve25519-dalek`, `ed25519-dalek`, `subtle`) must be added with the release documentation (F9.8).
+- `cargo audit`/`cargo deny` should be run by CI or at release prep; here OSV was used.
