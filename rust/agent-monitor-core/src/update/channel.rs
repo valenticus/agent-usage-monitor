@@ -1,0 +1,465 @@
+//! Distribution-channel classification from injected evidence.
+//!
+//! Self-replacement requires **positive evidence** of a self-managed channel.
+//! Every doubt (an unknown fact, two facts that disagree) selects a less
+//! privileged channel, never a more privileged one: fail closed.
+
+use serde::{Deserialize, Serialize};
+
+/// A fact a native probe could establish, refute, or not determine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fact {
+    Yes,
+    No,
+    /// The probe failed or the situation is ambiguous. Never counts as proof.
+    Unknown,
+}
+
+impl Fact {
+    pub fn from_bool(value: bool) -> Self {
+        if value { Fact::Yes } else { Fact::No }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MacArch {
+    Intel,
+    Arm64,
+}
+
+/// Distribution channel of the running process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Channel {
+    WindowsInstaller,
+    WindowsPortable,
+    /// Microsoft Store (MSIX). Updated by the Store; no network, no replacement.
+    Msix,
+    MacDmgIntel,
+    MacDmgArm64,
+    /// Homebrew cask. Notice only; never replaced by AUM.
+    Homebrew,
+    /// Not provably self-managed (developer/QA build, unwritable folder, copied
+    /// executable, conflicting evidence). Notice only.
+    Unmanaged,
+    /// The package-identity query failed. No network, no replacement.
+    Unknown,
+}
+
+impl Channel {
+    /// Channels AUM may update by itself.
+    pub fn self_updating(self) -> bool {
+        matches!(
+            self,
+            Channel::WindowsInstaller
+                | Channel::WindowsPortable
+                | Channel::MacDmgIntel
+                | Channel::MacDmgArm64
+        )
+    }
+
+    /// Only a self-updating channel may have its files replaced.
+    pub fn may_replace_files(self) -> bool {
+        self.self_updating()
+    }
+
+    /// `Msix` and `Unknown` never contact the release server.
+    pub fn may_contact_network(self) -> bool {
+        !matches!(self, Channel::Msix | Channel::Unknown)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackageIdentity {
+    Packaged,
+    Unpackaged,
+    /// The identity query failed unexpectedly.
+    Unknown,
+}
+
+/// Windows facts, gathered by native probes next to the executable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowsFacts {
+    /// Executable file name is `agent-usage-monitor.exe`.
+    pub exe_name_ok: Fact,
+    /// Path is a build-output, `Program Files` or `WindowsApps` location.
+    pub protected_location: Fact,
+    /// The executable's folder accepts a created-and-removed probe file.
+    pub dir_writable: Fact,
+    /// The Inno uninstall key for the AUM `AppId` exists and its
+    /// `InstallLocation` is this folder.
+    pub inno_registration_matches_dir: Fact,
+    /// `unins000.exe` sits next to the executable.
+    pub uninstaller_present: Fact,
+}
+
+/// macOS facts about the running bundle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MacFacts {
+    /// Running from a `.app` bundle.
+    pub bundle_is_app: Fact,
+    /// `CFBundleIdentifier` is `com.valenticus.agent-usage-monitor`.
+    pub bundle_id_matches: Fact,
+    /// Homebrew evidence (Caskroom directory or a Homebrew install marker).
+    pub homebrew_evidence: Fact,
+    /// **Positive** evidence that this copy was installed directly from the
+    /// DMG (a provenance marker written by AUM's own updater and bound to this
+    /// bundle path). The absence of Homebrew records proves nothing: a custom
+    /// prefix or `--appdir` leaves no trace in the default Caskroom folders.
+    /// Without this fact a macOS bundle is never classified as a DMG install.
+    pub direct_install_evidence: Fact,
+    /// Path is inside App Translocation.
+    pub translocated: Fact,
+    /// Path is on a mounted volume (`/Volumes/...`, such as the DMG itself).
+    pub on_mounted_volume: Fact,
+    /// The bundle's parent folder accepts a created-and-removed probe file.
+    pub parent_writable: Fact,
+    pub arch: MacArch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    Windows(WindowsFacts),
+    MacOs(MacFacts),
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChannelEvidence {
+    pub package: PackageIdentity,
+    /// QA isolation, `--demo`, or any developer build.
+    pub dev_or_qa: bool,
+    pub platform: Platform,
+}
+
+pub fn classify(evidence: &ChannelEvidence) -> Channel {
+    match evidence.package {
+        PackageIdentity::Packaged => return Channel::Msix,
+        PackageIdentity::Unknown => return Channel::Unknown,
+        PackageIdentity::Unpackaged => {}
+    }
+    if evidence.dev_or_qa {
+        return Channel::Unmanaged;
+    }
+    match evidence.platform {
+        Platform::Windows(facts) => classify_windows(&facts),
+        Platform::MacOs(facts) => classify_macos(&facts),
+        Platform::Other => Channel::Unmanaged,
+    }
+}
+
+fn classify_windows(w: &WindowsFacts) -> Channel {
+    if w.exe_name_ok != Fact::Yes || w.protected_location != Fact::No || w.dir_writable != Fact::Yes
+    {
+        return Channel::Unmanaged;
+    }
+    match (w.inno_registration_matches_dir, w.uninstaller_present) {
+        (Fact::Yes, Fact::Yes) => Channel::WindowsInstaller,
+        (Fact::No, Fact::No) => Channel::WindowsPortable,
+        // Partial or contradictory evidence (a registration without its
+        // uninstaller, an uninstaller without its registration, any unknown).
+        _ => Channel::Unmanaged,
+    }
+}
+
+fn classify_macos(m: &MacFacts) -> Channel {
+    if m.bundle_is_app != Fact::Yes || m.bundle_id_matches != Fact::Yes {
+        return Channel::Unmanaged;
+    }
+    // Homebrew evidence always wins, even next to a direct-install marker.
+    if m.homebrew_evidence == Fact::Yes {
+        return Channel::Homebrew;
+    }
+    // Not Homebrew is not the same as DMG: both must be positively established.
+    if m.homebrew_evidence != Fact::No || m.direct_install_evidence != Fact::Yes {
+        return Channel::Unmanaged;
+    }
+    if m.translocated != Fact::No
+        || m.on_mounted_volume != Fact::No
+        || m.parent_writable != Fact::Yes
+    {
+        return Channel::Unmanaged;
+    }
+    match m.arch {
+        MacArch::Intel => Channel::MacDmgIntel,
+        MacArch::Arm64 => Channel::MacDmgArm64,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Fact::{No, Unknown, Yes};
+
+    fn win(
+        name: Fact,
+        protected: Fact,
+        writable: Fact,
+        registration: Fact,
+        uninstaller: Fact,
+    ) -> ChannelEvidence {
+        ChannelEvidence {
+            package: PackageIdentity::Unpackaged,
+            dev_or_qa: false,
+            platform: Platform::Windows(WindowsFacts {
+                exe_name_ok: name,
+                protected_location: protected,
+                dir_writable: writable,
+                inno_registration_matches_dir: registration,
+                uninstaller_present: uninstaller,
+            }),
+        }
+    }
+
+    fn mac(arch: MacArch) -> MacFacts {
+        MacFacts {
+            bundle_is_app: Yes,
+            bundle_id_matches: Yes,
+            homebrew_evidence: No,
+            direct_install_evidence: Yes,
+            translocated: No,
+            on_mounted_volume: No,
+            parent_writable: Yes,
+            arch,
+        }
+    }
+
+    fn mac_evidence(facts: MacFacts) -> ChannelEvidence {
+        ChannelEvidence {
+            package: PackageIdentity::Unpackaged,
+            dev_or_qa: false,
+            platform: Platform::MacOs(facts),
+        }
+    }
+
+    #[test]
+    fn package_identity_decides_before_any_other_evidence() {
+        let mut evidence = win(Yes, No, Yes, Yes, Yes);
+        evidence.package = PackageIdentity::Packaged;
+        assert_eq!(classify(&evidence), Channel::Msix);
+        evidence.package = PackageIdentity::Unknown;
+        assert_eq!(classify(&evidence), Channel::Unknown);
+        // A packaged process is Store even in a developer/QA context.
+        evidence.package = PackageIdentity::Packaged;
+        evidence.dev_or_qa = true;
+        assert_eq!(classify(&evidence), Channel::Msix);
+    }
+
+    #[test]
+    fn windows_matrix_requires_positive_evidence() {
+        assert_eq!(
+            classify(&win(Yes, No, Yes, Yes, Yes)),
+            Channel::WindowsInstaller
+        );
+        assert_eq!(
+            classify(&win(Yes, No, Yes, No, No)),
+            Channel::WindowsPortable
+        );
+        // Contradictory or partial Inno evidence is never Portable or Installer.
+        for (registration, uninstaller) in [(Yes, No), (No, Yes), (Yes, Unknown), (Unknown, Yes)] {
+            assert_eq!(
+                classify(&win(Yes, No, Yes, registration, uninstaller)),
+                Channel::Unmanaged,
+                "{registration:?}/{uninstaller:?}"
+            );
+        }
+        // Unknown can never prove either channel.
+        assert_eq!(
+            classify(&win(Yes, No, Yes, Unknown, Unknown)),
+            Channel::Unmanaged
+        );
+        assert_eq!(
+            classify(&win(Yes, No, Yes, No, Unknown)),
+            Channel::Unmanaged
+        );
+    }
+
+    #[test]
+    fn windows_location_and_name_rules_fail_closed() {
+        for case in [
+            win(No, No, Yes, Yes, Yes),      // renamed executable
+            win(Unknown, No, Yes, Yes, Yes), // name probe failed
+            win(Yes, Yes, Yes, No, No),      // target / Program Files / WindowsApps
+            win(Yes, Unknown, Yes, Yes, Yes),
+            win(Yes, No, No, Yes, Yes), // read-only folder
+            win(Yes, No, Unknown, No, No),
+        ] {
+            assert_eq!(classify(&case), Channel::Unmanaged);
+        }
+    }
+
+    #[test]
+    fn developer_and_qa_builds_are_unmanaged_even_with_perfect_evidence() {
+        let mut evidence = win(Yes, No, Yes, Yes, Yes);
+        evidence.dev_or_qa = true;
+        assert_eq!(classify(&evidence), Channel::Unmanaged);
+        let mut evidence = mac_evidence(mac(MacArch::Arm64));
+        evidence.dev_or_qa = true;
+        assert_eq!(classify(&evidence), Channel::Unmanaged);
+    }
+
+    #[test]
+    fn macos_dmg_channels_are_per_architecture() {
+        assert_eq!(
+            classify(&mac_evidence(mac(MacArch::Intel))),
+            Channel::MacDmgIntel
+        );
+        assert_eq!(
+            classify(&mac_evidence(mac(MacArch::Arm64))),
+            Channel::MacDmgArm64
+        );
+    }
+
+    #[test]
+    fn homebrew_evidence_wins_and_unknown_homebrew_is_not_a_dmg() {
+        let mut facts = mac(MacArch::Arm64);
+        facts.homebrew_evidence = Yes;
+        assert_eq!(classify(&mac_evidence(facts)), Channel::Homebrew);
+        // Stale Caskroom evidence is accepted: the cost is only "notice only".
+        facts.parent_writable = No;
+        assert_eq!(classify(&mac_evidence(facts)), Channel::Homebrew);
+        facts.homebrew_evidence = Unknown;
+        assert_eq!(classify(&mac_evidence(facts)), Channel::Unmanaged);
+    }
+
+    #[test]
+    fn missing_homebrew_records_never_prove_a_direct_install() {
+        // Custom prefix, custom --appdir, unreadable Caskroom: no Homebrew
+        // record exists, yet nothing proves a DMG install either.
+        for direct in [Unknown, No] {
+            let facts = MacFacts {
+                direct_install_evidence: direct,
+                ..mac(MacArch::Arm64)
+            };
+            assert_eq!(
+                classify(&mac_evidence(facts)),
+                Channel::Unmanaged,
+                "{direct:?}"
+            );
+            let facts = MacFacts {
+                direct_install_evidence: direct,
+                ..mac(MacArch::Intel)
+            };
+            assert_eq!(
+                classify(&mac_evidence(facts)),
+                Channel::Unmanaged,
+                "{direct:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn contradictory_homebrew_and_direct_evidence_resolves_to_the_safer_channel() {
+        let both = MacFacts {
+            homebrew_evidence: Yes,
+            direct_install_evidence: Yes,
+            ..mac(MacArch::Arm64)
+        };
+        assert_eq!(classify(&mac_evidence(both)), Channel::Homebrew);
+        let unreadable_with_marker = MacFacts {
+            homebrew_evidence: Unknown,
+            direct_install_evidence: Yes,
+            ..mac(MacArch::Arm64)
+        };
+        assert_eq!(
+            classify(&mac_evidence(unreadable_with_marker)),
+            Channel::Unmanaged
+        );
+    }
+
+    #[test]
+    fn macos_conditions_each_fail_closed() {
+        let base = mac(MacArch::Arm64);
+        let mut cases = Vec::new();
+        for (index, value) in [No, Unknown].into_iter().enumerate() {
+            let _ = index;
+            cases.push(MacFacts {
+                bundle_is_app: value,
+                ..base
+            });
+            cases.push(MacFacts {
+                bundle_id_matches: value,
+                ..base
+            });
+            cases.push(MacFacts {
+                parent_writable: value,
+                ..base
+            });
+            cases.push(MacFacts {
+                direct_install_evidence: value,
+                ..base
+            });
+        }
+        for value in [Yes, Unknown] {
+            cases.push(MacFacts {
+                translocated: value,
+                ..base
+            });
+            cases.push(MacFacts {
+                on_mounted_volume: value,
+                ..base
+            });
+        }
+        for facts in cases {
+            assert_eq!(
+                classify(&mac_evidence(facts)),
+                Channel::Unmanaged,
+                "{facts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_platforms_are_unmanaged() {
+        let evidence = ChannelEvidence {
+            package: PackageIdentity::Unpackaged,
+            dev_or_qa: false,
+            platform: Platform::Other,
+        };
+        assert_eq!(classify(&evidence), Channel::Unmanaged);
+    }
+
+    #[test]
+    fn only_self_updating_channels_may_replace_files() {
+        let all = [
+            Channel::WindowsInstaller,
+            Channel::WindowsPortable,
+            Channel::Msix,
+            Channel::MacDmgIntel,
+            Channel::MacDmgArm64,
+            Channel::Homebrew,
+            Channel::Unmanaged,
+            Channel::Unknown,
+        ];
+        let replaceable: Vec<_> = all.into_iter().filter(|c| c.may_replace_files()).collect();
+        assert_eq!(
+            replaceable,
+            [
+                Channel::WindowsInstaller,
+                Channel::WindowsPortable,
+                Channel::MacDmgIntel,
+                Channel::MacDmgArm64
+            ]
+        );
+        assert!(!Channel::Msix.may_contact_network());
+        assert!(!Channel::Unknown.may_contact_network());
+        assert!(Channel::Homebrew.may_contact_network());
+        assert!(Channel::Unmanaged.may_contact_network());
+        assert!(!Channel::Homebrew.may_replace_files());
+        assert!(!Channel::Unmanaged.may_replace_files());
+    }
+
+    #[test]
+    fn channel_names_are_stable_in_the_journal() {
+        assert_eq!(
+            serde_json::to_string(&Channel::MacDmgArm64).unwrap(),
+            "\"mac_dmg_arm64\""
+        );
+        assert_eq!(
+            serde_json::to_string(&Channel::WindowsInstaller).unwrap(),
+            "\"windows_installer\""
+        );
+    }
+}

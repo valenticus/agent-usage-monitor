@@ -39,6 +39,7 @@ mod settings;
 mod theme;
 mod tray;
 mod tray_menu;
+mod update_channel;
 mod update_checker;
 mod winrt;
 
@@ -1455,7 +1456,7 @@ fn validate_synthetic_settings(path: &Path, fixture: &Path) -> Result<(), &'stat
         || settings.claude_enabled
         || settings.claude_cli_refresh_enabled
         || settings.macos_claude_bridge_enabled
-        || settings.automatic_update_checks_enabled
+        || settings.update_checks_requested()
         || settings.alerts_enabled
     {
         return Err("synthetic_settings_required");
@@ -1746,7 +1747,7 @@ fn main() -> Result<(), slint::PlatformError> {
             || !qa_settings.alerts_enabled
             || qa_settings.claude_cli_refresh_enabled
             || qa_settings.macos_claude_bridge_enabled
-            || qa_settings.automatic_update_checks_enabled
+            || qa_settings.update_checks_requested()
             || (
                 qa_settings.warning_threshold,
                 qa_settings.critical_threshold,
@@ -2366,9 +2367,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let labels = lock_locale(&locale).settings();
     settings_window.set_update_auto_label(labels.update_auto.into());
     settings_window.set_update_auto_description(labels.update_auto_description.into());
-    settings_window.set_automatic_update_checks_enabled(
-        lock_settings(&config).automatic_update_checks_enabled,
-    );
+    settings_window
+        .set_automatic_update_checks_enabled(lock_settings(&config).update_checks_requested());
     settings_window
         .set_update_check_available(update_display_distribution.can_offer_github_update());
     settings_window.set_updates_ui_visible(update_checker::APP_UPDATES_ENABLED);
@@ -2404,8 +2404,8 @@ fn main() -> Result<(), slint::PlatformError> {
         );
         move || {
             save_setting_change(&context, |settings| {
-                settings.automatic_update_checks_enabled =
-                    !settings.automatic_update_checks_enabled;
+                let enabled = !settings.update_checks_requested();
+                settings.set_update_checks_choice(enabled);
             })
         }
     });
@@ -2455,66 +2455,48 @@ fn main() -> Result<(), slint::PlatformError> {
             slint::TimerMode::Repeated,
             Duration::from_secs(60),
             move || {
-                let due = {
-                    let settings = lock_settings(&update_config);
-                    settings.automatic_update_checks_enabled
-                        && update_checker::automatic_check_due(
-                            now_unix(),
-                            settings.last_update_check_success_unix,
-                            settings.last_automatic_update_check_attempt_unix,
-                        )
-                };
-                if due {
-                    record_automatic_check_attempt(
-                        &update_config,
-                        &update_settings_path,
-                        &settings_sender,
-                    );
-                    request_update_check(
-                        panel.clone(),
-                        state.clone(),
-                        in_flight.clone(),
-                        update_distribution,
-                        locale.clone(),
-                        Some((
-                            update_config.clone(),
-                            update_settings_path.clone(),
-                            settings_sender.clone(),
-                        )),
-                    );
-                }
+                run_gated_automatic_check(
+                    &update_config,
+                    &update_settings_path,
+                    &settings_sender,
+                    || {
+                        request_update_check(
+                            panel.clone(),
+                            state.clone(),
+                            in_flight.clone(),
+                            update_distribution,
+                            locale.clone(),
+                            Some((
+                                update_config.clone(),
+                                update_settings_path.clone(),
+                                settings_sender.clone(),
+                            )),
+                        );
+                    },
+                );
             },
         );
         slint::Timer::single_shot(Duration::from_secs(3), {
             move || {
-                let due = {
-                    let settings = lock_settings(&startup_config);
-                    settings.automatic_update_checks_enabled
-                        && update_checker::automatic_check_due(
-                            now_unix(),
-                            settings.last_update_check_success_unix,
-                            settings.last_automatic_update_check_attempt_unix,
-                        )
-                };
-                if due {
-                    record_automatic_check_attempt(
-                        &startup_config,
-                        &startup_settings_path,
-                        &startup_settings_sender,
-                    );
-                    request_update_check(
-                        startup_panel,
-                        startup_state,
-                        startup_in_flight,
-                        update_distribution,
-                        startup_locale,
-                        Some((
-                            startup_config,
-                            startup_settings_path,
-                            startup_settings_sender,
-                        )),
-                    );
-                }
+                run_gated_automatic_check(
+                    &startup_config.clone(),
+                    &startup_settings_path.clone(),
+                    &startup_settings_sender.clone(),
+                    move || {
+                        request_update_check(
+                            startup_panel,
+                            startup_state,
+                            startup_in_flight,
+                            update_distribution,
+                            startup_locale,
+                            Some((
+                                startup_config,
+                                startup_settings_path,
+                                startup_settings_sender,
+                            )),
+                        );
+                    },
+                );
             }
         });
     }
@@ -5159,7 +5141,7 @@ fn update_settings_window(
     }
     window.set_update_auto_label(labels.update_auto.into());
     window.set_update_auto_description(labels.update_auto_description.into());
-    window.set_automatic_update_checks_enabled(settings.automatic_update_checks_enabled);
+    window.set_automatic_update_checks_enabled(settings.update_checks_requested());
     window.set_update_release_label(labels.update_release.into());
     window.set_about_version(format!("{}  {}", labels.version, env!("CARGO_PKG_VERSION")).into());
     window.set_about_author(format!("{}  Valentyn Fetisov", labels.author).into());
@@ -5359,11 +5341,14 @@ fn set_update_status(status: UpdateStatus) {
     }
 }
 
+/// Persists the attempt time. Returns whether it reached the settings file; the
+/// in-memory value is updated either way so a failing store cannot cause a new
+/// request on every timer tick.
 fn record_automatic_check_attempt(
     config: &SharedSettings,
     path: &Path,
     sender: &watch::Sender<AppSettings>,
-) {
+) -> bool {
     let _mutation = settings_mutation_guard();
     let mut settings = lock_settings(config);
     settings.last_automatic_update_check_attempt_unix = Some(now_unix());
@@ -5372,9 +5357,51 @@ fn record_automatic_check_attempt(
         *current = settings.clone();
     }
     let _ = sender.send(settings);
-    if let Err(error) = save_result {
+    if let Err(error) = &save_result {
         eprintln!("Could not persist automatic update check attempt: {error}");
     }
+    save_result.is_ok()
+}
+
+/// One automatic check through the shared fail-closed gate (Windows and
+/// macOS): the user must have asked for checks, the settings store must be
+/// healthy and writable, the schedule must be due, and the attempt time must be
+/// saved **before** the request is made.
+fn run_gated_automatic_check(
+    config: &SharedSettings,
+    path: &Path,
+    sender: &watch::Sender<AppSettings>,
+    request: impl FnOnce(),
+) {
+    use agent_usage_monitor_core::update::{StorageHealth, UpdateConsent, run_automatic_check};
+    let (consent, due) = {
+        let settings = lock_settings(config);
+        (
+            if settings.update_checks_requested() {
+                UpdateConsent::Enabled
+            } else {
+                UpdateConsent::Disabled
+            },
+            update_checker::automatic_check_due(
+                now_unix(),
+                settings.last_update_check_success_unix,
+                settings.last_automatic_update_check_attempt_unix,
+            ),
+        )
+    };
+    // The storage probe touches the disk, so it runs only when a check is due.
+    let storage = if consent == UpdateConsent::Enabled && due {
+        update_channel::storage_health(path)
+    } else {
+        StorageHealth::Writable
+    };
+    let _ = run_automatic_check(
+        consent,
+        storage,
+        due,
+        || record_automatic_check_attempt(config, path, sender),
+        request,
+    );
 }
 
 fn settings_mutation_guard() -> std::sync::MutexGuard<'static, ()> {
@@ -7000,6 +7027,78 @@ mod tests {
                 .abs()
                 < 0.1
         );
+    }
+
+    fn gated_run(path: &Path, settings: AppSettings) -> (bool, AppSettings) {
+        let config: SharedSettings = Arc::new(Mutex::new(settings.clone()));
+        let (sender, _receiver) = watch::channel(settings);
+        let requested = std::cell::Cell::new(false);
+        run_gated_automatic_check(&config, path, &sender, || requested.set(true));
+        let after = config.lock().unwrap().clone();
+        (requested.get(), after)
+    }
+
+    fn wants_checks() -> AppSettings {
+        let mut settings = AppSettings::default();
+        settings.set_update_checks_choice(true);
+        settings
+    }
+
+    #[test]
+    fn automatic_check_persists_its_timestamp_before_the_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        settings::save(&path, &wants_checks()).unwrap();
+        let (requested, after) = gated_run(&path, wants_checks());
+        assert!(requested);
+        assert!(after.last_automatic_update_check_attempt_unix.is_some());
+        let on_disk = settings::load(&path).unwrap();
+        assert_eq!(
+            on_disk.last_automatic_update_check_attempt_unix,
+            after.last_automatic_update_check_attempt_unix
+        );
+    }
+
+    #[test]
+    fn automatic_check_is_blocked_by_every_unsafe_store() {
+        let dir = tempfile::tempdir().unwrap();
+        // No persistent storage.
+        let (requested, after) = gated_run(Path::new(""), wants_checks());
+        assert!(!requested);
+        assert_eq!(after.last_automatic_update_check_attempt_unix, None);
+        // Corrupt settings file: the file must stay untouched.
+        let corrupt = dir.path().join("corrupt.json");
+        std::fs::write(&corrupt, b"{broken").unwrap();
+        let (requested, _) = gated_run(&corrupt, wants_checks());
+        assert!(!requested);
+        assert_eq!(std::fs::read(&corrupt).unwrap(), b"{broken");
+        // Settings folder that is really a file.
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        let (requested, _) = gated_run(&file.join("settings.json"), wants_checks());
+        assert!(!requested);
+    }
+
+    #[test]
+    fn automatic_check_needs_consent_and_a_due_schedule() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        // Never chosen (legacy profile), or explicitly refused.
+        for settings in [AppSettings::default(), {
+            let mut refused = AppSettings::default();
+            refused.set_update_checks_choice(false);
+            refused
+        }] {
+            let (requested, after) = gated_run(&path, settings);
+            assert!(!requested);
+            assert_eq!(after.last_automatic_update_check_attempt_unix, None);
+        }
+        assert!(!path.exists(), "a blocked check writes nothing");
+        // Attempted a moment ago: not due.
+        let mut recent = wants_checks();
+        recent.last_automatic_update_check_attempt_unix = Some(now_unix());
+        let (requested, _) = gated_run(&path, recent);
+        assert!(!requested);
     }
 
     #[test]
@@ -9057,7 +9156,7 @@ mod tests {
         let update_checks = thread::spawn(move || {
             let _mutation = settings_mutation_guard();
             let mut updated = lock_settings(&update_settings);
-            updated.automatic_update_checks_enabled = true;
+            updated.set_update_checks_choice(true);
             settings::save(&update_path, &updated).unwrap();
             *update_settings.lock().unwrap() = updated;
         });
