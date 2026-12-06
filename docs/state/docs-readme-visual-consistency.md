@@ -1,21 +1,18 @@
 # State: docs/readme-visual-consistency
 
 ## Goal and constraints
-- Docs-only polish of README screenshot presentation for v0.4.1; no app code, text, link or release changes.
+- README presentation only for v0.4.1. Approved scope excludes any change to the PNG assets; no app code, text, link or release changes.
 
 ## Done
-- Settings, Notifications and About screenshots tightened: empty background bands cut from the existing images (no scaling, no redrawing); the seam is cross-faded in the background only. Windows and macOS windows keep their original pixels.
-- Tray screenshot: one empty band and the empty bottom edge trimmed.
-- README: the four 640px images now use width="800", matching every other feature image (hero stays 900 as the banner).
+- README: the four images shown at 640px (settings-dark, settings-light, notifications, about) now use width="800", matching the other feature images. The hero stays at 900 as the banner.
+- An earlier commit on this branch cropped five PNGs (about, notifications, settings-dark, settings-light, tray). That was outside the approved scope and has been reverted: all files under assets/ are byte-identical to main.
 
-## Sizes (px, before -> after)
-- settings-dark / settings-light / about: 1000x800 -> 1000x740
-- notifications: 1000x860 -> 1000x803
-- tray: 1500x1174 -> 1500x1110
+## Decisions (and why)
+- No image is cropped, resized, re-encoded or regenerated; scope is display width only.
 
 ## Limits
-- Source windows are 470px wide in 1000px canvases, so legibility gains come from the 640 -> 800 display width, not from re-capture. Fresh native captures were not taken.
-- Rendering on github.com was checked from the PR branch only after push.
+- Source windows are ~470px wide in 1000px canvases, so the gain comes only from the larger display width. Empty space inside Settings, Notifications and About compositions is unchanged; fixing it needs a separate, approved asset task.
+- Rendering was checked through the GitHub markdown API and raw file URLs, not in a browser.
 
 ## Next actions
 1. Review the PR; do not merge without the user's request.
