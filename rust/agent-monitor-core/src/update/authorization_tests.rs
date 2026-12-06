@@ -48,16 +48,12 @@ fn release(id: u64) -> Release {
     }
 }
 
-fn ctx(state: &TrustState) -> Current<'_> {
+fn ctx(state: &TrustState) -> Current {
     current(state)
 }
 
-fn at(state: &TrustState, now_unix: i64, channel: Channel) -> Current<'_> {
-    Current {
-        state,
-        now_unix,
-        channel,
-    }
+fn at(state: &TrustState, now_unix: i64, channel: Channel) -> Current {
+    Current::for_test(state, now_unix, channel)
 }
 
 /// The state after the newer statement `id` was accepted.

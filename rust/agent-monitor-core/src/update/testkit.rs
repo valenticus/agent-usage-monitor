@@ -132,12 +132,8 @@ pub fn status_for(manifest: &VerifiedManifest) -> VerifiedKeyStatus {
 }
 
 /// A fresh context: `state`, the test clock and the Windows installer channel.
-pub fn current(state: &TrustState) -> Current<'_> {
-    Current {
-        state,
-        now_unix: NOW,
-        channel: Channel::WindowsInstaller,
-    }
+pub fn current(state: &TrustState) -> Current {
+    Current::for_test(state, NOW, Channel::WindowsInstaller)
 }
 
 /// The offer for installed version 0.5.0 on the Windows installer channel.

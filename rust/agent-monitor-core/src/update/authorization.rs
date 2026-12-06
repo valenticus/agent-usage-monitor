@@ -93,7 +93,7 @@
 //! ```compile_fail
 //! // A package verifier cannot be built from a raw `Artifact`.
 //! use agent_usage_monitor_core::update::{Artifact, PackageVerifier};
-//! fn f(a: &Artifact, c: &agent_usage_monitor_core::update::Current<'_>) {
+//! fn f(a: &Artifact, c: &agent_usage_monitor_core::update::Current) {
 //!     let _ = PackageVerifier::new(a, c);
 //! }
 //! ```
@@ -105,15 +105,61 @@ use super::manifest::Artifact;
 use super::rollback::TrustState;
 use super::trust::CLOCK_SKEW_SECONDS;
 
-/// What the caller knows right now. It confers no authority by itself; it is
-/// the input of every freshness check.
-#[derive(Debug, Clone, Copy)]
-pub struct Current<'a> {
-    /// The persisted trust state, freshly loaded.
-    pub state: &'a TrustState,
-    pub now_unix: i64,
-    /// The distribution channel classified again right now.
-    pub channel: Channel,
+/// What is known **right now**: the persisted trust state as loaded from the
+/// store, the clock and the freshly classified channel. It is the input of
+/// every freshness check.
+///
+/// It cannot be assembled from arbitrary parts: the fields are private and the
+/// only production source is `TrustStore::current`, which reads the persisted
+/// state (so a hand-built or remembered snapshot cannot stand in for it).
+/// `TrustStore::is_current` tells whether the store still holds the generation
+/// this value was read from.
+#[derive(Debug, Clone)]
+pub struct Current {
+    state: TrustState,
+    now_unix: i64,
+    channel: Channel,
+    generation: u64,
+}
+
+impl Current {
+    /// Only the store (and, in tests, the test kit) builds one.
+    pub(super) fn from_store(
+        state: TrustState,
+        generation: u64,
+        now_unix: i64,
+        channel: Channel,
+    ) -> Self {
+        Current {
+            state,
+            now_unix,
+            channel,
+            generation,
+        }
+    }
+
+    /// Test-only constructor (`cfg(test)`: absent from every non-test build).
+    #[cfg(test)]
+    pub(super) fn for_test(state: &TrustState, now_unix: i64, channel: Channel) -> Self {
+        Current::from_store(state.clone(), 0, now_unix, channel)
+    }
+
+    pub fn state(&self) -> &TrustState {
+        &self.state
+    }
+
+    pub fn now_unix(&self) -> i64 {
+        self.now_unix
+    }
+
+    pub fn channel(&self) -> Channel {
+        self.channel
+    }
+
+    /// The store generation this value was read from.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,8 +206,8 @@ struct Binding {
 }
 
 impl Binding {
-    fn ensure_current(&self, current: &Current<'_>) -> Result<(), AuthorizationError> {
-        let state = current.state;
+    fn ensure_current(&self, current: &Current) -> Result<(), AuthorizationError> {
+        let state = &current.state;
         state
             .validate()
             .map_err(|_| AuthorizationError::InvalidState)?;
@@ -290,14 +336,14 @@ impl AuthorizedOffer {
     }
 
     /// Re-checks the offer against the current trust state, clock and channel.
-    pub fn ensure_current(&self, current: &Current<'_>) -> Result<(), AuthorizationError> {
+    pub fn ensure_current(&self, current: &Current) -> Result<(), AuthorizationError> {
         self.binding.ensure_current(current)
     }
 
     /// The artifact of the offer's channel, after a fresh check.
     pub fn authorize_artifact(
         &self,
-        current: &Current<'_>,
+        current: &Current,
     ) -> Result<AuthorizedArtifact, AuthorizationError> {
         self.ensure_current(current)?;
         let artifact = super::artifact::select_in(&self.artifacts, self.binding.channel)
@@ -329,7 +375,7 @@ impl AuthorizedArtifact {
         self.binding.channel
     }
 
-    pub fn ensure_current(&self, current: &Current<'_>) -> Result<(), AuthorizationError> {
+    pub fn ensure_current(&self, current: &Current) -> Result<(), AuthorizationError> {
         self.binding.ensure_current(current)
     }
 
@@ -353,7 +399,7 @@ impl PackageBinding {
         &self.artifact
     }
 
-    pub(super) fn ensure_current(&self, current: &Current<'_>) -> Result<(), AuthorizationError> {
+    pub(super) fn ensure_current(&self, current: &Current) -> Result<(), AuthorizationError> {
         self.binding.ensure_current(current)
     }
 
@@ -390,7 +436,7 @@ impl VerifiedPackage {
         self.binding.channel
     }
 
-    pub fn ensure_current(&self, current: &Current<'_>) -> Result<(), AuthorizationError> {
+    pub fn ensure_current(&self, current: &Current) -> Result<(), AuthorizationError> {
         self.binding.ensure_current(current)
     }
 }

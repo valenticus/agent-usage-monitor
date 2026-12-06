@@ -1,15 +1,19 @@
 //! Platform-independent core of the application updater (F-9 Phase 2).
 //!
-//! F9.2 foundation only: channel classification, the update state machine, the
-//! automatic-check policy, the transaction journal and pure recovery logic. It
-//! performs **no network access, no cryptography and no UI work**, and uses no
-//! Windows or AppKit API; native probes and adapters live in the UI crate.
+//! Channel classification, the update state machine, the automatic-check policy,
+//! the transaction journal and recovery, signed-manifest trust verification, the
+//! typed authorization chain, the persistent `TrustStore`, and the transport
+//! contract with the download orchestration. The core uses no Windows or AppKit
+//! API and performs no network I/O itself: the platform adapters implement the
+//! one-hop `Transport` in the UI crate. Updates stay off (`APP_UPDATES_ENABLED`
+//! is false) and nothing here installs a package.
 //! See `docs/f9-updater-architecture.md`.
-
 pub mod artifact;
 pub mod authorization;
 pub mod channel;
+pub mod clock;
 pub mod consent;
+pub mod download;
 pub mod journal;
 pub mod manifest;
 pub mod package;
@@ -18,6 +22,8 @@ pub mod policy;
 pub mod recovery;
 pub mod rollback;
 pub mod state;
+pub mod store;
+pub mod transport;
 pub mod trust;
 
 #[cfg(test)]
@@ -39,7 +45,12 @@ pub use channel::{
     Channel, ChannelEvidence, Fact, MacArch, MacFacts, NATIVE_MACOS_SELF_UPDATE, PackageIdentity,
     Platform, WindowsFacts, classify,
 };
+pub use clock::{Clock, SystemClock};
 pub use consent::{UpdateConsent, update_consent};
+pub use download::{
+    CheckError, CheckPermit, DOWNLOAD_BUDGET, DownloadError, METADATA_BUDGET, Progress,
+    STALL_LIMIT, UpdateEnv, check_for_update, download_package,
+};
 pub use journal::{
     BackupRecord, Journal, JournalError, JournalPhase, MAX_JOURNAL_BYTES, can_begin_transaction,
 };
@@ -59,6 +70,11 @@ pub use policy::{
 pub use recovery::{LeftoverAction, RecoveryAction, RecoveryFacts, leftover_action, recover};
 pub use rollback::{OfferInputs, OfferRejected, TrustState, evaluate_offer};
 pub use state::{FailureKind, TransitionError, UpdateEvent, UpdateState, transition};
+pub use store::{Loaded, StoreError, TrustStore, ensure_not_older};
+pub use transport::{
+    CancelFlag, Fetcher, Limits, MAX_REDIRECTS, REDIRECT_HOSTS, REQUEST_HOSTS, Response, Timeouts,
+    Transport, TransportError, TrustDocument, UpdateUrl,
+};
 pub use trust::{
     KeyId, KeyStatus, SignatureFile, SignedKind, TrustAnchors, TrustChannel, TrustError,
     VerifiedKeyStatus, VerifiedManifest, signing_input, verify_key_status, verify_manifest,

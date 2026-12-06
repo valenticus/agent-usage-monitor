@@ -52,6 +52,16 @@ F9.1 Аудит наявного механізму; F9.2 Спільне ядр�
 - Every authorization is bound to manifest digest, key-status digest/id, expiry, key, target, sequence and channel and re-checked against `Current { state, now_unix, channel }` at every use (also in `PackageVerifier::finish`). F9.4-F9.6 must call `VerifiedPackage::ensure_current` right before replacing files (acceptance gate).
 - Tests: new `update/authorization_tests.rs` (11 tests) + 10 `compile_fail` doctests; existing package/offer tests moved to the chain. Core `update::` tests 149.
 - Flaky `codex::tests::cancellation_kills_child_and_returns_cancelled_error` investigated, not changed: panic at `codex.rs:707` ("descendant did not start", 40 s budget for the PowerShell descendant under full parallel load). Runs on this machine: full default failed 2 times on bf3df23 (before this round), then 3 full default runs: pass, pass, FAIL (same panic); alone 5/5 pass; full `--test-threads=4` pass (2/2 recorded this round, 1/1 before). CI has not shown it.
+## Acceptance of the verify-only core
+- Verify-only core at HEAD `d040889` accepted by the owner after an independent audit (491 tests passed). Record kept here; the accepted components (TTL 365 days, B/P model, authorization chain, TrustState rules, PackageVerifier terminal failure, manifest/status binding) are not rewritten.
+
+## F9.2 third sub-step: persistent TrustState, transport, package download (architecture section 22)
+- Added without new dependencies: `update::{clock, store, transport, download}` in Core; `transport_winhttp.rs` (Windows) and `transport_macos.rs` (system curl; compiles and tests on every OS) in the UI crate, unused until F9.3.
+- `TrustStore`: atomic, CAS generation, lock file, anti-rollback (`ensure_not_older`), fail-closed on damage, authoritative `Current` (owned, no public constructor).
+- `Fetcher`/`UpdateUrl`: https-only allow-list, redirect validation (max 5), size/length/budget/stall limits with an injected clock, cancel; GitHub API never used.
+- `check_for_update` (needs `CheckPermit`) and `download_package` (needs `AuthorizedArtifact`, `.part` file, on-the-fly SHA-256, re-authorization at start and end, cleanup on every error). No extraction, launch or install.
+- Tests: core `update::` now 247 in the full run (new: clock/store/transport/download), UI 277 (+2 `#[ignore]` live smoke tests run once by hand: WinHTTP and `curl.exe` against the public v0.4.1 `SHA256SUMS.txt`), doctests 12. macOS target `cargo check` clean (existing warnings only).
+- Limits / not verified: real macOS curl runtime and real-network conditions (proxy, captive portal, VPN, rate limits) are CI/manual QA items; deleting the state file resets that installation's protection (documented); `TrustStore` location and wiring belong to F9.3.
 ## Decisions taken in F9.2 (for review)
 - `factory_defaults()` now sets the update choice on Windows as well; the old test "non-macOS factory defaults == default" became "differ only in the update choice". Other defaults are unchanged.
 - Notice-only channels (Homebrew, Unmanaged) with an unset choice get `Disabled` (no invitation, no network); only self-updating channels get `NeedsInvitation`. Closing the invitation without an answer will be stored as `Some(false)` (F9.7).
@@ -65,7 +75,7 @@ F9.1 Аудит наявного механізму; F9.2 Спільне ядр�
 ## Remaining in F9.2 / next
 1. Review of this branch, CI results of the four jobs.
 2. F9.2 follow-up if wanted: wiring `detect()` into About text without enabling checks (needs UI scope).
-3. Remaining in F9.2: download transport (WinHTTP/macOS), persistence of `TrustState`, release tooling and key ceremony; then F9.3 interface and notifications, F9.4 Windows Installer, F9.5 Windows Portable, F9.6 macOS, F9.7 Store and Homebrew notices, F9.8 integration and release.
+3. Remaining in F9.2: release tooling (manifest generator, offline signing tool) and key ceremony; wiring of the store and transport belongs to F9.3; then F9.3 interface and notifications, F9.4 Windows Installer, F9.5 Windows Portable, F9.6 macOS, F9.7 Store and Homebrew notices, F9.8 integration and release.
 
 ## Git state
-- Base `origin/main` 6cf697d; branch `feat/v0.5.0-updater`. Commits: docs finalize (8ccdaba), F9.2 foundation (9b97def), audit remediation (8f65381), remediation round 2 (9ac5e5f, test fixes 206e879 and 77f132b), classifier override made private (final API remediation), signed manifest and trust (5ab59a0), trust hardening (e8ab881), manifest binding (bf3df23), authorized artifact verification (ix(update): enforce authorized artifact verification). Draft PR, not merged.
+- Base `origin/main` 6cf697d; branch `feat/v0.5.0-updater`. Commits: docs finalize (8ccdaba), F9.2 foundation (9b97def), audit remediation (8f65381), remediation round 2 (9ac5e5f, test fixes 206e879 and 77f132b), classifier override made private (final API remediation), signed manifest and trust (5ab59a0), trust hardening (e8ab881), manifest binding (bf3df23), authorized artifact verification (d040889), persistent trust state, transport and package download (next commit). Draft PR, not merged.

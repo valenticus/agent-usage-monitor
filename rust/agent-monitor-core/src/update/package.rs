@@ -60,7 +60,7 @@ impl PackageVerifier {
     /// `current` first, so a stale `AuthorizedArtifact` cannot start one.
     pub fn new(
         authorized: &AuthorizedArtifact,
-        current: &Current<'_>,
+        current: &Current,
     ) -> Result<Self, AuthorizationError> {
         authorized.ensure_current(current)?;
         let binding = authorized.binding_snapshot();
@@ -108,7 +108,7 @@ impl PackageVerifier {
     /// declared number of bytes, whose SHA-256 matches **and** whose
     /// authorization is still current (a download can outlive the key-status
     /// or be overtaken by a newer statement).
-    pub fn finish(mut self, current: &Current<'_>) -> Result<VerifiedPackage, PackageError> {
+    pub fn finish(mut self, current: &Current) -> Result<VerifiedPackage, PackageError> {
         if let Some(error) = self.failed.take() {
             return Err(error);
         }
@@ -129,7 +129,7 @@ impl PackageVerifier {
 /// [`PackageVerifier`]; there is no variant without an authorization.
 pub fn verify_reader<R: Read>(
     authorized: &AuthorizedArtifact,
-    current: &Current<'_>,
+    current: &Current,
     mut reader: R,
 ) -> Result<VerifiedPackage, PackageError> {
     let mut verifier =

@@ -37,6 +37,9 @@ mod packaged;
 mod provider_icons;
 mod settings;
 mod theme;
+mod transport_macos;
+#[cfg(windows)]
+mod transport_winhttp;
 mod tray;
 mod tray_menu;
 mod update_channel;
