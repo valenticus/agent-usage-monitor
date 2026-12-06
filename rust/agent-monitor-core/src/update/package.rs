@@ -1,16 +1,21 @@
-//! Streaming verification of a downloaded package against the **verified**
-//! manifest: expected size and SHA-256, without holding the package in memory.
+//! Streaming verification of a downloaded package against the **authorized**
+//! artifact: expected size and SHA-256, without holding the package in memory.
 //!
-//! The expectations come only from a [`SelectedArtifact`] (which exists only
-//! for a signature-verified manifest). A package that is too long is rejected
-//! as soon as the extra byte arrives, so a hostile server cannot make the
-//! updater read or hash more than the declared size.
+//! The expectations come only from an [`AuthorizedArtifact`], which exists only
+//! after `evaluate_offer` succeeded and was re-checked against the current
+//! trust state; there is no constructor from a raw artifact and no other
+//! production entry point ([`verify_reader`] goes through the same checks). A
+//! successful run yields a [`VerifiedPackage`]. A package that is too long is
+//! rejected as soon as the extra byte arrives, so a hostile server cannot make
+//! the updater read or hash more than the declared size.
 
 use std::io::Read;
 
 use sha2::{Digest, Sha256};
 
-use super::artifact::SelectedArtifact;
+use super::authorization::{
+    AuthorizationError, AuthorizedArtifact, Current, PackageBinding, VerifiedPackage,
+};
 
 const CHUNK: usize = 64 * 1024;
 
@@ -22,6 +27,8 @@ pub enum PackageError {
     TooShort,
     HashMismatch,
     Io(std::io::ErrorKind),
+    /// The authorization was no longer current when it was used.
+    Authorization(AuthorizationError),
 }
 
 impl std::fmt::Display for PackageError {
@@ -40,6 +47,7 @@ impl std::error::Error for PackageError {}
 /// the hash, and `finish` can never return success. A new attempt needs a new
 /// verifier.
 pub struct PackageVerifier {
+    binding: PackageBinding,
     expected_size: u64,
     expected_sha256: [u8; 32],
     seen: u64,
@@ -48,15 +56,26 @@ pub struct PackageVerifier {
 }
 
 impl PackageVerifier {
-    pub fn new(selected: &SelectedArtifact<'_>) -> Self {
-        let artifact = selected.artifact();
-        PackageVerifier {
-            expected_size: artifact.size,
-            expected_sha256: artifact.sha256,
+    /// Starts a verification. The authorization is re-checked against
+    /// `current` first, so a stale `AuthorizedArtifact` cannot start one.
+    pub fn new(
+        authorized: &AuthorizedArtifact,
+        current: &Current<'_>,
+    ) -> Result<Self, AuthorizationError> {
+        authorized.ensure_current(current)?;
+        let binding = authorized.binding_snapshot();
+        let (expected_size, expected_sha256) = {
+            let artifact = binding.artifact();
+            (artifact.size, artifact.sha256)
+        };
+        Ok(PackageVerifier {
+            binding,
+            expected_size,
+            expected_sha256,
             seen: 0,
             hasher: Sha256::new(),
             failed: None,
-        }
+        })
     }
 
     /// True once any error occurred; it never becomes false again.
@@ -86,8 +105,10 @@ impl PackageVerifier {
     }
 
     /// Success only for a verifier that never failed, received exactly the
-    /// declared number of bytes and whose SHA-256 matches.
-    pub fn finish(mut self) -> Result<(), PackageError> {
+    /// declared number of bytes, whose SHA-256 matches **and** whose
+    /// authorization is still current (a download can outlive the key-status
+    /// or be overtaken by a newer statement).
+    pub fn finish(mut self, current: &Current<'_>) -> Result<VerifiedPackage, PackageError> {
         if let Some(error) = self.failed.take() {
             return Err(error);
         }
@@ -97,16 +118,22 @@ impl PackageVerifier {
         if self.hasher.finalize().as_slice() != self.expected_sha256 {
             return Err(PackageError::HashMismatch);
         }
-        Ok(())
+        self.binding
+            .ensure_current(current)
+            .map_err(PackageError::Authorization)?;
+        Ok(self.binding.into_verified())
     }
 }
 
-/// Verifies everything a reader yields, in 64 KiB chunks.
+/// Verifies everything a reader yields, in 64 KiB chunks. Same checks as
+/// [`PackageVerifier`]; there is no variant without an authorization.
 pub fn verify_reader<R: Read>(
-    selected: &SelectedArtifact<'_>,
+    authorized: &AuthorizedArtifact,
+    current: &Current<'_>,
     mut reader: R,
-) -> Result<(), PackageError> {
-    let mut verifier = PackageVerifier::new(selected);
+) -> Result<VerifiedPackage, PackageError> {
+    let mut verifier =
+        PackageVerifier::new(authorized, current).map_err(PackageError::Authorization)?;
     let mut buffer = vec![0u8; CHUNK];
     loop {
         let read = match reader.read(&mut buffer) {
@@ -117,5 +144,5 @@ pub fn verify_reader<R: Read>(
         };
         verifier.update(&buffer[..read])?;
     }
-    verifier.finish()
+    verifier.finish(current)
 }

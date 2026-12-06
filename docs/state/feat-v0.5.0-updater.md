@@ -47,6 +47,11 @@
 
 ## Roadmap (approved, final)
 F9.1 Аудит наявного механізму; F9.2 Спільне ядро оновлень та безпека; F9.3 Інтерфейс та сповіщення; F9.4 Windows Installer; F9.5 Windows Portable; F9.6 macOS Intel та ARM64; F9.7 Microsoft Store та Homebrew; F9.8 Інтеграційне тестування та реліз.
+## Trust remediation round 3 (audit of bf3df23: P1 replay bypass via artifact/package API; architecture section 21)
+- New typed chain: `evaluate_offer` -> `AuthorizedOffer` -> `authorize_artifact` -> `AuthorizedArtifact` -> `PackageVerifier`/`verify_reader` -> `VerifiedPackage`. Private fields, no serde, constructors invisible outside `update`; `Offer`, `SelectedArtifact`, `select_artifact` are no longer public; `OfferInputs` gained `channel`.
+- Every authorization is bound to manifest digest, key-status digest/id, expiry, key, target, sequence and channel and re-checked against `Current { state, now_unix, channel }` at every use (also in `PackageVerifier::finish`). F9.4-F9.6 must call `VerifiedPackage::ensure_current` right before replacing files (acceptance gate).
+- Tests: new `update/authorization_tests.rs` (11 tests) + 10 `compile_fail` doctests; existing package/offer tests moved to the chain. Core `update::` tests 149.
+- Flaky `codex::tests::cancellation_kills_child_and_returns_cancelled_error` investigated, not changed: panic at `codex.rs:707` ("descendant did not start", 40 s budget for the PowerShell descendant under full parallel load). Runs on this machine: full default failed 2 times on bf3df23 (before this round), then 3 full default runs: pass, pass, FAIL (same panic); alone 5/5 pass; full `--test-threads=4` pass (2/2 recorded this round, 1/1 before). CI has not shown it.
 ## Decisions taken in F9.2 (for review)
 - `factory_defaults()` now sets the update choice on Windows as well; the old test "non-macOS factory defaults == default" became "differ only in the update choice". Other defaults are unchanged.
 - Notice-only channels (Homebrew, Unmanaged) with an unset choice get `Disabled` (no invitation, no network); only self-updating channels get `NeedsInvitation`. Closing the invitation without an answer will be stored as `Some(false)` (F9.7).
@@ -63,4 +68,4 @@ F9.1 Аудит наявного механізму; F9.2 Спільне ядр�
 3. Remaining in F9.2: download transport (WinHTTP/macOS), persistence of `TrustState`, release tooling and key ceremony; then F9.3 interface and notifications, F9.4 Windows Installer, F9.5 Windows Portable, F9.6 macOS, F9.7 Store and Homebrew notices, F9.8 integration and release.
 
 ## Git state
-- Base `origin/main` 6cf697d; branch `feat/v0.5.0-updater`. Commits: docs finalize (8ccdaba), F9.2 foundation (9b97def), audit remediation (8f65381), remediation round 2 (9ac5e5f, test fixes 206e879 and 77f132b), classifier override made private (final API remediation), signed manifest and trust (5ab59a0), trust hardening (e8ab881), manifest binding (ix(update): bind manifests to current trust status). Draft PR, not merged.
+- Base `origin/main` 6cf697d; branch `feat/v0.5.0-updater`. Commits: docs finalize (8ccdaba), F9.2 foundation (9b97def), audit remediation (8f65381), remediation round 2 (9ac5e5f, test fixes 206e879 and 77f132b), classifier override made private (final API remediation), signed manifest and trust (5ab59a0), trust hardening (e8ab881), manifest binding (bf3df23), authorized artifact verification (ix(update): enforce authorized artifact verification). Draft PR, not merged.

@@ -5,6 +5,8 @@
 
 use serde_json::{Value, json};
 
+use super::authorization::AuthorizedOffer;
+use super::channel::Channel;
 use super::rollback::{OfferInputs, OfferRejected, TrustState, evaluate_offer};
 use super::testkit::*;
 use super::trust::{
@@ -36,9 +38,10 @@ fn evaluate(
     state: &TrustState,
     status: &VerifiedKeyStatus,
     manifest: &VerifiedManifest,
-) -> Result<super::rollback::Offer, OfferRejected> {
+) -> Result<AuthorizedOffer, OfferRejected> {
     evaluate_offer(OfferInputs {
         current: "0.5.0",
+        channel: Channel::WindowsInstaller,
         manifest: Some(manifest),
         status: Some(status),
         state,
@@ -174,8 +177,8 @@ fn a_strictly_newer_statement_recovers_poisoned_marks() {
     // The release issued with that statement is offered.
     let m = manifest(6, &n1, |_| {}).unwrap();
     let offer = evaluate(&state, &n1, &m).unwrap();
-    assert_eq!(offer.next_state.sequence_high, 10);
-    assert_eq!(offer.next_state.version_high.as_deref(), Some("0.5.1"));
+    assert_eq!(offer.next_state().sequence_high, 10);
+    assert_eq!(offer.next_state().version_high.as_deref(), Some("0.5.1"));
 }
 
 #[test]
@@ -208,6 +211,7 @@ fn recovery_does_not_allow_a_downgrade() {
     let at = |current: &str| {
         evaluate_offer(OfferInputs {
             current,
+            channel: Channel::WindowsInstaller,
             manifest: Some(&m),
             status: Some(&n1),
             state: &state,
@@ -226,7 +230,8 @@ fn recovery_does_not_resurrect_revoked_keys_or_versions() {
     let first = manifest(5, &n, |_| {}).unwrap();
     let mut state = evaluate(&TrustState::default(), &n, &first)
         .unwrap()
-        .next_state;
+        .next_state()
+        .clone();
     assert_eq!(state.revoked_versions, vec!["0.5.0".to_string()]);
     let revoking = status(6, |v| {
         v["release_keys"] = json!([
@@ -304,6 +309,6 @@ fn an_authorised_recovery_followed_by_the_current_release_is_allowed() {
     let m = manifest(6, &n1, |_| {}).unwrap();
     let offer = evaluate(&state, &n1, &m).unwrap();
     // Persisting the result and evaluating again is stable.
-    let again = evaluate(&offer.next_state, &n1, &m).unwrap();
-    assert_eq!(again.next_state, offer.next_state);
+    let again = evaluate(offer.next_state(), &n1, &m).unwrap();
+    assert_eq!(again.next_state(), offer.next_state());
 }

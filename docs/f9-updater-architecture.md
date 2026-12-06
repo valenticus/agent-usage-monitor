@@ -509,7 +509,7 @@ Typed, `deny_unknown_fields`, duplicate fields rejected (serde), at most 64 KiB,
 
 ### 18.5 Artifact selection and package verification
 
-`select_artifact(&VerifiedManifest, Channel)`: Windows Installer to the setup `.exe`, Windows Portable to the `.zip`, macOS Intel/arm64 to the matching `.dmg`; `Msix`, `Homebrew`, `Unmanaged`, `Unknown` select nothing (`NotSelfUpdating`). The macOS channels are additionally refused (`NativeMacosDisabled`) while `NATIVE_MACOS_SELF_UPDATE` is false, so a hand-built channel value cannot bypass the F9.6 ban; the macOS mapping is tested through a private policy switch. A `SelectedArtifact` can only come from a verified manifest, and only it starts a `PackageVerifier`/`verify_reader` (streaming SHA-256 in 64 KiB chunks, never the whole package in memory; an over-long stream is stopped when the first extra byte arrives; short, long and hash mismatches are distinct errors).
+(crate-private since remediation round 3, section 21; formerly `select_artifact(&VerifiedManifest, Channel)`): Windows Installer to the setup `.exe`, Windows Portable to the `.zip`, macOS Intel/arm64 to the matching `.dmg`; `Msix`, `Homebrew`, `Unmanaged`, `Unknown` select nothing (`NotSelfUpdating`). The macOS channels are additionally refused (`NativeMacosDisabled`) while `NATIVE_MACOS_SELF_UPDATE` is false, so a hand-built channel value cannot bypass the F9.6 ban; the macOS mapping is tested through a private policy switch. An `AuthorizedArtifact` can only come from an `AuthorizedOffer` (section 21) and only it starts a `PackageVerifier`/`verify_reader` (streaming SHA-256 in 64 KiB chunks, never the whole package in memory; an over-long stream is stopped when the first extra byte arrives; short, long and hash mismatches are distinct errors).
 
 ### 18.6 Anti-downgrade policy (`rollback::evaluate_offer`)
 
@@ -539,3 +539,44 @@ Pure and fail closed. Rejects: missing manifest or statement, a manifest verifie
 - **Recovery of the high-water marks (P2):** `accept_status` lowers `sequence_high` / `manifest_digest` (above the signed `sequence_ceiling`) and `version_high` (above the signed `version_ceiling`) **only** when it accepts a statement with a strictly higher `statement_id`, signed by the root key `B`. The same id with the identical digest is idempotent and changes nothing (it does not reset the marks again; the fail-closed block stays until a newer statement arrives); the same id with another digest and any lower id are `StatusReplay`. Revoked key ids are only ever added to; revoked versions are never forgotten; recovery does not touch the installed-version checks, so it cannot enable a downgrade, and manifests of older releases stay rejected by the binding above.
 - **Tests:** `update/binding_tests.rs` (manifest N + statement N allowed; N + N+1, N+1 + N, replaced digest, reuse of an old manifest after the state moved on or after recovery; idempotence; N+1 -> N; same id with another digest; recovery without downgrade; revoked keys and versions survive recovery; repeated recovery still rejects old and above-ceiling manifests). Two existing tests were adjusted to the stricter rules (`trust_tests`: a manifest naming an older id is now `StatusIdMismatch`; poisoned-state recovery now starts from an older statement id).
 - **Not changed:** TTL 365 days, `PackageVerifier` terminal failure, the B/P model, manifest format, Ed25519 verification, artifact selection, `APP_UPDATES_ENABLED = false`, version 0.4.1, no production keys, no new dependencies, no transport/UI/installer/file adapters.
+
+## 21. Trust remediation, round 3: typed authorization chain (audit: 1 x P1, replay protection bypass through the artifact/package API)
+
+**Finding.** `select_artifact(&VerifiedManifest, Channel)` and `PackageVerifier::new(&SelectedArtifact)` / `verify_reader` accepted a `VerifiedManifest` that had never passed `evaluate_offer`; an old (replayed) manifest could therefore reach package verification without the replay, rollback and revocation checks.
+
+**New public chain** (module `update::authorization`, all fields private, no `Deserialize`/`Default`/`Serialize`, no public constructor):
+
+```text
+VerifiedKeyStatus + VerifiedManifest
+  -> evaluate_offer(OfferInputs { current, channel, manifest, status, state, now_unix })
+  -> AuthorizedOffer                       (issued only by evaluate_offer; constructor pub(super))
+  -> AuthorizedOffer::authorize_artifact(&Current)
+  -> AuthorizedArtifact                    (the one artifact of the offer's channel)
+  -> PackageVerifier::new(&AuthorizedArtifact, &Current) / verify_reader(.., &Current, reader)
+  -> PackageVerifier::finish(&Current) -> VerifiedPackage
+```
+
+- Removed from the public surface: `Offer` (public fields), `SelectedArtifact`, `select_artifact`. Artifact selection is `pub(super) select_in` and is called only by `authorize_artifact`; the macOS ban (`NATIVE_MACOS_SELF_UPDATE`) stays inside it. `PackageVerifier::new` takes no raw `Artifact`; `verify_reader` has no unauthorised variant (the old signature was replaced, not duplicated). Re-exports checked: `update::{AuthorizedOffer, AuthorizedArtifact, VerifiedPackage, AuthorizationError, Current}` are exported; `Offer` and `SelectedArtifact` are not. Ten `compile_fail` doctests in uthorization.rs guard this (struct literal, `issue`, missing `select_artifact`/`Offer`/`SelectedArtifact`, raw `Artifact` into `verify_reader`/`PackageVerifier`, no `DeserializeOwned` for the three types).
+- Test helpers live in `update/testkit.rs` under `cfg(test)` only; they call the same public chain.
+
+**Freshness.** Each authorization carries a binding: manifest digest, key-status digest and `statement_id`, status `valid_until`, signing key id, target version, sequence and the distribution channel. `Current { state, now_unix, channel }` is what the caller knows now (freshly loaded `TrustState`, the clock, a freshly classified channel). `ensure_current` (offer, artifact, package) and `PackageVerifier::new`/`finish` refuse with `AuthorizationError`:
+
+| Cause | Error |
+| --- | --- |
+| channel differs from the offer's | `ChannelChanged` |
+| clock earlier than a time already seen | `ClockRolledBack` |
+| key-status expired (`now >= valid_until`) | `StatementExpired` |
+| another/newer statement id or digest accepted | `StatementSuperseded` |
+| signing key revoked | `KeyRevoked` |
+| target version revoked | `VersionRevoked` |
+| a later sequence/manifest or higher version accepted | `OfferSuperseded` |
+| malformed state | `InvalidState` |
+| channel never replaces files / macOS before F9.6 / no artifact | `Select(..)` |
+
+The state may be the one from before the offer was persisted or the one after it (`next_state`), never one that moved past it. A download that started while the authorization was current is checked again in `finish`.
+
+**Obligation for F9.4-F9.6 (acceptance gate).** Before any file is replaced - and again after every wait (user confirmation, helper start) - an adapter must call `VerifiedPackage::ensure_current` with a freshly loaded `TrustState`, the current time and a freshly detected channel, and abort on any error. Persistence of `TrustState` and the adapters are not part of F9.2.
+
+**Not changed:** TTL 365 days, the B/P model, manifest format and verification, recovery rules, `APP_UPDATES_ENABLED = false`, version 0.4.1, dependencies, roadmap, UI, installer, transport.
+
+**Flaky test (investigation only, no Codex change).** `codex::tests::cancellation_kills_child_and_returns_cancelled_error` panics at `codex.rs:707` with "mock app-server descendant did not start": the fixture waits 40 s for its PowerShell descendant to create a marker file, and in a full parallel run (about 47 s of heavy tests incl. other shell-spawning tests) that start-up can exceed the budget. It passes alone (5 of 5, about 1.3 s) and with `--test-threads=4`; the cancellation logic itself is not what fails. The test is not changed or disabled; see the state file for the run log.

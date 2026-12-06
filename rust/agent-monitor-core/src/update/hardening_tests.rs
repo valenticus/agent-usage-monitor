@@ -4,7 +4,7 @@
 
 use serde_json::{Value, json};
 
-use super::artifact::select_artifact;
+use super::authorization::AuthorizedOffer;
 use super::channel::Channel;
 use super::package::{PackageError, PackageVerifier, verify_reader};
 use super::rollback::{OfferInputs, OfferRejected, TrustState, evaluate_offer};
@@ -175,9 +175,10 @@ fn offer(
     state: &TrustState,
     status: &VerifiedKeyStatus,
     manifest: &VerifiedManifest,
-) -> Result<super::rollback::Offer, OfferRejected> {
+) -> Result<AuthorizedOffer, OfferRejected> {
     evaluate_offer(OfferInputs {
         current: "0.5.0",
+        channel: Channel::WindowsInstaller,
         manifest: Some(manifest),
         status: Some(status),
         state,
@@ -267,6 +268,7 @@ fn a_status_that_expired_since_verification_is_rejected_at_evaluation() {
     let at = |now| {
         evaluate_offer(OfferInputs {
             current: "0.5.0",
+            channel: Channel::WindowsInstaller,
             manifest: Some(&manifest),
             status: Some(&status),
             state: &state,
@@ -285,6 +287,7 @@ fn a_status_that_expired_since_verification_is_rejected_at_evaluation() {
     assert_eq!(
         evaluate_offer(OfferInputs {
             current: "0.5.0",
+            channel: Channel::WindowsInstaller,
             manifest: Some(&manifest),
             status: Some(&status),
             state: &seen,
@@ -384,7 +387,7 @@ fn high_water_marks_never_go_down_and_failures_change_nothing() {
     let status = statement(5);
     let manifest = manifest_for(&status);
     let first = offer(&TrustState::default(), &status, &manifest).unwrap();
-    let state = first.next_state;
+    let state = first.next_state().clone();
     assert_eq!(state.sequence_high, 10);
     assert_eq!(state.version_high.as_deref(), Some("0.5.1"));
 
@@ -448,63 +451,67 @@ fn selected_manifest() -> VerifiedManifest {
 #[test]
 fn an_exact_package_without_errors_succeeds() {
     let manifest = selected_manifest();
-    let selected = select_artifact(&manifest, Channel::WindowsInstaller).unwrap();
-    let mut verifier = PackageVerifier::new(&selected);
+    let (selected, state) = authorized(&manifest);
+    let cur = current(&state);
+    let mut verifier = PackageVerifier::new(&selected, &cur).unwrap();
     verifier.update(PACKAGE).unwrap();
     assert!(!verifier.is_failed());
-    assert_eq!(verifier.finish(), Ok(()));
-    assert_eq!(verify_reader(&selected, PACKAGE), Ok(()));
+    assert!(verifier.finish(&cur).is_ok());
+    assert!(verify_reader(&selected, &cur, PACKAGE).is_ok());
 }
 
 #[test]
 fn an_extra_chunk_is_terminal_and_finish_cannot_succeed() {
     let manifest = selected_manifest();
-    let selected = select_artifact(&manifest, Channel::WindowsInstaller).unwrap();
+    let (selected, state) = authorized(&manifest);
+    let cur = current(&state);
     // The exact package, then one extra byte, then an ignored error, then finish.
-    let mut verifier = PackageVerifier::new(&selected);
+    let mut verifier = PackageVerifier::new(&selected, &cur).unwrap();
     verifier.update(PACKAGE).unwrap();
     assert_eq!(verifier.update(b"x"), Err(PackageError::TooLong));
     assert!(verifier.is_failed());
     // The caller ignores the error and finishes: still a failure.
-    assert_eq!(verifier.finish(), Err(PackageError::TooLong));
+    assert_eq!(verifier.finish(&cur), Err(PackageError::TooLong));
 }
 
 #[test]
 fn after_an_error_no_later_update_restores_a_valid_state() {
     let manifest = selected_manifest();
-    let selected = select_artifact(&manifest, Channel::WindowsInstaller).unwrap();
+    let (selected, state) = authorized(&manifest);
+    let cur = current(&state);
     // Over-long first chunk: the whole package plus one byte in one call.
     let mut long = PACKAGE.to_vec();
     long.push(0);
-    let mut verifier = PackageVerifier::new(&selected);
+    let mut verifier = PackageVerifier::new(&selected, &cur).unwrap();
     assert_eq!(verifier.update(&long), Err(PackageError::TooLong));
     // Later updates keep failing with the first error, even an empty one or
     // one that would complete the package if the verifier were still valid.
     assert_eq!(verifier.update(b""), Err(PackageError::TooLong));
     assert_eq!(verifier.update(PACKAGE), Err(PackageError::TooLong));
     assert_eq!(verifier.update(&PACKAGE[..1]), Err(PackageError::TooLong));
-    assert_eq!(verifier.finish(), Err(PackageError::TooLong));
+    assert_eq!(verifier.finish(&cur), Err(PackageError::TooLong));
 
     // Several errors in a row report the first cause only.
-    let mut verifier = PackageVerifier::new(&selected);
+    let mut verifier = PackageVerifier::new(&selected, &cur).unwrap();
     verifier.update(&PACKAGE[..5]).unwrap();
     assert_eq!(verifier.update(&[0; 4096]), Err(PackageError::TooLong));
     for _ in 0..3 {
         assert_eq!(verifier.update(&[1]), Err(PackageError::TooLong));
     }
-    assert_eq!(verifier.finish(), Err(PackageError::TooLong));
+    assert_eq!(verifier.finish(&cur), Err(PackageError::TooLong));
 
     // Starting over needs a new verifier, which works.
-    let mut fresh = PackageVerifier::new(&selected);
+    let mut fresh = PackageVerifier::new(&selected, &cur).unwrap();
     fresh.update(PACKAGE).unwrap();
-    assert_eq!(fresh.finish(), Ok(()));
+    assert!(fresh.finish(&cur).is_ok());
 }
 
 #[test]
 fn an_overflowing_length_is_a_terminal_failure_too() {
     let manifest = selected_manifest();
-    let selected = select_artifact(&manifest, Channel::WindowsInstaller).unwrap();
-    let mut verifier = PackageVerifier::new(&selected);
+    let (selected, state) = authorized(&manifest);
+    let cur = current(&state);
+    let mut verifier = PackageVerifier::new(&selected, &cur).unwrap();
     verifier.update(&PACKAGE[..3]).unwrap();
     // The checked addition and the size limit both end in TooLong.
     assert_eq!(
@@ -512,36 +519,37 @@ fn an_overflowing_length_is_a_terminal_failure_too() {
         Err(PackageError::TooLong)
     );
     assert_eq!(verifier.update(&PACKAGE[3..]), Err(PackageError::TooLong));
-    assert_eq!(verifier.finish(), Err(PackageError::TooLong));
+    assert_eq!(verifier.finish(&cur), Err(PackageError::TooLong));
 }
 
 #[test]
 fn truncated_oversized_and_wrongly_hashed_streams_fail_through_every_path() {
     let manifest = selected_manifest();
-    let selected = select_artifact(&manifest, Channel::WindowsInstaller).unwrap();
+    let (selected, state) = authorized(&manifest);
+    let cur = current(&state);
     // Truncated.
-    let mut verifier = PackageVerifier::new(&selected);
+    let mut verifier = PackageVerifier::new(&selected, &cur).unwrap();
     verifier.update(&PACKAGE[..PACKAGE.len() - 1]).unwrap();
-    assert_eq!(verifier.finish(), Err(PackageError::TooShort));
+    assert_eq!(verifier.finish(&cur), Err(PackageError::TooShort));
     assert_eq!(
-        verify_reader(&selected, &PACKAGE[..PACKAGE.len() - 1]),
+        verify_reader(&selected, &cur, &PACKAGE[..PACKAGE.len() - 1]),
         Err(PackageError::TooShort)
     );
     // Oversized.
     let mut oversized = PACKAGE.to_vec();
     oversized.extend_from_slice(b"tail");
     assert_eq!(
-        verify_reader(&selected, &oversized[..]),
+        verify_reader(&selected, &cur, &oversized[..]),
         Err(PackageError::TooLong)
     );
     // Right size, wrong content (wrong SHA-256).
     let mut wrong = PACKAGE.to_vec();
     wrong[3] ^= 0x40;
-    let mut verifier = PackageVerifier::new(&selected);
+    let mut verifier = PackageVerifier::new(&selected, &cur).unwrap();
     verifier.update(&wrong).unwrap();
-    assert_eq!(verifier.finish(), Err(PackageError::HashMismatch));
+    assert_eq!(verifier.finish(&cur), Err(PackageError::HashMismatch));
     assert_eq!(
-        verify_reader(&selected, &wrong[..]),
+        verify_reader(&selected, &cur, &wrong[..]),
         Err(PackageError::HashMismatch)
     );
 }

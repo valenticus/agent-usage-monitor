@@ -7,6 +7,7 @@
 //! See `docs/f9-updater-architecture.md`.
 
 pub mod artifact;
+pub mod authorization;
 pub mod channel;
 pub mod consent;
 pub mod journal;
@@ -20,6 +21,8 @@ pub mod state;
 pub mod trust;
 
 #[cfg(test)]
+mod authorization_tests;
+#[cfg(test)]
 mod binding_tests;
 #[cfg(test)]
 mod hardening_tests;
@@ -28,7 +31,10 @@ mod testkit;
 #[cfg(test)]
 mod trust_tests;
 
-pub use artifact::{SelectError, SelectedArtifact, artifact_key_for, select_artifact};
+pub use artifact::{SelectError, artifact_key_for};
+pub use authorization::{
+    AuthorizationError, AuthorizedArtifact, AuthorizedOffer, Current, VerifiedPackage,
+};
 pub use channel::{
     Channel, ChannelEvidence, Fact, MacArch, MacFacts, NATIVE_MACOS_SELF_UPDATE, PackageIdentity,
     Platform, WindowsFacts, classify,
@@ -51,7 +57,7 @@ pub use policy::{
     automatic_check_gate, retry_blocked, run_automatic_check, version_retry_blocked,
 };
 pub use recovery::{LeftoverAction, RecoveryAction, RecoveryFacts, leftover_action, recover};
-pub use rollback::{Offer, OfferInputs, OfferRejected, TrustState, evaluate_offer};
+pub use rollback::{OfferInputs, OfferRejected, TrustState, evaluate_offer};
 pub use state::{FailureKind, TransitionError, UpdateEvent, UpdateState, transition};
 pub use trust::{
     KeyId, KeyStatus, SignatureFile, SignedKind, TrustAnchors, TrustChannel, TrustError,

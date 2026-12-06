@@ -5,11 +5,12 @@
 use ed25519_dalek::Signer;
 use serde_json::{Value, json};
 
-use super::artifact::{SelectError, select_artifact};
+use super::artifact::{SelectError, select_in};
+use super::authorization::AuthorizedOffer;
 use super::channel::Channel;
 use super::manifest::ManifestError;
 use super::package::{PackageError, PackageVerifier, verify_reader};
-use super::rollback::{Offer, OfferInputs, OfferRejected, TrustState, evaluate_offer};
+use super::rollback::{OfferInputs, OfferRejected, TrustState, evaluate_offer};
 use super::testkit::*;
 use super::trust::{
     SignatureFile, SignedKind, TrustAnchors, TrustChannel, TrustError, VerifiedKeyStatus,
@@ -51,9 +52,10 @@ fn offer(
     status: &VerifiedKeyStatus,
     manifest: &VerifiedManifest,
     state: &TrustState,
-) -> Result<Offer, OfferRejected> {
+) -> Result<AuthorizedOffer, OfferRejected> {
     evaluate_offer(OfferInputs {
         current,
+        channel: Channel::WindowsInstaller,
         manifest: Some(manifest),
         status: Some(status),
         state,
@@ -73,11 +75,11 @@ fn a_valid_chain_verifies_end_to_end() {
     let (status, manifest) = verified_manifest();
     assert_eq!(manifest.manifest().version.to_string(), "0.5.1");
     let offer = offer("0.5.0", &status, &manifest, &TrustState::default()).unwrap();
-    assert_eq!(offer.target.to_string(), "0.5.1");
-    assert_eq!(offer.sequence, 10);
-    assert!(offer.current_revoked, "0.5.0 is listed as revoked");
-    assert_eq!(offer.next_state.sequence_high, 10);
-    assert_eq!(offer.next_state.statement_id, 5);
+    assert_eq!(offer.target().to_string(), "0.5.1");
+    assert_eq!(offer.sequence(), 10);
+    assert!(offer.current_revoked(), "0.5.0 is listed as revoked");
+    assert_eq!(offer.next_state().sequence_high, 10);
+    assert_eq!(offer.next_state().statement_id, 5);
 }
 
 #[test]
@@ -641,7 +643,7 @@ fn size_hash_and_count_limits_are_enforced() {
 fn each_confirmed_channel_gets_exactly_its_artifact() {
     let (_, manifest) = verified_manifest();
     let name = |channel| {
-        select_artifact(&manifest, channel).map(|s| s.artifact().name.as_str().to_string())
+        select_in(&manifest.manifest().artifacts, channel).map(|a| a.name.as_str().to_string())
     };
     assert_eq!(
         name(Channel::WindowsInstaller).unwrap(),
@@ -671,7 +673,7 @@ fn macos_artifacts_are_not_selectable_in_production_before_f9_6() {
     let (_, manifest) = verified_manifest();
     for channel in [Channel::MacDmgIntel, Channel::MacDmgArm64] {
         assert_eq!(
-            select_artifact(&manifest, channel).err(),
+            select_in(&manifest.manifest().artifacts, channel).err(),
             Some(SelectError::NativeMacosDisabled)
         );
     }
@@ -688,10 +690,10 @@ fn a_manifest_without_the_channels_artifact_selects_nothing() {
     )]))
     .unwrap();
     assert_eq!(
-        select_artifact(&manifest, Channel::WindowsInstaller).err(),
+        select_in(&manifest.manifest().artifacts, Channel::WindowsInstaller).err(),
         Some(SelectError::NoArtifact)
     );
-    assert!(select_artifact(&manifest, Channel::WindowsPortable).is_ok());
+    assert!(select_in(&manifest.manifest().artifacts, Channel::WindowsPortable).is_ok());
 }
 
 // --------------------------------------------------- package verification
@@ -703,58 +705,63 @@ fn manifest_for_package(edit: impl FnOnce(&mut Value)) -> VerifiedManifest {
 #[test]
 fn a_matching_package_verifies_in_chunks_and_from_a_reader() {
     let manifest = manifest_for_package(|_| {});
-    let selected = select_artifact(&manifest, Channel::WindowsInstaller).unwrap();
-    verify_reader(&selected, PACKAGE).unwrap();
-    let mut verifier = PackageVerifier::new(&selected);
+    let (selected, state) = authorized(&manifest);
+    let cur = current(&state);
+    verify_reader(&selected, &cur, PACKAGE).unwrap();
+    let mut verifier = PackageVerifier::new(&selected, &cur).unwrap();
     for chunk in PACKAGE.chunks(3) {
         verifier.update(chunk).unwrap();
     }
-    verifier.finish().unwrap();
+    verifier.finish(&cur).unwrap();
 }
 
 #[test]
 fn a_corrupt_short_long_or_wrongly_hashed_package_is_rejected() {
     let manifest = manifest_for_package(|_| {});
-    let selected = select_artifact(&manifest, Channel::WindowsInstaller).unwrap();
+    let (selected, state) = authorized(&manifest);
+    let cur = current(&state);
     let mut corrupt = PACKAGE.to_vec();
     corrupt[0] ^= 1;
     assert_eq!(
-        verify_reader(&selected, &corrupt[..]),
+        verify_reader(&selected, &cur, &corrupt[..]),
         Err(PackageError::HashMismatch)
     );
     assert_eq!(
-        verify_reader(&selected, &PACKAGE[..PACKAGE.len() - 1]),
+        verify_reader(&selected, &cur, &PACKAGE[..PACKAGE.len() - 1]),
         Err(PackageError::TooShort)
     );
     assert_eq!(
-        verify_reader(&selected, &b""[..]),
+        verify_reader(&selected, &cur, &b""[..]),
         Err(PackageError::TooShort)
     );
     let mut long = PACKAGE.to_vec();
     long.push(0);
     assert_eq!(
-        verify_reader(&selected, &long[..]),
+        verify_reader(&selected, &cur, &long[..]),
         Err(PackageError::TooLong)
     );
 
     let manifest = manifest_for_package(|v| {
         v["artifacts"][0]["sha256"] = json!(sha_hex(b"something else"));
     });
-    let selected = select_artifact(&manifest, Channel::WindowsInstaller).unwrap();
+    let (selected, state) = authorized(&manifest);
+    let cur = current(&state);
     assert_eq!(
-        verify_reader(&selected, PACKAGE),
+        verify_reader(&selected, &cur, PACKAGE),
         Err(PackageError::HashMismatch)
     );
     let manifest = manifest_for_package(|v| v["artifacts"][0]["size"] = json!(5));
-    let selected = select_artifact(&manifest, Channel::WindowsInstaller).unwrap();
+    let (selected, state) = authorized(&manifest);
+    let cur = current(&state);
     assert_eq!(
-        verify_reader(&selected, PACKAGE),
+        verify_reader(&selected, &cur, PACKAGE),
         Err(PackageError::TooLong)
     );
     let manifest = manifest_for_package(|v| v["artifacts"][0]["size"] = json!(500));
-    let selected = select_artifact(&manifest, Channel::WindowsInstaller).unwrap();
+    let (selected, state) = authorized(&manifest);
+    let cur = current(&state);
     assert_eq!(
-        verify_reader(&selected, PACKAGE),
+        verify_reader(&selected, &cur, PACKAGE),
         Err(PackageError::TooShort)
     );
 }
@@ -770,10 +777,11 @@ fn an_endless_stream_is_stopped_at_the_declared_size() {
         }
     }
     let manifest = manifest_for_package(|_| {});
-    let selected = select_artifact(&manifest, Channel::WindowsInstaller).unwrap();
+    let (selected, state) = authorized(&manifest);
+    let cur = current(&state);
     let mut reader = Endless(0);
     assert_eq!(
-        verify_reader(&selected, &mut reader),
+        verify_reader(&selected, &cur, &mut reader),
         Err(PackageError::TooLong)
     );
     assert!(reader.0 <= 64 * 1024, "stopped within the first chunk");
@@ -788,9 +796,10 @@ fn a_read_error_is_reported_not_swallowed() {
         }
     }
     let manifest = manifest_for_package(|_| {});
-    let selected = select_artifact(&manifest, Channel::WindowsInstaller).unwrap();
+    let (selected, state) = authorized(&manifest);
+    let cur = current(&state);
     assert_eq!(
-        verify_reader(&selected, Broken),
+        verify_reader(&selected, &cur, Broken),
         Err(PackageError::Io(std::io::ErrorKind::ConnectionReset))
     );
 }
@@ -802,7 +811,7 @@ fn offer_with(
     state: &TrustState,
     manifest_edit: impl FnOnce(&mut Value),
     status_edit: impl FnOnce(&mut Value),
-) -> Result<Offer, OfferRejected> {
+) -> Result<AuthorizedOffer, OfferRejected> {
     let (sdoc, ssig) = status_with(status_edit);
     let status = verify_key_status(&sdoc, &ssig, &anchors(), NOW, &TrustState::default()).unwrap();
     let (mdoc, msig) = manifest_with(manifest_edit);
@@ -846,7 +855,7 @@ fn downgrade_and_equal_versions_are_rejected() {
 fn sequence_rollback_replay_floor_and_ceiling_are_enforced() {
     let (status, manifest) = verified_manifest();
     let first = offer("0.5.0", &status, &manifest, &TrustState::default()).unwrap();
-    let state = first.next_state;
+    let state = first.next_state().clone();
     assert!(offer("0.5.0", &status, &manifest, &state).is_ok());
     assert_eq!(
         offer_with(
@@ -863,7 +872,7 @@ fn sequence_rollback_replay_floor_and_ceiling_are_enforced() {
         Some(OfferRejected::SequenceRollback)
     );
     let next = offer_with("0.5.0", &state, |v| v["sequence"] = json!(11), |_| {}).unwrap();
-    assert_eq!(next.next_state.sequence_high, 11);
+    assert_eq!(next.next_state().sequence_high, 11);
     assert_eq!(
         offer_with(
             "0.5.0",
@@ -893,7 +902,7 @@ fn sequence_rollback_replay_floor_and_ceiling_are_enforced() {
         ..state.clone()
     };
     let recovered = offer_with("0.5.0", &poisoned, |_| {}, |_| {}).unwrap();
-    assert_eq!(recovered.next_state.sequence_high, 10);
+    assert_eq!(recovered.next_state().sequence_high, 10);
 }
 
 #[test]
@@ -934,7 +943,7 @@ fn version_ceiling_version_rollback_and_revocations_are_enforced() {
     );
     let accepted = offer_with("0.5.0", &none, |_| {}, |_| {}).unwrap();
     assert_eq!(
-        accepted.next_state.revoked_versions,
+        accepted.next_state().revoked_versions,
         vec!["0.5.0".to_string()]
     );
 }
@@ -947,6 +956,7 @@ fn missing_or_inconsistent_trust_metadata_fails_closed() {
         assert_eq!(
             evaluate_offer(OfferInputs {
                 current: "0.5.0",
+                channel: Channel::WindowsInstaller,
                 manifest: m,
                 status: s,
                 state: &state,
@@ -984,7 +994,8 @@ fn the_persisted_state_round_trips_and_rejects_unknown_fields() {
     let (status, manifest) = verified_manifest();
     let next = offer("0.5.0", &status, &manifest, &TrustState::default())
         .unwrap()
-        .next_state;
+        .next_state()
+        .clone();
     next.validate().unwrap();
     let text = serde_json::to_string(&next).unwrap();
     let back: TrustState = serde_json::from_str(&text).unwrap();

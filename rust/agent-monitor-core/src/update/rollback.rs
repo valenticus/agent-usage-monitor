@@ -30,6 +30,8 @@
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
+use super::authorization::{AuthorizedOffer, OfferFacts};
+use super::channel::Channel;
 use super::manifest::parse_release_version;
 use super::trust::{
     CLOCK_SKEW_SECONDS, KeyId, KeyStatus, VerifiedKeyStatus, VerifiedManifest, hex_decode,
@@ -266,23 +268,18 @@ impl std::error::Error for OfferRejected {}
 pub struct OfferInputs<'a> {
     /// The installed version.
     pub current: &'a str,
+    /// The distribution channel, classified right now. The resulting
+    /// authorization is bound to it.
+    pub channel: Channel,
     pub manifest: Option<&'a VerifiedManifest>,
     pub status: Option<&'a VerifiedKeyStatus>,
     pub state: &'a TrustState,
     pub now_unix: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Offer {
-    pub target: Version,
-    pub sequence: u64,
-    /// The installed version is revoked: the update is strongly recommended.
-    pub current_revoked: bool,
-    /// Persist this after the decision (the verified high-water marks).
-    pub next_state: TrustState,
-}
-
-pub fn evaluate_offer(inputs: OfferInputs<'_>) -> Result<Offer, OfferRejected> {
+/// The only producer of an [`AuthorizedOffer`]. Everything that follows
+/// (artifact choice, package verification) hangs off the returned value.
+pub fn evaluate_offer(inputs: OfferInputs<'_>) -> Result<AuthorizedOffer, OfferRejected> {
     let (Some(verified), Some(status)) = (inputs.manifest, inputs.status) else {
         return Err(OfferRejected::MissingTrustMetadata);
     };
@@ -367,10 +364,17 @@ pub fn evaluate_offer(inputs: OfferInputs<'_>) -> Result<Offer, OfferRejected> {
     revoked.sort();
     next.revoked_versions = revoked.iter().map(Version::to_string).collect();
     next.validate()?;
-    Ok(Offer {
+    Ok(AuthorizedOffer::issue(OfferFacts {
+        manifest_digest: verified.digest().to_string(),
+        status_digest: status.digest().to_string(),
+        statement_id: s.statement_id,
+        valid_until: s.valid_until,
+        key_id: manifest.key_id.as_str().to_string(),
         sequence: manifest.sequence,
+        channel: inputs.channel,
+        artifacts: manifest.artifacts.clone(),
         current_revoked: revoked.contains(&current),
         target,
         next_state: next,
-    })
+    }))
 }

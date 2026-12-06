@@ -5,13 +5,15 @@
 //! * macOS Intel → the x86_64 `.dmg`; macOS Apple Silicon → the arm64 `.dmg`
 //! * MSIX, Homebrew, Unmanaged, Unknown → **nothing**: they never replace files.
 //!
+//! Selection is crate-private: the public route to an artifact is
+//! `AuthorizedOffer::authorize_artifact` (see `authorization.rs`).
+//!
 //! The production classifier never yields a macOS DMG channel before F9.6, and
 //! this module repeats the rule (`NATIVE_MACOS_SELF_UPDATE`) so a hand-built
 //! `Channel` value cannot be used to bypass it.
 
 use super::channel::{Channel, NATIVE_MACOS_SELF_UPDATE};
 use super::manifest::{Arch, Artifact, ArtifactKey, Distribution, Platform};
-use super::trust::VerifiedManifest;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectError {
@@ -31,19 +33,6 @@ impl std::fmt::Display for SelectError {
 
 impl std::error::Error for SelectError {}
 
-/// An artifact chosen from a **verified** manifest. Only this type can start a
-/// package verification, so unverified metadata can never drive one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SelectedArtifact<'a> {
-    artifact: &'a Artifact,
-}
-
-impl<'a> SelectedArtifact<'a> {
-    pub fn artifact(&self) -> &'a Artifact {
-        self.artifact
-    }
-}
-
 /// The artifact kind a channel installs, or `None` for channels that never do.
 pub fn artifact_key_for(channel: Channel) -> Option<ArtifactKey> {
     let (platform, arch, distribution) = match channel {
@@ -60,31 +49,30 @@ pub fn artifact_key_for(channel: Channel) -> Option<ArtifactKey> {
     })
 }
 
-pub fn select_artifact(
-    manifest: &VerifiedManifest,
+/// Not public on purpose: the only caller is `AuthorizedOffer::authorize_artifact`,
+/// so an artifact can be chosen only after `evaluate_offer` succeeded and the
+/// authorization was re-checked. `artifacts` comes from a verified manifest.
+pub(super) fn select_in(
+    artifacts: &[Artifact],
     channel: Channel,
-) -> Result<SelectedArtifact<'_>, SelectError> {
-    select_with_policy(manifest, channel, NATIVE_MACOS_SELF_UPDATE)
+) -> Result<&Artifact, SelectError> {
+    select_with_policy(artifacts, channel, NATIVE_MACOS_SELF_UPDATE)
 }
 
-/// Private on purpose (see `channel::classify_with`): the macOS mapping is
-/// testable here without a public bypass.
+/// Private (see `channel::classify_with`): the macOS mapping is testable here
+/// without a public bypass.
 fn select_with_policy(
-    manifest: &VerifiedManifest,
+    artifacts: &[Artifact],
     channel: Channel,
     native_macos_self_update: bool,
-) -> Result<SelectedArtifact<'_>, SelectError> {
+) -> Result<&Artifact, SelectError> {
     let key = artifact_key_for(channel).ok_or(SelectError::NotSelfUpdating)?;
     if key.platform == Platform::Macos && !native_macos_self_update {
         return Err(SelectError::NativeMacosDisabled);
     }
-    let mut matches = manifest
-        .manifest()
-        .artifacts
-        .iter()
-        .filter(|artifact| artifact.key == key);
+    let mut matches = artifacts.iter().filter(|artifact| artifact.key == key);
     match (matches.next(), matches.next()) {
-        (Some(artifact), None) => Ok(SelectedArtifact { artifact }),
+        (Some(artifact), None) => Ok(artifact),
         // Duplicates are rejected at parse time; two matches would be a bug.
         _ => Err(SelectError::NoArtifact),
     }
@@ -105,8 +93,8 @@ mod tests {
         let (doc, sig) = signed_manifest(&manifest_value());
         let manifest = verify_manifest(&doc, &sig, &status, &anchors(), NOW).unwrap();
         let name = |channel, allow| {
-            select_with_policy(&manifest, channel, allow)
-                .map(|s| s.artifact().name.as_str().to_string())
+            select_with_policy(&manifest.manifest().artifacts, channel, allow)
+                .map(|a| a.name.as_str().to_string())
         };
         assert_eq!(
             name(Channel::MacDmgIntel, true).unwrap(),

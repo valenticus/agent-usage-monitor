@@ -114,3 +114,54 @@ pub fn signed_manifest(value: &Value) -> (Vec<u8>, Vec<u8>) {
     let sig = sign(SignedKind::Manifest, TrustChannel::Test, &doc, P1);
     (doc, sig)
 }
+
+// ------------------------------------------------- authorization chain helpers
+
+use super::authorization::{AuthorizedArtifact, AuthorizedOffer, Current};
+use super::channel::Channel;
+use super::rollback::{OfferInputs, TrustState, evaluate_offer};
+use super::trust::{VerifiedKeyStatus, VerifiedManifest, verify_key_status};
+
+/// The default test statement for the id a manifest names (digest-compatible
+/// with every manifest built from the default status content).
+pub fn status_for(manifest: &VerifiedManifest) -> VerifiedKeyStatus {
+    let mut value = status_value();
+    value["statement_id"] = serde_json::json!(manifest.manifest().key_status_id);
+    let (doc, sig) = signed_status(&value);
+    verify_key_status(&doc, &sig, &anchors(), NOW, &TrustState::default()).unwrap()
+}
+
+/// A fresh context: `state`, the test clock and the Windows installer channel.
+pub fn current(state: &TrustState) -> Current<'_> {
+    Current {
+        state,
+        now_unix: NOW,
+        channel: Channel::WindowsInstaller,
+    }
+}
+
+/// The offer for installed version 0.5.0 on the Windows installer channel.
+pub fn offer_for(
+    status: &VerifiedKeyStatus,
+    manifest: &VerifiedManifest,
+    state: &TrustState,
+) -> Result<AuthorizedOffer, super::rollback::OfferRejected> {
+    evaluate_offer(OfferInputs {
+        current: "0.5.0",
+        channel: Channel::WindowsInstaller,
+        manifest: Some(manifest),
+        status: Some(status),
+        state,
+        now_unix: NOW,
+    })
+}
+
+/// The whole chain for the installer artifact; returns the artifact and the
+/// state that holds the offer's persisted marks.
+pub fn authorized(manifest: &VerifiedManifest) -> (AuthorizedArtifact, TrustState) {
+    let status = status_for(manifest);
+    let offer = offer_for(&status, manifest, &TrustState::default()).unwrap();
+    let state = offer.next_state().clone();
+    let artifact = offer.authorize_artifact(&current(&state)).unwrap();
+    (artifact, state)
+}
