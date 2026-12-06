@@ -102,8 +102,14 @@ pub struct MacFacts {
     pub bundle_is_app: Fact,
     /// `CFBundleIdentifier` is `com.valenticus.agent-usage-monitor`.
     pub bundle_id_matches: Fact,
-    /// Homebrew Caskroom evidence (directory or marker) exists.
+    /// Homebrew evidence (Caskroom directory or a Homebrew install marker).
     pub homebrew_evidence: Fact,
+    /// **Positive** evidence that this copy was installed directly from the
+    /// DMG (a provenance marker written by AUM's own updater and bound to this
+    /// bundle path). The absence of Homebrew records proves nothing: a custom
+    /// prefix or `--appdir` leaves no trace in the default Caskroom folders.
+    /// Without this fact a macOS bundle is never classified as a DMG install.
+    pub direct_install_evidence: Fact,
     /// Path is inside App Translocation.
     pub translocated: Fact,
     /// Path is on a mounted volume (`/Volumes/...`, such as the DMG itself).
@@ -162,11 +168,13 @@ fn classify_macos(m: &MacFacts) -> Channel {
     if m.bundle_is_app != Fact::Yes || m.bundle_id_matches != Fact::Yes {
         return Channel::Unmanaged;
     }
-    match m.homebrew_evidence {
-        Fact::Yes => return Channel::Homebrew,
-        // Homebrew cannot be excluded.
-        Fact::Unknown => return Channel::Unmanaged,
-        Fact::No => {}
+    // Homebrew evidence always wins, even next to a direct-install marker.
+    if m.homebrew_evidence == Fact::Yes {
+        return Channel::Homebrew;
+    }
+    // Not Homebrew is not the same as DMG: both must be positively established.
+    if m.homebrew_evidence != Fact::No || m.direct_install_evidence != Fact::Yes {
+        return Channel::Unmanaged;
     }
     if m.translocated != Fact::No
         || m.on_mounted_volume != Fact::No
@@ -210,6 +218,7 @@ mod tests {
             bundle_is_app: Yes,
             bundle_id_matches: Yes,
             homebrew_evidence: No,
+            direct_install_evidence: Yes,
             translocated: No,
             on_mounted_volume: No,
             parent_writable: Yes,
@@ -316,6 +325,51 @@ mod tests {
     }
 
     #[test]
+    fn missing_homebrew_records_never_prove_a_direct_install() {
+        // Custom prefix, custom --appdir, unreadable Caskroom: no Homebrew
+        // record exists, yet nothing proves a DMG install either.
+        for direct in [Unknown, No] {
+            let facts = MacFacts {
+                direct_install_evidence: direct,
+                ..mac(MacArch::Arm64)
+            };
+            assert_eq!(
+                classify(&mac_evidence(facts)),
+                Channel::Unmanaged,
+                "{direct:?}"
+            );
+            let facts = MacFacts {
+                direct_install_evidence: direct,
+                ..mac(MacArch::Intel)
+            };
+            assert_eq!(
+                classify(&mac_evidence(facts)),
+                Channel::Unmanaged,
+                "{direct:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn contradictory_homebrew_and_direct_evidence_resolves_to_the_safer_channel() {
+        let both = MacFacts {
+            homebrew_evidence: Yes,
+            direct_install_evidence: Yes,
+            ..mac(MacArch::Arm64)
+        };
+        assert_eq!(classify(&mac_evidence(both)), Channel::Homebrew);
+        let unreadable_with_marker = MacFacts {
+            homebrew_evidence: Unknown,
+            direct_install_evidence: Yes,
+            ..mac(MacArch::Arm64)
+        };
+        assert_eq!(
+            classify(&mac_evidence(unreadable_with_marker)),
+            Channel::Unmanaged
+        );
+    }
+
+    #[test]
     fn macos_conditions_each_fail_closed() {
         let base = mac(MacArch::Arm64);
         let mut cases = Vec::new();
@@ -331,6 +385,10 @@ mod tests {
             });
             cases.push(MacFacts {
                 parent_writable: value,
+                ..base
+            });
+            cases.push(MacFacts {
+                direct_install_evidence: value,
                 ..base
             });
         }

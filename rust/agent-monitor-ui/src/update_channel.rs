@@ -12,8 +12,8 @@
 use std::path::{Component, Path, PathBuf};
 
 use agent_usage_monitor_core::update::{
-    Channel, ChannelEvidence, Fact, MacArch, MacFacts, PackageIdentity, Platform, UpdateConsent,
-    WindowsFacts, classify, update_consent,
+    Channel, ChannelEvidence, Fact, MacArch, MacFacts, PackageIdentity, Platform, StorageHealth,
+    UpdateConsent, WindowsFacts, classify, update_consent,
 };
 
 use crate::settings::AppSettings;
@@ -24,6 +24,12 @@ const INNO_UNINSTALL_KEY_PREFIX: &str = r"Software\Microsoft\Windows\CurrentVers
 const WINDOWS_EXE_NAME: &str = "agent-usage-monitor.exe";
 const MACOS_BUNDLE_ID: &str = "com.valenticus.agent-usage-monitor";
 const HOMEBREW_CASK_TOKEN: &str = "agent-usage-monitor";
+/// Provenance marker in the settings folder: `channel=dmg|homebrew` and
+/// `bundle=<canonical bundle path>`. Written only by AUM's own updater after it
+/// replaced the bundle (F9.6) or by the Homebrew cask (optional, F9.6); nothing
+/// in F9.2 writes it, so no macOS install can currently prove a direct install.
+pub const INSTALL_MARKER_FILE: &str = "install-channel";
+const MAX_MARKER_BYTES: u64 = 4096;
 const DEFAULT_CASKROOM_ROOTS: [&str; 2] = ["/opt/homebrew/Caskroom", "/usr/local/Caskroom"];
 
 /// The consent decision for the saved settings and the detected channel.
@@ -64,6 +70,7 @@ fn platform_facts() -> Platform {
         Ok(exe) => Platform::MacOs(mac_facts(
             &exe,
             &DEFAULT_CASKROOM_ROOTS.map(PathBuf::from),
+            crate::settings::settings_directory().as_deref(),
             if cfg!(target_arch = "aarch64") {
                 MacArch::Arm64
             } else {
@@ -198,7 +205,12 @@ pub fn dir_writable(dir: &Path) -> Fact {
 
 /// Facts for macOS. `exe` is the canonical path of the running executable;
 /// `caskroom_roots` are the Homebrew Caskroom directories to look in.
-pub fn mac_facts(exe: &Path, caskroom_roots: &[PathBuf], arch: MacArch) -> MacFacts {
+pub fn mac_facts(
+    exe: &Path,
+    caskroom_roots: &[PathBuf],
+    marker_dir: Option<&Path>,
+    arch: MacArch,
+) -> MacFacts {
     let bundle = macos_bundle_root(exe);
     let bundle_is_app = Fact::from_bool(bundle.is_some());
     let bundle_id_matches = match &bundle {
@@ -216,10 +228,12 @@ pub fn mac_facts(exe: &Path, caskroom_roots: &[PathBuf], arch: MacArch) -> MacFa
         Some(parent) => dir_writable(parent),
         None => Fact::Unknown,
     };
+    let marker = read_install_marker(marker_dir);
     MacFacts {
         bundle_is_app,
         bundle_id_matches,
-        homebrew_evidence: homebrew_evidence(caskroom_roots),
+        homebrew_evidence: homebrew_evidence(caskroom_roots, &marker),
+        direct_install_evidence: direct_install_evidence(&marker, bundle.as_deref()),
         translocated: Fact::from_bool(path_text.contains("/AppTranslocation/")),
         on_mounted_volume: Fact::from_bool(path_text.starts_with("/Volumes/")),
         parent_writable,
@@ -254,11 +268,88 @@ pub fn plist_bundle_identifier(plist: &[u8]) -> Option<String> {
     Some(rest[start..start + end].trim().to_string())
 }
 
-/// Homebrew leaves the cask under `<prefix>/Caskroom/<token>`; a readable
-/// directory in either default prefix is evidence. Stale evidence is accepted
-/// (it only turns self-update into "notice only"). An unreadable root is unknown.
-pub fn homebrew_evidence(caskroom_roots: &[PathBuf]) -> Fact {
-    let mut unknown = false;
+/// What the provenance marker says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallMarker {
+    /// No marker, or no folder to look in: no evidence either way.
+    Absent,
+    /// A marker exists but cannot be trusted (unreadable, oversized, a link,
+    /// malformed, unknown channel).
+    Unreadable,
+    Dmg {
+        bundle: String,
+    },
+    Homebrew,
+}
+
+pub fn parse_install_marker(text: &str) -> InstallMarker {
+    let (mut channel, mut bundle) = (None, None);
+    for line in text.lines() {
+        match line.split_once('=') {
+            Some(("channel", value)) if channel.is_none() => channel = Some(value.trim()),
+            Some(("bundle", value)) if bundle.is_none() => bundle = Some(value.trim()),
+            _ => {}
+        }
+    }
+    match (channel, bundle) {
+        (Some("homebrew"), _) => InstallMarker::Homebrew,
+        (Some("dmg"), Some(bundle)) if !bundle.is_empty() => InstallMarker::Dmg {
+            bundle: bundle.to_string(),
+        },
+        _ => InstallMarker::Unreadable,
+    }
+}
+
+pub fn read_install_marker(dir: Option<&Path>) -> InstallMarker {
+    let Some(dir) = dir else {
+        return InstallMarker::Absent;
+    };
+    let path = dir.join(INSTALL_MARKER_FILE);
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return InstallMarker::Absent;
+        }
+        Err(_) => return InstallMarker::Unreadable,
+    };
+    if !metadata.is_file() || metadata.len() > MAX_MARKER_BYTES {
+        return InstallMarker::Unreadable;
+    }
+    match std::fs::read_to_string(&path) {
+        Ok(text) => parse_install_marker(&text),
+        Err(_) => InstallMarker::Unreadable,
+    }
+}
+
+/// Positive evidence of a direct (DMG) install: a marker naming this exact
+/// bundle. A marker for another path (the app was moved or copied), a Homebrew
+/// marker, a damaged marker, or no marker never count.
+pub fn direct_install_evidence(marker: &InstallMarker, bundle: Option<&Path>) -> Fact {
+    match (marker, bundle) {
+        (InstallMarker::Dmg { bundle: recorded }, Some(bundle)) => {
+            if same_directory(Path::new(recorded), bundle) {
+                Fact::Yes
+            } else {
+                // Contradiction: the record belongs to a different location.
+                Fact::No
+            }
+        }
+        (InstallMarker::Homebrew, _) => Fact::No,
+        _ => Fact::Unknown,
+    }
+}
+
+/// Homebrew leaves the cask under `<prefix>/Caskroom/<token>` in the default
+/// prefixes, and the cask may add a marker. Either is evidence *for* Homebrew.
+/// Finding nothing is **not** evidence against it (custom prefix, custom
+/// `--appdir`): a clean result is `No` only so the caller can see the folders
+/// were readable; it never proves a direct install on its own. An unreadable
+/// root or marker is `Unknown`.
+pub fn homebrew_evidence(caskroom_roots: &[PathBuf], marker: &InstallMarker) -> Fact {
+    if *marker == InstallMarker::Homebrew {
+        return Fact::Yes;
+    }
+    let mut unknown = *marker == InstallMarker::Unreadable;
     for root in caskroom_roots {
         match root.join(HOMEBREW_CASK_TOKEN).try_exists() {
             Ok(true) => return Fact::Yes,
@@ -267,6 +358,32 @@ pub fn homebrew_evidence(caskroom_roots: &[PathBuf]) -> Fact {
         }
     }
     if unknown { Fact::Unknown } else { Fact::No }
+}
+
+/// Health of the settings store for automatic checks. Shared by Windows and
+/// macOS: no persistent storage, an unreadable or invalid file, or a folder
+/// that rejects writes all block automatic checks.
+pub fn storage_health(settings_path: &Path) -> StorageHealth {
+    if settings_path.as_os_str().is_empty() {
+        return StorageHealth::Unavailable;
+    }
+    if settings_path.symlink_metadata().is_ok() && crate::settings::load(settings_path).is_err() {
+        return StorageHealth::Corrupt;
+    }
+    // `settings::save` creates missing folders, so probe the nearest existing one.
+    let Some(mut folder) = settings_path.parent() else {
+        return StorageHealth::Unavailable;
+    };
+    while !folder.exists() {
+        match folder.parent() {
+            Some(parent) => folder = parent,
+            None => return StorageHealth::NotWritable,
+        }
+    }
+    match dir_writable(folder) {
+        Fact::Yes => StorageHealth::Writable,
+        _ => StorageHealth::NotWritable,
+    }
 }
 
 #[cfg(windows)]
@@ -508,42 +625,165 @@ mod tests {
         })
     }
 
+    fn mf(exe: &Path, roots: &[PathBuf], arch: MacArch) -> MacFacts {
+        mac_facts(exe, roots, None, arch)
+    }
+
+    fn write_marker(dir: &Path, text: &str) {
+        std::fs::write(dir.join(INSTALL_MARKER_FILE), text).unwrap();
+    }
+
+    fn marker_text(bundle: &Path) -> String {
+        format!("channel=dmg\nbundle={}\n", bundle.display())
+    }
+
     #[test]
-    fn macos_dmg_install_in_a_writable_applications_folder() {
+    fn macos_dmg_needs_a_marker_naming_this_bundle() {
         let root = probe_dir();
         let exe = make_bundle(root.path(), &plist(MACOS_BUNDLE_ID));
-        let caskroom = probe_dir();
-        let facts = mac_facts(&exe, &[caskroom.path().to_path_buf()], MacArch::Arm64);
+        let bundle = macos_bundle_root(&exe).unwrap();
+        let caskroom = [probe_dir().path().to_path_buf()];
+        let data = probe_dir();
+
+        // No marker: a clean Caskroom is not evidence of a DMG install.
+        let facts = mac_facts(&exe, &caskroom, Some(data.path()), MacArch::Arm64);
+        assert_eq!(facts.homebrew_evidence, Fact::No);
+        assert_eq!(facts.direct_install_evidence, Fact::Unknown);
+        assert_eq!(classify_mac_facts(facts), Channel::Unmanaged);
+
+        write_marker(data.path(), &marker_text(&bundle));
+        let facts = mac_facts(&exe, &caskroom, Some(data.path()), MacArch::Arm64);
         assert_eq!(facts.bundle_is_app, Fact::Yes);
         assert_eq!(facts.bundle_id_matches, Fact::Yes);
-        assert_eq!(facts.homebrew_evidence, Fact::No);
-        assert_eq!(facts.translocated, Fact::No);
-        assert_eq!(facts.on_mounted_volume, Fact::No);
+        assert_eq!(facts.direct_install_evidence, Fact::Yes);
         assert_eq!(facts.parent_writable, Fact::Yes);
         assert_eq!(classify_mac_facts(facts), Channel::MacDmgArm64);
-        let facts = mac_facts(&exe, &[caskroom.path().to_path_buf()], MacArch::Intel);
+        let facts = mac_facts(&exe, &caskroom, Some(data.path()), MacArch::Intel);
         assert_eq!(classify_mac_facts(facts), Channel::MacDmgIntel);
     }
 
     #[test]
-    fn homebrew_caskroom_evidence_is_decisive_and_unreadable_roots_are_unknown() {
+    fn custom_homebrew_prefix_and_appdir_without_a_marker_are_unmanaged() {
+        // The cask was installed under a custom prefix and --appdir: the default
+        // Caskroom folders are empty and the app lives in a writable folder.
         let root = probe_dir();
         let exe = make_bundle(root.path(), &plist(MACOS_BUNDLE_ID));
+        let empty_default_prefixes = [
+            probe_dir().path().to_path_buf(),
+            probe_dir().path().to_path_buf(),
+        ];
+        let data = probe_dir();
+        for marker_dir in [None, Some(data.path())] {
+            let facts = mac_facts(&exe, &empty_default_prefixes, marker_dir, MacArch::Arm64);
+            assert_eq!(facts.homebrew_evidence, Fact::No);
+            assert_ne!(facts.direct_install_evidence, Fact::Yes);
+            assert_eq!(classify_mac_facts(facts), Channel::Unmanaged);
+        }
+    }
+
+    #[test]
+    fn contradictory_or_damaged_markers_never_prove_a_dmg_install() {
+        let root = probe_dir();
+        let exe = make_bundle(root.path(), &plist(MACOS_BUNDLE_ID));
+        let bundle = macos_bundle_root(&exe).unwrap();
+        let caskroom = [probe_dir().path().to_path_buf()];
+        let other = root.path().join("Other.app");
+        let cases = [
+            // The recorded bundle is another location (moved or copied app).
+            (marker_text(&other), Channel::Unmanaged),
+            // A Homebrew marker, even with a DMG line alongside.
+            ("channel=homebrew\n".to_string(), Channel::Homebrew),
+            (
+                format!(
+                    "channel=homebrew\nchannel=dmg\nbundle={}\n",
+                    bundle.display()
+                ),
+                Channel::Homebrew,
+            ),
+            // Malformed, partial, unknown channel, empty, binary.
+            ("channel=dmg\n".to_string(), Channel::Unmanaged),
+            ("channel=dmg\nbundle=\n".to_string(), Channel::Unmanaged),
+            (
+                "channel=pkg\nbundle=/Applications/X.app\n".to_string(),
+                Channel::Unmanaged,
+            ),
+            (String::new(), Channel::Unmanaged),
+            ("\u{1}\u{2}\u{3}".to_string(), Channel::Unmanaged),
+            (
+                "x".repeat(MAX_MARKER_BYTES as usize + 1),
+                Channel::Unmanaged,
+            ),
+        ];
+        for (text, expected) in cases {
+            let data = probe_dir();
+            write_marker(data.path(), &text);
+            let facts = mac_facts(&exe, &caskroom, Some(data.path()), MacArch::Arm64);
+            assert_eq!(classify_mac_facts(facts), expected, "{text:?}");
+        }
+        // A marker that is a directory is unreadable.
+        let data = probe_dir();
+        std::fs::create_dir(data.path().join(INSTALL_MARKER_FILE)).unwrap();
+        let facts = mac_facts(&exe, &caskroom, Some(data.path()), MacArch::Arm64);
+        assert_eq!(classify_mac_facts(facts), Channel::Unmanaged);
+    }
+
+    #[test]
+    fn homebrew_caskroom_evidence_is_decisive_even_with_a_dmg_marker() {
+        let root = probe_dir();
+        let exe = make_bundle(root.path(), &plist(MACOS_BUNDLE_ID));
+        let bundle = macos_bundle_root(&exe).unwrap();
         let caskroom = probe_dir();
         std::fs::create_dir_all(caskroom.path().join(HOMEBREW_CASK_TOKEN).join("0.4.1")).unwrap();
         let roots = [
             PathBuf::from("/nonexistent-root"),
             caskroom.path().to_path_buf(),
         ];
-        let facts = mac_facts(&exe, &roots, MacArch::Arm64);
+        let data = probe_dir();
+        write_marker(data.path(), &marker_text(&bundle));
+        let facts = mac_facts(&exe, &roots, Some(data.path()), MacArch::Arm64);
         assert_eq!(facts.homebrew_evidence, Fact::Yes);
+        assert_eq!(facts.direct_install_evidence, Fact::Yes);
         assert_eq!(classify_mac_facts(facts), Channel::Homebrew);
-        // A file where a directory is expected cannot be read: unknown.
+    }
+
+    #[test]
+    fn unreadable_caskroom_root_is_unknown_and_never_a_dmg() {
+        let root = probe_dir();
+        let exe = make_bundle(root.path(), &plist(MACOS_BUNDLE_ID));
+        let bundle = macos_bundle_root(&exe).unwrap();
+        let data = probe_dir();
+        write_marker(data.path(), &marker_text(&bundle));
+        // A file where a Caskroom folder is expected cannot be inspected reliably.
         let file = root.path().join("not-a-dir");
         std::fs::write(&file, b"x").unwrap();
-        let facts = mac_facts(&exe, &[file], MacArch::Arm64);
+        let facts = mac_facts(&exe, &[file], Some(data.path()), MacArch::Arm64);
         assert_ne!(facts.homebrew_evidence, Fact::Yes);
-        assert_eq!(homebrew_evidence(&[]), Fact::No);
+        assert_eq!(homebrew_evidence(&[], &InstallMarker::Absent), Fact::No);
+        assert_eq!(
+            homebrew_evidence(&[], &InstallMarker::Unreadable),
+            Fact::Unknown
+        );
+        assert_eq!(
+            classify_mac_facts(MacFacts {
+                homebrew_evidence: Fact::Unknown,
+                ..facts
+            }),
+            Channel::Unmanaged
+        );
+    }
+
+    #[test]
+    fn marker_without_a_folder_is_absent() {
+        assert_eq!(read_install_marker(None), InstallMarker::Absent);
+        let data = probe_dir();
+        assert_eq!(
+            read_install_marker(Some(data.path())),
+            InstallMarker::Absent
+        );
+        assert_eq!(
+            direct_install_evidence(&InstallMarker::Absent, None),
+            Fact::Unknown
+        );
     }
 
     #[test]
@@ -551,19 +791,19 @@ mod tests {
         let root = probe_dir();
         let caskroom = [probe_dir().path().to_path_buf()];
         let foreign = make_bundle(root.path(), &plist("com.example.other"));
-        let facts = mac_facts(&foreign, &caskroom, MacArch::Arm64);
+        let facts = mf(&foreign, &caskroom, MacArch::Arm64);
         assert_eq!(facts.bundle_id_matches, Fact::No);
         assert_eq!(classify_mac_facts(facts), Channel::Unmanaged);
 
         let binary_plist = probe_dir();
         let exe = make_bundle(binary_plist.path(), "bplist00\u{1}\u{2}");
-        let facts = mac_facts(&exe, &caskroom, MacArch::Arm64);
+        let facts = mf(&exe, &caskroom, MacArch::Arm64);
         assert_eq!(facts.bundle_id_matches, Fact::Unknown);
         assert_eq!(classify_mac_facts(facts), Channel::Unmanaged);
 
         let loose = root.path().join("agent-usage-monitor");
         std::fs::write(&loose, b"x").unwrap();
-        let facts = mac_facts(&loose, &caskroom, MacArch::Arm64);
+        let facts = mf(&loose, &caskroom, MacArch::Arm64);
         assert_eq!(facts.bundle_is_app, Fact::No);
         assert_eq!(classify_mac_facts(facts), Channel::Unmanaged);
     }
@@ -571,7 +811,7 @@ mod tests {
     #[test]
     fn macos_location_rules_use_the_path() {
         let caskroom = [probe_dir().path().to_path_buf()];
-        let facts = mac_facts(
+        let facts = mf(
             Path::new(
                 "/Volumes/AUM 0.4.1/Agent Usage Monitor.app/Contents/MacOS/agent-usage-monitor",
             ),
@@ -580,7 +820,7 @@ mod tests {
         );
         assert_eq!(facts.on_mounted_volume, Fact::Yes);
         assert_eq!(classify_mac_facts(facts), Channel::Unmanaged);
-        let facts = mac_facts(
+        let facts = mf(
             Path::new(
                 "/private/var/folders/ab/T/AppTranslocation/ID/d/Agent Usage Monitor.app/Contents/MacOS/agent-usage-monitor",
             ),
@@ -589,6 +829,60 @@ mod tests {
         );
         assert_eq!(facts.translocated, Fact::Yes);
         assert_eq!(classify_mac_facts(facts), Channel::Unmanaged);
+    }
+
+    #[test]
+    fn storage_health_blocks_every_unsafe_store() {
+        let dir = probe_dir();
+        let path = dir.path().join("settings.json");
+        assert_eq!(storage_health(Path::new("")), StorageHealth::Unavailable);
+        // First run: no file and not even the folder yet.
+        assert_eq!(
+            storage_health(&dir.path().join("new").join("deep").join("settings.json")),
+            StorageHealth::Writable
+        );
+        assert_eq!(storage_health(&path), StorageHealth::Writable);
+        crate::settings::save(&path, &AppSettings::default()).unwrap();
+        assert_eq!(storage_health(&path), StorageHealth::Writable);
+        // Damaged, truncated, wrong schema and hostile files.
+        for bytes in [
+            &b"{broken"[..],
+            &b""[..],
+            br#"{"schema_version":2}"#,
+            br#"{"schema_version":1,"warning_threshold":5,"critical_threshold":50}"#,
+        ] {
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(storage_health(&path), StorageHealth::Corrupt, "{bytes:?}");
+        }
+        // The settings path is a directory.
+        let as_dir = dir.path().join("is-a-dir");
+        std::fs::create_dir(&as_dir).unwrap();
+        assert_eq!(storage_health(&as_dir), StorageHealth::Corrupt);
+        // The folder cannot be used: its parent is a regular file.
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(
+            storage_health(&file.join("settings.json")),
+            StorageHealth::NotWritable
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_settings_folder_is_not_writable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = probe_dir();
+        let folder = dir.path().join("ro");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let expected = if std::fs::File::create(folder.join("probe")).is_ok() {
+            // Running with privileges that ignore permissions: nothing to assert.
+            StorageHealth::Writable
+        } else {
+            StorageHealth::NotWritable
+        };
+        assert_eq!(storage_health(&folder.join("settings.json")), expected);
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]

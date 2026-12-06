@@ -216,6 +216,17 @@ impl AppSettings {
         if self.update_checks_choice.is_none() && self.automatic_update_checks_enabled {
             self.update_checks_choice = Some(true);
         }
+        self.normalize_update_mirror();
+    }
+
+    /// An explicit choice always wins over the legacy bool: the legacy field
+    /// is rewritten to mirror it, in either direction of disagreement. An unset
+    /// choice leaves the legacy field alone (it is the only thing a v0.4.1
+    /// reader looks at).
+    fn normalize_update_mirror(&mut self) {
+        if let Some(choice) = self.update_checks_choice {
+            self.automatic_update_checks_enabled = choice;
+        }
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
@@ -282,6 +293,10 @@ pub fn load(path: &Path) -> Result<AppSettings, SettingsError> {
 
 pub fn save(path: &Path, settings: &AppSettings) -> Result<(), SettingsError> {
     settings.validate().map_err(|_| SettingsError::Invalid)?;
+    // The file never records a legacy bool that contradicts the explicit choice.
+    let mut normalized = settings.clone();
+    normalized.normalize_update_mirror();
+    let settings = &normalized;
     if path.as_os_str().is_empty() {
         // No persistent storage: never report a save that did not happen.
         return Err(SettingsError::StorageUnavailable);
@@ -1404,13 +1419,15 @@ mod update_choice_tests {
 
     #[test]
     fn scenario_5_explicit_refusal_is_never_overwritten() {
-        // Even an inconsistent file (legacy true) keeps the explicit refusal.
+        // Even an inconsistent file (legacy true) keeps the explicit refusal, and
+        // the legacy mirror is normalized to it.
         let loaded = load_text(
             r#"{"schema_version":1,"update_checks_choice":false,
                 "automatic_update_checks_enabled":true}"#,
         );
         assert_eq!(loaded.update_checks_choice, Some(false));
         assert!(!loaded.update_checks_requested());
+        assert!(!loaded.automatic_update_checks_enabled);
     }
 
     #[test]
@@ -1421,6 +1438,7 @@ mod update_choice_tests {
         );
         assert_eq!(loaded.update_checks_choice, Some(true));
         assert!(loaded.update_checks_requested());
+        assert!(loaded.automatic_update_checks_enabled, "mirror normalized");
     }
 
     #[test]
@@ -1493,27 +1511,99 @@ mod update_choice_tests {
     }
 
     #[test]
-    fn newer_choice_file_is_readable_by_a_v041_style_reader() {
-        // v0.4.1 deserialises into a struct without `update_checks_choice`; the
-        // mirrored legacy bool and the unknown extra key must both be harmless.
-        #[derive(Deserialize)]
-        #[serde(default)]
-        struct Old {
-            schema_version: u32,
-            automatic_update_checks_enabled: bool,
+    fn saving_normalizes_a_contradicting_legacy_field_in_both_directions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        for (choice, legacy) in [(false, true), (true, false), (true, true), (false, false)] {
+            let settings = AppSettings {
+                update_checks_choice: Some(choice),
+                automatic_update_checks_enabled: legacy,
+                ..AppSettings::default()
+            };
+            save(&path, &settings).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(value["update_checks_choice"], choice, "{choice}/{legacy}");
+            assert_eq!(
+                value["automatic_update_checks_enabled"], choice,
+                "file must mirror the explicit choice: {choice}/{legacy}"
+            );
+            assert_eq!(value["schema_version"], 1);
+            let loaded = load(&path).unwrap();
+            assert_eq!(loaded.update_checks_choice, Some(choice));
+            assert_eq!(loaded.automatic_update_checks_enabled, choice);
         }
-        impl Default for Old {
-            fn default() -> Self {
-                Old {
-                    schema_version: 1,
-                    automatic_update_checks_enabled: false,
-                }
+        // The caller's in-memory value is not changed by saving.
+        let settings = AppSettings {
+            update_checks_choice: Some(false),
+            automatic_update_checks_enabled: true,
+            ..AppSettings::default()
+        };
+        save(&path, &settings).unwrap();
+        assert!(settings.automatic_update_checks_enabled);
+        assert!(!settings.update_checks_requested());
+    }
+
+    #[test]
+    fn loading_both_contradictions_keeps_the_explicit_choice() {
+        let refused = load_text(
+            r#"{"schema_version":1,"update_checks_choice":false,"automatic_update_checks_enabled":true}"#,
+        );
+        assert_eq!(refused.update_checks_choice, Some(false));
+        assert!(!refused.automatic_update_checks_enabled);
+        let accepted = load_text(
+            r#"{"schema_version":1,"update_checks_choice":true,"automatic_update_checks_enabled":false}"#,
+        );
+        assert_eq!(accepted.update_checks_choice, Some(true));
+        assert!(accepted.automatic_update_checks_enabled);
+    }
+
+    /// The v0.4.1 settings struct as far as updates are concerned: it knows only
+    /// the legacy bool and ignores any other key.
+    #[derive(Deserialize)]
+    #[serde(default)]
+    struct V041Reader {
+        schema_version: u32,
+        automatic_update_checks_enabled: bool,
+        last_update_check_success_unix: Option<i64>,
+    }
+
+    impl Default for V041Reader {
+        fn default() -> Self {
+            V041Reader {
+                schema_version: 1,
+                automatic_update_checks_enabled: false,
+                last_update_check_success_unix: None,
             }
         }
-        let mut settings = AppSettings::default();
-        settings.set_update_checks_choice(true);
-        let old: Old = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
-        assert_eq!(old.schema_version, 1);
-        assert!(old.automatic_update_checks_enabled);
+    }
+
+    #[test]
+    fn a_v041_reader_sees_a_consistent_file_in_every_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let states = [
+            (None, false, false),
+            (Some(true), false, true),
+            (Some(false), true, false),
+            (Some(true), true, true),
+            (Some(false), false, false),
+        ];
+        for (choice, legacy, seen_by_old) in states {
+            let settings = AppSettings {
+                update_checks_choice: choice,
+                automatic_update_checks_enabled: legacy,
+                last_update_check_success_unix: Some(1_700_000_000),
+                ..AppSettings::default()
+            };
+            save(&path, &settings).unwrap();
+            let old: V041Reader = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(old.schema_version, 1);
+            assert_eq!(
+                old.automatic_update_checks_enabled, seen_by_old,
+                "{choice:?}/{legacy}"
+            );
+            assert_eq!(old.last_update_check_success_unix, Some(1_700_000_000));
+        }
     }
 }

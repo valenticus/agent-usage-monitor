@@ -5,7 +5,13 @@
 //! the application exits for installation. Failures after installation began
 //! lead to `RollingBack`, never straight to `Failed`.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+
+/// What failed. Each phase accepts exactly one kind (see
+/// [`UpdateState::permitted_failure`]); a mismatching report is a bug in the
+/// caller and is rejected instead of being recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FailureKind {
     Check,
     Download,
@@ -13,6 +19,27 @@ pub enum FailureKind {
     Prepare,
     Install,
     Relaunch,
+}
+
+impl FailureKind {
+    /// Failures that block a new attempt of the same version for 24 hours (and,
+    /// after `MAX_ATTEMPTS`, until a newer version exists). A failed check
+    /// belongs to no version, and a failed download is a transient network
+    /// condition: both are governed by the automatic-check schedule only.
+    pub fn blocks_version(self) -> bool {
+        matches!(
+            self,
+            FailureKind::Verify
+                | FailureKind::Prepare
+                | FailureKind::Install
+                | FailureKind::Relaunch
+        )
+    }
+
+    /// Failures after the replacement began lead to a rollback.
+    pub fn requires_rollback(self) -> bool {
+        matches!(self, FailureKind::Install | FailureKind::Relaunch)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,6 +119,11 @@ pub enum TransitionError {
     IncompleteDownload,
     /// Cancelling is not possible once the installation has begun.
     CancelNotAllowed,
+    /// The failure kind does not belong to the phase that reported it.
+    WrongFailureKind {
+        state: &'static str,
+        kind: FailureKind,
+    },
 }
 
 impl UpdateState {
@@ -132,6 +164,24 @@ impl UpdateState {
                 | UpdateState::Restarting { .. }
                 | UpdateState::RollingBack { .. }
         )
+    }
+
+    /// The only failure kind this phase may report, `None` for phases that
+    /// cannot fail.
+    pub fn permitted_failure(&self) -> Option<FailureKind> {
+        match self {
+            UpdateState::Checking => Some(FailureKind::Check),
+            UpdateState::Confirmed { .. } | UpdateState::Downloading { .. } => {
+                Some(FailureKind::Download)
+            }
+            UpdateState::Verifying { .. } => Some(FailureKind::Verify),
+            UpdateState::Preparing { .. } | UpdateState::WaitingForExit { .. } => {
+                Some(FailureKind::Prepare)
+            }
+            UpdateState::Installing { .. } => Some(FailureKind::Install),
+            UpdateState::Restarting { .. } => Some(FailureKind::Relaunch),
+            _ => None,
+        }
     }
 
     fn version(&self) -> Option<&str> {
@@ -257,28 +307,32 @@ pub fn transition(
         (S::Restarting { version }, E::RelaunchHealthy) => S::Done {
             version: version.clone(),
         },
-        // Failures. A check can only fail with `Check`; later stages never do.
-        (S::Checking, E::Failure(FailureKind::Check)) => S::Failed {
-            kind: FailureKind::Check,
-            version: None,
-        },
-        (
-            S::Confirmed { .. }
-            | S::Downloading { .. }
-            | S::Verifying { .. }
-            | S::Preparing { .. }
-            | S::WaitingForExit { .. },
-            E::Failure(kind),
-        ) if *kind != FailureKind::Check => S::Failed {
-            kind: *kind,
-            version: Some(version()),
-        },
-        (S::Installing { .. } | S::Restarting { .. }, E::Failure(kind))
-            if *kind != FailureKind::Check =>
-        {
-            S::RollingBack {
-                kind: *kind,
-                version: version(),
+        // Failures: each phase accepts exactly its own kind.
+        (_, E::Failure(kind)) => {
+            let Some(permitted) = state.permitted_failure() else {
+                return Err(invalid());
+            };
+            if permitted != *kind {
+                return Err(TransitionError::WrongFailureKind {
+                    state: state.name(),
+                    kind: *kind,
+                });
+            }
+            if kind.requires_rollback() {
+                S::RollingBack {
+                    kind: *kind,
+                    version: version(),
+                }
+            } else if matches!(state, S::Checking) {
+                S::Failed {
+                    kind: *kind,
+                    version: None,
+                }
+            } else {
+                S::Failed {
+                    kind: *kind,
+                    version: Some(version()),
+                }
             }
         }
         (S::RollingBack { version, .. }, E::RollbackFinished) => S::RolledBack {
@@ -521,44 +575,146 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn failure_before_installation_fails_and_after_it_rolls_back() {
-        let pre = [
-            S::Confirmed { version: v("1") },
+    fn every_kind() -> [FailureKind; 6] {
+        [
+            FailureKind::Check,
+            FailureKind::Download,
+            FailureKind::Verify,
+            FailureKind::Prepare,
+            FailureKind::Install,
+            FailureKind::Relaunch,
+        ]
+    }
+
+    fn every_state() -> Vec<UpdateState> {
+        let version = v("1");
+        vec![
+            S::Idle,
+            S::Checking,
+            S::Available {
+                version: version.clone(),
+            },
+            S::Confirmed {
+                version: version.clone(),
+            },
             S::Downloading {
-                version: v("1"),
+                version: version.clone(),
                 received: 1,
                 total: 2,
             },
-            S::Verifying { version: v("1") },
-            S::Preparing { version: v("1") },
-            S::WaitingForExit { version: v("1") },
+            S::Verifying {
+                version: version.clone(),
+            },
+            S::Preparing {
+                version: version.clone(),
+            },
+            S::WaitingForExit {
+                version: version.clone(),
+            },
+            S::Installing {
+                version: version.clone(),
+            },
+            S::Restarting {
+                version: version.clone(),
+            },
+            S::Done {
+                version: version.clone(),
+            },
+            S::Failed {
+                kind: FailureKind::Verify,
+                version: Some(version.clone()),
+            },
+            S::RollingBack {
+                kind: FailureKind::Install,
+                version: version.clone(),
+            },
+            S::RolledBack { version },
+        ]
+    }
+
+    #[test]
+    fn each_phase_accepts_exactly_one_failure_kind() {
+        let expected = [
+            ("checking", FailureKind::Check),
+            ("confirmed", FailureKind::Download),
+            ("downloading", FailureKind::Download),
+            ("verifying", FailureKind::Verify),
+            ("preparing", FailureKind::Prepare),
+            ("waiting_for_exit", FailureKind::Prepare),
+            ("installing", FailureKind::Install),
+            ("restarting", FailureKind::Relaunch),
         ];
-        for state in pre {
+        for state in every_state() {
+            let permitted = expected
+                .iter()
+                .find(|(name, _)| *name == state.name())
+                .map(|(_, kind)| *kind);
+            assert_eq!(state.permitted_failure(), permitted, "{state:?}");
+            for kind in every_kind() {
+                let result = transition(&state, &E::Failure(kind));
+                match permitted {
+                    Some(right) if right == kind => {
+                        let next = result.unwrap_or_else(|e| panic!("{state:?} {kind:?}: {e:?}"));
+                        assert_eq!(
+                            matches!(next, S::RollingBack { .. }),
+                            kind.requires_rollback(),
+                            "{state:?}"
+                        );
+                        assert!(matches!(next, S::Failed { .. } | S::RollingBack { .. }));
+                    }
+                    Some(_) => assert_eq!(
+                        result,
+                        Err(TransitionError::WrongFailureKind {
+                            state: state.name(),
+                            kind
+                        }),
+                        "{state:?} {kind:?}"
+                    ),
+                    None => assert!(
+                        matches!(result, Err(TransitionError::Invalid { .. })),
+                        "{state:?} {kind:?}"
+                    ),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn failure_before_installation_fails_and_after_it_rolls_back() {
+        for (state, kind) in [
+            (S::Confirmed { version: v("1") }, FailureKind::Download),
+            (
+                S::Downloading {
+                    version: v("1"),
+                    received: 1,
+                    total: 2,
+                },
+                FailureKind::Download,
+            ),
+            (S::Verifying { version: v("1") }, FailureKind::Verify),
+            (S::Preparing { version: v("1") }, FailureKind::Prepare),
+            (S::WaitingForExit { version: v("1") }, FailureKind::Prepare),
+        ] {
             assert_eq!(
-                transition(&state, &E::Failure(FailureKind::Download)),
+                transition(&state, &E::Failure(kind)),
                 Ok(S::Failed {
-                    kind: FailureKind::Download,
+                    kind,
                     version: Some(v("1"))
                 }),
                 "{state:?}"
             );
         }
-        for state in [
-            S::Installing { version: v("1") },
-            S::Restarting { version: v("1") },
+        for (state, kind) in [
+            (S::Installing { version: v("1") }, FailureKind::Install),
+            (S::Restarting { version: v("1") }, FailureKind::Relaunch),
         ] {
-            let rolling = transition(&state, &E::Failure(FailureKind::Install)).unwrap();
+            let rolling = transition(&state, &E::Failure(kind)).unwrap();
             assert!(matches!(rolling, S::RollingBack { .. }));
             assert_eq!(
                 transition(&rolling, &E::RollbackFinished),
                 Ok(S::RolledBack { version: v("1") })
             );
         }
-    }
-
-    #[test]
-    fn check_failures_are_only_valid_while_checking() {
         assert_eq!(
             transition(&S::Checking, &E::Failure(FailureKind::Check)),
             Ok(S::Failed {
@@ -566,24 +722,27 @@ mod tests {
                 version: None
             })
         );
-        assert!(transition(&S::Checking, &E::Failure(FailureKind::Download)).is_err());
-        assert!(
-            transition(
-                &S::Downloading {
-                    version: v("1"),
-                    received: 0,
-                    total: 1
-                },
-                &E::Failure(FailureKind::Check)
-            )
-            .is_err()
+    }
+
+    #[test]
+    fn failure_kinds_have_a_retry_policy() {
+        let blocking: Vec<_> = every_kind()
+            .into_iter()
+            .filter(|kind| kind.blocks_version())
+            .collect();
+        assert_eq!(
+            blocking,
+            [
+                FailureKind::Verify,
+                FailureKind::Prepare,
+                FailureKind::Install,
+                FailureKind::Relaunch
+            ]
         );
-        for state in [
-            S::Idle,
-            S::Available { version: v("1") },
-            S::Done { version: v("1") },
-        ] {
-            assert!(transition(&state, &E::Failure(FailureKind::Install)).is_err());
+        for kind in every_kind() {
+            if kind.requires_rollback() {
+                assert!(kind.blocks_version());
+            }
         }
     }
 

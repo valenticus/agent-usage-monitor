@@ -395,3 +395,33 @@ Acceptance criteria:
 - No production behaviour change is observable (`APP_UPDATES_ENABLED` still `false`; no new network, file or registry access at startup).
 
 Dependencies: none new. Open items that do not block F9.2: D6, D7 recommendations, D8, Q1 (blocks F9.6 only), key ceremony (blocks F9.3 production signing, not development).
+
+## 16. F9.2 remediation after the independent audit (supersedes the conflicting wording above)
+
+An independent audit of `9b97def` found five defects. Sections 11.2 and 15 keep their original text for history; where they differ, this section wins.
+
+### 16.1 macOS channel: positive evidence of a direct install (P1)
+
+The absence of the standard Caskroom directory does **not** prove a DMG install: Homebrew supports a custom prefix (`HOMEBREW_PREFIX`) and a custom `--appdir`, and installs the same DMG. `MacDmgIntel`/`MacDmgArm64` therefore require **both** `homebrew_evidence == No` **and** `direct_install_evidence == Yes`. Everything else is `Homebrew` (Homebrew evidence present, including contradictory data) or `Unmanaged` (no proof either way, unreadable or unavailable data). The only accepted proof of a direct install is the provenance marker `install-channel` (`channel=dmg`, `bundle=<this bundle path>`) in the per-user application support directory; a Homebrew marker (`channel=homebrew`) counts as Homebrew evidence. Nothing writes the marker until F9.6 (D6 postflight for the cask; the AUM updater itself after its first verified self-update), so **until then every macOS install is `Unmanaged` (notice only, never self-replaces)**. Real Homebrew runtime QA (custom prefix and appdir) stays F9.6.
+
+### 16.2 Shared storage gate (P1)
+
+`policy::automatic_check_gate(consent, storage, due)` and `run_automatic_check` are platform-independent. An automatic network check is allowed only when the consent is `Enabled`, the schedule is due **and** the persistent store is `StorageHealth::Writable`. Missing consent state, a corrupt or unreadable settings file, a read-only location or a disabled store (macOS fallback to `factory_defaults`) block the request (fail closed, Windows and macOS alike). The attempt timestamp is persisted **before** the request; if that write fails, no request is made. The in-memory attempt time is kept so a failing store cannot cause a retry storm. The UI crate only probes the store (`storage_health`) and calls the shared function.
+
+### 16.3 Legacy settings mirror (P2)
+
+An explicit `update_checks_choice` always wins over the legacy `automatic_update_checks_enabled` bool. `normalize_update_mirror()` runs on migration at load and on every save (on a clone), so the file always holds a consistent pair. Both contradictions (choice=false/legacy=true and choice=true/legacy=false) are tested, plus a simulated v0.4.1 reader that sees a consistent value in every state. `schema_version` stays 1.
+
+### 16.4 Journal path contract (P2)
+
+The journal is untrusted input. It no longer stores free paths: `staged`/`backup` are `TxName` values (a single validated path component derived from the channel and the two versions; `expected_staged_name`/`expected_backup_name`). Validation rejects traversal, separators, absolute and foreign paths, UNC, device/reserved names, invalid characters and any mismatch with the channel or versions; deserialization goes through the same validator. `TransactionRoot::resolve_checked` joins a name under a controlled transaction root and **re-checks every existing component for symlinks/reparse points**. Future file adapters (F9.4/F9.5/F9.6) must resolve every journal path only through `resolve_checked`; no file installer or portable updater exists yet.
+
+### 16.5 Failure kinds per phase (P2)
+
+`UpdateState::permitted_failure` defines exactly one permitted `FailureKind` for each phase, and the transition and journal reject any other kind (`WrongFailureKind`). Failures before installation end in `Failed`; failures after it require rollback (`requires_rollback`). `blocks_version` drives the retry policy (`retry_blocked`: at most `MAX_ATTEMPTS = 3` per version and a 24 h backoff); recovery maps a journal failure the same way. Negative tests cover every phase.
+
+### 16.6 Residual risks
+
+- No macOS install can be classified as self-updating until the F9.6 marker exists; this is intentional.
+- File adapters do not exist; the `resolve_checked` obligation is a contract for F9.4+.
+- macOS code paths are verified by CI only; Homebrew custom-prefix, Gatekeeper and permission continuity are F9.6 runtime QA.

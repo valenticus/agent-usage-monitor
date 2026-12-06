@@ -118,7 +118,6 @@ fn awaiting_health(journal: &Journal, facts: &RecoveryFacts) -> RecoveryAction {
 mod tests {
     use super::*;
     use crate::update::channel::Channel;
-    use crate::update::journal::BackupRecord;
     use Fact::{No, Unknown, Yes};
 
     const PHASES: [JournalPhase; 10] = [
@@ -135,13 +134,12 @@ mod tests {
     ];
 
     fn journal(phase: JournalPhase, backup: Option<bool>) -> Journal {
-        let mut journal = Journal::new(Channel::WindowsPortable, "0.5.0", "0.5.1", 1_000);
+        let mut journal = Journal::new(Channel::WindowsPortable, "0.5.0", "0.5.1", 1_000).unwrap();
         journal.phase = phase;
         journal.updated_unix = 1_000;
-        journal.backup = backup.map(|complete| BackupRecord {
-            location: "b".into(),
-            complete,
-        });
+        if let Some(complete) = backup {
+            journal.record_backup(complete).unwrap();
+        }
         journal
     }
 
