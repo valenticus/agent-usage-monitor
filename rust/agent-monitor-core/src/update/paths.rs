@@ -768,7 +768,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         // Canonical base: on macOS the temp folder sits below the /var alias, which
         // would be reported as a link before the missing component is reached.
-        let base = std::fs::canonicalize(temp.path()).unwrap();
+        let base = canonical_root(temp.path()).path().to_path_buf();
         let name = TxName::new("x").unwrap();
         // The root itself is missing: never silently accepted.
         let missing = TransactionRoot::new(&base.join("gone")).unwrap();
