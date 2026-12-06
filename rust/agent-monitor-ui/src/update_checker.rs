@@ -9,8 +9,8 @@ use std::time::Duration;
 /// installer upgrades do not depend on this module.
 pub const APP_UPDATES_ENABLED: bool = false;
 
-pub const AUTOMATIC_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
-const CLOCK_SKEW_TOLERANCE_SECONDS: i64 = 5 * 60;
+/// Scheduling policy moved to the platform-independent core (F9.2), with its tests.
+pub use agent_usage_monitor_core::update::automatic_check_due;
 
 const RELEASE_PAGE: &str = "https://github.com/valenticus/agent-usage-monitor/releases";
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -27,29 +27,6 @@ fn remaining_timeout_ms(
         return Err(CheckError::Timeout);
     }
     Ok(remaining.as_millis().clamp(1, i32::MAX as u128) as i32)
-}
-
-pub fn automatic_check_due(
-    now_unix: i64,
-    last_success_unix: Option<i64>,
-    last_attempt_unix: Option<i64>,
-) -> bool {
-    let interval = AUTOMATIC_CHECK_INTERVAL.as_secs() as i64;
-    if timestamp_is_recent(now_unix, last_attempt_unix, interval) {
-        return false;
-    }
-    !timestamp_is_recent(now_unix, last_success_unix, interval)
-}
-
-fn timestamp_is_recent(now_unix: i64, timestamp: Option<i64>, interval: i64) -> bool {
-    timestamp.is_some_and(|timestamp| {
-        let age = now_unix.saturating_sub(timestamp);
-        if age < -CLOCK_SKEW_TOLERANCE_SECONDS {
-            false
-        } else {
-            age.max(0) < interval
-        }
-    })
 }
 
 fn unpackaged_distribution(has_inno_uninstaller: bool) -> Distribution {
@@ -439,44 +416,6 @@ mod tests {
         assert!(!Distribution::Unknown.can_offer_github_update());
         assert_eq!(unpackaged_distribution(true), Distribution::GitHubInstaller);
         assert_eq!(unpackaged_distribution(false), Distribution::GitHubPortable);
-    }
-
-    #[test]
-    fn automatic_checks_follow_success_timestamp_and_respect_clock_skew() {
-        let interval = AUTOMATIC_CHECK_INTERVAL.as_secs() as i64;
-        assert!(automatic_check_due(10_000, None, None));
-        assert!(!automatic_check_due(10_000, Some(10_000), None));
-        assert!(!automatic_check_due(
-            10_000,
-            Some(10_000 - interval + 1),
-            None
-        ));
-        assert!(automatic_check_due(10_000, Some(10_000 - interval), None));
-        assert!(!automatic_check_due(10_000, Some(10_001), None));
-        assert!(!automatic_check_due(10_000, Some(10_000 + 60), None));
-        assert!(automatic_check_due(
-            10_000,
-            Some(10_000 + CLOCK_SKEW_TOLERANCE_SECONDS + 1),
-            None
-        ));
-        assert!(automatic_check_due(
-            10_000,
-            Some(10_000 + 24 * 60 * 60),
-            None
-        ));
-        assert!(!automatic_check_due(
-            10_000,
-            Some(10_000 + 60),
-            Some(10_000)
-        ));
-        assert!(!automatic_check_due(10_000, None, Some(10_000)));
-        assert!(automatic_check_due(10_000, None, Some(10_000 - interval)));
-        assert!(automatic_check_due(
-            10_000,
-            None,
-            Some(10_000 + interval * 10)
-        ));
-        assert!(!automatic_check_due(10_000, None, Some(10_000 + 60)));
     }
 
     #[test]

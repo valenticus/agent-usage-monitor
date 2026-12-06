@@ -91,6 +91,13 @@ pub struct AppSettings {
     pub exe_claude_bridge_enabled: Option<bool>,
     /// Opt-in for public GitHub release checks; off by default for privacy.
     pub automatic_update_checks_enabled: bool,
+    /// Tri-state choice for automatic update checks. `None` means the user has
+    /// never chosen (a file written by v0.3.0-v0.4.1 only carries the legacy bool
+    /// `false`, which the hidden UI wrote automatically). `Some(_)` is explicit and
+    /// is never overwritten by a migration. Mirrored into the legacy bool so a
+    /// rollback to an older version reads a consistent file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_checks_choice: Option<bool>,
     /// Unix time of the last successful release metadata check.
     pub last_update_check_success_unix: Option<i64>,
     /// Last automatic attempt; failures also wait a day before retrying.
@@ -123,6 +130,7 @@ impl Default for AppSettings {
             claude_bridge_listener_enabled: false,
             exe_claude_bridge_enabled: None,
             automatic_update_checks_enabled: false,
+            update_checks_choice: None,
             last_update_check_success_unix: None,
             last_automatic_update_check_attempt_unix: None,
             launch_at_startup: false,
@@ -173,17 +181,40 @@ impl AppSettings {
     /// upgrades keep their behaviour) on macOS only: notifications start off
     /// until the user asks for them, and the language follows the system.
     pub fn factory_defaults() -> Self {
+        let mut settings = Self::default();
+        // A brand-new profile starts with automatic update checks ON. Whether
+        // they run at all is decided per distribution channel (the Store,
+        // Homebrew and unmanaged builds never self-update); existing files
+        // never get this value (see `Default`).
+        settings.set_update_checks_choice(true);
         #[cfg(target_os = "macos")]
         {
-            Self {
-                language: language_from_preferred(&system_preferred_languages()),
-                alerts_enabled: false,
-                ..Self::default()
-            }
+            settings.language = language_from_preferred(&system_preferred_languages());
+            settings.alerts_enabled = false;
         }
-        #[cfg(not(target_os = "macos"))]
-        {
-            Self::default()
+        settings
+    }
+
+    /// The user's effective wish for automatic update checks: the explicit
+    /// choice, else the legacy bool (only a development build or a manual edit
+    /// can have set it to `true`).
+    pub fn update_checks_requested(&self) -> bool {
+        self.update_checks_choice
+            .unwrap_or(self.automatic_update_checks_enabled)
+    }
+
+    /// Records an explicit choice and mirrors it into the legacy bool.
+    pub fn set_update_checks_choice(&mut self, enabled: bool) {
+        self.update_checks_choice = Some(enabled);
+        self.automatic_update_checks_enabled = enabled;
+    }
+
+    /// Legacy migration: a saved legacy `true` without a choice is deliberate and
+    /// becomes an explicit `Some(true)`. A legacy `false` stays unset, because
+    /// v0.3.0-v0.4.1 wrote it without the user ever seeing the option.
+    fn migrate_update_choice(&mut self) {
+        if self.update_checks_choice.is_none() && self.automatic_update_checks_enabled {
+            self.update_checks_choice = Some(true);
         }
     }
 
@@ -243,8 +274,9 @@ pub fn load(path: &Path) -> Result<AppSettings, SettingsError> {
         }
         Err(error) => return Err(error),
     };
-    let settings: AppSettings = serde_json::from_slice(&data)?;
+    let mut settings: AppSettings = serde_json::from_slice(&data)?;
     settings.validate().map_err(|_| SettingsError::Invalid)?;
+    settings.migrate_update_choice();
     Ok(settings)
 }
 
@@ -453,6 +485,7 @@ pub fn sanitize_import(source: &AppSettings) -> AppSettings {
         claude_bridge_listener_enabled: false,
         exe_claude_bridge_enabled: None,
         automatic_update_checks_enabled: false,
+        update_checks_choice: None,
         last_update_check_success_unix: None,
         last_automatic_update_check_attempt_unix: None,
         launch_at_startup: false,
@@ -729,8 +762,15 @@ mod tests {
 
     #[cfg(not(target_os = "macos"))]
     #[test]
-    fn non_macos_factory_defaults_are_unchanged() {
-        assert_eq!(AppSettings::factory_defaults(), AppSettings::default());
+    fn non_macos_factory_defaults_differ_only_in_the_update_choice() {
+        let factory = AppSettings::factory_defaults();
+        assert_eq!(factory.update_checks_choice, Some(true));
+        let reset = AppSettings {
+            update_checks_choice: None,
+            automatic_update_checks_enabled: false,
+            ..factory
+        };
+        assert_eq!(reset, AppSettings::default());
     }
 
     use super::*;
@@ -895,6 +935,7 @@ mod tests {
             launch_at_startup: true,
             language: Language::Polish,
             automatic_update_checks_enabled: true,
+            update_checks_choice: Some(true),
             last_update_check_success_unix: Some(1_700_000_000),
             last_automatic_update_check_attempt_unix: Some(1_700_000_000),
             ..Default::default()
@@ -1306,5 +1347,173 @@ mod tests {
         assert!(import_unpackaged_settings(&source, &source, &[], 32).is_err());
         assert!(import_unpackaged_settings(&source, &source.join("store"), &[], 32).is_err());
         assert!(!import_available(&source, &source.join("store")));
+    }
+}
+
+#[cfg(test)]
+mod update_choice_tests {
+    use super::*;
+
+    fn load_text(text: &str) -> AppSettings {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, text).unwrap();
+        load(&path).unwrap()
+    }
+
+    #[test]
+    fn scenario_1_brand_new_profile_starts_with_checks_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let loaded = load(&dir.path().join("settings.json")).unwrap();
+        assert_eq!(loaded.update_checks_choice, Some(true));
+        assert!(loaded.update_checks_requested());
+        assert!(loaded.automatic_update_checks_enabled, "legacy mirror");
+        assert_eq!(loaded.schema_version, 1);
+        // No persistent storage uses the same factory defaults.
+        assert_eq!(
+            load(Path::new("")).unwrap().update_checks_choice,
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn scenario_2_v01_v02_file_without_update_fields_is_unchosen() {
+        let loaded = load_text(r#"{"schema_version":1,"language":"polish","codex_enabled":false}"#);
+        assert_eq!(loaded.update_checks_choice, None);
+        assert!(!loaded.update_checks_requested());
+        assert_eq!(loaded.language, Language::Polish);
+        assert!(!loaded.codex_enabled);
+    }
+
+    #[test]
+    fn scenario_3_v03_to_v041_legacy_false_is_not_an_explicit_refusal() {
+        let loaded = load_text(
+            r#"{"schema_version":1,"automatic_update_checks_enabled":false,
+                "last_update_check_success_unix":null,"language":"english"}"#,
+        );
+        assert_eq!(loaded.update_checks_choice, None);
+        assert!(!loaded.update_checks_requested());
+    }
+
+    #[test]
+    fn scenario_4_legacy_true_without_a_choice_is_deliberate_and_migrates() {
+        let loaded = load_text(r#"{"schema_version":1,"automatic_update_checks_enabled":true}"#);
+        assert_eq!(loaded.update_checks_choice, Some(true));
+        assert!(loaded.update_checks_requested());
+    }
+
+    #[test]
+    fn scenario_5_explicit_refusal_is_never_overwritten() {
+        // Even an inconsistent file (legacy true) keeps the explicit refusal.
+        let loaded = load_text(
+            r#"{"schema_version":1,"update_checks_choice":false,
+                "automatic_update_checks_enabled":true}"#,
+        );
+        assert_eq!(loaded.update_checks_choice, Some(false));
+        assert!(!loaded.update_checks_requested());
+    }
+
+    #[test]
+    fn scenario_6_explicit_acceptance_is_kept() {
+        let loaded = load_text(
+            r#"{"schema_version":1,"update_checks_choice":true,
+                "automatic_update_checks_enabled":false}"#,
+        );
+        assert_eq!(loaded.update_checks_choice, Some(true));
+        assert!(loaded.update_checks_requested());
+    }
+
+    #[test]
+    fn scenario_7_store_import_resets_the_choice() {
+        let mut source = AppSettings::factory_defaults();
+        source.language = Language::Russian;
+        source.set_update_checks_choice(true);
+        let imported = sanitize_import(&source);
+        assert_eq!(imported.update_checks_choice, None);
+        assert!(!imported.automatic_update_checks_enabled);
+        assert_eq!(imported.language, Language::Russian);
+    }
+
+    #[test]
+    fn setting_a_choice_mirrors_the_legacy_field_both_ways() {
+        let mut settings = AppSettings::default();
+        settings.set_update_checks_choice(true);
+        assert!(settings.automatic_update_checks_enabled);
+        settings.set_update_checks_choice(false);
+        assert_eq!(settings.update_checks_choice, Some(false));
+        assert!(!settings.automatic_update_checks_enabled);
+    }
+
+    #[test]
+    fn unset_choice_is_not_written_and_schema_stays_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        save(&path, &AppSettings::default()).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("update_checks_choice"));
+        assert!(text.contains("\"schema_version\": 1"));
+        assert!(text.contains("\"automatic_update_checks_enabled\": false"));
+        let explicit = AppSettings {
+            update_checks_choice: Some(false),
+            ..AppSettings::default()
+        };
+        save(&path, &explicit).unwrap();
+        assert_eq!(load(&path).unwrap(), explicit);
+    }
+
+    #[test]
+    fn loading_and_saving_keeps_every_other_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let original = AppSettings {
+            language: Language::Polish,
+            theme_mode: ThemeMode::Light,
+            codex_enabled: false,
+            claude_enabled: true,
+            claude_cli_refresh_enabled: true,
+            claude_bridge_listener_enabled: true,
+            exe_claude_bridge_enabled: Some(true),
+            launch_at_startup: true,
+            alerts_enabled: false,
+            warning_threshold: 40,
+            critical_threshold: 15,
+            exhausted_alerts_enabled: false,
+            include_weekly: false,
+            popup_duration_seconds: 20,
+            last_update_check_success_unix: Some(1_700_000_000),
+            last_automatic_update_check_attempt_unix: Some(1_700_000_100),
+            ..AppSettings::default()
+        };
+        save(&path, &original).unwrap();
+        let migrated = load(&path).unwrap();
+        // Migration of the unset choice changes nothing else.
+        assert_eq!(migrated, original);
+        save(&path, &migrated).unwrap();
+        assert_eq!(load(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn newer_choice_file_is_readable_by_a_v041_style_reader() {
+        // v0.4.1 deserialises into a struct without `update_checks_choice`; the
+        // mirrored legacy bool and the unknown extra key must both be harmless.
+        #[derive(Deserialize)]
+        #[serde(default)]
+        struct Old {
+            schema_version: u32,
+            automatic_update_checks_enabled: bool,
+        }
+        impl Default for Old {
+            fn default() -> Self {
+                Old {
+                    schema_version: 1,
+                    automatic_update_checks_enabled: false,
+                }
+            }
+        }
+        let mut settings = AppSettings::default();
+        settings.set_update_checks_choice(true);
+        let old: Old = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert_eq!(old.schema_version, 1);
+        assert!(old.automatic_update_checks_enabled);
     }
 }

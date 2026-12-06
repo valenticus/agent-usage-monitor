@@ -39,6 +39,7 @@ mod settings;
 mod theme;
 mod tray;
 mod tray_menu;
+mod update_channel;
 mod update_checker;
 mod winrt;
 
@@ -1455,7 +1456,7 @@ fn validate_synthetic_settings(path: &Path, fixture: &Path) -> Result<(), &'stat
         || settings.claude_enabled
         || settings.claude_cli_refresh_enabled
         || settings.macos_claude_bridge_enabled
-        || settings.automatic_update_checks_enabled
+        || settings.update_checks_requested()
         || settings.alerts_enabled
     {
         return Err("synthetic_settings_required");
@@ -1746,7 +1747,7 @@ fn main() -> Result<(), slint::PlatformError> {
             || !qa_settings.alerts_enabled
             || qa_settings.claude_cli_refresh_enabled
             || qa_settings.macos_claude_bridge_enabled
-            || qa_settings.automatic_update_checks_enabled
+            || qa_settings.update_checks_requested()
             || (
                 qa_settings.warning_threshold,
                 qa_settings.critical_threshold,
@@ -2366,9 +2367,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let labels = lock_locale(&locale).settings();
     settings_window.set_update_auto_label(labels.update_auto.into());
     settings_window.set_update_auto_description(labels.update_auto_description.into());
-    settings_window.set_automatic_update_checks_enabled(
-        lock_settings(&config).automatic_update_checks_enabled,
-    );
+    settings_window
+        .set_automatic_update_checks_enabled(lock_settings(&config).update_checks_requested());
     settings_window
         .set_update_check_available(update_display_distribution.can_offer_github_update());
     settings_window.set_updates_ui_visible(update_checker::APP_UPDATES_ENABLED);
@@ -2404,8 +2404,8 @@ fn main() -> Result<(), slint::PlatformError> {
         );
         move || {
             save_setting_change(&context, |settings| {
-                settings.automatic_update_checks_enabled =
-                    !settings.automatic_update_checks_enabled;
+                let enabled = !settings.update_checks_requested();
+                settings.set_update_checks_choice(enabled);
             })
         }
     });
@@ -2457,7 +2457,7 @@ fn main() -> Result<(), slint::PlatformError> {
             move || {
                 let due = {
                     let settings = lock_settings(&update_config);
-                    settings.automatic_update_checks_enabled
+                    settings.update_checks_requested()
                         && update_checker::automatic_check_due(
                             now_unix(),
                             settings.last_update_check_success_unix,
@@ -2489,7 +2489,7 @@ fn main() -> Result<(), slint::PlatformError> {
             move || {
                 let due = {
                     let settings = lock_settings(&startup_config);
-                    settings.automatic_update_checks_enabled
+                    settings.update_checks_requested()
                         && update_checker::automatic_check_due(
                             now_unix(),
                             settings.last_update_check_success_unix,
@@ -5159,7 +5159,7 @@ fn update_settings_window(
     }
     window.set_update_auto_label(labels.update_auto.into());
     window.set_update_auto_description(labels.update_auto_description.into());
-    window.set_automatic_update_checks_enabled(settings.automatic_update_checks_enabled);
+    window.set_automatic_update_checks_enabled(settings.update_checks_requested());
     window.set_update_release_label(labels.update_release.into());
     window.set_about_version(format!("{}  {}", labels.version, env!("CARGO_PKG_VERSION")).into());
     window.set_about_author(format!("{}  Valentyn Fetisov", labels.author).into());
@@ -9057,7 +9057,7 @@ mod tests {
         let update_checks = thread::spawn(move || {
             let _mutation = settings_mutation_guard();
             let mut updated = lock_settings(&update_settings);
-            updated.automatic_update_checks_enabled = true;
+            updated.set_update_checks_choice(true);
             settings::save(&update_path, &updated).unwrap();
             *update_settings.lock().unwrap() = updated;
         });

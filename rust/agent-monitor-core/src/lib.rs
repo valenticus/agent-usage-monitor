@@ -10,6 +10,7 @@ mod codex;
 mod models;
 mod process_tools;
 mod provider;
+pub mod update;
 
 pub use alerts::{
     AlertCandidate, AlertEngine, AlertEngineState, AlertEvent, AlertKey, AlertSettings,

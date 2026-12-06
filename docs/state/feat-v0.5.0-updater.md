@@ -1,23 +1,31 @@
 # State: feat/v0.5.0-updater
 
 ## Goal and constraints
-- F9.1: audit of F-9 Phase 1 and technical plan for the one-click updater (target v0.5.0). Documentation only.
-- No updater implementation, no activation of the old checker, no version change (stays 0.4.1), no production-code change, no release, no merge.
+- F-9 Phase 2 one-click updater, target v0.5.0. Owner decisions D1–D8 and Q1 are final (see `docs/f9-updater-architecture.md` section 7).
+- F9.2 is a **foundation only**: no network, no cryptography, no new dependencies, no UI or installer change, no version change (0.4.1), `APP_UPDATES_ENABLED = false`, no production keys. No merge, no release.
 
 ## Done
-- Branch created from `origin/main` 6cf697d (clean tree before start).
-- Audit and architecture written: `docs/f9-updater-architecture.md` (F9.1.1–F9.1.6, decisions D1–D7, stage plan F9.2–F9.8, QA matrix).
-- Verified: `cargo test -p agent-usage-monitor-ui --locked update` → 13 passed (old checker tests still green).
-- Key findings: checker hidden by product-scope decision (`a20b91e`, `APP_UPDATES_ENABLED=false`); `automatic_update_checks_enabled` is always serialized so v0.3.0–v0.4.1 files hold a never-chosen `false` (needs tri-state); macOS has no transport and no distribution detection; Homebrew cask is at 0.4.0 vs release 0.4.1.
+- F9.1 audit and architecture committed separately (`docs: finalize F9 updater architecture`): `docs/f9-updater-architecture.md`, `docs/update-key-management.md`, this file, `docs/update-checker.md` pointer.
+- F9.2 foundation (first sub-step):
+  - Core `agent-monitor-core/src/update/`: `channel` (pure fail-closed classification from injected evidence: `Channel`, `Fact`, `WindowsFacts`, `MacFacts`, `classify`), `consent` (`update_consent`), `policy` (`automatic_check_due` moved verbatim with its test, `version_retry_blocked`), `state` (pure `transition` state machine), `journal` (typed transaction journal, forward-only phases, atomic write, size/schema/invariant validation), `recovery` (pure `recover` returning a `RecoveryAction`).
+  - UI `update_channel.rs`: native probes (Windows: Inno uninstall key + `unins000.exe` + exe name + protected path + write probe; macOS: bundle layout, `CFBundleIdentifier`, Caskroom, translocation, `/Volumes`, write probe), all path/plist/Caskroom logic injectable and tested on every OS; `detect()` is not called anywhere yet; debug builds, `--demo` and QA isolation classify as `Unmanaged`.
+  - Settings: `update_checks_choice: Option<bool>` (additive, `schema_version` stays 1, `skip_serializing_if` none), mirrored into the legacy bool; new profile (`factory_defaults`) = `Some(true)` on all platforms; existing files fall back to `None` via `Default`; legacy `true` without a choice migrates to `Some(true)` at load; legacy `false` stays unset; Store import resets it. `update_checker::automatic_check_due` is now a re-export of the core function; the About toggle and the QA guards use `update_checks_requested()` / `set_update_checks_choice()` (hidden UI, behaviour unchanged).
+- Local verification (Windows): `cargo fmt --all --check` ok; `cargo clippy --workspace --all-targets --locked -- -D warnings` clean; `cargo test --workspace --locked` all pass (core 101, ui 256, bridge 3+1). `cargo check --workspace --all-targets --locked --target x86_64-apple-darwin` (cross, std only) compiles with only warnings that already existed for that target; macOS tests were **not run** locally.
 
-- Owner decisions D1–D5 recorded; D6/D7 specified; Windows Installer rollback, key-compromise policy, Homebrew/DMG QA blockers and the F9.2 scope added (`docs/f9-updater-architecture.md` sections 7, 10–15); key procedure in `docs/update-key-management.md`. No production key generated.
+## Decisions taken in F9.2 (for review)
+- `factory_defaults()` now sets the update choice on Windows as well; the old test "non-macOS factory defaults == default" became "differ only in the update choice". Other defaults are unchanged.
+- Notice-only channels (Homebrew, Unmanaged) with an unset choice get `Disabled` (no invitation, no network); only self-updating channels get `NeedsInvitation`. Closing the invitation without an answer will be stored as `Some(false)` (F9.7).
+- Recovery treats a clock that moved backwards past the journal time as "health deadline missed" (restores) rather than extending trust.
 
-## Limitations (not verified, no Mac / no real install used)
-- Homebrew Caskroom layout and `--appdir` behaviour, macOS permission continuity after bundle replacement, Gatekeeper behaviour, Inno silent-mode behaviour of the existing script, Store runtime.
+## Limitations / risks (not verified)
+- macOS code paths (`detect()` on macOS, the macOS tests of `update_channel.rs`) are verified only by CI; Intel/ARM runtime, Gatekeeper, Caskroom layout, permission continuity stay F9.6 QA items. Homebrew layout can be observed in a dispatch-only CI job later.
+- `detect()` and `update_consent` are unused until F9.7 (module-level `allow(dead_code)`); a corrupt or unreadable macOS settings file falls back to `factory_defaults()` (choice `Some(true)`) with storage disabled — F9.7 must not run checks when settings cannot be persisted.
+- Windows real-registry and installed-folder detection is tested through injected facts only; a run on a real installation belongs to F9.4.
 
-## Next actions
-1. Decisions final: D6 deferred to F9.6; D7 no `.iss` change (confirm in F9.4); D8 P signs manifests, B manages trust, no 2-of-2; Q1 no quarantine manipulation, one-click on macOS not guaranteed until F9.6 runtime QA.
-2. F9.2: tri-state setting + channel detection + core skeleton (no network).
+## Remaining in F9.2 / next
+1. Review of this branch, CI results of the four jobs.
+2. F9.2 follow-up if wanted: wiring `detect()` into About text without enabling checks (needs UI scope).
+3. F9.3 manifest/signature/transport (D1 crates), then F9.4–F9.8 per the architecture plan.
 
 ## Git state
-- Base `origin/main` 6cf697d; branch `feat/v0.5.0-updater`; nothing committed or pushed.
+- Base `origin/main` 6cf697d; branch `feat/v0.5.0-updater`. Commits: docs finalize (8ccdaba) and the F9.2 foundation commit. Draft PR, not merged.
