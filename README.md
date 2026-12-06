@@ -20,7 +20,7 @@ A small Windows tray and macOS menu bar app that shows remaining quota, reset co
   <img src="https://get.microsoft.com/images/en-us%20dark.svg" alt="Download Agent Usage Monitor from Microsoft Store" width="200">
 </a>
 
-<img src="assets/hero.png" width="900" alt="Agent Usage Monitor: Codex and Claude Code usage limits always in sight, on Windows and macOS">
+<img src="assets/hero.png" width="800" alt="Agent Usage Monitor: Codex and Claude Code usage limits always in sight, on Windows and macOS">
 
 </div>
 
@@ -55,45 +55,45 @@ Every picture shows Windows (system title bar) and macOS (traffic-light window b
 
 The 5-hour and weekly limits of both providers with reset timers, in dark and light.
 
-<img src="assets/main-dark.png" width="800" alt="Full window with Codex and Claude 5-hour and weekly limits, dark theme, on Windows and macOS">
+<p align="center"><img src="assets/main-dark.png" width="800" alt="Full window with Codex and Claude 5-hour and weekly limits, dark theme, on Windows and macOS"></p>
 
-<img src="assets/main-light.png" width="800" alt="Full window with Codex and Claude 5-hour and weekly limits, light theme, on Windows and macOS">
+<p align="center"><img src="assets/main-light.png" width="800" alt="Full window with Codex and Claude 5-hour and weekly limits, light theme, on Windows and macOS"></p>
 
 ### Limits at a glance from the tray
 
 Rest the pointer on the tray icon (Windows) or menu bar item (macOS) for a compact preview. Double-click the tray icon on Windows, or click the menu bar item on macOS, for the full window with refresh and settings.
 
-<img src="assets/tray.png" width="800" alt="Compact hover preview and full window on Windows and macOS">
+<p align="center"><img src="assets/tray.png" width="800" alt="Compact hover preview and full window on Windows and macOS"></p>
 
 ### Themes
 
 Graphite, Bluish Dark and Light on Windows; Dark and Light on macOS.
 
-<img src="assets/themes.png" width="800" alt="Settings in Bluish Dark, Graphite and Light themes on Windows and Dark and Light on macOS">
+<p align="center"><img src="assets/themes.png" width="800" alt="Settings in Bluish Dark, Graphite and Light themes on Windows and Dark and Light on macOS"></p>
 
 ### Settings
 
 Theme, language, launch at sign-in and providers in one place.
 
-<img src="assets/settings-dark.png" width="800" alt="General settings in a dark theme on Windows and macOS: theme, language, launch at sign-in and providers">
+<p align="center"><img src="assets/settings-dark.png" width="800" alt="General settings in a dark theme on Windows and macOS: theme, language, launch at sign-in and providers"></p>
 
-<img src="assets/settings-light.png" width="800" alt="General settings in the light theme on Windows and macOS">
+<p align="center"><img src="assets/settings-light.png" width="800" alt="General settings in the light theme on Windows and macOS"></p>
 
 ### Notifications
 
 Warning and critical thresholds, exhausted-limit and weekly-limit alerts, and a test notification.
 
-<img src="assets/notifications.png" width="800" alt="Notification settings with thresholds and a Windows test notification, plus the macOS settings window">
+<p align="center"><img src="assets/notifications.png" width="800" alt="Notification settings with thresholds and a Windows test notification, plus the macOS settings window"></p>
 
 ### Private by design
 
-<img src="assets/about.png" width="800" alt="About page with Codex and Claude connection status on Windows and macOS">
+<p align="center"><img src="assets/about.png" width="800" alt="About page with Codex and Claude connection status on Windows and macOS"></p>
 
 ### Languages
 
 Ukrainian, English, Polish and Russian.
 
-<img src="assets/languages.png" width="800" alt="Settings and tray window in Ukrainian, English, Polish and Russian on Windows and macOS">
+<p align="center"><img src="assets/languages.png" width="800" alt="Settings and tray window in Ukrainian, English, Polish and Russian on Windows and macOS"></p>
 
 ## macOS
 
