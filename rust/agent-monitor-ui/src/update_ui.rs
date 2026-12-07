@@ -29,7 +29,8 @@ pub struct UpdateTexts {
     pub blocked: &'static str,
     pub integrity: &'static str,
     pub not_ready: &'static str,
-    pub install_failed: &'static str,
+    pub install_reverted: &'static str,
+    pub install_unconfirmed: &'static str,
     pub homebrew_hint: &'static str,
     pub release_hint: &'static str,
     pub invitation_title: &'static str,
@@ -63,7 +64,7 @@ static UK: UpdateTexts = UpdateTexts {
     preparing: "Підготовка до встановлення…",
     installing: "Встановлення…",
     restarting: "Перезапуск застосунку…",
-    recommended: "Поточна версія відкликана, оновлення рекомендовано.",
+    recommended: "Увага: встановлену версію відкликано. Оновіть якомога швидше.",
     unverified: "Не вдалося підтвердити підпис оновлення. Нові версії дивіться на сторінці релізів.",
     tls: "Не вдалося встановити захищене з’єднання.",
     busy: "Сховище оновлень зайняте іншим процесом. Спробуйте трохи пізніше.",
@@ -72,7 +73,8 @@ static UK: UpdateTexts = UpdateTexts {
     blocked: "Оновлення зараз недоступні для цієї збірки.",
     integrity: "Завантажений пакет не збігається з підписаним, його відхилено.",
     not_ready: "Встановлення ще недоступне для цієї збірки.",
-    install_failed: "Не вдалося встановити оновлення. Поточна версія залишилась без змін.",
+    install_reverted: "Не вдалося встановити оновлення. Встановлену версію відновлено, вона не змінилась.",
+    install_unconfirmed: "Встановлення не завершилось. Стан встановленої версії не підтверджено: перезапустіть програму й перевірте версію в цьому розділі.",
     homebrew_hint: "Оновіть через Homebrew: brew upgrade --cask agent-usage-monitor",
     release_hint: "Завантажте її зі сторінки релізів.",
     invitation_title: "Перевіряти оновлення автоматично?",
@@ -97,7 +99,7 @@ static EN: UpdateTexts = UpdateTexts {
     preparing: "Preparing the installation…",
     installing: "Installing…",
     restarting: "Restarting the app…",
-    recommended: "The installed version has been revoked; updating is recommended.",
+    recommended: "Warning: the installed version has been revoked. Update as soon as possible.",
     unverified: "The update signature could not be confirmed. See the releases page for new versions.",
     tls: "A secure connection could not be established.",
     busy: "The update store is in use by another process. Try again in a moment.",
@@ -106,7 +108,8 @@ static EN: UpdateTexts = UpdateTexts {
     blocked: "Updates are not available for this build right now.",
     integrity: "The downloaded package does not match the signed one and was rejected.",
     not_ready: "Installing is not available for this build yet.",
-    install_failed: "The update could not be installed. The current version is unchanged.",
+    install_reverted: "The update could not be installed. The previous version was restored and is unchanged.",
+    install_unconfirmed: "The installation did not finish. The installed version could not be confirmed: restart the app and check the version in this section.",
     homebrew_hint: "Update with Homebrew: brew upgrade --cask agent-usage-monitor",
     release_hint: "Download it from the releases page.",
     invitation_title: "Check for updates automatically?",
@@ -131,7 +134,7 @@ static PL: UpdateTexts = UpdateTexts {
     preparing: "Przygotowanie instalacji…",
     installing: "Instalowanie…",
     restarting: "Ponowne uruchamianie aplikacji…",
-    recommended: "Zainstalowana wersja została unieważniona, zalecana jest aktualizacja.",
+    recommended: "Uwaga: zainstalowana wersja została unieważniona. Zaktualizuj jak najszybciej.",
     unverified: "Nie udało się potwierdzić podpisu aktualizacji. Nowe wersje znajdziesz na stronie wydań.",
     tls: "Nie udało się nawiązać bezpiecznego połączenia.",
     busy: "Magazyn aktualizacji jest używany przez inny proces. Spróbuj za chwilę.",
@@ -140,7 +143,8 @@ static PL: UpdateTexts = UpdateTexts {
     blocked: "Aktualizacje są teraz niedostępne dla tej wersji.",
     integrity: "Pobrany pakiet nie zgadza się z podpisanym i został odrzucony.",
     not_ready: "Instalowanie nie jest jeszcze dostępne dla tej wersji.",
-    install_failed: "Nie udało się zainstalować aktualizacji. Obecna wersja pozostała bez zmian.",
+    install_reverted: "Nie udało się zainstalować aktualizacji. Poprzednią wersję przywrócono, jest bez zmian.",
+    install_unconfirmed: "Instalacja nie została ukończona. Nie potwierdzono zainstalowanej wersji: uruchom aplikację ponownie i sprawdź wersję w tej sekcji.",
     homebrew_hint: "Zaktualizuj przez Homebrew: brew upgrade --cask agent-usage-monitor",
     release_hint: "Pobierz ją ze strony wydań.",
     invitation_title: "Sprawdzać aktualizacje automatycznie?",
@@ -165,7 +169,7 @@ static RU: UpdateTexts = UpdateTexts {
     preparing: "Подготовка к установке…",
     installing: "Установка…",
     restarting: "Перезапуск приложения…",
-    recommended: "Установленная версия отозвана, обновление рекомендуется.",
+    recommended: "Внимание: установленная версия отозвана. Обновите как можно скорее.",
     unverified: "Не удалось подтвердить подпись обновления. Новые версии смотрите на странице релизов.",
     tls: "Не удалось установить защищённое соединение.",
     busy: "Хранилище обновлений занято другим процессом. Повторите чуть позже.",
@@ -174,7 +178,8 @@ static RU: UpdateTexts = UpdateTexts {
     blocked: "Обновления сейчас недоступны для этой сборки.",
     integrity: "Загруженный пакет не совпадает с подписанным и отклонён.",
     not_ready: "Установка для этой сборки пока недоступна.",
-    install_failed: "Не удалось установить обновление. Текущая версия не изменилась.",
+    install_reverted: "Не удалось установить обновление. Прежняя версия восстановлена и не изменилась.",
+    install_unconfirmed: "Установка не завершилась. Состояние установленной версии не подтверждено: перезапустите приложение и проверьте версию в этом разделе.",
     homebrew_hint: "Обновите через Homebrew: brew upgrade --cask agent-usage-monitor",
     release_hint: "Скачайте её со страницы релизов.",
     invitation_title: "Проверять обновления автоматически?",
@@ -204,6 +209,8 @@ pub struct ViewModel {
     pub visible: bool,
     pub status: String,
     pub status_accent: bool,
+    /// A warning shown on its own line below the status (revoked version).
+    pub warning: String,
     pub check_visible: bool,
     pub check_enabled: bool,
     pub check_label: String,
@@ -261,6 +268,8 @@ fn failure_text(locale: Locale, failure: Failure) -> String {
         Failure::Blocked | Failure::NotDue | Failure::Cancelled => own.blocked.to_string(),
         Failure::Integrity => own.integrity.to_string(),
         Failure::NotReady => own.not_ready.to_string(),
+        Failure::Reverted => own.install_reverted.to_string(),
+        Failure::Unconfirmed => own.install_unconfirmed.to_string(),
     }
 }
 
@@ -269,6 +278,7 @@ fn base() -> ViewModel {
         visible: true,
         status: String::new(),
         status_accent: false,
+        warning: String::new(),
         check_visible: false,
         check_enabled: true,
         check_label: String::new(),
@@ -349,8 +359,8 @@ pub fn view(
             settings.update_available, installed, offer.version
         );
         if offer.current_revoked {
-            text.push_str(" · ");
-            text.push_str(own.recommended);
+            // Its own prominent line, not a clause of the status.
+            vm.warning = own.recommended.to_string();
         }
         if !self_updating {
             text.push_str(" · ");
@@ -414,10 +424,7 @@ pub fn view(
             .to_string();
         }
         Phase::Failed { stage, failure } => {
-            vm.status = match (stage, failure) {
-                (Stage::Install, Failure::Blocked) => own.install_failed.to_string(),
-                _ => failure_text(locale, *failure),
-            };
+            vm.status = failure_text(locale, *failure);
             match stage {
                 Stage::Check => {
                     vm.check_label = own.retry_check.to_string();
@@ -442,6 +449,7 @@ pub fn view(
 pub fn apply(window: &crate::SettingsWindow, vm: &ViewModel) {
     window.set_update_status(vm.status.as_str().into());
     window.set_update_available(vm.status_accent);
+    window.set_update_warning(vm.warning.as_str().into());
     window.set_update_check_visible(vm.check_visible);
     window.set_update_check_enabled(vm.check_enabled);
     window.set_update_check_label(vm.check_label.as_str().into());
@@ -522,6 +530,8 @@ mod tests {
                 Failure::Blocked,
                 Failure::Integrity,
                 Failure::NotReady,
+                Failure::Reverted,
+                Failure::Unconfirmed,
             ] {
                 phases.push(Phase::Failed { stage, failure });
             }
@@ -551,7 +561,8 @@ mod tests {
                 t.blocked,
                 t.integrity,
                 t.not_ready,
-                t.install_failed,
+                t.install_reverted,
+                t.install_unconfirmed,
                 t.homebrew_hint,
                 t.release_hint,
                 t.invitation_title,
@@ -749,5 +760,63 @@ mod tests {
             let normal = view(locale, checks(), &Phase::Idle, false, "0.4.1");
             assert!(!normal.invitation_visible && normal.auto_visible);
         }
+    }
+
+    #[test]
+    fn a_revoked_installed_version_has_its_own_warning_line() {
+        let revoked = Phase::Available(OfferInfo {
+            version: "0.5.1".into(),
+            current_revoked: true,
+        });
+        for locale in LOCALES {
+            let vm = view(locale, checks(), &revoked, true, "0.4.1");
+            assert_eq!(vm.warning, texts(locale).recommended, "{locale:?}");
+            // The status keeps the version line; the warning is not a clause of it.
+            assert!(!vm.status.contains(texts(locale).recommended), "{locale:?}");
+            assert!(vm.status_accent && vm.primary_visible);
+            // Nothing else ever carries a warning.
+            let normal = view(locale, checks(), &Phase::Available(offer()), true, "0.4.1");
+            assert!(normal.warning.is_empty());
+            for phase in all_phases() {
+                if !matches!(phase, Phase::Available(_)) {
+                    assert!(
+                        view(locale, checks(), &phase, true, "0.4.1")
+                            .warning
+                            .is_empty()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_install_failure_claims_an_unchanged_version_only_when_that_is_confirmed() {
+        let failed = |failure| Phase::Failed {
+            stage: Stage::Install,
+            failure,
+        };
+        for locale in LOCALES {
+            let own = texts(locale);
+            let reverted = view(locale, checks(), &failed(Failure::Reverted), true, "0.4.1");
+            assert_eq!(reverted.status, own.install_reverted);
+            let unconfirmed = view(
+                locale,
+                checks(),
+                &failed(Failure::Unconfirmed),
+                true,
+                "0.4.1",
+            );
+            assert_eq!(unconfirmed.status, own.install_unconfirmed);
+            assert_ne!(reverted.status, unconfirmed.status);
+            // Both offer a retry; no other failure says the version is unchanged.
+            assert!(reverted.primary_visible && unconfirmed.primary_visible);
+            for failure in [Failure::Blocked, Failure::NotReady, Failure::Integrity] {
+                let status = view(locale, checks(), &failed(failure), true, "0.4.1").status;
+                assert_ne!(status, own.install_reverted);
+            }
+        }
+        // The English texts say exactly what is known.
+        assert!(texts(Locale::En).install_reverted.contains("restored"));
+        assert!(!texts(Locale::En).install_unconfirmed.contains("unchanged"));
     }
 }

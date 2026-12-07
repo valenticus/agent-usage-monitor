@@ -69,6 +69,10 @@ pub enum Failure {
     NotDue,
     /// No installer is ready for this channel.
     NotReady,
+    /// The installation failed and the previous version is confirmed intact.
+    Reverted,
+    /// The installation failed and the installed version could not be confirmed.
+    Unconfirmed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,7 +155,10 @@ pub enum InstallEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallError {
     NotReady,
-    Failed,
+    /// Failed, and the adapter confirmed that the previous version is intact.
+    Reverted,
+    /// Failed, and the adapter could not confirm the state of the installed version.
+    Unconfirmed,
 }
 
 /// The seam to the platform installers (F9.4-F9.6).
@@ -444,7 +451,8 @@ impl Controller {
             Err(error) => {
                 let failure = match error {
                     InstallError::NotReady => Failure::NotReady,
-                    InstallError::Failed => Failure::Blocked,
+                    InstallError::Reverted => Failure::Reverted,
+                    InstallError::Unconfirmed => Failure::Unconfirmed,
                 };
                 self.set(
                     Phase::Failed {
@@ -534,6 +542,12 @@ impl NotifiedStore {
         };
         let temp = path.with_extension("json.tmp");
         let written = (|| -> std::io::Result<()> {
+            // The folder may not exist yet (it is normally created by the
+            // trust store first); without it the version would be announced
+            // again at every launch.
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
             let mut file = std::fs::File::create(&temp)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
@@ -1094,7 +1108,7 @@ pub(crate) mod tests {
             &engine,
             ready(
                 vec![InstallEvent::Preparing, InstallEvent::Installing],
-                Err(InstallError::Failed),
+                Err(InstallError::Reverted),
             ),
         );
         controller.run_check(CheckKind::Manual, &mut |_| {});
@@ -1103,7 +1117,7 @@ pub(crate) mod tests {
             controller.phase(),
             Phase::Failed {
                 stage: Stage::Install,
-                failure: Failure::Blocked
+                failure: Failure::Reverted
             }
         );
     }
@@ -1122,6 +1136,15 @@ pub(crate) mod tests {
         // A damaged file is just "nothing announced yet".
         std::fs::write(dir.path().join(NOTIFIED_FILE), b"garbage").unwrap();
         assert!(NotifiedStore::open(dir.path()).should_notify("0.5.2"));
+    }
+
+    #[test]
+    fn the_notified_version_persists_even_when_its_folder_does_not_exist_yet() {
+        let base = tempfile::tempdir().unwrap();
+        let folder = base.path().join("update");
+        assert!(NotifiedStore::open(&folder).should_notify("0.5.0"));
+        assert!(folder.join(NOTIFIED_FILE).is_file());
+        assert!(!NotifiedStore::open(&folder).should_notify("0.5.0"));
     }
 
     #[test]

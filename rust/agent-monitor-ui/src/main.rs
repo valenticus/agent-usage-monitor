@@ -154,12 +154,14 @@ enum AboutPreviewStatus {
     Restarting,
     FailedDownload,
     FailedInstall,
+    /// The installer could not confirm the installed version after a failure.
+    FailedInstallUnconfirmed,
 }
 
 #[cfg(any(debug_assertions, test))]
 impl AboutPreviewStatus {
     /// Every preview state, for the QA screenshot sweep and the geometry tests.
-    const ALL: [AboutPreviewStatus; 19] = [
+    const ALL: [AboutPreviewStatus; 20] = [
         AboutPreviewStatus::Idle,
         AboutPreviewStatus::Checking,
         AboutPreviewStatus::Available,
@@ -179,6 +181,7 @@ impl AboutPreviewStatus {
         AboutPreviewStatus::Restarting,
         AboutPreviewStatus::FailedDownload,
         AboutPreviewStatus::FailedInstall,
+        AboutPreviewStatus::FailedInstallUnconfirmed,
     ];
 
     fn name(self) -> &'static str {
@@ -202,6 +205,7 @@ impl AboutPreviewStatus {
             AboutPreviewStatus::Restarting => "restarting",
             AboutPreviewStatus::FailedDownload => "failed-download",
             AboutPreviewStatus::FailedInstall => "failed-install",
+            AboutPreviewStatus::FailedInstallUnconfirmed => "failed-install-unconfirmed",
         }
     }
 }
@@ -2571,6 +2575,21 @@ fn main() -> Result<(), slint::PlatformError> {
         },
         &settings_window,
     );
+    #[cfg(all(any(windows, target_os = "macos"), debug_assertions))]
+    let _qa_update_offer = qa_update_offer(
+        &args,
+        qa_isolated,
+        &UpdateWiring {
+            panel: settings_window.as_weak(),
+            config: config.clone(),
+            locale: locale.clone(),
+            settings_path: settings_path.clone(),
+            qa_isolated,
+            demo_mode,
+            notifier: worker_notifier.clone(),
+        },
+        &settings_window,
+    );
 
     #[cfg(target_os = "macos")]
     let macos_menu_slot = Rc::new(RefCell::new(
@@ -2861,8 +2880,7 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             tray::TrayEvent::OpenUpdate => {
                 if let Some(settings) = settings.upgrade() {
-                    settings.invoke_select_settings_tab(2);
-                    show_settings_centered(&settings);
+                    open_update_in_settings(&settings);
                 }
             }
             tray::TrayEvent::Quit => {
@@ -3073,10 +3091,14 @@ fn main() -> Result<(), slint::PlatformError> {
             if let Some(panel) = panel.upgrade() {
                 panel.invoke_select_settings_tab(2);
                 let size = panel.window().size();
+                let scale = panel.window().scale_factor();
                 eprintln!(
-                    "QA_SNAPSHOT: {name} window={}x{} scroll_extent={} viewport={} content={}",
+                    "QA_SNAPSHOT: {name} scale={scale} required_logical={:.1} window_px={}x{} window_logical={:.1}x{:.1} scroll_extent={} viewport={} content={}",
+                    panel.get_required_settings_height(),
                     size.width,
                     size.height,
+                    size.width as f32 / scale,
+                    size.height as f32 / scale,
                     panel.get_settings_scroll_max_extent(),
                     panel.get_settings_scroll_viewport_height(),
                     panel.get_settings_scroll_content_height(),
@@ -5330,7 +5352,10 @@ fn preview_inputs(preview: AboutPreview) -> UpdateUiInputs {
         AboutPreviewStatus::Timeout => (failed(Stage::Check, Failure::Timeout), false),
         AboutPreviewStatus::Unverified => (failed(Stage::Check, Failure::Unverified), false),
         AboutPreviewStatus::FailedDownload => (failed(Stage::Download, Failure::Integrity), true),
-        AboutPreviewStatus::FailedInstall => (failed(Stage::Install, Failure::Blocked), true),
+        AboutPreviewStatus::FailedInstall => (failed(Stage::Install, Failure::Reverted), true),
+        AboutPreviewStatus::FailedInstallUnconfirmed => {
+            (failed(Stage::Install, Failure::Unconfirmed), true)
+        }
     };
     (update_service::surface(channel, consent), phase, ready)
 }
@@ -5433,6 +5458,162 @@ fn apply_update_event(event: update_service::Event, context: &UpdateEventContext
             let _ = (title, message, version);
         }
     }
+}
+
+/// The tray item for a waiting update: Settings, About tab.
+fn open_update_in_settings(settings: &SettingsWindow) {
+    settings.invoke_select_settings_tab(2);
+    show_settings_centered(settings);
+}
+
+/// Debug-only QA engine (Windows, isolated profile): every check finds the
+/// same version, so the real controller, notified store, toast and tray paths
+/// can be exercised without any network or production trust data.
+#[cfg(all(any(windows, target_os = "macos"), debug_assertions))]
+struct QaOfferEngine {
+    version: String,
+}
+
+#[cfg(all(any(windows, target_os = "macos"), debug_assertions))]
+impl update_service::UpdateEngine for QaOfferEngine {
+    fn check(
+        &self,
+        _kind: update_service::CheckKind,
+    ) -> Result<update_service::CheckOutcome, update_service::Failure> {
+        Ok(update_service::CheckOutcome::Available(
+            update_service::OfferInfo {
+                version: self.version.clone(),
+                current_revoked: false,
+            },
+        ))
+    }
+
+    fn download(
+        &self,
+        _offer: &update_service::OfferInfo,
+        _progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<(), update_service::Failure> {
+        Err(update_service::Failure::NotReady)
+    }
+
+    fn cancel(&self) {}
+}
+
+/// `--qa-isolated --empty --qa-update-offer=<version>` (debug, Windows): drives
+/// the real update notification path once and logs `QA_UPDATE:` facts. It
+/// registers the AUM toast identity for this user (as every normal launch
+/// does) so Windows will deliver the toast; nothing else outside the isolated
+/// `APPDATA` is written, and the process quits afterwards.
+#[cfg(all(any(windows, target_os = "macos"), debug_assertions))]
+fn qa_update_offer(
+    args: &[String],
+    qa_isolated: bool,
+    wiring: &UpdateWiring,
+    window: &SettingsWindow,
+) -> Option<std::rc::Rc<slint::Timer>> {
+    use update_service::{CheckKind, Controller, Event, NotifiedStore, UnavailableInstaller};
+
+    let version = args
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--qa-update-offer="))?
+        .to_owned();
+    if !qa_isolated {
+        eprintln!("QA_UPDATE: refused, --qa-isolated is required");
+        return None;
+    }
+    // The isolated macOS profile has no settings folder: a fixed temp folder
+    // keeps the once-per-version memory between launches (delete it to reset).
+    #[cfg(windows)]
+    let dir = settings::settings_directory()?.join("update");
+    #[cfg(target_os = "macos")]
+    let dir = std::env::temp_dir().join("aum-qa-update");
+    let controller = Arc::new(Controller::new(
+        Arc::new(QaOfferEngine {
+            version: version.clone(),
+        }),
+        Arc::new(UnavailableInstaller),
+        NotifiedStore::open(&dir),
+    ));
+    let context = UpdateEventContext {
+        panel: wiring.panel.clone(),
+        config: wiring.config.clone(),
+        locale: wiring.locale.clone(),
+        controller: controller.clone(),
+        notifier: wiring.notifier.clone(),
+    };
+    eprintln!(
+        "QA_UPDATE: production_updates_enabled={} service_enabled_for_installer={} alerts_enabled={}",
+        update_checker::APP_UPDATES_ENABLED,
+        update_service_enabled(false, false, Channel::WindowsInstaller),
+        lock_settings(&context.config).alerts_enabled,
+    );
+    #[cfg(windows)]
+    match notifications::register_identity() {
+        Ok(()) => eprintln!("QA_UPDATE: toast identity registered"),
+        Err(error) => eprintln!("QA_UPDATE: identity registration failed: {error}"),
+    }
+    let window = window.as_weak();
+    let step = std::rc::Rc::new(std::cell::Cell::new(0_u32));
+    let timer = std::rc::Rc::new(slint::Timer::default());
+    timer.start(slint::TimerMode::Repeated, Duration::from_millis(700), {
+        let timer = timer.clone();
+        move || {
+            let current = step.get();
+            step.set(current + 1);
+            let run = |kind: CheckKind, label: &str| {
+                let mut new_version_events = 0;
+                controller.run_check(kind, &mut |event| {
+                    if matches!(event, Event::NewVersion(_)) {
+                        new_version_events += 1;
+                    }
+                    apply_update_event(event, &context);
+                });
+                eprintln!(
+                    "QA_UPDATE: {label} new_version_events={new_version_events} pending={:?}",
+                    pending_update_version()
+                );
+            };
+            match current {
+                0 => run(CheckKind::Automatic, "automatic-1"),
+                1 => run(CheckKind::Automatic, "automatic-2"),
+                2 => run(CheckKind::Manual, "manual"),
+                3 => {
+                    let locale = lock_locale(&context.locale);
+                    eprintln!(
+                        "QA_UPDATE: tray_item={:?}",
+                        pending_update_version()
+                            .map(|version| update_ui::tray_item(locale, &version)),
+                    );
+                    #[cfg(windows)]
+                    eprintln!(
+                        "QA_UPDATE: toast_history_count={:?}",
+                        notifications::qa_history_count()
+                    );
+                    if let Some(window) = window.upgrade() {
+                        window.hide().ok();
+                        open_update_in_settings(&window);
+                        eprintln!(
+                            "QA_UPDATE: tray_click settings_visible={} selected_tab={}",
+                            window.window().is_visible(),
+                            window.get_selected_tab()
+                        );
+                    }
+                }
+                _ => {
+                    if let Some(window) = window.upgrade() {
+                        eprintln!(
+                            "QA_UPDATE: after_tray_click settings_visible={} selected_tab={}",
+                            window.window().is_visible(),
+                            window.get_selected_tab()
+                        );
+                    }
+                    timer.stop();
+                    let _ = slint::quit_event_loop();
+                }
+            }
+        }
+    });
+    Some(timer)
 }
 
 fn spawn_update_worker(
@@ -7097,6 +7278,8 @@ mod tests {
             "if root.updates-ui-visible && root.update-check-visible: update-check-button",
             "if root.updates-ui-visible && root.update-primary-visible: update-primary-button",
             "if root.updates-ui-visible && root.update-release-visible: SettingsButton",
+            // "Update" (and "Try again") is the one filled, primary action.
+            "primary: true;",
             "visible: root.updates-ui-visible && root.update-invitation-visible;",
             "visible: root.updates-ui-visible && !root.store-build && root.update-auto-visible;",
             "height: root.updates-ui-visible && root.update-buttons-present ? 32px : 0px;",
@@ -7257,6 +7440,193 @@ mod tests {
         );
     }
 
+    /// Sizes the window like the live refit: the height follows the content
+    /// until it is stable (a width change can re-wrap text and grow it).
+    #[cfg(any(windows, target_os = "macos"))]
+    fn fit_window_to_content(window: &SettingsWindow) -> f32 {
+        settle_layout(window);
+        let mut required = window.get_required_settings_height();
+        for _ in 0..4 {
+            window.set_settings_window_height(required);
+            window
+                .window()
+                .set_size(slint::LogicalSize::new(720.0, required));
+            settle_layout(window);
+            let next = window.get_required_settings_height();
+            if (next - required).abs() < 0.01 {
+                break;
+            }
+            required = next;
+        }
+        required
+    }
+    /// Real element bounds (not just `content-width == width`): every visible
+    /// element of the active page lies inside the window, so nothing is
+    /// clipped horizontally or pushed below the viewport, and no button
+    /// caption was squeezed narrower than its natural width.
+    #[cfg(any(windows, target_os = "macos"))]
+    fn assert_elements_inside_window(window: &SettingsWindow, context: &str) {
+        use i_slint_backend_testing::ElementHandle;
+        let scale = window.window().scale_factor().max(0.5);
+        let size = window.window().size().to_logical(scale);
+        for type_name in [
+            "SettingsButton",
+            "Text",
+            "Card",
+            "SettingsRow",
+            "StatusChip",
+        ] {
+            for element in ElementHandle::find_by_element_type_name(window, type_name) {
+                if element.computed_opacity() <= 0.0 {
+                    continue;
+                }
+                let (position, extent) = (element.absolute_position(), element.size());
+                if extent.width <= 0.0 || extent.height <= 0.0 {
+                    continue;
+                }
+                let label = element
+                    .accessible_label()
+                    .or_else(|| element.id())
+                    .unwrap_or_default();
+                assert!(
+                    position.x >= -0.5 && position.x + extent.width <= size.width + 0.5,
+                    "{context}: {type_name} {label:?} leaves the window horizontally: x={} w={} window={}",
+                    position.x,
+                    extent.width,
+                    size.width
+                );
+                assert!(
+                    position.y >= -0.5 && position.y + extent.height <= size.height + 0.5,
+                    "{context}: {type_name} {label:?} leaves the window vertically: y={} h={} window={} footer_bottom={} copyright_h={} bottom_pad={} content_h={}",
+                    position.y,
+                    extent.height,
+                    size.height,
+                    window.get_settings_about_footer_bottom(),
+                    window.get_settings_about_copyright_height(),
+                    window.get_settings_about_bottom_padding(),
+                    window.get_settings_scroll_content_height()
+                );
+            }
+        }
+        for button in ElementHandle::find_by_element_type_name(window, "SettingsButton") {
+            if button.computed_opacity() <= 0.0 || button.size().width <= 0.0 {
+                continue;
+            }
+            let width_of = |id: &str| {
+                button
+                    .query_descendants()
+                    .match_id(id)
+                    .find_first()
+                    .map(|element| element.size().width)
+            };
+            if let (Some(shown), Some(natural)) = (
+                width_of("SettingsButton::button-label"),
+                width_of("SettingsButton::button-label-natural"),
+            ) {
+                assert!(
+                    shown + 0.5 >= natural,
+                    "{context}: button {:?} caption is squeezed: shown {shown} < natural {natural}",
+                    button.accessible_label()
+                );
+            }
+        }
+    }
+
+    /// The targeted geometry audit of the owner's QA: every update state on
+    /// every tab, language, channel and theme, plus every state-to-state and
+    /// tab-to-tab transition, measured on the real element bounds.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn update_states_keep_every_element_inside_the_window() {
+        i_slint_backend_testing::init_no_event_loop();
+        for locale in [Locale::Uk, Locale::En, Locale::Pl, Locale::Ru] {
+            for distribution in [
+                Distribution::GitHubPortable,
+                Distribution::GitHubInstaller,
+                Distribution::MicrosoftStore,
+            ] {
+                let window = SettingsWindow::new().unwrap();
+                window
+                    .window()
+                    .set_size(slint::LogicalSize::new(window.get_default_width(), 748.0));
+                update_settings_window(
+                    &window,
+                    &AppSettings::default(),
+                    locale,
+                    false,
+                    &adapter::UiSnapshot::unavailable(),
+                    now_unix(),
+                );
+                let ordered = AboutPreviewStatus::ALL;
+                // Walk every state forward and then backward (each pair of
+                // neighbouring states is a transition); the window follows the
+                // content like the live refit and every tab is visited.
+                let walk: Vec<_> = ordered
+                    .iter()
+                    .copied()
+                    .chain(ordered.iter().rev().copied())
+                    .collect();
+                for (step, status) in walk.iter().copied().enumerate() {
+                    apply_preview(&window, locale, distribution, status);
+                    fit_window_to_content(&window);
+                    for tab in [2, 0, 1, 2] {
+                        window.invoke_select_settings_tab(tab);
+                        assert_eq!(
+                            window.get_settings_scroll_max_extent(),
+                            0.0,
+                            "{locale:?}/{distribution:?} step {step} {} tab {tab}: vertical scroll extent",
+                            status.name()
+                        );
+                    }
+                    if step < ordered.len() {
+                        assert_elements_inside_window(
+                            &window,
+                            &format!("{locale:?}/{distribution:?} {} tab 2", status.name()),
+                        );
+                    }
+                }
+                // The other two tabs, with the tallest and the most unusual states.
+                for status in [
+                    AboutPreviewStatus::Idle,
+                    AboutPreviewStatus::Invitation,
+                    AboutPreviewStatus::Long,
+                ] {
+                    apply_preview(&window, locale, distribution, status);
+                    fit_window_to_content(&window);
+                    for tab in [0, 1] {
+                        window.invoke_select_settings_tab(tab);
+                        assert_elements_inside_window(
+                            &window,
+                            &format!("{locale:?}/{distribution:?} {} tab {tab}", status.name()),
+                        );
+                    }
+                }
+                // All three themes (one channel is enough: the layout is shared).
+                if distribution == Distribution::GitHubInstaller {
+                    for theme_kind in 0..=2 {
+                        window.set_theme_kind(theme_kind);
+                        window.invoke_apply_theme_palette();
+                        for status in [
+                            AboutPreviewStatus::Invitation,
+                            AboutPreviewStatus::Downloading,
+                            AboutPreviewStatus::FailedInstall,
+                        ] {
+                            apply_preview(&window, locale, distribution, status);
+                            fit_window_to_content(&window);
+                            window.invoke_select_settings_tab(2);
+                            assert_elements_inside_window(
+                                &window,
+                                &format!(
+                                    "{locale:?}/{distribution:?} theme {theme_kind} {}",
+                                    status.name()
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
     #[test]
     fn closing_settings_with_the_invitation_shown_counts_as_no_answer() {
         assert!(invitation_closed_unanswered(true, true, 2));
@@ -8499,6 +8869,16 @@ mod tests {
                 status,
             }),
         );
+        settle_layout(window);
+    }
+
+    /// Conditional (if) elements join the measured heights only once the item
+    /// tree has been walked, as the live window does on its first layout pass;
+    /// walking it here makes the test measure the real sizes.
+    #[cfg(any(windows, target_os = "macos"))]
+    fn settle_layout(window: &SettingsWindow) {
+        let _ = i_slint_backend_testing::ElementHandle::find_by_element_type_name(window, "Text")
+            .count();
     }
 
     /// The mandatory no-scroll gate: every update state, on every tab, in
@@ -8989,6 +9369,73 @@ mod tests {
         assert!(geometry.height < 900.0);
         assert_eq!(geometry.minimum_height, geometry.height);
         assert!(geometry.y + (geometry.height * 2.0).round() as i32 + 64 <= 600);
+    }
+
+    /// The Windows work-area matrix of the owner's QA: for common resolutions
+    /// and scales the window is always fully inside the work area, equals the
+    /// content height whenever it fits, and otherwise is clamped (so the page
+    /// has to scroll). The table is printed for the QA report.
+    #[test]
+    fn settings_window_stays_inside_every_work_area() {
+        // Content heights of the About page: pre-F9.3 (748 en / 758 uk) and the
+        // F9.3 states measured on a real Windows window (742 to 808).
+        let required_heights = [742.0_f32, 758.0, 764.0, 788.0, 808.0];
+        let screens: [(i32, i32, &[f32]); 4] = [
+            (1366, 768, &[1.0, 1.25, 1.5]),
+            (1920, 1080, &[1.0, 1.25, 1.5, 2.0]),
+            (2560, 1440, &[1.0, 1.5, 2.0]),
+            (3840, 2160, &[1.5, 2.0]),
+        ];
+        for (width, height, scales) in screens {
+            for &scale in scales {
+                // The Windows 11 taskbar is 48 px at 100% and scales with DPI.
+                let taskbar = (48.0 * scale).round() as i32;
+                let screen = SettingsScreenSignature {
+                    monitor: 1,
+                    work_area: PhysicalWorkArea {
+                        left: 0,
+                        top: 0,
+                        right: width,
+                        bottom: height - taskbar,
+                    },
+                    scale_bits: scale.to_bits(),
+                };
+                let mut row = format!(
+                    "QA_WORK_AREA {width}x{height}@{scale}: work={}px",
+                    height - taskbar
+                );
+                for required in required_heights {
+                    let geometry = settings_geometry(720.0, required, screen);
+                    let physical_height = (geometry.height * scale).round() as i32;
+                    let physical_width = (geometry.width * scale).round() as i32;
+                    assert!(geometry.x >= 0 && geometry.x + physical_width <= width);
+                    assert!(
+                        geometry.y >= 0
+                            && geometry.y + physical_height + (32.0 * scale).round() as i32
+                                <= height - taskbar,
+                        "{width}x{height}@{scale} required {required}: window below the work area"
+                    );
+                    assert!(geometry.height <= required);
+                    let fits = geometry.height >= required;
+                    if fits {
+                        assert_eq!(geometry.height, required);
+                    }
+                    row.push_str(&format!(
+                        " | {required}: {}",
+                        if fits {
+                            "fits".to_string()
+                        } else {
+                            format!(
+                                "scrolls (window {:.0}, hidden {:.0})",
+                                geometry.height,
+                                required - geometry.height
+                            )
+                        }
+                    ));
+                }
+                eprintln!("{row}");
+            }
+        }
     }
 
     /// Native message order for a user border drag.

@@ -80,6 +80,8 @@ export global Theme {
     out property <color> text-muted: native-active ? native.text-muted : (light ? #525252 : (bluish ? #8c97a4 : #9c9c9c));
     out property <color> text-disabled: native-active ? native.text-disabled : (light ? #737373 : (bluish ? #6b7684 : #7a7a7a));
     out property <color> accent: native-active ? native.accent : (light ? #4f6a8f : #6f87a8);
+    // Caption on an accent-filled button (primary action).
+    out property <color> accent-text: native-active ? #ffffff : (light ? #ffffff : #0f141a);
 
     // Switches: neutral monochrome in every theme (never an accent colour).
     // ON = darker/stronger grey track, white knob right; OFF = lighter grey
@@ -514,15 +516,27 @@ component SettingsButton inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> external: false;
     in property <bool> small: false;
+    // The one main action of a block: filled with the accent colour.
+    in property <bool> primary: false;
     in property <length> label-optical-padding-bottom: 0px;
     callback clicked();
     height: root.small ? Theme.button-small-height : Theme.button-height;
     border-radius: 6px;
     border-width: 1px;
-    border-color: Theme.input-border;
-    background: Theme.button-bg;
+    border-color: root.primary ? Theme.accent : Theme.input-border;
+    background: root.primary ? Theme.accent : Theme.button-bg;
     accessible-role: button;
     accessible-label: root.text;
+    // Never shown: its size is the caption's natural width, so the UI tests can
+    // tell whether utton-label was squeezed (clipped or elided).
+    button-label-natural := Text {
+        visible: false;
+        x: 0px;
+        y: 0px;
+        text: root.text;
+        font-size: Typography.body;
+        font-weight: Theme.native-active ? 400 : 500;
+    }
     Rectangle {
         border-radius: parent.border-radius;
         background: touch.pressed ? Theme.pressed : (touch.has-hover ? Theme.hover : transparent);
@@ -533,11 +547,11 @@ component SettingsButton inherits Rectangle {
         padding-bottom: root.label-optical-padding-bottom;
         spacing: 10px;
         alignment: center;
-        Text {
+        button-label := Text {
             text: root.text;
             font-size: Typography.body;
             font-weight: Theme.native-active ? 400 : 500;
-            color: Theme.text-primary;
+            color: root.primary ? Theme.accent-text : Theme.text-primary;
             vertical-alignment: center;
             // macOS: long translated captions shrink with an ellipsis instead
             // of overflowing the button. Windows keeps its original clipping.
@@ -1697,6 +1711,8 @@ export component SettingsWindow inherits Window {
     in property <string> update-release-label: "";
     in property <string> update-distribution-label: "";
     in property <bool> update-available: false;
+    // A warning on its own line under the status (a revoked installed version).
+    in property <string> update-warning: "";
     in property <bool> update-release-visible: false;
     // F9.3: the controls of the update block (Rust fills them from one view
     // model, see update_ui.rs). The check button is also the retry of a failed
@@ -2385,6 +2401,7 @@ export component SettingsWindow inherits Window {
                         }
                         if root.updates-ui-visible && root.update-primary-visible: update-primary-button := SettingsButton {
                             text: root.update-primary-label;
+                            primary: true;
                             clicked => { root.update-now(); }
                         }
                         if root.updates-ui-visible && root.update-cancel-visible: update-cancel-button := SettingsButton {
@@ -2414,6 +2431,20 @@ export component SettingsWindow inherits Window {
                         }
                     }
                     Rectangle { height: !root.updates-ui-visible || root.update-status == "" ? 0px : 8px; }
+                    update-warning-container := Rectangle {
+                        width: parent.width;
+                        visible: root.updates-ui-visible && root.update-warning != "";
+                        height: !root.updates-ui-visible || root.update-warning == "" ? 0px : update-warning-label.preferred-height;
+                        update-warning-label := Text {
+                            width: parent.width;
+                            text: root.update-warning;
+                            font-size: Typography.body;
+                            font-weight: 600;
+                            color: Theme.level-text(1);
+                            wrap: word-wrap;
+                        }
+                    }
+                    Rectangle { height: !root.updates-ui-visible || root.update-warning == "" ? 0px : 8px; }
                     // Real progress only: a determinate bar while bytes arrive,
                     // a moving segment (no percentage) for the other busy steps.
                     update-progress-slot := Rectangle {

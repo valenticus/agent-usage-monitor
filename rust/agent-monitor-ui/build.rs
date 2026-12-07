@@ -9,7 +9,11 @@ mod aum_icon;
 const ICON_SIZES: [u32; 8] = [16, 20, 24, 32, 40, 48, 64, 256];
 
 fn main() {
-    slint_build::compile("ui/main.slint").expect("Slint UI compilation failed");
+    // Debug and test builds carry element debug info so the UI tests can read
+    // the real bounds of every element (ElementHandle); release builds do not.
+    let config = slint_build::CompilerConfiguration::new()
+        .with_debug_info(std::env::var("PROFILE").as_deref() == Ok("debug"));
+    slint_build::compile_with_config("ui/main.slint", config).expect("Slint UI compilation failed");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/aum_icon.rs");
     bundle_provider_icons();

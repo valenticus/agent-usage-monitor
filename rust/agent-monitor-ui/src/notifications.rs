@@ -818,6 +818,19 @@ pub fn show(title: &str, message: &str, duration_seconds: u16, tag: &str) -> Res
         .map_err(|error| format!("ToastNotifier.Show: {error}"))
 }
 
+/// Debug QA: how many AUM toasts Windows holds in the Notification Center.
+#[cfg(all(windows, debug_assertions))]
+pub fn qa_history_count() -> Result<u32, String> {
+    use windows::UI::Notifications::ToastNotificationManager;
+    use windows::core::HSTRING;
+
+    let history = ToastNotificationManager::History().map_err(|error| error.to_string())?;
+    let list = history
+        .GetHistoryWithId(&HSTRING::from(APP_USER_MODEL_ID))
+        .map_err(|error| error.to_string())?;
+    list.Size().map_err(|error| error.to_string())
+}
+
 /// Stable short tag for a notification title (FNV-1a), so a repeated alert
 /// or Test replaces its previous toast rather than piling up.
 #[cfg(any(windows, test))]
