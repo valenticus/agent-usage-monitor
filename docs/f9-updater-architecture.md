@@ -596,7 +596,7 @@ Accepted before this step: the verify-only core at `d040889` (independent audit 
 
 - File `trust-state.json` in the distribution's own data folder (EXE and MSIX never share it): `{schema, generation, state, sha256}`; atomic (temporary file + `sync_all` + rename); max 256 KiB.
 - **Anti-rollback of the file:** `ensure_not_older` refuses a write with a lower statement id, lower marks under the same statement, another manifest at the same sequence, a forgotten revocation or an earlier `last_seen`; only a strictly newer statement may lower the marks (the recovery rule of `accept_status`).
-- **Compare-and-swap:** `commit(base_generation, next)` fails with `Stale` if another writer got in between; `update(f)` is read-modify-write under the lock. Writers serialise through a `create_new` lock file (5 s wait, then `Busy`; a lock older than 60 s is treated as abandoned).
+- **Compare-and-swap:** `commit(base_generation, next)` fails with `Stale` if another writer got in between; `update(f)` is read-modify-write under the lock. Writers serialise through an operating-system file lock (section 26; 5 s bounded wait, then `Busy`; there is no takeover by age).
 - **Fail closed:** a damaged, truncated, tampered, oversized, wrong-schema, linked or semantically invalid file is an error and is never replaced by a default state; writers fail too and leave the file untouched. Only a missing file (first run) yields the empty state. Known limit: deleting the file resets the protection of that installation (same trust level as replacing the binary).
 - **Authoritative `Current`:** `Current` now owns its data and has no public constructor; `TrustStore::current(clock, channel)` is the only production source (it reads the persisted state). `TrustStore::is_current` detects a moved store. Test constructors are `cfg(test)`.
 
@@ -615,7 +615,7 @@ Accepted before this step: the verify-only core at `d040889` (independent audit 
 
 ### 22.5 Error coverage (tests, no real network)
 
-Offline, timeout, TLS failure, HTTP statuses, hostile and looping redirects, interrupted body, short/long/corrupt/mismatching package, disk full, cancellation, expired and tampered documents, replay after restart, expiry or a newer statement during the download, damaged store before and during a download, concurrent writers, interrupted atomic write, stale generation, busy and abandoned lock.
+Offline, timeout, TLS failure, HTTP statuses, hostile and looping redirects, interrupted body, short/long/corrupt/mismatching package, disk full, cancellation, expired and tampered documents, replay after restart, expiry or a newer statement during the download, damaged store before and during a download, concurrent writers (also from separate processes), interrupted atomic write, stale generation, busy lock, crashed lock owner.
 
 ### 22.6 Obligations and limits
 
@@ -656,3 +656,15 @@ No installer step may start unless all of these hold at that moment, each proven
 5. All file operations are **protected and handle-relative** (`secure_fs`: verified directory handle, held part file, no-replace publication, own-object cleanup); no `resolve_checked` path is trusted.
 6. Network steps of the download use `GuardedTransport` with live consent, storage and channel.
 7. **Native QA** on real Windows and macOS (Intel and Apple Silicon): race harness on the real file systems, junction/symlink cases, the real WinHTTP/curl runtime and Gatekeeper behaviour. CI cannot do these; they stay explicit limitations until done.
+
+## 26. Operating-system file lock (audit of 3262f85: FileLock)
+
+The previous lock was a `create_new` file with takeover once the file was older than 60 s. A live but slow or suspended owner could lose its lock, and two owners could write at once. It is replaced; TrustState, floor-first, AttemptLedger and GuardedTransport are unchanged.
+
+* **Mechanism.** The lock is bound to an open handle: Windows `LockFileEx` (exclusive, `LOCKFILE_FAIL_IMMEDIATELY`, byte 0..1), macOS `flock(LOCK_EX | LOCK_NB)`. The system releases it when the handle closes, **including when the process crashes or is killed**. A suspended process keeps it. There is **no takeover by age** and no code that deletes a lock file; `Drop` only unlocks, the file is permanent and empty. Other platforms fail closed (`Unsupported`).
+* **Bounded wait.** Polling every 10 ms up to the caller's wait (5 s by default), then `LockError::Busy`; callers map it to `StoreError::Busy` / `ReserveError::Busy` (no write, no permit, no request).
+* **Replacement of the lock file.** The file is opened without following links (`O_NOFOLLOW | O_CLOEXEC`; Windows `FILE_FLAG_OPEN_REPARSE_POINT`, no delete sharing), must be a regular file, and after the lock is taken the path is compared with the held object (dev/ino; Windows volume serial and file index). If another file now sits at the path, the lock is dropped and the acquisition retried against the real file; a directory or a link is refused.
+* **Dependencies.** windows-sys feature `Win32_System_IO` (approved, needed for `OVERLAPPED`); macOS uses the existing `libc`. No new crate, Cargo.lock unchanged.
+* **Integration.** `TrustStore` takes the lock around read-modify-write, so CAS by generation, floor-first writes, recovery and `ensure_not_older` run under one owner across processes; `AttemptLedger` takes it around schedule evaluation plus timestamp write, so one scheduled check yields one permit across processes.
+* **Tests with real separate processes** (the test binary re-executes itself): a second process cannot take a held lock and can after an orderly release; a live owner keeps the lock for more than 60 s (a contender waits 63 s and is refused, also with an old-looking file); an owner suspended (`NtSuspendProcess` / `SIGSTOP`) and resumed still has it; a killed owner releases it automatically and the lock is re-acquired; 4 processes x 12 `TrustStore` writes lose no update (generation, marks and revocations intact, both files agree); concurrent recovery and writes from 4 processes end at the newest statement with revocations kept; 8 processes reserving the same automatic check yield exactly 1 permit. In-process tests: bounded wait, old unheld file is just a file, directory/link refused, replaced lock file detected.
+* **Limits.** macOS runtime is verified only by the macOS CI jobs; network and exotic file systems whose locks are not honoured are outside the model; a same-user process with full write access can still delete the lock file or the data (documented limit of the store).

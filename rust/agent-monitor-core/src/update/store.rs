@@ -679,7 +679,7 @@ pub(super) fn ensure_not_older(old: &TrustState, new: &TrustState) -> Result<(),
 mod tests {
     use super::*;
     use crate::update::clock::ManualClock;
-    use crate::update::lockfile::LOCK_STALE;
+    use crate::update::lockfile::FileLock;
     use crate::update::testkit::*;
     use crate::update::trust::verify_key_status;
     use std::sync::Arc;
@@ -1034,26 +1034,30 @@ mod tests {
         let loaded = TrustStore::open(&path).unwrap().load().unwrap();
         assert_eq!(loaded.state.statement_id, 6, "the newest statement won");
         assert!(loaded.generation >= 1);
-        assert!(!path.join(LOCK_FILE).exists());
+        assert!(
+            FileLock::acquire(&path.join(LOCK_FILE), Duration::from_millis(500)).is_ok(),
+            "released"
+        );
     }
 
     #[test]
-    fn a_busy_lock_fails_closed_and_an_abandoned_one_is_taken_over() {
+    fn a_busy_lock_fails_closed_and_is_never_taken_over() {
         let (_dir, store) = store();
         let store = store.with_lock_wait(Duration::from_millis(60));
         let lock = store.dir.join(LOCK_FILE);
-        std::fs::write(&lock, b"").unwrap();
-        assert_eq!(store.commit_raw(0, &accepted(5)), Err(StoreError::Busy));
-        assert!(lock.exists(), "a live lock is not touched");
-        let old = std::time::SystemTime::now() - LOCK_STALE - Duration::from_secs(5);
-        std::fs::File::options()
+        // Another owner (here: a held system lock) keeps it, however old the
+        // file looks.
+        let held = FileLock::acquire(&lock, Duration::from_secs(1)).unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        let _ = std::fs::File::options()
             .write(true)
             .open(&lock)
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
+            .and_then(|f| f.set_modified(old));
+        assert_eq!(store.commit_raw(0, &accepted(5)), Err(StoreError::Busy));
+        assert!(store.load().unwrap().generation == 0, "nothing was written");
+        drop(held);
         assert_eq!(store.commit_raw(0, &accepted(5)), Ok(1));
-        assert!(!lock.exists(), "released after the write");
+        assert!(lock.exists(), "the lock file is permanent");
     }
 
     #[test]
@@ -1064,7 +1068,10 @@ mod tests {
             failed,
             Err(StoreError::Rejected(OfferRejected::StatusReplay))
         );
-        assert!(!store.dir.join(LOCK_FILE).exists());
+        assert!(
+            FileLock::acquire(&store.dir.join(LOCK_FILE), Duration::from_millis(500)).is_ok(),
+            "released"
+        );
         assert!(store.update_raw(|s| Ok(s.clone())).is_ok());
     }
 
@@ -1405,7 +1412,10 @@ mod tests {
             .current(&ManualClock::new(NOW), Channel::WindowsInstaller)
             .unwrap();
         assert!(files_agree(&store));
-        assert!(!path.join(LOCK_FILE).exists());
+        assert!(
+            FileLock::acquire(&path.join(LOCK_FILE), Duration::from_millis(500)).is_ok(),
+            "released"
+        );
     }
 
     #[test]

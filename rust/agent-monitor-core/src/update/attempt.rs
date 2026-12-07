@@ -255,7 +255,10 @@ mod tests {
                 .all(|r| r.as_ref().err() == Some(&ReserveError::NotDue)),
             "{results:?}"
         );
-        assert!(!path.join(LOCK_FILE).exists());
+        assert!(
+            FileLock::acquire(&path.join(LOCK_FILE), Duration::from_millis(500)).is_ok(),
+            "released"
+        );
     }
 
     #[test]
@@ -289,7 +292,7 @@ mod tests {
         let d = dir();
         let mut ledger = AttemptLedger::open(d.path()).unwrap();
         ledger.lock_wait = Duration::from_millis(50);
-        std::fs::write(d.path().join(LOCK_FILE), b"").unwrap();
+        let _held = FileLock::acquire(&d.path().join(LOCK_FILE), Duration::from_secs(1)).unwrap();
         assert_eq!(
             ledger.reserve_automatic(NOW).err(),
             Some(ReserveError::Busy)

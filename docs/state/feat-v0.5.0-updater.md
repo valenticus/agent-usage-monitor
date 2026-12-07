@@ -57,7 +57,7 @@ F9.1 Аудит наявного механізму; F9.2 Спільне ядр�
 
 ## F9.2 third sub-step: persistent TrustState, transport, package download (architecture section 22)
 - Added without new dependencies: `update::{clock, store, transport, download}` in Core; `transport_winhttp.rs` (Windows) and `transport_macos.rs` (system curl; compiles and tests on every OS) in the UI crate, unused until F9.3.
-- `TrustStore`: atomic, CAS generation, lock file, anti-rollback (`ensure_not_older`), fail-closed on damage, authoritative `Current` (owned, no public constructor).
+- `TrustStore`: atomic, CAS generation, OS file lock (section 26), anti-rollback (`ensure_not_older`), fail-closed on damage, authoritative `Current` (owned, no public constructor).
 - `Fetcher`/`UpdateUrl`: https-only allow-list, redirect validation (max 5), size/length/budget/stall limits with an injected clock, cancel; GitHub API never used.
 - `check_for_update` (needs `CheckPermit`) and `download_package` (needs `AuthorizedArtifact`, `.part` file, on-the-fly SHA-256, re-authorization at start and end, cleanup on every error). No extraction, launch or install.
 - Tests: core `update::` now 247 in the full run (new: clock/store/transport/download), UI 277 (+2 `#[ignore]` live smoke tests run once by hand: WinHTTP and `curl.exe` against the public v0.4.1 `SHA256SUMS.txt`), doctests 12. macOS target `cargo check` clean (existing warnings only).
@@ -73,6 +73,12 @@ F9.1 Аудит наявного механізму; F9.2 Спільне ядр�
 - Acceptance gate F9.4-F9.6 recorded as architecture section 25.
 - No new dependencies; Cargo.lock unchanged; APP_UPDATES_ENABLED=false, version 0.4.1.
 
+## Final F9.2 remediation round 3 (audit of 3262f85: FileLock; architecture section 26)
+- `FileLock` rewritten: Windows `LockFileEx`, macOS `flock`, bound to an open handle; no takeover by age; lock file never deleted; crash releases, suspension keeps; bounded wait then `Busy` (fail closed); lock-file replacement detected by identity check; link/directory refused. TrustStore, floor-first, AttemptLedger and GuardedTransport untouched.
+- New windows-sys feature `Win32_System_IO` (approved); no new crate, Cargo.lock unchanged.
+- Tests: core 303 (new real-process tests: held >60 s, second process refused, suspend/resume, crash then re-acquire, 4x12 concurrent TrustStore writes, concurrent recovery, 8 processes one permit), UI 287 (+2 ignored), doctests 18. fmt, clippy -D warnings, macOS `cargo check` and `git diff --check` clean.
+- Limits not verified by CI: macOS runtime of `flock` and the suspend test (only on the macOS jobs), network/exotic file systems, same-user attacker with write access.
+- APP_UPDATES_ENABLED=false, version 0.4.1, TTL 365 days, B/P model unchanged.
 ## Decisions taken in F9.2 (for review)
 - `factory_defaults()` now sets the update choice on Windows as well; the old test "non-macOS factory defaults == default" became "differ only in the update choice". Other defaults are unchanged.
 - Notice-only channels (Homebrew, Unmanaged) with an unset choice get `Disabled` (no invitation, no network); only self-updating channels get `NeedsInvitation`. Closing the invitation without an answer will be stored as `Some(false)` (F9.7).
@@ -89,4 +95,4 @@ F9.1 Аудит наявного механізму; F9.2 Спільне ядр�
 3. Remaining in F9.2: release tooling (manifest generator, offline signing tool) and key ceremony; wiring of the store and transport belongs to F9.3; then F9.3 interface and notifications, F9.4 Windows Installer, F9.5 Windows Portable, F9.6 macOS, F9.7 Store and Homebrew notices, F9.8 integration and release.
 
 ## Git state
-- Base `origin/main` 6cf697d; branch `feat/v0.5.0-updater`. Commits: docs finalize (8ccdaba), F9.2 foundation (9b97def), audit remediation (8f65381), remediation round 2 (9ac5e5f, test fixes 206e879 and 77f132b), classifier override made private (final API remediation), signed manifest and trust (5ab59a0), trust hardening (e8ab881), manifest binding (bf3df23), authorized artifact verification (d040889), persistent trust state, transport and package download (next commit). Draft PR, not merged.
+- Base `origin/main` 6cf697d; branch `feat/v0.5.0-updater`. Commits: docs finalize (8ccdaba), F9.2 foundation (9b97def), audit remediation (8f65381), remediation round 2 (9ac5e5f, test fixes 206e879 and 77f132b), classifier override made private (final API remediation), signed manifest and trust (5ab59a0), trust hardening (e8ab881), manifest binding (bf3df23), authorized artifact verification (d040889), persistent trust state, transport and package download (next commit). Draft PR, not merged. OS file lock remediation (audit of 3262f85): separate commit on top of 3262f85.
