@@ -716,6 +716,8 @@ On these configurations the overflow is **not hidden**: the window stays inside 
 
 **Two columns (owner option (a), implemented, Windows).** See 29.2. The matrix above is superseded by the one in 29.2.
 
+> **Superseded by 29.4:** 29.1 (collapsed features card), 29.2 (two columns) and 29.3 (balanced General, inner pages) were intermediate designs. The owner replaced them with five logical tabs; the adaptive engine, pager and two-column mode are removed from the code (they stay in git history).
+
 ### 29.2 Adaptive two-column Settings (Windows)
 
 * **Rule.** `choose_layout_mode` takes the first layout whose measured height fits the logical height the work area leaves for the client: `Single` (today's design) → `SingleCollapsed` (features card collapsed) → `TwoColumn` → `TwoColumnCollapsed`. Two columns need a real logical width, not a resolution: the window may be at most `settings_available_width` wide and at least 1040 logical px (each column keeps about 375 px of content; the window is 1100 px when there is room). `adapt_settings_layout` measures every candidate at the width it would really have (`probe-width` overrides the page width for the probe only), applies the chosen one and returns the window width. It runs on open, on every measured-height change (tab, language, update state), and on a monitor or scale change, so it is also the transition between modes; going back to a large work area restores the exact single-column baseline (tested). When nothing fits, the shortest layout is used and the rest scrolls; nothing is hidden.
@@ -745,3 +747,20 @@ The hidden remainder scrolls inside the window (never outside the work area).
 * **Measured in the test backend** (`QA_LAYOUT`, 20 states, Ukrainian and Russian, plus bounds on every page of every tab): all twelve common work areas fit (1366x768 at 100 % two columns 552; at 125 % two columns collapsed 474 (real fonts: paged); at 150 % paged 394; 1920x1080 at 100 % single 824, at 125 % single collapsed 732, at 150 % two columns 552, at 200 % paged 425; 2560x1440 and 3840x2160 unchanged). The baseline test asserts that a work area that fits keeps today's design and exact height, and that going back to a large work area restores it.
 * **macOS.** The same engine (`adapt_settings_layout`) runs in `macos_fit_settings_height` with the visible frame minus the title bar as the available height and the current width as the available width: single, collapsed About and paged are possible, two columns are not (the macOS window width is not app-sized). Only compiled and unit-tested here; behaviour on a small visible frame (More Space, small MacBook) needs the native QA in `docs/f9-3-macos-qa.md`.
 * **Not covered / recorded.** If a single unit were taller than a page it keeps its own page and the engine reports it (`pack_units` overflow, the layout with the least height wins and the rest scrolls); no such unit exists in the measured configurations. Below about 400 px of client height (smaller than any work area in the matrix) this is not verified.
+
+### 29.4 Five logical tabs (current design; functionally approved, screenshots awaiting approval)
+
+Left menu: General / Agents / Notifications / Updates / About (UA: Загальні / Агенти / Сповіщення / Оновлення / Про програму). The name "Providers" is not used.
+
+- General: theme, language, autostart, storage and store-import warnings.
+- Agents: all Codex and Claude settings.
+- Notifications: unchanged.
+- Updates: the whole update block (distribution label, check/update buttons, invitation, auto-check, statuses, progress, errors). Hidden together with its menu item while `updates-ui-visible` is false (production, `APP_UPDATES_ENABLED=false`); About then moves up and shows the distribution label.
+- About: application info, GitHub, licence and authorship. The former Connections block was removed after visual approval: each data source line ("Limits via Codex app-server", "Limits via status line and Claude CLI") now sits in the existing Codex and Claude cards on Agents under the status description, next to the existing status chip; no duplicate card or status. After the change: Agents 509, About 447 logical px (test backend), scroll extent 0.
+- Tray item for an available update, the invitation and the progress events select Updates (`UPDATES_TAB = 3`).
+
+Geometry: one 720 logical px column, no scroll, no pagers, no horizontal mode, unchanged fonts, controls, paddings and cards. The shared window height is `settings_window_height(required, width) = max(required, width)` (vertical or at most square; the work area still caps it). **Interpretation to confirm:** "at most square" is read as height >= width, so the window is 720x720 when content is shorter.
+
+Measured (test backend, worst of 20 updater states x 4 languages x 3 themes; real Windows fonts are wider): General 301, Agents 483, Notifications 623, Updates 307, About 600 logical px. Real debug window (UA, Graphite): required 606, window 720x720, scroll extent 0 on all five tabs in all 20 states. Test: `five_tab_pages_fit_a_vertical_window_without_scroll_or_clipping`.
+
+Final decision (owner): the standard window is 720x720 or taller; one column; no horizontal widening, two columns, pagers or horizontal scroll; fonts, paddings and controls are not shrunk. Vertical scroll is an approved exception only when a physically limited work area cannot hold all the content (available client height = work area minus 32 px margins and the 32 px caption, logical px; for example 1366x768 at 125 % = 502, 1920x1080 at 200 % = 428). On normal screens scroll extent is 0, nothing is clipped and every functional element is reachable. Native Windows 125/150/200 % and macOS runtime are not verified.

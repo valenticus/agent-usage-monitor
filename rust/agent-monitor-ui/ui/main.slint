@@ -194,6 +194,10 @@ global NavIcons {
     // Bell: 8 px body with a rounded top on a base line, and a separate
     // clapper arc 1 px clear of the base.
     out property <string> bell: "M4.5 10.5V6.5a4 4 0 0 1 8 0V10.5 M2.5 10.5H14.5 M7 13a1.5 1.5 0 0 0 3 0";
+    // Agents: a chip body with three pins per side pair.
+    out property <string> agents: "M5 5h7v7h-7z M7 2.5V5 M10 2.5V5 M7 12v2.5 M10 12v2.5 M2.5 7H5 M2.5 10H5 M12 7h2.5 M12 10h2.5";
+    // Updates: a download arrow onto a base line.
+    out property <string> updates: "M8.5 2.5V10 M5.2 7l3.3 3.3 3.3 -3.3 M3 13.5H14";
     // Info: 12 px circle, stem and dot on the same centre column.
     out property <string> info: "M14.5 8.5a6 6 0 1 1 -12 0a6 6 0 1 1 12 0 M8.5 7.5V11.5 M8.5 5.5h0.01";
 }
@@ -389,104 +393,6 @@ component Card inherits Rectangle {
     border-color: Theme.border;
     VerticalLayout {
         @children
-    }
-}
-
-// One movable group of a Settings page. Rust packs the units of a tab into
-// inner pages from their measured heights when nothing else fits.
-component PageUnit inherits VerticalLayout {
-    spacing: 0px;
-    alignment: start;
-}
-
-component PagerButton inherits Rectangle {
-    in property <string> glyph;
-    in property <string> label;
-    in property <bool> enabled: true;
-    callback clicked();
-    width: 28px;
-    height: 28px;
-    border-radius: 6px;
-    background: touch.has-hover && root.enabled ? Theme.hover : transparent;
-    accessible-role: button;
-    accessible-label: root.label;
-    accessible-enabled: root.enabled;
-    accessible-action-default => { if root.enabled { root.clicked(); } }
-    Text {
-        text: root.glyph;
-        font-size: 18px;
-        color: root.enabled ? Theme.text-primary : Theme.text-muted;
-        opacity: root.enabled ? 1.0 : 0.45;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-    touch := TouchArea {
-        enabled: root.enabled;
-        clicked => { root.clicked(); }
-    }
-}
-
-// Page title; in the paged mode it carries the compact pager "‹ 1 / N ›"
-// (keyboard: Left/Right/PageUp/PageDown while it has focus).
-component PageTitle inherits HorizontalLayout {
-    in property <string> text;
-    in property <bool> paged;
-    in property <int> page;
-    in property <int> count;
-    in property <string> previous-label;
-    in property <string> next-label;
-    callback step(int);
-    height: 28px;
-    spacing: 8px;
-    Text {
-        horizontal-stretch: 1;
-        text: root.text;
-        font-size: Typography.title;
-        font-weight: 600;
-        color: Theme.text-primary;
-        vertical-alignment: center;
-        overflow: elide;
-    }
-    if root.paged: pager := FocusScope {
-        width: 28px + 56px + 28px;
-        key-pressed(event) => {
-            if (event.text == Key.LeftArrow || event.text == Key.PageUp) {
-                root.step(-1);
-                return accept;
-            }
-            if (event.text == Key.RightArrow || event.text == Key.PageDown) {
-                root.step(1);
-                return accept;
-            }
-            return reject;
-        }
-        Rectangle {
-            border-width: pager.has-focus ? 1px : 0px;
-            border-color: Theme.accent;
-            border-radius: 6px;
-            HorizontalLayout {
-                PagerButton {
-                    glyph: "‹";
-                    label: root.previous-label;
-                    enabled: root.page > 0;
-                    clicked => { pager.focus(); root.step(-1); }
-                }
-                Text {
-                    width: 56px;
-                    text: (root.page + 1) + " / " + root.count;
-                    font-size: Typography.body;
-                    color: Theme.text-secondary;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-                PagerButton {
-                    glyph: "›";
-                    label: root.next-label;
-                    enabled: root.page < root.count - 1;
-                    clicked => { pager.focus(); root.step(1); }
-                }
-            }
-        }
     }
 }
 
@@ -852,6 +758,7 @@ component ProviderSettingsHeader inherits Rectangle {
     in property <string> state;
     in property <int> state-level;
     in property <string> detail;
+    in property <string> source;
     in property <bool> enabled;
     in property <image> icon;
     in property <bool> has-icon;
@@ -895,6 +802,12 @@ component ProviderSettingsHeader inherits Rectangle {
             }
             Text {
                 text: root.detail;
+                font-size: Typography.caption;
+                color: Theme.text-muted;
+                wrap: word-wrap;
+            }
+            if root.source != "": Text {
+                text: root.source;
                 font-size: Typography.caption;
                 color: Theme.text-muted;
                 wrap: word-wrap;
@@ -1749,10 +1662,8 @@ export component SettingsWindow inherits Window {
     in property <string> notifications-label: "";
     in property <string> about-label: "";
     in property <string> appearance-label: "";
-    in property <string> providers-label: "";
     in property <string> thresholds-label: "";
     in property <string> display-label: "";
-    in property <string> connections-label: "";
     in property <string> theme-name-label: "";
     in property <string> language-name-label: "";
     in property <string> codex-description: "";
@@ -1847,49 +1758,10 @@ export component SettingsWindow inherits Window {
     // F9.3: the window height follows the whole About content, status and
     // progress rows included, so no update state ever needs a scrollbar.
     out property <length> about-page-window-required-height: about-page.preferred-height;
-    // Adaptive About: Rust collapses the informational features card only
-    // when the About page, expanded, is taller than the logical work area.
-    // Fonts, buttons, switches and base spacing never change.
-    in property <bool> about-features-collapsed: false;
-    // Adaptive two-column mode (Windows, decided by Rust from the measured
-    // content and the logical work area). Off: today's single column.
-    in property <bool> two-column: false;
-    // Rust measures a mode at the width it would have: a positive value
-    // overrides the page width for that probe only.
-    in property <length> probe-width: 0px;
-    out property <length> page-width: root.probe-width > 0px ? root.probe-width : content.width;
-    out property <length> settings-chrome-width: Theme.settings-sidebar-width + 1px;
-    out property <length> column-gap: Theme.section-gap;
-    // Adaptive inner pages (smallest work areas; Rust decides). The units of
-    // each tab are packed into pages from their measured heights.
-    in property <bool> paged: false;
-    in-out property <int> inner-page: 0;
-    in property <[int]> general-unit-pages: [0, 0, 0, 0];
-    in property <[int]> notifications-unit-pages: [0, 0, 0];
-    in property <[int]> about-unit-pages: [0, 0, 0, 0, 0, 0];
-    in property <length> paged-required-height: 0px;
-    in property <string> pager-previous-label: "Previous page";
-    in property <string> pager-next-label: "Next page";
-    out property <length> full-width: root.page-width - 2 * Theme.page-pad-side;
-    out property <length> unit-width: root.paged ? root.full-width : (root.two-column ? root.column-width : root.full-width);
-    out property <length> page-chrome-height: Theme.page-pad-top + 28px + Theme.page-pad-bottom;
-    out property <int> inner-page-count: root.selected-tab == 0 ? max(max(root.general-unit-pages[0], root.general-unit-pages[1]), max(root.general-unit-pages[2], root.general-unit-pages[3])) + 1 : (root.selected-tab == 1 ? max(max(root.notifications-unit-pages[0], root.notifications-unit-pages[1]), root.notifications-unit-pages[2]) + 1 : max(max(max(root.about-unit-pages[0], root.about-unit-pages[1]), max(root.about-unit-pages[2], root.about-unit-pages[3])), max(root.about-unit-pages[4], root.about-unit-pages[5])) + 1);
-    out property <int> about-update-page: root.about-unit-pages[3];
-    out property <[length]> general-unit-heights: [general-u0.preferred-height, general-u1.preferred-height, general-u2.preferred-height, general-u3.preferred-height];
-    out property <[length]> notifications-unit-heights: [notifications-u0.preferred-height, notifications-u1.preferred-height, notifications-u2.preferred-height];
-    out property <[length]> about-unit-heights: [about-u0.preferred-height, about-u1.preferred-height, about-u2.preferred-height, about-u3.preferred-height, about-u4.preferred-height, about-u5.preferred-height];
-    out property <length> general-content-height: max(max(root.unit-visible(root.general-unit-pages[0]) ? general-u0.y + general-u0.height : 0px, root.unit-visible(root.general-unit-pages[1]) ? general-u1.y + general-u1.height : 0px), max(root.unit-visible(root.general-unit-pages[2]) ? general-u2.y + general-u2.height : 0px, root.unit-visible(root.general-unit-pages[3]) ? general-u3.y + general-u3.height : 0px));
-    out property <length> notifications-content-height: max(max(root.unit-visible(root.notifications-unit-pages[0]) ? notifications-u0.y + notifications-u0.height : 0px, root.unit-visible(root.notifications-unit-pages[1]) ? notifications-u1.y + notifications-u1.height : 0px), root.unit-visible(root.notifications-unit-pages[2]) ? notifications-u2.y + notifications-u2.height : 0px);
-    out property <length> about-content-height: max(max(max(root.unit-visible(root.about-unit-pages[0]) ? about-u0.y + about-u0.height : 0px, root.unit-visible(root.about-unit-pages[1]) ? about-u1.y + about-u1.height : 0px), max(root.unit-visible(root.about-unit-pages[2]) ? about-u2.y + about-u2.height : 0px, root.unit-visible(root.about-unit-pages[3]) ? about-u3.y + about-u3.height : 0px)), max(root.unit-visible(root.about-unit-pages[4]) ? about-u4.y + about-u4.height : 0px, root.unit-visible(root.about-unit-pages[5]) ? about-u5.y + about-u5.height : 0px));
-    pure function unit-visible(page: int) -> bool { return !root.paged || page == root.inner-page; }
-    public function step-inner-page(delta: int) {
-        root.inner-page = max(0, min(root.inner-page-count - 1, root.inner-page + delta));
-        content.scroll-to({ x: 0px, y: 0px }, ScrollBehavior.instant);
-    }
-    out property <length> column-width: (root.page-width - 2 * Theme.page-pad-side - root.column-gap) / 2;
-    out property <length> about-features-saving: about-features.preferred-height + 16px;
-    out property <length> about-page-expanded-required-height: about-page.preferred-height
-        + (root.about-features-collapsed ? root.about-features-saving : 0px);
+    out property <length> agents-page-required-height: agents-page.preferred-height;
+    out property <length> updates-page-required-height: root.updates-ui-visible ? updates-page.preferred-height : 0px;
+    in property <string> agents-label: "Agents";
+    in property <string> updates-label: "Updates";
     out property <length> about-update-button-gap: update-actions.absolute-position.y
         - update-distribution-label.absolute-position.y
         - update-distribution-label.height;
@@ -1897,8 +1769,8 @@ export component SettingsWindow inherits Window {
     out property <length> update-status-text-height: update-status-label.preferred-height;
     out property <length> settings-content-width: content.width;
     out property <length> settings-scroll-viewport-height: content.height;
-    out property <length> required-settings-height: root.paged ? root.paged-required-height : max(max(general-page.preferred-height, notifications-page.preferred-height), about-page-window-required-height);
-    out property <length> active-page-required-height: root.paged ? root.paged-required-height : root.selected-tab == 0 ? general-page.preferred-height : (root.selected-tab == 1 ? notifications-page.preferred-height : about-page.preferred-height);
+    out property <length> required-settings-height: max(max(max(general-page.preferred-height, agents-page.preferred-height), max(notifications-page.preferred-height, root.updates-page-required-height)), about-page-window-required-height);
+    out property <length> active-page-required-height: root.selected-tab == 0 ? general-page.preferred-height : (root.selected-tab == 1 ? agents-page.preferred-height : (root.selected-tab == 2 ? notifications-page.preferred-height : (root.selected-tab == 3 ? root.updates-page-required-height : about-page.preferred-height)));
     out property <length> settings-scroll-y: content.content-y;
     out property <length> settings-scroll-content-height: content.content-height;
     out property <length> settings-scroll-max-extent: max(0px, content.content-height - content.height);
@@ -1918,17 +1790,12 @@ export component SettingsWindow inherits Window {
     out property <length> settings-about-feature-agents-overflow: about-feature-agents.text-overflow;
     out property <length> settings-about-feature-local-height: about-feature-local.preferred-height;
     out property <length> settings-about-feature-agents-height: about-feature-agents.preferred-height;
-    out property <length> settings-about-connections-title-height: about-connections-title.preferred-height;
-    out property <length> settings-about-connections-height: about-connections.preferred-height;
-    out property <length> settings-about-codex-row-height: about-codex-row.preferred-height;
-    out property <length> settings-about-claude-row-height: about-claude-row.preferred-height;
     out property <length> settings-about-distribution-height: update-distribution-label.preferred-height;
     out property <length> settings-about-status-text-height: update-status-label.preferred-height;
     out property <length> settings-about-links-height: about-links.height;
     out property <length> settings-about-legal-note-height: legal-note-label.preferred-height;
     out property <length> settings-about-copyright-height: copyright-label.preferred-height;
     out property <length> settings-about-legal-note-y: legal-note-label.absolute-position.y;
-    out property <length> settings-about-connections-y: about-connections.absolute-position.y;
     out property <length> settings-about-features-y: about-features.absolute-position.y;
     out property <length> settings-about-top-padding: about-page.padding-top;
     out property <length> settings-about-bottom-padding: about-page.padding-bottom;
@@ -2009,7 +1876,6 @@ export component SettingsWindow inherits Window {
     }
     public function select-settings-tab(tab: int) {
         root.selected-tab = tab;
-        root.inner-page = 0;
         content.scroll-to({ x: 0px, y: 0px }, ScrollBehavior.instant);
     }
     public function scroll-settings-to-bottom() {
@@ -2071,8 +1937,8 @@ export component SettingsWindow inherits Window {
         x: 12px;
         y: Theme.nav-top + 1 * Theme.nav-pitch;
         width: Theme.settings-sidebar-width - 24px;
-        text: root.notifications-label;
-        icon: NavIcons.bell;
+        text: root.agents-label;
+        icon: NavIcons.agents;
         active: root.selected-tab == 1;
         clicked => { root.select-tab(1); }
     }
@@ -2080,10 +1946,30 @@ export component SettingsWindow inherits Window {
         x: 12px;
         y: Theme.nav-top + 2 * Theme.nav-pitch;
         width: Theme.settings-sidebar-width - 24px;
-        text: root.about-label;
-        icon: NavIcons.info;
+        text: root.notifications-label;
+        icon: NavIcons.bell;
         active: root.selected-tab == 2;
         clicked => { root.select-tab(2); }
+    }
+    // The Updates tab exists only while the updater UI is visible
+    // (APP_UPDATES_ENABLED); About then moves up one slot.
+    if root.updates-ui-visible: NavItem {
+        x: 12px;
+        y: Theme.nav-top + 3 * Theme.nav-pitch;
+        width: Theme.settings-sidebar-width - 24px;
+        text: root.updates-label;
+        icon: NavIcons.updates;
+        active: root.selected-tab == 3;
+        clicked => { root.select-tab(3); }
+    }
+    NavItem {
+        x: 12px;
+        y: Theme.nav-top + (root.updates-ui-visible ? 4 : 3) * Theme.nav-pitch;
+        width: Theme.settings-sidebar-width - 24px;
+        text: root.about-label;
+        icon: NavIcons.info;
+        active: root.selected-tab == 4;
+        clicked => { root.select-tab(4); }
     }
     Text {
         x: 27px;
@@ -2110,7 +1996,7 @@ export component SettingsWindow inherits Window {
         general-page := VerticalLayout {
             x: 0px;
             y: 0px;
-            width: root.page-width;
+            width: content.width;
             height: self.preferred-height;
             visible: root.selected-tab == 0;
             padding-top: Theme.page-pad-top;
@@ -2120,27 +2006,18 @@ export component SettingsWindow inherits Window {
             spacing: 0px;
             alignment: start;
 
-            PageTitle {
+            Text {
+                height: 28px;
                 text: root.general-label;
-                paged: root.paged;
-                page: root.inner-page;
-                count: root.inner-page-count;
-                previous-label: root.pager-previous-label;
-                next-label: root.pager-next-label;
-                step(delta) => { root.step-inner-page(delta); }
+                font-size: Typography.title;
+                font-weight: 600;
+                color: Theme.text-primary;
+                vertical-alignment: center;
             }
 
             // ── General ──
-            // Two columns only in the adaptive two-column mode (Rust decides
-            // from the logical work area); otherwise the blocks stack.
-            general-columns := Rectangle {
-                height: root.general-content-height;
-                general-u0 := PageUnit {
-                    x: 0px;
-                    y: 0px;
-                    width: root.unit-width;
-                    height: self.preferred-height;
-                    visible: root.unit-visible(root.general-unit-pages[0]);
+            VerticalLayout {
+                spacing: 0px;
                 // Settings cannot be saved (no persistent storage).
                 if root.storage-warning != "": Rectangle { height: Theme.section-gap; }
                 if root.storage-warning != "": Card {
@@ -2177,13 +2054,6 @@ export component SettingsWindow inherits Window {
                         }
                     }
                 }
-                }
-                general-u1 := PageUnit {
-                    x: 0px;
-                    y: (root.paged ? root.general-unit-pages[1] != root.general-unit-pages[0] : false) ? 0px : general-u0.y + general-u0.height;
-                    width: root.unit-width;
-                    height: self.preferred-height;
-                    visible: root.unit-visible(root.general-unit-pages[1]);
                 if root.startup-supported: Rectangle { height: 8px; }
                 if root.startup-supported: Card {
                     SettingsRow {
@@ -2211,16 +2081,34 @@ export component SettingsWindow inherits Window {
                         }
                     }
                 }
-                }
-                general-u2 := PageUnit {
-                    x: 0px;
-                    y: (root.paged ? root.general-unit-pages[2] != root.general-unit-pages[1] : false) ? 0px : general-u1.y + general-u1.height;
-                    width: root.unit-width;
-                    height: self.preferred-height;
-                    visible: root.unit-visible(root.general-unit-pages[2]);
+            }
+        }
+
+        agents-page := VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: content.width;
+            height: self.preferred-height;
+            visible: root.selected-tab == 1;
+            padding-top: Theme.page-pad-top;
+            padding-left: Theme.page-pad-side;
+            padding-right: Theme.page-pad-side;
+            padding-bottom: Theme.page-pad-bottom;
+            spacing: 0px;
+            alignment: start;
+
+            Text {
+                height: 28px;
+                text: root.agents-label;
+                font-size: Typography.title;
+                font-weight: 600;
+                color: Theme.text-primary;
+                vertical-alignment: center;
+            }
+
+            VerticalLayout {
+                spacing: 0px;
                 Rectangle { height: Theme.section-gap; }
-                SectionLabel { text: root.providers-label; }
-                Rectangle { height: 4px; }
                 Card {
                     ProviderSettingsHeader {
                         name: "Codex";
@@ -2229,18 +2117,12 @@ export component SettingsWindow inherits Window {
                         state: root.codex-state;
                         state-level: root.codex-state-level;
                         detail: root.codex-description;
+                        source: root.codex-source;
                         enabled: root.codex-enabled;
                         toggled => { root.toggle-codex(); }
                     }
                 }
-                }
-                general-u3 := PageUnit {
-                    x: root.paged || !root.two-column ? 0px : root.column-width + root.column-gap;
-                    y: (root.paged ? root.general-unit-pages[3] != root.general-unit-pages[2] : root.two-column) ? 0px : general-u2.y + general-u2.height;
-                    width: root.unit-width;
-                    height: self.preferred-height;
-                    visible: root.unit-visible(root.general-unit-pages[3]);
-                Rectangle { height: root.two-column ? Theme.section-gap + 28px : 8px; }
+                Rectangle { height: 8px; }
                 Card {
                     VerticalLayout {
                         ProviderSettingsHeader {
@@ -2250,6 +2132,7 @@ export component SettingsWindow inherits Window {
                             state: root.claude-state;
                             state-level: root.claude-state-level;
                             detail: root.claude-description;
+                            source: root.claude-source;
                             enabled: root.claude-enabled;
                             toggled => { root.toggle-claude(); }
                         }
@@ -2316,16 +2199,15 @@ export component SettingsWindow inherits Window {
                         }
                     }
                 }
-                }
             }
         }
 
         notifications-page := VerticalLayout {
             x: 0px;
             y: 0px;
-            width: root.page-width;
+            width: content.width;
             height: self.preferred-height;
-            visible: root.selected-tab == 1;
+            visible: root.selected-tab == 2;
             padding-top: Theme.page-pad-top;
             padding-left: Theme.page-pad-side;
             padding-right: Theme.page-pad-side;
@@ -2333,25 +2215,18 @@ export component SettingsWindow inherits Window {
             spacing: 0px;
             alignment: start;
 
-            PageTitle {
+            Text {
+                height: 28px;
                 text: root.notifications-label;
-                paged: root.paged;
-                page: root.inner-page;
-                count: root.inner-page-count;
-                previous-label: root.pager-previous-label;
-                next-label: root.pager-next-label;
-                step(delta) => { root.step-inner-page(delta); }
+                font-size: Typography.title;
+                font-weight: 600;
+                color: Theme.text-primary;
+                vertical-alignment: center;
             }
 
             // ── Notifications ──
-            notifications-columns := Rectangle {
-                height: root.notifications-content-height;
-                notifications-u0 := PageUnit {
-                    x: 0px;
-                    y: 0px;
-                    width: root.unit-width;
-                    height: self.preferred-height;
-                    visible: root.unit-visible(root.notifications-unit-pages[0]);
+            VerticalLayout {
+                spacing: 0px;
                 Rectangle { height: Theme.section-gap; }
                 Card {
                     SettingsRow {
@@ -2367,13 +2242,6 @@ export component SettingsWindow inherits Window {
                         }
                     }
                 }
-                }
-                notifications-u1 := PageUnit {
-                    x: 0px;
-                    y: (root.paged ? root.notifications-unit-pages[1] != root.notifications-unit-pages[0] : false) ? 0px : notifications-u0.y + notifications-u0.height;
-                    width: root.unit-width;
-                    height: self.preferred-height;
-                    visible: root.unit-visible(root.notifications-unit-pages[1]);
                 Rectangle { height: Theme.section-gap; }
                 SectionLabel { text: root.thresholds-label; }
                 Rectangle { height: 4px; }
@@ -2410,13 +2278,6 @@ export component SettingsWindow inherits Window {
                         }
                     }
                 }
-                }
-                notifications-u2 := PageUnit {
-                    x: root.paged || !root.two-column ? 0px : root.column-width + root.column-gap;
-                    y: (root.paged ? root.notifications-unit-pages[2] != root.notifications-unit-pages[1] : root.two-column) ? 0px : notifications-u1.y + notifications-u1.height;
-                    width: root.unit-width;
-                    height: self.preferred-height;
-                    visible: root.unit-visible(root.notifications-unit-pages[2]);
                 Rectangle { height: Theme.section-gap; }
                 HorizontalLayout {
                     height: 24px;
@@ -2470,16 +2331,15 @@ export component SettingsWindow inherits Window {
                         }
                     }
                 }
-                }
             }
         }
 
-        about-page := VerticalLayout {
+        updates-page := VerticalLayout {
             x: 0px;
             y: 0px;
-            width: root.page-width;
-            height: self.preferred-height;
-            visible: root.selected-tab == 2;
+            width: content.width;
+            height: root.updates-ui-visible ? self.preferred-height : 0px;
+            visible: root.updates-ui-visible && root.selected-tab == 3;
             padding-top: Theme.page-pad-top;
             padding-left: Theme.page-pad-side;
             padding-right: Theme.page-pad-side;
@@ -2487,126 +2347,18 @@ export component SettingsWindow inherits Window {
             spacing: 0px;
             alignment: start;
 
-            PageTitle {
-                text: root.about-label;
-                paged: root.paged;
-                page: root.inner-page;
-                count: root.inner-page-count;
-                previous-label: root.pager-previous-label;
-                next-label: root.pager-next-label;
-                step(delta) => { root.step-inner-page(delta); }
+            Text {
+                height: 28px;
+                text: root.updates-label;
+                font-size: Typography.title;
+                font-weight: 600;
+                color: Theme.text-primary;
+                vertical-alignment: center;
             }
 
-            // ── About ──
-            about-columns := Rectangle {
-                height: root.about-content-height;
-                about-u0 := PageUnit {
-                    x: 0px;
-                    y: 0px;
-                    width: root.unit-width;
-                    height: self.preferred-height;
-                    visible: root.unit-visible(root.about-unit-pages[0]);
+            VerticalLayout {
+                spacing: 0px;
                 Rectangle { height: 10px; }
-                about-hero := HorizontalLayout {
-                    height: 64px;
-                    spacing: 17px;
-                    AumMark { size: 64px; }
-                    VerticalLayout {
-                        alignment: center;
-                        spacing: 4px;
-                        HorizontalLayout {
-                            spacing: 12px;
-                            alignment: start;
-                            Text {
-                                text: root.about-product;
-                                font-size: 21px;
-                                font-weight: 600;
-                                color: Theme.text-primary;
-                                vertical-alignment: center;
-                            }
-                            VerticalLayout {
-                                alignment: center;
-                                StatusChip {
-                                    text: root.app-version;
-                                    level: 3;
-                                }
-                            }
-                        }
-                        Text {
-                            text: root.about-tagline;
-                            font-size: Typography.body;
-                            color: Theme.text-secondary;
-                            overflow: elide;
-                        }
-                    }
-                }
-                }
-                about-u1 := PageUnit {
-                    x: 0px;
-                    y: (root.paged ? root.about-unit-pages[1] != root.about-unit-pages[0] : false) ? 0px : about-u0.y + about-u0.height;
-                    width: root.unit-width;
-                    height: self.preferred-height;
-                    visible: root.unit-visible(root.about-unit-pages[1]);
-                Rectangle { height: 16px; }
-                about-features := Card {
-                    visible: !root.about-features-collapsed;
-                    height: root.about-features-collapsed ? 0px : self.preferred-height;
-                    VerticalLayout {
-                        about-feature-tray := FeatureRow {
-                            icon: Icons.refresh;
-                            text: root.about-feature-tray;
-                        }
-                        Divider { }
-                        about-feature-local := FeatureRow {
-                            icon: Icons.lock;
-                            text: root.about-feature-local;
-                        }
-                        Divider { }
-                        about-feature-agents := FeatureRow {
-                            icon: Icons.shield;
-                            text: root.about-feature-agents;
-                        }
-                    }
-                }
-                }
-                about-u2 := PageUnit {
-                    x: 0px;
-                    y: (root.paged ? root.about-unit-pages[2] != root.about-unit-pages[1] : false) ? 0px : about-u1.y + about-u1.height;
-                    width: root.unit-width;
-                    height: self.preferred-height;
-                    visible: root.unit-visible(root.about-unit-pages[2]);
-                Rectangle { height: root.about-features-collapsed ? 0px : 16px; }
-                about-connections-title :=SectionLabel { text: root.connections-label; }
-                Rectangle { height: 4px; }
-                about-connections := Card {
-                    VerticalLayout {
-                        about-codex-row := SettingsRow {
-                            title: "Codex";
-                            description: root.codex-source;
-                            StatusChip {
-                                text: root.codex-state;
-                                level: root.codex-state-level;
-                            }
-                        }
-                        Divider { }
-                        about-claude-row := SettingsRow {
-                            title: "Claude";
-                            description: root.claude-source;
-                            StatusChip {
-                                text: root.claude-state;
-                                level: root.claude-state-level;
-                            }
-                        }
-                    }
-                }
-                }
-                about-u3 := PageUnit {
-                    x: root.paged || !root.two-column ? 0px : root.column-width + root.column-gap;
-                    y: (root.paged ? root.about-unit-pages[3] != root.about-unit-pages[2] : root.two-column) ? 0px : about-u2.y + about-u2.height;
-                    width: root.unit-width;
-                    height: self.preferred-height;
-                    visible: root.unit-visible(root.about-unit-pages[3]);
-                Rectangle { height: root.two-column && !root.paged ? 10px : 16px; }
                 update-distribution-label := Text {
                     text: root.update-distribution-label;
                     font-size: Typography.caption;
@@ -2734,13 +2486,95 @@ export component SettingsWindow inherits Window {
                         }
                     }
                 }
+            }
+        }
+
+        about-page := VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: content.width;
+            height: self.preferred-height;
+            visible: root.selected-tab == 4;
+            padding-top: Theme.page-pad-top;
+            padding-left: Theme.page-pad-side;
+            padding-right: Theme.page-pad-side;
+            padding-bottom: Theme.page-pad-bottom;
+            spacing: 0px;
+            alignment: start;
+
+            Text {
+                height: 28px;
+                text: root.about-label;
+                font-size: Typography.title;
+                font-weight: 600;
+                color: Theme.text-primary;
+                vertical-alignment: center;
+            }
+
+            // ── About ──
+            VerticalLayout {
+                spacing: 0px;
+                Rectangle { height: 10px; }
+                about-hero := HorizontalLayout {
+                    height: 64px;
+                    spacing: 17px;
+                    AumMark { size: 64px; }
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 4px;
+                        HorizontalLayout {
+                            spacing: 12px;
+                            alignment: start;
+                            Text {
+                                text: root.about-product;
+                                font-size: 21px;
+                                font-weight: 600;
+                                color: Theme.text-primary;
+                                vertical-alignment: center;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                StatusChip {
+                                    text: root.app-version;
+                                    level: 3;
+                                }
+                            }
+                        }
+                        Text {
+                            text: root.about-tagline;
+                            font-size: Typography.body;
+                            color: Theme.text-secondary;
+                            overflow: elide;
+                        }
+                    }
                 }
-                about-u4 := PageUnit {
-                    x: root.paged || !root.two-column ? 0px : root.column-width + root.column-gap;
-                    y: root.paged && root.about-unit-pages[4] != root.about-unit-pages[3] ? 0px : about-u3.y + about-u3.height;
-                    width: root.unit-width;
-                    height: self.preferred-height;
-                    visible: root.unit-visible(root.about-unit-pages[4]);
+                Rectangle { height: 16px; }
+                about-features := Card {
+                    VerticalLayout {
+                        about-feature-tray := FeatureRow {
+                            icon: Icons.refresh;
+                            text: root.about-feature-tray;
+                        }
+                        Divider { }
+                        about-feature-local := FeatureRow {
+                            icon: Icons.lock;
+                            text: root.about-feature-local;
+                        }
+                        Divider { }
+                        about-feature-agents := FeatureRow {
+                            icon: Icons.shield;
+                            text: root.about-feature-agents;
+                        }
+                    }
+                }
+                // Without the updater UI (production) the channel is still named here.
+                Rectangle { height: root.updates-ui-visible ? 0px : 16px; }
+                if !root.updates-ui-visible: Text {
+                    text: root.update-distribution-label;
+                    font-size: Typography.caption;
+                    color: Theme.text-muted;
+                    wrap: word-wrap;
+                }
                 Rectangle {
                     height: root.settings-about-gap-after-update-actions;
                 }
@@ -2778,13 +2612,6 @@ export component SettingsWindow inherits Window {
                         }
                     }
                 }
-                }
-                about-u5 := PageUnit {
-                    x: 0px;
-                    y: root.paged ? (root.about-unit-pages[5] != root.about-unit-pages[4] ? 0px : about-u4.y + about-u4.height) : (root.two-column ? max(about-u2.y + about-u2.height, about-u4.y + about-u4.height) : about-u4.y + about-u4.height);
-                    width: root.full-width;
-                    height: self.preferred-height;
-                    visible: root.unit-visible(root.about-unit-pages[5]);
                 Rectangle {
                     height: root.settings-about-gap-after-links;
                 }
@@ -2814,7 +2641,6 @@ export component SettingsWindow inherits Window {
                     color: Theme.text-muted;
                     horizontal-alignment: center;
                     wrap: word-wrap;
-                }
                 }
             }
         }

@@ -42,9 +42,9 @@ The banner comes from the real `UNUserNotificationCenter` path.
 3. Deny notifications, repeat: no banner, the menu bar item and the About status still appear.
 4. Turn off "Notifications" inside AUM Settings (master switch): no banner, the item still appears.
 
-## 3b. Paged Settings on a small visible frame
+## 3b. Five-tab Settings on a small visible frame
 
-In a scaled mode whose visible height (minus the title bar) is below the Settings content, the window must switch to inner pages: a "‹ 1 / N ›" pager at the right of the title, no scrollbar, every control reachable (Left/Right/PageUp/PageDown move while the pager has focus; clicking a button focuses it), the update status page opened from the menu bar item. Check each tab, all four languages, both appearances, then return to a large mode: the single-column design must come back unchanged. Record the visible height, the number of pages per tab and any scroll extent (`AUM_TRACE_MENU_BAR=1` prints it).
+Settings has five tabs (General, Agents, Notifications, Updates, About) in one 720 pt column, with no pager and no two-column mode. Check each tab in all four languages and both appearances: the window is at least as tall as it is wide, and on a visible frame shorter than the tallest tab (about 606-623 pt plus the title bar) record the visible height and the scroll extent (`AUM_TRACE_MENU_BAR=1`). The menu bar update item opens Updates. Do not claim this as verified without a real macOS run.
 
 ## 4. What stays unverified until this is done
 
