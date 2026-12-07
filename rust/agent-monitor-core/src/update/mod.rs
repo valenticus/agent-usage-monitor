@@ -52,8 +52,9 @@ pub use channel::{
 pub use clock::{Clock, SystemClock};
 pub use consent::{UpdateConsent, update_consent};
 pub use download::{
-    CheckError, CheckPermit, DOWNLOAD_BUDGET, DownloadError, METADATA_BUDGET, Progress,
-    STALL_LIMIT, UpdateEnv, check_for_update, download_package,
+    CheckError, CheckMode, CheckPermit, ConditionSource, Conditions, DOWNLOAD_BUDGET,
+    DownloadError, GuardedTransport, METADATA_BUDGET, Progress, STALL_LIMIT, UpdateEnv,
+    check_for_update, download_package,
 };
 pub use journal::{
     BackupRecord, Journal, JournalError, JournalPhase, MAX_JOURNAL_BYTES, can_begin_transaction,

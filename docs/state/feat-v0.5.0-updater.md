@@ -45,6 +45,9 @@
 - P2: high-water marks are lowered only when accepting a strictly newer `statement_id` (signed by root B); same id + same digest is idempotent and resets nothing; lower id or same id with another digest is `StatusReplay`; revoked keys/versions are never forgotten; no downgrade is enabled.
 - Tests: new `update/binding_tests.rs` (11 tests); two older tests adjusted to the stricter rules. Roadmap fixed to the approved list (below).
 
+## F9.2 ACCEPTED (HEAD 9e89e66)
+Independent audit PASS; P1 and P2 closed; 612 passed, 0 failed, 2 ignored (test-threads=4); all four CI gates green. The F9.2 core is frozen (architecture section 27). Next stage: F9.3 (plan approved with refinements, implemented in the F9.3 commit; no production behaviour change, `APP_UPDATES_ENABLED=false`, version 0.4.1).
+
 ## Roadmap (approved, final)
 F9.1 Аудит наявного механізму; F9.2 Спільне ядро оновлень та безпека; F9.3 Інтерфейс та сповіщення; F9.4 Windows Installer; F9.5 Windows Portable; F9.6 macOS Intel та ARM64; F9.7 Microsoft Store та Homebrew; F9.8 Інтеграційне тестування та реліз.
 ## Trust remediation round 3 (audit of bf3df23: P1 replay bypass via artifact/package API; architecture section 21)
@@ -79,6 +82,14 @@ F9.1 Аудит наявного механізму; F9.2 Спільне ядр�
 - Tests: core 303 (new real-process tests: held >60 s, second process refused, suspend/resume, crash then re-acquire, 4x12 concurrent TrustStore writes, concurrent recovery, 8 processes one permit), UI 287 (+2 ignored), doctests 18. fmt, clippy -D warnings, macOS `cargo check` and `git diff --check` clean.
 - Limits not verified by CI: macOS runtime of `flock` and the suspend test (only on the macOS jobs), network/exotic file systems, same-user attacker with write access.
 - APP_UPDATES_ENABLED=false, version 0.4.1, TTL 365 days, B/P model unchanged.
+
+## F9.3 Interface and notifications (architecture section 28)
+Owner approved the plan with refinements (recorded in section 28): no COM activator, existing toast once per version, tray item to Settings, About that disappears after install; progress embedded in About, one "Update" button for the whole cycle once adapters are ready, no real install in F9.3; mandatory no-scroll gate for every tab and state; production stays off (`APP_UPDATES_ENABLED=false`, empty anchors); policy, schedule, channels, B/P, TTL 365 d and the roadmap unchanged.
+- Done: `update_service.rs` (engine/installer traits, controller, notified store, `CoreEngine`), `update_ui.rs` (4-language view model), reworked About update block in `main.slint`, tray item (Windows `TrayMenu`, macOS menu bar), Windows height refit, invitation save and close rule, rewritten About geometry tests; core only re-exports `CheckMode, ConditionSource, Conditions, GuardedTransport`.
+- Found and fixed: cards behind `if` were absent from the measured page height until a layout pass, which would have hidden real overflow; the invitation and toggle cards are now always instantiated with a content height.
+- Checks: fmt clean; `clippy --workspace --all-targets --locked -D warnings` clean; `cargo check --workspace --all-targets --locked --target x86_64-apple-darwin` passes; full `cargo test --workspace --locked --no-fail-fast` at `--test-threads=4`: core 303, UI 304 (+2 ignored live-network tests), bridge 3+1, doc-tests 18, 0 failed; `git diff --check` clean; `Cargo.lock` unchanged. A real Windows debug window rendered 51 states (19 states x EN, UA/PL/RU subsets, Light and Bluish Dark, Portable, Store): scroll extent 0 in all, window height 742 to 808 px following the content.
+- Explicit limitations (not claimed verified): real toast delivery and click; macOS AppKit item and runtime; native DPI and multi-monitor geometry; real GitHub transport (production anchors are empty); installer adapters and Inno Setup progress (F9.4 to F9.6); Store and Homebrew (F9.7); screen-reader behaviour of the progress bar; manual UI QA of the screenshots.
+- Next: owner review of the screenshots and CI; then F9.4 Windows Installer.
 ## Decisions taken in F9.2 (for review)
 - `factory_defaults()` now sets the update choice on Windows as well; the old test "non-macOS factory defaults == default" became "differ only in the update choice". Other defaults are unchanged.
 - Notice-only channels (Homebrew, Unmanaged) with an unset choice get `Disabled` (no invitation, no network); only self-updating channels get `NeedsInvitation`. Closing the invitation without an answer will be stored as `Some(false)` (F9.7).
@@ -95,4 +106,4 @@ F9.1 Аудит наявного механізму; F9.2 Спільне ядр�
 3. Remaining in F9.2: release tooling (manifest generator, offline signing tool) and key ceremony; wiring of the store and transport belongs to F9.3; then F9.3 interface and notifications, F9.4 Windows Installer, F9.5 Windows Portable, F9.6 macOS, F9.7 Store and Homebrew notices, F9.8 integration and release.
 
 ## Git state
-- Base `origin/main` 6cf697d; branch `feat/v0.5.0-updater`. Commits: docs finalize (8ccdaba), F9.2 foundation (9b97def), audit remediation (8f65381), remediation round 2 (9ac5e5f, test fixes 206e879 and 77f132b), classifier override made private (final API remediation), signed manifest and trust (5ab59a0), trust hardening (e8ab881), manifest binding (bf3df23), authorized artifact verification (d040889), persistent trust state, transport and package download (next commit). Draft PR, not merged. OS file lock remediation (audit of 3262f85): separate commit on top of 3262f85.
+- Base `origin/main` 6cf697d; branch `feat/v0.5.0-updater`. Commits: docs finalize (8ccdaba), F9.2 foundation (9b97def), audit remediation (8f65381), remediation round 2 (9ac5e5f, test fixes 206e879 and 77f132b), classifier override made private (final API remediation), signed manifest and trust (5ab59a0), trust hardening (e8ab881), manifest binding (bf3df23), authorized artifact verification (d040889), persistent trust state, transport and package download (next commit). Draft PR, not merged. OS file lock remediation (9e89e66, accepted). F9.3 interface and notifications: separate commit on top of 9e89e66 (this branch HEAD after push).

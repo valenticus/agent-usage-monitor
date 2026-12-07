@@ -10,6 +10,8 @@ pub enum TrayEvent {
     /// Menu "Refresh": real refresh plus a temporary preview.
     Refresh,
     OpenSettings,
+    /// Menu "Update available": Settings, About.
+    OpenUpdate,
     Quit,
     /// Right-click (or keyboard menu key) on the tray icon: open the custom
     /// context menu at this point (physical screen pixels).

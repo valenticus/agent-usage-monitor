@@ -44,6 +44,8 @@ mod tray;
 mod tray_menu;
 mod update_channel;
 mod update_checker;
+mod update_service;
+mod update_ui;
 mod winrt;
 
 slint::include_modules!();
@@ -63,6 +65,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use agent_usage_monitor_core::run_claude_status_pipe as run_claude_status_bridge;
 #[cfg(target_os = "macos")]
 use agent_usage_monitor_core::run_claude_status_socket as run_claude_status_bridge;
+use agent_usage_monitor_core::update::{Channel, UpdateConsent};
 use agent_usage_monitor_core::{
     AlertEngine, AlertEvent, AlertSettings, AlertStateStore, AlertWindow, ClaudeStatusLineSnapshot,
     ProviderError, ProviderState, ProviderStatus, RateLimitProvider,
@@ -73,7 +76,7 @@ use localization::Locale;
 use settings::{AppSettings, Language, ThemeMode};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
-use update_checker::{Distribution, UiState, UpdateStatus};
+use update_checker::Distribution;
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// Delay after a Windows resume before the background refresh, so networking
@@ -91,7 +94,7 @@ static QA_ABOUT_PREVIEW: std::sync::Mutex<Option<AboutPreview>> = std::sync::Mut
 #[cfg(debug_assertions)]
 static QA_GEOMETRY: AtomicBool = AtomicBool::new(false);
 static SETTINGS_OPEN_PENDING: AtomicBool = AtomicBool::new(false);
-static UPDATE_STATUS: std::sync::Mutex<UpdateStatus> = std::sync::Mutex::new(UpdateStatus::Idle);
+static DEMO_MODE: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "macos")]
 #[derive(Clone, Copy)]
 enum MacAuthorizationFeedback {
@@ -133,12 +136,74 @@ enum AboutPreviewStatus {
     Idle,
     Checking,
     Available,
+    /// An offer with an installer ready: the single "Update" action.
+    AvailableReady,
     Current,
+    /// The longest available text (revoked installed version, update action).
     Long,
     Offline,
     Http,
     Invalid,
     Timeout,
+    Unverified,
+    Invitation,
+    Downloading,
+    Verifying,
+    Preparing,
+    Installing,
+    Restarting,
+    FailedDownload,
+    FailedInstall,
+}
+
+#[cfg(any(debug_assertions, test))]
+impl AboutPreviewStatus {
+    /// Every preview state, for the QA screenshot sweep and the geometry tests.
+    const ALL: [AboutPreviewStatus; 19] = [
+        AboutPreviewStatus::Idle,
+        AboutPreviewStatus::Checking,
+        AboutPreviewStatus::Available,
+        AboutPreviewStatus::AvailableReady,
+        AboutPreviewStatus::Current,
+        AboutPreviewStatus::Long,
+        AboutPreviewStatus::Offline,
+        AboutPreviewStatus::Http,
+        AboutPreviewStatus::Invalid,
+        AboutPreviewStatus::Timeout,
+        AboutPreviewStatus::Unverified,
+        AboutPreviewStatus::Invitation,
+        AboutPreviewStatus::Downloading,
+        AboutPreviewStatus::Verifying,
+        AboutPreviewStatus::Preparing,
+        AboutPreviewStatus::Installing,
+        AboutPreviewStatus::Restarting,
+        AboutPreviewStatus::FailedDownload,
+        AboutPreviewStatus::FailedInstall,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            AboutPreviewStatus::Idle => "idle",
+            AboutPreviewStatus::Checking => "checking",
+            AboutPreviewStatus::Available => "available",
+            AboutPreviewStatus::AvailableReady => "available-ready",
+            AboutPreviewStatus::Current => "current",
+            AboutPreviewStatus::Long => "long",
+            AboutPreviewStatus::Offline => "offline",
+            AboutPreviewStatus::Http => "http",
+            AboutPreviewStatus::Invalid => "invalid",
+            AboutPreviewStatus::Timeout => "timeout",
+            AboutPreviewStatus::Unverified => "unverified",
+            AboutPreviewStatus::Invitation => "invitation",
+            AboutPreviewStatus::Downloading => "downloading",
+            AboutPreviewStatus::Verifying => "verifying",
+            AboutPreviewStatus::Preparing => "preparing",
+            AboutPreviewStatus::Installing => "installing",
+            AboutPreviewStatus::Restarting => "restarting",
+            AboutPreviewStatus::FailedDownload => "failed-download",
+            AboutPreviewStatus::FailedInstall => "failed-install",
+        }
+    }
 }
 
 #[cfg(any(debug_assertions, test))]
@@ -157,17 +222,10 @@ impl AboutPreview {
             .iter()
             .find_map(|arg| arg.strip_prefix("--qa-about-status="))
         {
-            Some("idle") => AboutPreviewStatus::Idle,
-            Some("available") => AboutPreviewStatus::Available,
-            Some("checking") => AboutPreviewStatus::Checking,
-            Some("current") => AboutPreviewStatus::Current,
-            Some("long") => AboutPreviewStatus::Long,
-            Some("offline") => AboutPreviewStatus::Offline,
-            Some("http") => AboutPreviewStatus::Http,
-            Some("invalid") => AboutPreviewStatus::Invalid,
-            Some("timeout") => AboutPreviewStatus::Timeout,
             None => AboutPreviewStatus::Idle,
-            _ => return None,
+            Some(name) => AboutPreviewStatus::ALL
+                .into_iter()
+                .find(|status| status.name() == name)?,
         };
         Some(Self {
             distribution,
@@ -189,15 +247,6 @@ fn about_display_distribution(
     } else {
         production_distribution
     }
-}
-
-fn update_checks_allowed(qa_isolated: bool, distribution: Distribution) -> bool {
-    update_checker::APP_UPDATES_ENABLED && update_checks_permitted(qa_isolated, distribution)
-}
-
-/// Distribution rule for update checks once the feature is enabled.
-fn update_checks_permitted(qa_isolated: bool, distribution: Distribution) -> bool {
-    !qa_isolated && distribution.can_offer_github_update()
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1606,6 +1655,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let _ = PREVIEW_STARTUP.set(state.to_owned());
     }
     let demo_mode = args.iter().any(|arg| arg == "--demo");
+    DEMO_MODE.store(demo_mode, Ordering::Release);
     let live_mode = args.iter().any(|arg| arg == "--live");
     let empty_mode = args.iter().any(|arg| arg == "--empty");
     let claude_bridge_enabled = args.iter().any(|arg| arg == "--enable-claude-bridge");
@@ -1901,8 +1951,6 @@ fn main() -> Result<(), slint::PlatformError> {
         &initial_snapshot,
         now_unix(),
     );
-    let update_state = Arc::new(Mutex::new(UiState::default()));
-    let update_checking = Arc::new(AtomicBool::new(false));
     let update_distribution = Distribution::current();
     #[cfg(debug_assertions)]
     let update_display_distribution = about_display_distribution(
@@ -1973,9 +2021,27 @@ fn main() -> Result<(), slint::PlatformError> {
             // Windows retains an explicitly user-resized size. macOS always
             // recalculates its content-based height and stores no manual size.
             if let Some(panel) = panel.upgrade() {
+                // Closing Settings with the one-time invitation on screen (About
+                // tab) is "no answer": saved as a refusal, never asked again.
+                if invitation_closed_unanswered(
+                    panel.get_updates_ui_visible(),
+                    panel.get_update_invitation_visible(),
+                    panel.get_selected_tab(),
+                ) {
+                    panel.invoke_decline_update_invitation();
+                }
                 let _ = panel.hide();
             }
             slint::CloseRequestResponse::HideWindow
+        }
+    });
+    #[cfg(windows)]
+    settings_window.on_required_height_changed({
+        let panel = settings_window.as_weak();
+        move || {
+            if let Some(panel) = panel.upgrade() {
+                windows_refit_settings_height(&panel);
+            }
         }
     });
     #[cfg(target_os = "macos")]
@@ -2365,36 +2431,20 @@ fn main() -> Result<(), slint::PlatformError> {
         update_checker::distribution_label(update_display_distribution, lock_locale(&locale))
             .into(),
     );
-    settings_window.set_update_check_label(lock_locale(&locale).settings().update_check.into());
-    settings_window.set_update_release_label(lock_locale(&locale).settings().update_release.into());
     let labels = lock_locale(&locale).settings();
     settings_window.set_update_auto_label(labels.update_auto.into());
-    settings_window.set_update_auto_description(labels.update_auto_description.into());
     settings_window
         .set_automatic_update_checks_enabled(lock_settings(&config).update_checks_requested());
-    settings_window
-        .set_update_check_available(update_display_distribution.can_offer_github_update());
     settings_window.set_updates_ui_visible(update_checker::APP_UPDATES_ENABLED);
-    if update_display_distribution == Distribution::MicrosoftStore
-        || update_display_distribution == Distribution::Unknown
+    // The isolated QA About preview shows the block although updates are off.
+    #[cfg(debug_assertions)]
+    if qa_isolated
+        && QA_ABOUT_PREVIEW
+            .lock()
+            .is_ok_and(|preview| preview.is_some())
     {
-        settings_window.set_update_check_label(labels.update_store.into());
+        settings_window.set_updates_ui_visible(true);
     }
-    settings_window.on_open_update_release({
-        let state = update_state.clone();
-        move || {
-            if qa_isolated {
-                return;
-            }
-            if let Some(url) = state
-                .lock()
-                .ok()
-                .and_then(|state| state.release_url.clone())
-            {
-                open_url(&url);
-            }
-        }
-    });
     settings_window.on_toggle_automatic_update_checks({
         let context = callback_context(
             &config,
@@ -2412,96 +2462,28 @@ fn main() -> Result<(), slint::PlatformError> {
             })
         }
     });
-    settings_window.on_check_for_updates({
-        let panel = settings_window.as_weak();
-        let state = update_state.clone();
-        let in_flight = update_checking.clone();
-        let distribution = update_distribution;
-        let locale = locale.clone();
-        let manual_config = config.clone();
-        let manual_settings_path = settings_path.clone();
-        let manual_settings_sender = settings_sender.clone();
-        move || {
-            if update_checks_allowed(qa_isolated, distribution) {
-                request_update_check(
-                    panel.clone(),
-                    state.clone(),
-                    in_flight.clone(),
-                    distribution,
-                    locale.clone(),
-                    Some((
-                        manual_config.clone(),
-                        manual_settings_path.clone(),
-                        manual_settings_sender.clone(),
-                    )),
-                );
-            }
-        }
-    });
-    let update_timer = slint::Timer::default();
-    if update_checks_allowed(qa_isolated, update_distribution) && !demo_mode {
-        let panel = settings_window.as_weak();
-        let state = update_state.clone();
-        let in_flight = update_checking.clone();
-        let update_config = config.clone();
-        let update_settings_path = settings_path.clone();
-        let settings_sender = settings_sender.clone();
-        let locale = locale.clone();
-        let startup_panel = settings_window.as_weak();
-        let startup_state = update_state.clone();
-        let startup_in_flight = update_checking.clone();
-        let startup_config = config.clone();
-        let startup_settings_path = settings_path.clone();
-        let startup_settings_sender = settings_sender.clone();
-        let startup_locale = locale.clone();
-        update_timer.start(
-            slint::TimerMode::Repeated,
-            Duration::from_secs(60),
-            move || {
-                run_gated_automatic_check(
-                    &update_config,
-                    &update_settings_path,
-                    &settings_sender,
-                    || {
-                        request_update_check(
-                            panel.clone(),
-                            state.clone(),
-                            in_flight.clone(),
-                            update_distribution,
-                            locale.clone(),
-                            Some((
-                                update_config.clone(),
-                                update_settings_path.clone(),
-                                settings_sender.clone(),
-                            )),
-                        );
-                    },
-                );
-            },
+    // The one-time invitation of a legacy profile: an explicit answer is saved
+    // as the user's choice and never asked again.
+    for answer in [true, false] {
+        let context = callback_context(
+            &config,
+            &settings_path,
+            &locale,
+            &settings_sender,
+            &window,
+            &settings_window,
+            &current,
         );
-        slint::Timer::single_shot(Duration::from_secs(3), {
-            move || {
-                run_gated_automatic_check(
-                    &startup_config.clone(),
-                    &startup_settings_path.clone(),
-                    &startup_settings_sender.clone(),
-                    move || {
-                        request_update_check(
-                            startup_panel,
-                            startup_state,
-                            startup_in_flight,
-                            update_distribution,
-                            startup_locale,
-                            Some((
-                                startup_config,
-                                startup_settings_path,
-                                startup_settings_sender,
-                            )),
-                        );
-                    },
-                );
-            }
-        });
+        let save_answer = move || {
+            save_setting_change(&context, |settings| {
+                settings.set_update_checks_choice(answer);
+            })
+        };
+        if answer {
+            settings_window.on_accept_update_invitation(save_answer);
+        } else {
+            settings_window.on_decline_update_invitation(save_answer);
+        }
     }
 
     #[cfg(windows)]
@@ -2575,6 +2557,20 @@ fn main() -> Result<(), slint::PlatformError> {
     let worker_notifier = Some(native_tray.notifier());
     #[cfg(not(windows))]
     let worker_notifier = None;
+    // F9.3: the update flow. Off (and not even probed) while
+    // `APP_UPDATES_ENABLED` is false or in a demo/QA process.
+    let _update_timer = start_update_service(
+        UpdateWiring {
+            panel: settings_window.as_weak(),
+            config: config.clone(),
+            locale: locale.clone(),
+            settings_path: settings_path.clone(),
+            qa_isolated,
+            demo_mode,
+            notifier: worker_notifier.clone(),
+        },
+        &settings_window,
+    );
 
     #[cfg(target_os = "macos")]
     let macos_menu_slot = Rc::new(RefCell::new(
@@ -2666,6 +2662,15 @@ fn main() -> Result<(), slint::PlatformError> {
                 Rc::new(move || {
                     let request = refresh_request.clone();
                     hover.refresh(move || request(RefreshOrigin::Manual));
+                })
+            },
+            update: {
+                let settings = settings.clone();
+                Rc::new(move || {
+                    if let Some(settings) = settings.upgrade() {
+                        settings.invoke_select_settings_tab(2);
+                        show_settings_centered(&settings);
+                    }
                 })
             },
             settings: Rc::new(move || {
@@ -2854,6 +2859,12 @@ fn main() -> Result<(), slint::PlatformError> {
                     show_settings_centered(&settings);
                 }
             }
+            tray::TrayEvent::OpenUpdate => {
+                if let Some(settings) = settings.upgrade() {
+                    settings.invoke_select_settings_tab(2);
+                    show_settings_centered(&settings);
+                }
+            }
             tray::TrayEvent::Quit => {
                 if let Some(menu) = menu.upgrade() {
                     tray_menu::close(&menu);
@@ -2900,6 +2911,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 tray_menu::OPEN => tray::TrayEvent::OpenFull,
                 tray_menu::REFRESH => tray::TrayEvent::Refresh,
                 tray_menu::SETTINGS => tray::TrayEvent::OpenSettings,
+                tray_menu::UPDATE => tray::TrayEvent::OpenUpdate,
                 tray_menu::EXIT => tray::TrayEvent::Quit,
                 _ => return,
             };
@@ -3037,6 +3049,50 @@ fn main() -> Result<(), slint::PlatformError> {
                     qa_snapshot_windows(&directory, &format!("{appearance}-focus"));
                 });
             }
+        });
+    }
+    // Debug-only Windows QA aid (isolated profile): shows Settings, renders the
+    // About tab with Slint's own renderer into `<directory>/about.png`, reports
+    // whether the page needs a scrollbar, then quits. Never in a release build.
+    #[cfg(all(windows, debug_assertions))]
+    if qa_isolated
+        && let Some(directory) = args
+            .iter()
+            .find_map(|arg| arg.strip_prefix("--qa-snapshot="))
+    {
+        let directory = PathBuf::from(directory);
+        let _ = std::fs::create_dir_all(&directory);
+        let name = args
+            .iter()
+            .find_map(|arg| arg.strip_prefix("--qa-snapshot-name="))
+            .unwrap_or("about")
+            .to_owned();
+        show_settings_centered(&settings_window);
+        let panel = settings_window.as_weak();
+        slint::Timer::single_shot(Duration::from_millis(1500), move || {
+            if let Some(panel) = panel.upgrade() {
+                panel.invoke_select_settings_tab(2);
+                let size = panel.window().size();
+                eprintln!(
+                    "QA_SNAPSHOT: {name} window={}x{} scroll_extent={} viewport={} content={}",
+                    size.width,
+                    size.height,
+                    panel.get_settings_scroll_max_extent(),
+                    panel.get_settings_scroll_viewport_height(),
+                    panel.get_settings_scroll_content_height(),
+                );
+                if let Ok(buffer) = panel.window().take_snapshot()
+                    && let Ok(file) = std::fs::File::create(directory.join(format!("{name}.png")))
+                {
+                    let mut encoder = png::Encoder::new(file, buffer.width(), buffer.height());
+                    encoder.set_color(png::ColorType::Rgba);
+                    encoder.set_depth(png::BitDepth::Eight);
+                    if let Ok(mut writer) = encoder.write_header() {
+                        let _ = writer.write_image_data(buffer.as_bytes());
+                    }
+                }
+            }
+            let _ = slint::quit_event_loop();
         });
     }
     #[cfg(target_os = "macos")]
@@ -5134,18 +5190,23 @@ fn update_settings_window(
     window.set_app_version(version.as_str().into());
     window.set_about_product("AgentUsageMonitor".into());
     window.set_about_tagline(labels.about_tagline.into());
-    let update_status = lock_update_status();
-    configure_about_update_ui(window, distribution, locale, &update_status);
+    window.set_update_distribution_label(
+        update_checker::distribution_label(distribution, locale).into(),
+    );
     #[cfg(debug_assertions)]
-    if let Some(preview) = preview
-        && preview.distribution.can_offer_github_update()
-    {
-        apply_about_preview_status(window, locale, preview.status);
-    }
+    let update_inputs = match preview {
+        Some(preview) => {
+            // The QA preview shows the update block although updates are off.
+            window.set_updates_ui_visible(true);
+            preview_inputs(preview)
+        }
+        None => update_ui_inputs(settings),
+    };
+    #[cfg(not(debug_assertions))]
+    let update_inputs = update_ui_inputs(settings);
+    render_update_block(window, locale, &update_inputs);
     window.set_update_auto_label(labels.update_auto.into());
-    window.set_update_auto_description(labels.update_auto_description.into());
     window.set_automatic_update_checks_enabled(settings.update_checks_requested());
-    window.set_update_release_label(labels.update_release.into());
     window.set_about_version(format!("{}  {}", labels.version, env!("CARGO_PKG_VERSION")).into());
     window.set_about_author(format!("{}  Valentyn Fetisov", labels.author).into());
     window.set_about_repository(labels.repository.into());
@@ -5163,275 +5224,368 @@ fn update_settings_window(
     autostart::trace_macos_timing("settings-window-render-update", update_started_at.elapsed());
 }
 
-fn configure_about_update_ui(
-    window: &SettingsWindow,
-    distribution: Distribution,
-    locale: Locale,
-    update_status: &UpdateStatus,
-) {
-    let labels = locale.settings();
-    window.set_update_check_label(if distribution == Distribution::MicrosoftStore {
-        labels.update_store.into()
-    } else {
-        labels.update_check.into()
-    });
-    window.set_update_distribution_label(
-        update_checker::distribution_label(distribution, locale).into(),
-    );
-    window.set_update_check_available(distribution.can_offer_github_update());
-    window.set_update_checking(matches!(update_status, UpdateStatus::Checking));
+/// What the About update block shows: the surface for the channel and the
+/// consent, the controller's phase and whether an installer is ready.
+type UpdateUiInputs = (update_service::Surface, update_service::Phase, bool);
 
-    if distribution == Distribution::MicrosoftStore {
-        window.set_update_status(labels.update_store.into());
-        window.set_update_available(false);
-        window.set_update_release_visible(false);
-        window.set_update_checking(false);
-        return;
-    }
-
-    if !distribution.can_offer_github_update() {
-        window.set_update_status(labels.update_unknown.into());
-        window.set_update_available(false);
-        window.set_update_release_visible(false);
-        window.set_update_checking(false);
-        return;
-    }
-
-    set_update_status_text(window, labels, update_status);
+/// The live state of the update flow, shared between the worker threads'
+/// events (applied on the UI thread) and every Settings render.
+struct UpdateUiState {
+    phase: update_service::Phase,
+    channel: Channel,
+    installer_ready: bool,
+    /// The version waiting for the user, if any (tray item, release link).
+    pending: Option<String>,
 }
+
+static UPDATE_UI: std::sync::Mutex<UpdateUiState> = std::sync::Mutex::new(UpdateUiState {
+    phase: update_service::Phase::Idle,
+    channel: Channel::Unknown,
+    installer_ready: false,
+    pending: None,
+});
+
+const RELEASES_PAGE: &str = "https://github.com/valenticus/agent-usage-monitor/releases";
+
+/// Whether closing Settings now leaves the one-time invitation unanswered
+/// while it is in front of the user (the About tab, update block visible).
+fn invitation_closed_unanswered(updates_visible: bool, invitation_visible: bool, tab: i32) -> bool {
+    updates_visible && invitation_visible && tab == 2
+}
+
+/// The page of the pending release, or the releases overview.
+fn update_release_url() -> String {
+    match UPDATE_UI.lock().ok().and_then(|ui| ui.pending.clone()) {
+        Some(version) => format!("{RELEASES_PAGE}/tag/v{version}"),
+        None => RELEASES_PAGE.to_string(),
+    }
+}
+
+fn update_ui_inputs(settings: &AppSettings) -> UpdateUiInputs {
+    let (phase, channel, ready) = UPDATE_UI
+        .lock()
+        .map(|ui| (ui.phase.clone(), ui.channel, ui.installer_ready))
+        .unwrap_or((update_service::Phase::Idle, Channel::Unknown, false));
+    let isolated = QA_ISOLATED.load(Ordering::Acquire) || DEMO_MODE.load(Ordering::Acquire);
+    let consent = update_channel::consent_for(settings, channel, isolated);
+    (update_service::surface(channel, consent), phase, ready)
+}
+
+fn render_update_block(window: &SettingsWindow, locale: Locale, inputs: &UpdateUiInputs) {
+    let vm = update_ui::view(
+        locale,
+        inputs.0,
+        &inputs.1,
+        inputs.2,
+        env!("CARGO_PKG_VERSION"),
+    );
+    update_ui::apply(window, &vm);
+}
+
+/// QA preview only (debug builds, isolated profile): the version offered.
+#[cfg(any(debug_assertions, test))]
+const PREVIEW_NEXT_VERSION: &str = "0.5.0";
 
 #[cfg(any(debug_assertions, test))]
-fn apply_about_preview_status(
-    window: &SettingsWindow,
-    locale: Locale,
-    preview_status: AboutPreviewStatus,
-) {
-    let labels = locale.settings();
-    let (status, available, release_visible, checking) = match preview_status {
-        AboutPreviewStatus::Idle => (String::new(), false, false, false),
-        AboutPreviewStatus::Checking => (labels.update_checking.into(), false, false, true),
-        AboutPreviewStatus::Available => (
-            format!(
-                "{}: v{} → v{}",
-                labels.update_available,
-                env!("CARGO_PKG_VERSION"),
-                env!("CARGO_PKG_VERSION")
-            ),
-            true,
-            true,
-            false,
-        ),
-        AboutPreviewStatus::Long => (
-            format!(
-                "{}: v{} → v{} · {}",
-                labels.update_available,
-                env!("CARGO_PKG_VERSION"),
-                env!("CARGO_PKG_VERSION"),
-                [labels.update_available; 5].join(" · ")
-            ),
-            true,
-            true,
-            false,
-        ),
-        AboutPreviewStatus::Current => (labels.update_current.into(), false, false, false),
-        AboutPreviewStatus::Offline => (labels.update_offline.into(), false, false, false),
-        AboutPreviewStatus::Http => (format!("{} (503)", labels.update_http), false, false, false),
-        AboutPreviewStatus::Invalid => (labels.update_invalid.into(), false, false, false),
-        AboutPreviewStatus::Timeout => (labels.update_timeout.into(), false, false, false),
+fn preview_inputs(preview: AboutPreview) -> UpdateUiInputs {
+    use update_service::{Failure, OfferInfo, Phase, Stage};
+    let channel = match preview.distribution {
+        Distribution::GitHubInstaller => Channel::WindowsInstaller,
+        Distribution::GitHubPortable => Channel::WindowsPortable,
+        Distribution::MicrosoftStore => Channel::Msix,
+        Distribution::Unknown => Channel::Unknown,
     };
-    window.set_update_status(status.into());
-    window.set_update_available(available);
-    window.set_update_release_visible(release_visible);
-    window.set_update_checking(checking);
+    let consent = if matches!(preview.status, AboutPreviewStatus::Invitation) {
+        UpdateConsent::NeedsInvitation
+    } else {
+        UpdateConsent::Enabled
+    };
+    let offer = OfferInfo {
+        version: PREVIEW_NEXT_VERSION.to_string(),
+        current_revoked: matches!(preview.status, AboutPreviewStatus::Long),
+    };
+    let failed = |stage, failure| Phase::Failed { stage, failure };
+    let (phase, ready) = match preview.status {
+        AboutPreviewStatus::Idle | AboutPreviewStatus::Invitation => (Phase::Idle, false),
+        AboutPreviewStatus::Checking => (Phase::Checking, false),
+        AboutPreviewStatus::Current => (Phase::Current, false),
+        AboutPreviewStatus::Available => (Phase::Available(offer), false),
+        AboutPreviewStatus::AvailableReady | AboutPreviewStatus::Long => {
+            (Phase::Available(offer), true)
+        }
+        AboutPreviewStatus::Downloading => (
+            Phase::Downloading {
+                received: 12_345_678,
+                total: 29_000_000,
+            },
+            true,
+        ),
+        AboutPreviewStatus::Verifying => (Phase::Verifying, true),
+        AboutPreviewStatus::Preparing => (Phase::Preparing, true),
+        AboutPreviewStatus::Installing => (Phase::Installing, true),
+        AboutPreviewStatus::Restarting => (Phase::Restarting, true),
+        AboutPreviewStatus::Offline => (failed(Stage::Check, Failure::Offline), false),
+        AboutPreviewStatus::Http => (failed(Stage::Check, Failure::Http(503)), false),
+        AboutPreviewStatus::Invalid => (failed(Stage::Check, Failure::Invalid), false),
+        AboutPreviewStatus::Timeout => (failed(Stage::Check, Failure::Timeout), false),
+        AboutPreviewStatus::Unverified => (failed(Stage::Check, Failure::Unverified), false),
+        AboutPreviewStatus::FailedDownload => (failed(Stage::Download, Failure::Integrity), true),
+        AboutPreviewStatus::FailedInstall => (failed(Stage::Install, Failure::Blocked), true),
+    };
+    (update_service::surface(channel, consent), phase, ready)
 }
 
-fn request_update_check(
+/// Whether the update service may run at all in this process.
+fn update_service_enabled(qa_isolated: bool, demo_mode: bool, channel: Channel) -> bool {
+    update_checker::APP_UPDATES_ENABLED
+        && !qa_isolated
+        && !demo_mode
+        && channel.may_contact_network()
+}
+
+/// Everything the update service needs from the application.
+struct UpdateWiring {
     panel: slint::Weak<SettingsWindow>,
-    state: Arc<Mutex<UiState>>,
-    in_flight: Arc<AtomicBool>,
-    distribution: Distribution,
+    config: SharedSettings,
     locale: SharedLocale,
-    persistence: Option<(SharedSettings, PathBuf, watch::Sender<AppSettings>)>,
+    settings_path: PathBuf,
+    qa_isolated: bool,
+    demo_mode: bool,
+    notifier: Option<tray::TrayNotifier>,
+}
+
+/// Cloneable context of the events a worker thread sends to the UI thread.
+#[derive(Clone)]
+struct UpdateEventContext {
+    panel: slint::Weak<SettingsWindow>,
+    config: SharedSettings,
+    locale: SharedLocale,
+    controller: Arc<update_service::Controller>,
+    #[cfg_attr(
+        not(windows),
+        allow(dead_code, reason = "macOS notifies through its own center")
+    )]
+    notifier: Option<tray::TrayNotifier>,
+}
+
+/// The version of the update waiting for the user, for the tray item.
+static PENDING_UPDATE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "read by the Windows tray menu")
+)]
+fn pending_update_version() -> Option<String> {
+    PENDING_UPDATE
+        .lock()
+        .ok()
+        .and_then(|pending| pending.clone())
+}
+
+/// Runs on the UI thread.
+fn apply_update_event(event: update_service::Event, context: &UpdateEventContext) {
+    match event {
+        update_service::Event::Phase(phase) => {
+            let pending = context.controller.pending_version();
+            if let Ok(mut ui) = UPDATE_UI.lock() {
+                ui.phase = phase;
+                ui.pending = pending.clone();
+            }
+            if let Ok(mut slot) = PENDING_UPDATE.lock() {
+                *slot = pending.clone();
+            }
+            #[cfg(target_os = "macos")]
+            macos_menu_bar::MacosMenuBar::installed_set_update(
+                pending.as_deref(),
+                lock_locale(&context.locale),
+            );
+            if let Some(panel) = context.panel.upgrade() {
+                let settings = lock_settings(&context.config);
+                render_update_block(
+                    &panel,
+                    lock_locale(&context.locale),
+                    &update_ui_inputs(&settings),
+                );
+            }
+        }
+        update_service::Event::NewVersion(version) => {
+            // The existing notification system and its master switch.
+            let settings = lock_settings(&context.config);
+            if !settings.alerts_enabled {
+                return;
+            }
+            let locale = lock_locale(&context.locale);
+            let title = update_ui::texts(locale).toast_title.to_string();
+            let message = update_ui::toast_body(locale, &version);
+            #[cfg(windows)]
+            if let Some(notifier) = &context.notifier {
+                notifier.notify(&title, &message, settings.popup_duration_seconds);
+            }
+            #[cfg(target_os = "macos")]
+            notifications::show_macos(
+                title,
+                message,
+                format!("aum.update.{version}"),
+                "aum.update".to_string(),
+                |_outcome| None::<fn()>,
+            );
+            #[cfg(not(any(windows, target_os = "macos")))]
+            let _ = (title, message, version);
+        }
+    }
+}
+
+fn spawn_update_worker(
+    context: &UpdateEventContext,
+    work: impl FnOnce(&update_service::Controller, &mut dyn FnMut(update_service::Event))
+    + Send
+    + 'static,
 ) {
-    if !update_checks_allowed(QA_ISOLATED.load(Ordering::Acquire), distribution)
-        || in_flight.swap(true, Ordering::AcqRel)
-    {
-        return;
-    }
-    if let Ok(mut state) = state.lock() {
-        state.update_available = false;
-    }
-    set_update_status(UpdateStatus::Checking);
-    if let Some(panel) = panel.upgrade() {
-        panel.set_update_checking(true);
-        panel.set_update_available(false);
-        panel.set_update_release_visible(false);
-        panel.set_update_status(lock_locale(&locale).settings().update_checking.into());
-    }
+    let context = context.clone();
     thread::spawn(move || {
-        let result = update_checker::check_latest();
-        in_flight.store(false, Ordering::Release);
-        let update_status = match &result {
-            Ok(info) if info.update_available => UpdateStatus::Available {
-                current: info.current_version.clone(),
-                latest: info.latest_version.clone(),
-            },
-            Ok(_) => UpdateStatus::Current,
-            Err(update_checker::CheckError::Offline) => UpdateStatus::Offline,
-            Err(update_checker::CheckError::Http(code)) => UpdateStatus::Http(*code),
-            Err(update_checker::CheckError::InvalidMetadata) => UpdateStatus::Invalid,
-            Err(update_checker::CheckError::Timeout) => UpdateStatus::Timeout,
-        };
-        let url = result
-            .as_ref()
-            .ok()
-            .filter(|info| info.update_available)
-            .map(|info| info.release_url.clone());
-        let available = result.as_ref().is_ok_and(|info| info.update_available);
-        if let Ok(mut model) = state.lock() {
-            model.release_url = url;
-            model.update_available = available;
-        }
-        set_update_status(update_status.clone());
-        if result.is_ok() {
-            if let Some((config, path, sender)) = persistence {
-                let _mutation = settings_mutation_guard();
-                let mut settings = lock_settings(&config);
-                settings.last_update_check_success_unix = Some(now_unix());
-                let save_result = settings::save(&path, &settings);
-                if let Ok(mut current) = config.lock() {
-                    *current = settings.clone();
-                }
-                let _ = sender.send(settings);
-                if let Err(error) = save_result {
-                    eprintln!("Could not persist successful update check timestamp: {error}");
-                }
-            }
-        }
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(panel) = panel.upgrade() {
-                let labels = lock_locale(&locale).settings();
-                panel.set_update_release_label(labels.update_release.into());
-                panel.set_update_distribution_label(
-                    update_checker::distribution_label(distribution, lock_locale(&locale)).into(),
-                );
-                panel.set_update_check_label(if distribution == Distribution::MicrosoftStore {
-                    labels.update_store.into()
-                } else {
-                    labels.update_check.into()
-                });
-                panel.set_update_checking(false);
-                panel.set_update_available(available && distribution.can_offer_github_update());
-                panel.set_update_release_visible(
-                    available && distribution.can_offer_github_update(),
-                );
-                set_update_status_text(&panel, labels, &update_status);
-            }
+        let controller = context.controller.clone();
+        let sender = context.clone();
+        work(&controller, &mut |event| {
+            let context = sender.clone();
+            let _ = slint::invoke_from_event_loop(move || apply_update_event(event, &context));
         });
     });
 }
 
-fn lock_update_status() -> UpdateStatus {
-    UPDATE_STATUS
-        .lock()
-        .map(|status| status.clone())
-        .unwrap_or_default()
-}
+/// Wires the update flow. Returns the schedule timer, which must be kept
+/// alive. Does nothing (and probes nothing) while `APP_UPDATES_ENABLED` is
+/// false or in a demo/QA process.
+fn start_update_service(wiring: UpdateWiring, window: &SettingsWindow) -> Option<slint::Timer> {
+    use agent_usage_monitor_core::update::{
+        ConditionSource, Conditions, SystemClock, TrustAnchors,
+    };
+    use update_service::{CheckKind, CoreEngine, NotifiedStore, UnavailableInstaller};
 
-fn set_update_status(status: UpdateStatus) {
-    if let Ok(mut current) = UPDATE_STATUS.lock() {
-        *current = status;
+    window.on_open_update_release({
+        let qa_isolated = wiring.qa_isolated;
+        move || {
+            if !qa_isolated {
+                open_url(&update_release_url());
+            }
+        }
+    });
+    if !update_checker::APP_UPDATES_ENABLED || wiring.qa_isolated || wiring.demo_mode {
+        return None;
     }
-}
+    let (qa_isolated, demo_mode) = (wiring.qa_isolated, wiring.demo_mode);
+    let channel = update_channel::detect(qa_isolated, demo_mode);
+    if let Ok(mut ui) = UPDATE_UI.lock() {
+        ui.channel = channel;
+    }
+    if !update_service_enabled(qa_isolated, demo_mode, channel) {
+        return None;
+    }
+    #[cfg(windows)]
+    let transport: Arc<dyn agent_usage_monitor_core::update::Transport> =
+        Arc::new(transport_winhttp::WinHttpTransport);
+    #[cfg(target_os = "macos")]
+    let transport: Arc<dyn agent_usage_monitor_core::update::Transport> =
+        Arc::new(transport_macos::CurlTransport::system());
+    #[cfg(not(any(windows, target_os = "macos")))]
+    return None;
 
-/// Persists the attempt time. Returns whether it reached the settings file; the
-/// in-memory value is updated either way so a failing store cannot cause a new
-/// request on every timer tick.
-fn record_automatic_check_attempt(
-    config: &SharedSettings,
-    path: &Path,
-    sender: &watch::Sender<AppSettings>,
-) -> bool {
-    let _mutation = settings_mutation_guard();
-    let mut settings = lock_settings(config);
-    settings.last_automatic_update_check_attempt_unix = Some(now_unix());
-    let save_result = settings::save(path, &settings);
-    if let Ok(mut current) = config.lock() {
-        *current = settings.clone();
-    }
-    let _ = sender.send(settings);
-    if let Err(error) = &save_result {
-        eprintln!("Could not persist automatic update check attempt: {error}");
-    }
-    save_result.is_ok()
-}
-
-/// One automatic check through the shared fail-closed gate (Windows and
-/// macOS): the user must have asked for checks, the settings store must be
-/// healthy and writable, the schedule must be due, and the attempt time must be
-/// saved **before** the request is made.
-fn run_gated_automatic_check(
-    config: &SharedSettings,
-    path: &Path,
-    sender: &watch::Sender<AppSettings>,
-    request: impl FnOnce(),
-) {
-    use agent_usage_monitor_core::update::{StorageHealth, UpdateConsent, run_automatic_check};
-    let (consent, due) = {
-        let settings = lock_settings(config);
-        (
-            if settings.update_checks_requested() {
-                UpdateConsent::Enabled
-            } else {
-                UpdateConsent::Disabled
-            },
-            update_checker::automatic_check_due(
-                now_unix(),
-                settings.last_update_check_success_unix,
-                settings.last_automatic_update_check_attempt_unix,
-            ),
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let dir = settings::settings_directory()?.join("update");
+        let source: Arc<dyn ConditionSource> = {
+            let config = wiring.config.clone();
+            let path = wiring.settings_path.clone();
+            Arc::new(move || {
+                let channel = update_channel::detect(qa_isolated, demo_mode);
+                let settings = lock_settings(&config);
+                Conditions {
+                    consent: update_channel::consent_for(
+                        &settings,
+                        channel,
+                        qa_isolated || demo_mode,
+                    ),
+                    storage: update_channel::storage_health(&path),
+                    channel,
+                }
+            })
+        };
+        let engine = CoreEngine::new(
+            &dir,
+            Arc::new(SystemClock::new()),
+            transport,
+            TrustAnchors::production(),
+            source,
+            channel,
+            env!("CARGO_PKG_VERSION"),
         )
-    };
-    // The storage probe touches the disk, so it runs only when a check is due.
-    let storage = if consent == UpdateConsent::Enabled && due {
-        update_channel::storage_health(path)
-    } else {
-        StorageHealth::Writable
-    };
-    let _ = run_automatic_check(
-        consent,
-        storage,
-        due,
-        || record_automatic_check_attempt(config, path, sender),
-        request,
-    );
+        .ok()?;
+        let controller = Arc::new(update_service::Controller::new(
+            Arc::new(engine),
+            Arc::new(UnavailableInstaller),
+            NotifiedStore::open(&dir),
+        ));
+        if let Ok(mut ui) = UPDATE_UI.lock() {
+            ui.installer_ready = controller.installer_ready();
+        }
+        let context = UpdateEventContext {
+            panel: wiring.panel.clone(),
+            config: wiring.config.clone(),
+            locale: wiring.locale.clone(),
+            controller,
+            notifier: wiring.notifier.clone(),
+        };
+        window.on_check_for_updates({
+            let context = context.clone();
+            move || {
+                spawn_update_worker(&context, |controller, emit| {
+                    controller.run_check(CheckKind::Manual, emit);
+                });
+            }
+        });
+        window.on_update_now({
+            let context = context.clone();
+            move || {
+                spawn_update_worker(&context, |controller, emit| {
+                    controller.run_update(emit);
+                });
+            }
+        });
+        window.on_cancel_update({
+            let controller = context.controller.clone();
+            move || controller.cancel()
+        });
+        // The schedule: a first look shortly after start, then every minute the
+        // ledger decides whether 24 hours have passed. The permit, the
+        // reservation and the consent are all inside the engine.
+        let tick = {
+            let context = context.clone();
+            move || {
+                let settings = lock_settings(&context.config);
+                let consent_enabled = matches!(
+                    update_ui_inputs(&settings).0,
+                    update_service::Surface::Checks {
+                        automatic: true,
+                        ..
+                    }
+                );
+                if consent_enabled && !context.controller.is_busy() {
+                    spawn_update_worker(&context, |controller, emit| {
+                        controller.run_check(CheckKind::Automatic, emit);
+                    });
+                }
+            }
+        };
+        slint::Timer::single_shot(Duration::from_secs(3), tick.clone());
+        let timer = slint::Timer::default();
+        timer.start(slint::TimerMode::Repeated, Duration::from_secs(60), tick);
+        Some(timer)
+    }
 }
 
 fn settings_mutation_guard() -> std::sync::MutexGuard<'static, ()> {
     SETTINGS_MUTATION_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-fn set_update_status_text(
-    window: &SettingsWindow,
-    labels: localization::SettingsStrings,
-    status: &UpdateStatus,
-) {
-    use slint::SharedString;
-    let text: SharedString = match status {
-        UpdateStatus::Idle => "".into(),
-        UpdateStatus::Checking => labels.update_checking.into(),
-        UpdateStatus::Available { current, latest } => {
-            format!("{}: v{} → v{}", labels.update_available, current, latest).into()
-        }
-        UpdateStatus::Current => labels.update_current.into(),
-        UpdateStatus::Offline => labels.update_offline.into(),
-        UpdateStatus::Http(code) => format!("{} ({code})", labels.update_http).into(),
-        UpdateStatus::Invalid => labels.update_invalid.into(),
-        UpdateStatus::Timeout => labels.update_timeout.into(),
-    };
-    window.set_update_status(text);
 }
 
 /// Last read Claude Code statusLine state; read when Settings opens, never
@@ -5736,6 +5890,8 @@ fn trace_settings_geometry(window: &SettingsWindow, phase: &str) {
 
 fn show_settings_measured(window: &SettingsWindow) {
     #[cfg(windows)]
+    SETTINGS_FIT_SETTLED.store(false, Ordering::Release);
+    #[cfg(windows)]
     let pre_fit_logical_size = window
         .window()
         .size()
@@ -5821,8 +5977,50 @@ fn show_settings_measured(window: &SettingsWindow) {
             } else {
                 let _ = recalculate_settings_layout(&window, false, true);
             }
+            // From now on a state change refits the height (see
+            // `windows_refit_settings_height`).
+            SETTINGS_FIT_SETTLED.store(true, Ordering::Release);
         }
     });
+}
+
+/// Windows: true once the first-show fit is final; false while the window is
+/// being opened or hidden.
+#[cfg(windows)]
+static SETTINGS_FIT_SETTLED: AtomicBool = AtomicBool::new(false);
+
+/// Keeps the Settings height equal to the content after a state change (an
+/// update status, progress or invitation appearing, a language switch), so no
+/// page ever needs a scrollbar. A size the user chose is only ever **grown**,
+/// never shrunk, and the work area still caps the result.
+#[cfg(windows)]
+fn windows_refit_settings_height(window: &SettingsWindow) {
+    if !SETTINGS_FIT_SETTLED.load(Ordering::Acquire) || !window.window().is_visible() {
+        return;
+    }
+    let scale = window.window().scale_factor().max(0.5);
+    let current = window.window().size().to_logical(scale);
+    let required = window.get_required_settings_height().ceil();
+    let target = match retained_settings_window_size() {
+        Some((_, height)) => height.max(required),
+        None => required,
+    };
+    if (current.height - target).abs() <= 0.5 {
+        return;
+    }
+    let Some(screen) = settings_screen_signature(window, false) else {
+        return;
+    };
+    let geometry = settings_geometry(current.width, target, screen);
+    window.set_settings_window_height(geometry.height);
+    window.set_minimum_settings_window_height(geometry.minimum_height);
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(geometry.width, geometry.height));
+    let position = clamp_settings_position(window, screen, geometry);
+    if window.window().position() != position {
+        window.window().set_position(position);
+    }
 }
 
 /// Sizes the app itself left or set on the Settings window during the first
@@ -6445,10 +6643,9 @@ mod tests {
     #[cfg(target_os = "macos")]
     use super::resolve_macos_bridge_path;
     use super::{
-        AboutPreview, AboutPreviewStatus, Distribution, PhysicalWorkArea, SettingsScreenSignature,
-        UpdateStatus, about_display_distribution, alert_notification_copy,
-        apply_about_preview_status, configure_about_update_ui, settings_geometry,
-        update_checks_allowed,
+        AboutPreview, AboutPreviewStatus, Channel, Distribution, PhysicalWorkArea,
+        SettingsScreenSignature, about_display_distribution, alert_notification_copy,
+        settings_geometry, update_service_enabled,
     };
 
     #[cfg(target_os = "macos")]
@@ -6873,25 +7070,36 @@ mod tests {
 
     #[test]
     fn unreleased_app_updates_are_hidden_and_never_run() {
-        // No manual, startup or automatic check in any distribution, even if
+        // No manual, startup or automatic check on any channel, even when
         // automatic checks were saved as enabled by a development build.
-        for distribution in [
-            Distribution::GitHubInstaller,
-            Distribution::GitHubPortable,
-            Distribution::MicrosoftStore,
-            Distribution::Unknown,
+        for channel in [
+            Channel::WindowsInstaller,
+            Channel::WindowsPortable,
+            Channel::Msix,
+            Channel::MacDmgIntel,
+            Channel::Homebrew,
+            Channel::Unmanaged,
+            Channel::Unknown,
         ] {
             for qa_isolated in [false, true] {
-                assert!(!update_checks_allowed(qa_isolated, distribution));
+                for demo_mode in [false, true] {
+                    assert!(
+                        !update_service_enabled(qa_isolated, demo_mode, channel),
+                        "{channel:?} qa={qa_isolated} demo={demo_mode}"
+                    );
+                }
             }
         }
+        const { assert!(!update_checker::APP_UPDATES_ENABLED) };
         const UI: &str = include_str!("../ui/main.slint");
         assert!(UI.contains("in property <bool> updates-ui-visible: false;"));
         for gated in [
-            "if root.updates-ui-visible && root.update-check-available: update-check-button",
+            "if root.updates-ui-visible && root.update-check-visible: update-check-button",
+            "if root.updates-ui-visible && root.update-primary-visible: update-primary-button",
             "if root.updates-ui-visible && root.update-release-visible: SettingsButton",
-            "if root.updates-ui-visible && !root.store-build && root.update-check-available: Card",
-            "height: root.updates-ui-visible ? 32px : 0px;",
+            "visible: root.updates-ui-visible && root.update-invitation-visible;",
+            "visible: root.updates-ui-visible && !root.store-build && root.update-auto-visible;",
+            "height: root.updates-ui-visible && root.update-buttons-present ? 32px : 0px;",
         ] {
             assert!(UI.contains(gated), "{gated}");
         }
@@ -6908,29 +7116,46 @@ mod tests {
     fn hidden_update_block_takes_no_space_in_about() {
         i_slint_backend_testing::init_no_event_loop();
         for locale in [Locale::Uk, Locale::En, Locale::Pl, Locale::Ru] {
+            let window = SettingsWindow::new().unwrap();
+            update_settings_window(
+                &window,
+                &AppSettings::default(),
+                locale,
+                false,
+                &adapter::UiSnapshot::unavailable(),
+                now_unix(),
+            );
+            assert!(!window.get_updates_ui_visible());
+            let baseline = window.get_about_page_window_required_height();
+            // Whatever the flow reports, a hidden block adds nothing.
             for distribution in [
                 Distribution::GitHubInstaller,
                 Distribution::GitHubPortable,
                 Distribution::MicrosoftStore,
-                Distribution::Unknown,
             ] {
-                let window = SettingsWindow::new().unwrap();
-                update_settings_window(
-                    &window,
-                    &AppSettings::default(),
-                    locale,
-                    false,
-                    &adapter::UiSnapshot::unavailable(),
-                    now_unix(),
-                );
-                configure_about_update_ui(&window, distribution, locale, &UpdateStatus::Current);
-                assert!(!window.get_updates_ui_visible());
-                assert_eq!(window.get_update_status_slot_height(), 0.0);
-                assert_eq!(window.get_settings_about_status_layout_expansion(), 0.0);
-                assert_eq!(window.get_about_update_button_gap(), 0.0);
-                // The distribution caption itself stays.
-                assert!(window.get_settings_about_distribution_height() > 0.0);
+                for status in AboutPreviewStatus::ALL {
+                    super::render_update_block(
+                        &window,
+                        locale,
+                        &super::preview_inputs(AboutPreview {
+                            distribution,
+                            status,
+                        }),
+                    );
+                    let context = format!("{locale:?}/{distribution:?}/{}", status.name());
+                    assert!(!window.get_updates_ui_visible(), "{context}");
+                    assert_eq!(window.get_update_status_slot_height(), 0.0, "{context}");
+                    assert_eq!(window.get_update_progress_slot_height(), 0.0, "{context}");
+                    assert_eq!(window.get_about_update_button_gap(), 0.0, "{context}");
+                    assert_eq!(
+                        window.get_about_page_window_required_height(),
+                        baseline,
+                        "{context}"
+                    );
+                }
             }
+            // The distribution caption itself stays.
+            assert!(window.get_settings_about_distribution_height() > 0.0);
         }
     }
 
@@ -7032,94 +7257,75 @@ mod tests {
         );
     }
 
-    fn gated_run(path: &Path, settings: AppSettings) -> (bool, AppSettings) {
-        let config: SharedSettings = Arc::new(Mutex::new(settings.clone()));
-        let (sender, _receiver) = watch::channel(settings);
-        let requested = std::cell::Cell::new(false);
-        run_gated_automatic_check(&config, path, &sender, || requested.set(true));
-        let after = config.lock().unwrap().clone();
-        (requested.get(), after)
-    }
-
-    fn wants_checks() -> AppSettings {
-        let mut settings = AppSettings::default();
-        settings.set_update_checks_choice(true);
-        settings
-    }
-
     #[test]
-    fn automatic_check_persists_its_timestamp_before_the_request() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.json");
-        settings::save(&path, &wants_checks()).unwrap();
-        let (requested, after) = gated_run(&path, wants_checks());
-        assert!(requested);
-        assert!(after.last_automatic_update_check_attempt_unix.is_some());
-        let on_disk = settings::load(&path).unwrap();
-        assert_eq!(
-            on_disk.last_automatic_update_check_attempt_unix,
-            after.last_automatic_update_check_attempt_unix
-        );
+    fn closing_settings_with_the_invitation_shown_counts_as_no_answer() {
+        assert!(invitation_closed_unanswered(true, true, 2));
+        // Not in front of the user: another tab, no invitation, or updates off.
+        assert!(!invitation_closed_unanswered(true, true, 0));
+        assert!(!invitation_closed_unanswered(true, true, 1));
+        assert!(!invitation_closed_unanswered(true, false, 2));
+        assert!(!invitation_closed_unanswered(false, true, 2));
     }
 
+    #[cfg(windows)]
     #[test]
-    fn automatic_check_is_blocked_by_every_unsafe_store() {
-        let dir = tempfile::tempdir().unwrap();
-        // No persistent storage.
-        let (requested, after) = gated_run(Path::new(""), wants_checks());
-        assert!(!requested);
-        assert_eq!(after.last_automatic_update_check_attempt_unix, None);
-        // Corrupt settings file: the file must stay untouched.
-        let corrupt = dir.path().join("corrupt.json");
-        std::fs::write(&corrupt, b"{broken").unwrap();
-        let (requested, _) = gated_run(&corrupt, wants_checks());
-        assert!(!requested);
-        assert_eq!(std::fs::read(&corrupt).unwrap(), b"{broken");
-        // Settings folder that is really a file.
-        let file = dir.path().join("file");
-        std::fs::write(&file, b"x").unwrap();
-        let (requested, _) = gated_run(&file.join("settings.json"), wants_checks());
-        assert!(!requested);
-    }
+    fn tray_menu_shows_the_update_item_only_while_an_update_waits() {
+        use slint::platform::{Key, WindowEvent};
+        i_slint_backend_testing::init_no_event_loop();
+        let menu = TrayMenu::new().unwrap();
+        let normal_height = menu.get_menu_height();
+        assert!(!menu.get_update_visible());
+        assert_eq!(menu.get_row_count(), 4);
 
-    #[test]
-    fn automatic_check_needs_consent_and_a_due_schedule() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.json");
-        // Never chosen (legacy profile), or explicitly refused.
-        for settings in [AppSettings::default(), {
-            let mut refused = AppSettings::default();
-            refused.set_update_checks_choice(false);
-            refused
-        }] {
-            let (requested, after) = gated_run(&path, settings);
-            assert!(!requested);
-            assert_eq!(after.last_automatic_update_check_attempt_unix, None);
+        menu.set_update_label("Update 0.5.0 available".into());
+        assert!(menu.get_update_visible());
+        assert_eq!(menu.get_row_count(), 5);
+        assert_eq!(menu.get_menu_height() - normal_height, 32.0);
+
+        // Keyboard: the fourth row is the update item (command 4), the fifth
+        // is Exit (command 3); without the item Exit stays the fourth row.
+        let activated = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        menu.on_activated({
+            let activated = activated.clone();
+            move |command| activated.borrow_mut().push(command)
+        });
+        menu.invoke_reset();
+        let press = |key: Key| {
+            menu.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+        };
+        for _ in 0..4 {
+            press(Key::DownArrow);
         }
-        assert!(!path.exists(), "a blocked check writes nothing");
-        // Attempted a moment ago: not due.
-        let mut recent = wants_checks();
-        recent.last_automatic_update_check_attempt_unix = Some(now_unix());
-        let (requested, _) = gated_run(&path, recent);
-        assert!(!requested);
+        press(Key::Return);
+        press(Key::DownArrow);
+        press(Key::Return);
+        assert_eq!(*activated.borrow(), vec![super::tray_menu::UPDATE, 3]);
+
+        menu.set_update_label("".into());
+        assert_eq!(menu.get_row_count(), 4);
+        assert_eq!(menu.get_menu_height(), normal_height);
     }
 
     #[test]
-    fn isolated_qa_blocks_update_network_actions() {
-        assert!(!update_checks_permitted(true, Distribution::GitHubPortable));
-        assert!(update_checks_permitted(false, Distribution::GitHubPortable));
-        assert!(!update_checks_permitted(
-            false,
-            Distribution::MicrosoftStore
-        ));
-
-        let preview = AboutPreview::from_args(&[
-            "aum".into(),
-            "--qa-about-distribution=portable".into(),
-            "--qa-about-status=idle".into(),
-        ])
-        .unwrap();
-        assert!(matches!(preview.status, AboutPreviewStatus::Idle));
+    fn isolated_qa_previews_parse_every_state() {
+        for status in AboutPreviewStatus::ALL {
+            let args = [
+                "aum".to_string(),
+                "--qa-about-distribution=portable".to_string(),
+                format!("--qa-about-status={}", status.name()),
+            ];
+            let preview = AboutPreview::from_args(&args).unwrap();
+            assert_eq!(preview.status.name(), status.name());
+        }
+        let unknown = [
+            "aum".to_string(),
+            "--qa-about-distribution=portable".to_string(),
+            "--qa-about-status=nonsense".to_string(),
+        ];
+        assert!(AboutPreview::from_args(&unknown).is_none());
+        // No distribution argument: no preview at all.
+        assert!(AboutPreview::from_args(&["aum".to_string()]).is_none());
     }
 
     #[test]
@@ -8272,72 +8478,47 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn about_distribution_and_status_layout_is_shared_and_stable() {
-        assert_about_distribution_and_status_layout(apply_about_preview_status);
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_about_layout_handles_multiline_status_and_scrolling() {
-        assert_about_distribution_and_status_layout(|window, locale, status| {
-            apply_about_preview_status(window, locale, status);
-            if matches!(status, AboutPreviewStatus::Long) {
-                // Force overflow independently of test-backend font widths.
-                let text = window.get_update_status();
-                window.set_update_status(format!("{text}\n{text}\n{text}\n{text}").into());
-            }
-        });
-    }
-
+    /// Puts one QA preview state into the About update block, the way the
+    /// live Settings render does (one view model for the real flow and QA).
     #[cfg(any(windows, target_os = "macos"))]
-    fn assert_about_distribution_and_status_layout(
-        apply_status: impl Fn(&SettingsWindow, Locale, AboutPreviewStatus),
+    fn apply_preview(
+        window: &SettingsWindow,
+        locale: Locale,
+        distribution: Distribution,
+        status: AboutPreviewStatus,
     ) {
+        window.set_updates_ui_visible(true);
+        window.set_update_distribution_label(
+            super::update_checker::distribution_label(distribution, locale).into(),
+        );
+        super::render_update_block(
+            window,
+            locale,
+            &super::preview_inputs(AboutPreview {
+                distribution,
+                status,
+            }),
+        );
+    }
+
+    /// The mandatory no-scroll gate: every update state, on every tab, in
+    /// every language and channel, fits the window that Settings sizes from
+    /// its own content, with no vertical scroll extent and no clipped status.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn every_update_state_fits_every_tab_without_scrolling() {
         i_slint_backend_testing::init_no_event_loop();
-        let locales = [Locale::Uk, Locale::En, Locale::Pl, Locale::Ru];
         let distributions = [
             Distribution::GitHubPortable,
             Distribution::GitHubInstaller,
             Distribution::MicrosoftStore,
         ];
-        let statuses = [
-            AboutPreviewStatus::Idle,
-            AboutPreviewStatus::Checking,
-            AboutPreviewStatus::Current,
-            AboutPreviewStatus::Idle,
-            AboutPreviewStatus::Checking,
-            AboutPreviewStatus::Available,
-            AboutPreviewStatus::Idle,
-            AboutPreviewStatus::Checking,
-            AboutPreviewStatus::Long,
-            AboutPreviewStatus::Idle,
-            AboutPreviewStatus::Checking,
-            AboutPreviewStatus::Offline,
-            AboutPreviewStatus::Idle,
-            AboutPreviewStatus::Checking,
-            AboutPreviewStatus::Http,
-            AboutPreviewStatus::Idle,
-            AboutPreviewStatus::Checking,
-            AboutPreviewStatus::Invalid,
-            AboutPreviewStatus::Idle,
-            AboutPreviewStatus::Checking,
-            AboutPreviewStatus::Timeout,
-        ];
-
-        for locale in locales {
-            let labels = locale.settings();
+        for locale in [Locale::Uk, Locale::En, Locale::Pl, Locale::Ru] {
             for distribution in distributions {
                 let window = SettingsWindow::new().unwrap();
-                // Measure at the real Settings width, as
-                // prepare_settings_content_measurement does, so wrapped text
-                // (for example the About tray feature row) has its real height.
                 window
                     .window()
                     .set_size(slint::LogicalSize::new(window.get_default_width(), 748.0));
-                // Exercise the update layout kept for a later release (hidden in v0.3.0).
-                window.set_updates_ui_visible(true);
                 update_settings_window(
                     &window,
                     &AppSettings::default(),
@@ -8346,268 +8527,166 @@ mod tests {
                     &adapter::UiSnapshot::unavailable(),
                     now_unix(),
                 );
-                configure_about_update_ui(&window, distribution, locale, &UpdateStatus::Idle);
-                window.set_selected_tab(2);
-                let store = distribution == Distribution::MicrosoftStore;
-                let mut expected_window_size = None;
-                let mut measurements = Vec::new();
-                let mut expected_button_gap = None;
-                let mut expected_required_height = None;
-                let mut expected_button_y: Option<f32> = None;
-                let mut expected_status_y: Option<f32> = None;
-                let mut expected_footer_bottom: Option<f32> = None;
-
-                for status in statuses {
-                    configure_about_update_ui(&window, distribution, locale, &UpdateStatus::Idle);
-                    if !store {
-                        apply_status(&window, locale, status);
-                    }
-                    if store {
-                        assert!(!window.get_update_check_available());
-                    } else {
-                        let gap = window.get_about_update_button_gap();
-                        assert!(
-                            (gap - 12.0).abs() < 0.1,
-                            "idle spacing from the distribution label to the update button should remain 12 logical px for {locale:?}/{distribution:?}/{status:?}, got {gap:.2}"
-                        );
-                        if let Some(expected) = expected_button_gap {
-                            assert_eq!(gap, expected, "button position changed across statuses");
-                        } else {
-                            expected_button_gap = Some(gap);
-                        }
-                    }
-                    assert_eq!(
-                        window.get_update_check_available(),
-                        !store,
-                        "GitHub check visibility for {distribution:?}/{locale:?}"
-                    );
-                    assert_eq!(
-                        window.get_update_distribution_label().as_str(),
-                        super::update_checker::distribution_label(distribution, locale),
-                        "localized distribution label for {distribution:?}/{locale:?}"
-                    );
-                    assert_eq!(
-                        window.get_update_release_visible(),
-                        !store
-                            && matches!(
-                                status,
-                                AboutPreviewStatus::Available | AboutPreviewStatus::Long
-                            ),
-                        "release action visibility for {distribution:?}/{locale:?}/{status:?}"
-                    );
-                    assert_eq!(
-                        window.get_update_available(),
-                        !store
-                            && matches!(
-                                status,
-                                AboutPreviewStatus::Available | AboutPreviewStatus::Long
-                            )
-                    );
-                    if store {
-                        assert_eq!(window.get_update_status().as_str(), labels.update_store);
-                    } else if matches!(status, AboutPreviewStatus::Idle) {
-                        assert!(window.get_update_status().is_empty());
-                        assert_eq!(
-                            window.get_app_version().as_str(),
-                            format!("v{}", env!("CARGO_PKG_VERSION"))
-                        );
-                    } else if matches!(status, AboutPreviewStatus::Checking) {
-                        assert_eq!(window.get_update_status().as_str(), labels.update_checking);
-                        assert!(window.get_update_checking());
-                    } else if matches!(status, AboutPreviewStatus::Current) {
-                        assert_eq!(window.get_update_status().as_str(), labels.update_current);
-                    } else if matches!(status, AboutPreviewStatus::Offline) {
-                        assert_eq!(window.get_update_status().as_str(), labels.update_offline);
-                    } else if matches!(status, AboutPreviewStatus::Http) {
-                        assert!(
-                            window
-                                .get_update_status()
-                                .as_str()
-                                .starts_with(labels.update_http)
-                        );
-                    } else if matches!(status, AboutPreviewStatus::Invalid) {
-                        assert_eq!(window.get_update_status().as_str(), labels.update_invalid);
-                    } else if matches!(status, AboutPreviewStatus::Timeout) {
-                        assert_eq!(window.get_update_status().as_str(), labels.update_timeout);
-                    }
-                    if !store && matches!(status, AboutPreviewStatus::Long) {
-                        assert!(window.get_update_status().len() > 100);
-                    }
-
+                for status in AboutPreviewStatus::ALL {
+                    let context = format!("{locale:?}/{distribution:?}/{}", status.name());
+                    apply_preview(&window, locale, distribution, status);
+                    // Settings follows the content: size the window as the
+                    // live refit does.
                     let required = window.get_required_settings_height();
-                    let about_height = window.get_about_page_required_height();
-                    measurements.push((status, about_height, required));
-                    if let Some(expected) = expected_required_height {
-                        assert_eq!(
-                            required, expected,
-                            "window sizing basis changed across status transitions for {distribution:?}/{locale:?}/{status:?}"
-                        );
-                    } else {
-                        expected_required_height = Some(required);
-                    }
-                    let status_height = window.get_update_status_slot_height();
-                    let text_height = window.get_update_status_text_height();
-                    if window.get_update_status().is_empty() {
-                        assert_eq!(status_height, 0.0, "idle status row should collapse");
-                    } else {
-                        assert!(status_height > 0.0);
-                        assert!(
-                            (status_height - text_height).abs() < 0.1,
-                            "the status row must contain the complete wrapped text without clipping for {distribution:?}/{locale:?}/{status:?}: row={status_height:.2}, text={text_height:.2}"
-                        );
-                    }
-                    if matches!(status, AboutPreviewStatus::Long) && !store {
-                        assert!(status_height > 32.0, "long status should grow naturally");
-                    }
                     assert_eq!(
                         required,
                         window
                             .get_general_page_required_height()
                             .max(window.get_notifications_page_required_height())
-                            .max(window.get_about_page_window_required_height())
+                            .max(window.get_about_page_window_required_height()),
+                        "{context}"
                     );
-                    if expected_window_size.is_none() {
-                        window.set_settings_window_height(required);
-                        window
-                            .window()
-                            .set_size(slint::LogicalSize::new(720.0, required));
-                        expected_window_size = Some(window.window().size());
-                    }
+                    window.set_settings_window_height(required);
+                    window
+                        .window()
+                        .set_size(slint::LogicalSize::new(720.0, required));
                     for tab in 0..3 {
                         window.invoke_select_settings_tab(tab);
-                        assert_eq!(window.window().size(), expected_window_size.unwrap());
                         let viewport = window.get_settings_scroll_viewport_height();
-                        let content_height = window.get_settings_scroll_content_height();
-                        let scroll_extent = window.get_settings_scroll_max_extent();
-                        let scroll_y_before = window.get_settings_scroll_y();
-                        let button_y = window.get_settings_about_update_actions_y();
-                        let status_y = window.get_settings_about_status_y();
-                        let footer_bottom = window.get_settings_about_footer_bottom();
-                        let logical_window_height = window
+                        let logical_height = window
                             .window()
                             .size()
                             .to_logical(window.window().scale_factor().max(0.5))
                             .height;
                         assert!(
-                            (viewport - logical_window_height).abs() < 0.1,
-                            "Flickable viewport must match the Slint logical client height: viewport={viewport:.2}, logical_window={logical_window_height:.2}"
+                            (viewport - logical_height).abs() < 0.1,
+                            "{context} tab {tab}: viewport {viewport} vs window {logical_height}"
                         );
-                        let status_expansion = window.get_settings_about_status_layout_expansion();
-                        let reclaimed = window.get_settings_about_status_space_reclaimed();
-                        assert_eq!(reclaimed, status_expansion.min(26.0));
-                        for gap in [
-                            window.get_settings_about_gap_after_update_actions(),
-                            window.get_settings_about_gap_after_links(),
-                            window.get_settings_about_gap_before_footer(),
-                            window.get_settings_about_gap_after_divider(),
-                        ] {
-                            assert!((8.0..=16.0).contains(&gap));
-                        }
-                        if tab == 2 {
-                            if let Some(expected) = expected_button_y {
-                                assert!(
-                                    (button_y - expected).abs() < 0.1,
-                                    "About update button moved across status states: expected {expected:.2}, got {button_y:.2}"
-                                );
-                            } else {
-                                expected_button_y = Some(button_y);
-                            }
-                            if let Some(expected) = expected_status_y {
-                                assert!(
-                                    (status_y - expected).abs() < 0.1,
-                                    "About status row moved across status states"
-                                );
-                            } else {
-                                expected_status_y = Some(status_y);
-                            }
-                            if store || !matches!(status, AboutPreviewStatus::Long) {
-                                if let Some(expected) = expected_footer_bottom {
-                                    assert!(
-                                        (footer_bottom - expected).abs() < 0.1,
-                                        "About footer moved across normal status states"
-                                    );
-                                } else {
-                                    expected_footer_bottom = Some(footer_bottom);
-                                }
-                            }
-                        }
-                        let should_fit =
-                            tab != 2 || store || !matches!(status, AboutPreviewStatus::Long);
-                        if should_fit {
-                            assert_eq!(
-                                scroll_extent, 0.0,
-                                "normal {status:?} content must fit in tab {tab} for {locale:?}/{distribution:?}"
-                            );
-                            if tab == 2 {
-                                assert!(
-                                    footer_bottom <= viewport + 0.1,
-                                    "About footer must fit for {locale:?}/{distribution:?}/{status:?}: footer={footer_bottom:.1}, viewport={viewport:.1}"
-                                );
-                            }
-                        } else {
-                            assert!(
-                                scroll_extent > 0.0,
-                                "long text should retain real scrolling"
-                            );
-                        }
+                        assert_eq!(
+                            window.get_settings_scroll_max_extent(),
+                            0.0,
+                            "{context} tab {tab}: the content must not need a scrollbar"
+                        );
                         window.invoke_scroll_settings_to_bottom();
-                        let scroll_y_after = window.get_settings_scroll_y();
-                        assert!(
-                            (scroll_y_after + scroll_extent).abs() < 0.1,
-                            "scroll-to-bottom must expose the measured extent: extent={scroll_extent:.1}, y={scroll_y_after:.1}"
-                        );
-                        if should_fit {
-                            assert_eq!(
-                                scroll_y_after, 0.0,
-                                "fitting content must not move on scroll"
-                            );
-                        } else if tab == 2 {
+                        assert_eq!(window.get_settings_scroll_y(), 0.0, "{context} tab {tab}");
+                        if tab == 2 {
                             assert!(
                                 window.get_settings_about_footer_bottom() <= viewport + 0.1,
-                                "scrolling long text to the bottom must reveal the footer"
+                                "{context}: the About footer is clipped"
                             );
-                        }
-                        if locale == Locale::En && distribution == Distribution::GitHubPortable {
-                            println!(
-                                "GEOMETRY status={status:?} tab={tab} test_backend_window_size_px={:?} logical_viewport={viewport:.1} page_pref={:.1} shared_required={required:.1} top_padding={:.1} bottom_padding={:.1} content={content_height:.1} max_extent={scroll_extent:.1} content_y={scroll_y_before:.1}->{scroll_y_after:.1} button_y={button_y:.1} status_y={status_y:.1} status_h={status_height:.1} footer_bottom={footer_bottom:.1}",
-                                window.window().size(),
-                                window.get_active_page_required_height(),
-                                window.get_settings_about_top_padding(),
-                                window.get_settings_about_bottom_padding(),
+                            assert!(
+                                (window.get_about_update_button_gap() - 12.0).abs() < 0.1,
+                                "{context}: the update block keeps its 12px gap"
                             );
+                            let slot = window.get_update_status_slot_height();
+                            if window.get_update_status().is_empty() {
+                                assert_eq!(slot, 0.0, "{context}: empty status collapses");
+                            } else {
+                                assert!(
+                                    (slot - window.get_update_status_text_height()).abs() < 0.1,
+                                    "{context}: the status row must hold the whole wrapped text"
+                                );
+                            }
                         }
                     }
                     for theme_kind in 0..=2 {
                         window.set_theme_kind(theme_kind);
                         window.invoke_apply_theme_palette();
-                        assert_eq!(window.get_about_page_required_height(), about_height);
-                        assert_eq!(window.get_about_update_button_gap(), 12.0);
+                        assert_eq!(
+                            window.get_about_page_window_required_height(),
+                            window.get_about_page_required_height(),
+                            "{context} theme {theme_kind}"
+                        );
                     }
                 }
-                // Reopening Settings after an exceptional saved result must
-                // retain the normal-state sizing budget and native size.
-                if store {
-                    configure_about_update_ui(&window, distribution, locale, &UpdateStatus::Idle);
-                } else {
-                    apply_about_preview_status(&window, locale, AboutPreviewStatus::Long);
-                }
-                assert_eq!(
-                    window.get_required_settings_height(),
-                    expected_required_height.unwrap()
-                );
-                assert_eq!(window.window().size(), expected_window_size.unwrap());
-                println!("{locale:?}/{distribution:?}: {measurements:?}");
             }
         }
     }
 
+    /// The window grows and shrinks with the update block, in exact steps:
+    /// the progress row and the invitation card are real content.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn update_block_height_follows_its_content() {
+        i_slint_backend_testing::init_no_event_loop();
+        for locale in [Locale::Uk, Locale::En, Locale::Pl, Locale::Ru] {
+            let window = SettingsWindow::new().unwrap();
+            window
+                .window()
+                .set_size(slint::LogicalSize::new(window.get_default_width(), 748.0));
+            update_settings_window(
+                &window,
+                &AppSettings::default(),
+                locale,
+                false,
+                &adapter::UiSnapshot::unavailable(),
+                now_unix(),
+            );
+            let distribution = Distribution::GitHubInstaller;
+            apply_preview(&window, locale, distribution, AboutPreviewStatus::Idle);
+            let idle = window.get_about_page_window_required_height();
+
+            apply_preview(
+                &window,
+                locale,
+                distribution,
+                AboutPreviewStatus::Downloading,
+            );
+            assert!(window.get_update_progress_visible());
+            let with_progress = window.get_about_page_window_required_height();
+            window.set_update_progress_visible(false);
+            let without_progress = window.get_about_page_window_required_height();
+            assert!(
+                (with_progress - without_progress - 14.0).abs() < 0.1,
+                "{locale:?}: the progress row adds 6px plus the 8px gap"
+            );
+            assert!(
+                with_progress > idle,
+                "{locale:?}: status and progress grow the page"
+            );
+
+            apply_preview(
+                &window,
+                locale,
+                distribution,
+                AboutPreviewStatus::Invitation,
+            );
+            assert!(window.get_update_invitation_visible());
+            let with_card = window.get_about_page_window_required_height();
+            window.set_update_invitation_visible(false);
+            assert!(
+                window.get_about_page_window_required_height() < with_card - 40.0,
+                "{locale:?}: answering the invitation releases the whole card"
+            );
+            // The invitation replaces the toggle card, so it is the taller state.
+            apply_preview(&window, locale, distribution, AboutPreviewStatus::Idle);
+            assert!(window.get_update_auto_visible());
+            assert!(
+                idle < with_card,
+                "{locale:?}: the invitation card is real content"
+            );
+            window.set_update_auto_visible(false);
+            assert!(
+                window.get_about_page_window_required_height() < idle - 40.0,
+                "{locale:?}: the toggle card is real content"
+            );
+
+            // Going back to idle returns exactly to the starting height.
+            apply_preview(&window, locale, distribution, AboutPreviewStatus::Idle);
+            assert_eq!(window.get_about_page_window_required_height(), idle);
+
+            // Switching tabs never changes the shared window height.
+            let required = window.get_required_settings_height();
+            for tab in 0..3 {
+                window.invoke_select_settings_tab(tab);
+                assert_eq!(window.get_required_settings_height(), required);
+            }
+        }
+    }
+
+    /// On a narrow, short viewport the long localized failures still wrap
+    /// completely (never elided) and the footer stays reachable.
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn localized_update_status_wraps_fully_on_narrow_about_content() {
         i_slint_backend_testing::init_no_event_loop();
         for locale in [Locale::Uk, Locale::En, Locale::Pl, Locale::Ru] {
             let window = SettingsWindow::new().unwrap();
-            // Exercise the update layout kept for a later release (hidden in v0.3.0).
-            window.set_updates_ui_visible(true);
             window
                 .window()
                 .set_size(slint::LogicalSize::new(420.0, 360.0));
@@ -8619,51 +8698,36 @@ mod tests {
                 &adapter::UiSnapshot::unavailable(),
                 now_unix(),
             );
-            configure_about_update_ui(
-                &window,
-                Distribution::GitHubPortable,
-                locale,
-                &UpdateStatus::Idle,
-            );
-            window.invoke_select_settings_tab(2);
-            let idle_height = window.get_about_page_required_height();
+            let distribution = Distribution::GitHubPortable;
             let native_size = window.window().size();
-            let labels = locale.settings();
-            let mut button_y: Option<f32> = None;
-
-            for message in [
-                labels.update_offline,
-                labels.update_http,
-                labels.update_invalid,
-                labels.update_timeout,
+            for status in [
+                AboutPreviewStatus::Offline,
+                AboutPreviewStatus::Http,
+                AboutPreviewStatus::Invalid,
+                AboutPreviewStatus::Timeout,
+                AboutPreviewStatus::Unverified,
+                AboutPreviewStatus::Long,
+                AboutPreviewStatus::FailedInstall,
             ] {
-                window.set_update_status(message.into());
+                apply_preview(&window, locale, distribution, status);
                 window.invoke_select_settings_tab(2);
+                let context = format!("{locale:?}/{}", status.name());
                 let slot_height = window.get_update_status_slot_height();
-                let text_height = window.get_update_status_text_height();
-                assert!(slot_height > 0.0, "{locale:?}: status must remain visible");
+                assert!(slot_height > 0.0, "{context}: status must remain visible");
                 assert!(
-                    (slot_height - text_height).abs() < 0.1,
-                    "{locale:?}: wrapped status text must fit its row without clipping"
+                    (slot_height - window.get_update_status_text_height()).abs() < 0.1,
+                    "{context}: wrapped status text must fit its row without clipping"
                 );
-                assert_eq!(window.get_about_update_button_gap(), 12.0);
-                assert_eq!(window.window().size(), native_size);
-                assert!(window.get_about_page_required_height() >= idle_height);
-                let current_button_y = window.get_settings_about_update_actions_y();
-                if let Some(expected) = button_y {
-                    assert!((current_button_y - expected).abs() < 0.1);
-                } else {
-                    button_y = Some(current_button_y);
-                }
-                let scroll_extent = window.get_settings_scroll_max_extent();
-                assert!(scroll_extent > 0.0, "constrained viewport should scroll");
+                assert_eq!(window.get_about_update_button_gap(), 12.0, "{context}");
+                assert_eq!(window.window().size(), native_size, "{context}");
+                let extent = window.get_settings_scroll_max_extent();
+                assert!(extent > 0.0, "{context}: a constrained viewport scrolls");
                 window.invoke_scroll_settings_to_bottom();
-                let scroll_y = window.get_settings_scroll_y();
-                assert!((scroll_y + scroll_extent).abs() < 0.1);
+                assert!((window.get_settings_scroll_y() + extent).abs() < 0.1);
                 assert!(
                     window.get_settings_about_footer_bottom()
                         <= window.get_settings_scroll_viewport_height() + 0.1,
-                    "scrolling to the bottom must reveal the footer for {locale:?}"
+                    "{context}: scrolling to the bottom must reveal the footer"
                 );
             }
         }
@@ -8771,7 +8835,9 @@ mod tests {
         window.set_update_release_visible(true);
         assert_eq!(window.window().size(), manually_resized_size);
         let required_after_status = window.get_required_settings_height();
-        assert_eq!(required_after_status, required_after_content_change);
+        // The window height follows the content: the status row is real
+        // content now, so it grows the shared height instead of scrolling.
+        assert!(required_after_status > required_after_content_change);
         assert_eq!(window.get_about_update_button_gap(), 12.0);
         assert_eq!(
             window.get_update_status_slot_height(),
