@@ -42,6 +42,10 @@ The banner comes from the real `UNUserNotificationCenter` path.
 3. Deny notifications, repeat: no banner, the menu bar item and the About status still appear.
 4. Turn off "Notifications" inside AUM Settings (master switch): no banner, the item still appears.
 
+## 3b. Paged Settings on a small visible frame
+
+In a scaled mode whose visible height (minus the title bar) is below the Settings content, the window must switch to inner pages: a "‹ 1 / N ›" pager at the right of the title, no scrollbar, every control reachable (Left/Right/PageUp/PageDown move while the pager has focus; clicking a button focuses it), the update status page opened from the menu bar item. Check each tab, all four languages, both appearances, then return to a large mode: the single-column design must come back unchanged. Record the visible height, the number of pages per tab and any scroll extent (`AUM_TRACE_MENU_BAR=1` prints it).
+
 ## 4. What stays unverified until this is done
 
 Retina and scaled-mode geometry, the AppKit menu item, the banner and its permission states, Gatekeeper and installed-app behaviour. Do not report them as verified from CI.

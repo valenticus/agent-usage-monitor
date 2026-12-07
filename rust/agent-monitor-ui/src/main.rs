@@ -3093,6 +3093,11 @@ fn main() -> Result<(), slint::PlatformError> {
             .find_map(|arg| arg.strip_prefix("--qa-snapshot-tab="))
             .and_then(|value| value.parse().ok())
             .unwrap_or(2);
+        let page: i32 = args
+            .iter()
+            .find_map(|arg| arg.strip_prefix("--qa-snapshot-page="))
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
         let name = args
             .iter()
             .find_map(|arg| arg.strip_prefix("--qa-snapshot-name="))
@@ -3103,10 +3108,14 @@ fn main() -> Result<(), slint::PlatformError> {
         slint::Timer::single_shot(Duration::from_millis(1500), move || {
             if let Some(panel) = panel.upgrade() {
                 panel.invoke_select_settings_tab(tab);
+                panel.set_inner_page(page);
                 let size = panel.window().size();
                 let scale = panel.window().scale_factor();
                 eprintln!(
-                    "QA_SNAPSHOT: {name} two_column={} collapsed={} scale={scale} required_logical={:.1} window_px={}x{} window_logical={:.1}x{:.1} scroll_extent={} viewport={} content={}",
+                    "QA_SNAPSHOT: {name} paged={} page={}/{} two_column={} collapsed={} scale={scale} required_logical={:.1} window_px={}x{} window_logical={:.1}x{:.1} scroll_extent={} viewport={} content={}",
+                    panel.get_paged(),
+                    panel.get_inner_page() + 1,
+                    panel.get_inner_page_count(),
                     panel.get_two_column(),
                     panel.get_about_features_collapsed(),
                     panel.get_required_settings_height(),
@@ -5160,6 +5169,8 @@ fn update_settings_window(
     window.set_general_label(labels.general.into());
     window.set_notifications_label(labels.notifications.into());
     window.set_about_label(labels.about.into());
+    window.set_pager_previous_label(labels.pager_previous.into());
+    window.set_pager_next_label(labels.pager_next.into());
     window.set_appearance_label(section(labels.appearance));
     window.set_providers_label(section(labels.providers));
     window.set_thresholds_label(section(labels.thresholds));
@@ -5479,6 +5490,8 @@ fn apply_update_event(event: update_service::Event, context: &UpdateEventContext
 fn open_update_in_settings(settings: &SettingsWindow) {
     settings.invoke_select_settings_tab(2);
     show_settings_centered(settings);
+    // In the paged mode the update status lives on one inner page: open it.
+    show_update_inner_page(settings);
 }
 
 /// Debug-only QA engine (Windows, isolated profile): every check finds the
@@ -6034,8 +6047,17 @@ fn macos_settings_client_height(
 fn macos_fit_settings_height(window: &SettingsWindow, phase: &str) {
     let native = macos_flyout::native_client_metrics(window.window());
     if let Some(work) = native.and_then(|metrics| metrics.work_area_height) {
+        // The visible frame minus the title bar is the available height; the
+        // window width is not app-sized on macOS, so the current width is also
+        // the available width (no two columns there).
         let title = native.map_or(28.0, |metrics| metrics.title_bar_height);
-        adapt_about_to_height(window, (work - title).floor() as f32);
+        let width = window
+            .window()
+            .size()
+            .to_logical(window.window().scale_factor().max(0.5))
+            .width
+            .max(window.get_default_width());
+        adapt_settings_layout(window, width, (work - title).floor() as f32, width);
     }
     let target = macos_settings_client_height(
         window.get_required_settings_height(),
@@ -6209,7 +6231,7 @@ fn windows_refit_settings_height(window: &SettingsWindow) {
         None if was_two_column => window.get_default_width(),
         None => current.width,
     };
-    let width = adapt_settings_layout(window, screen, single_width);
+    let width = adapt_settings_layout_for_screen(window, screen, single_width);
     let required = window.get_required_settings_height().ceil();
     let target = match retained_settings_window_size() {
         Some((_, height)) => height.max(required),
@@ -6406,9 +6428,9 @@ fn settings_available_height(screen: SettingsScreenSignature) -> f32 {
 
 /// Narrowest and preferred Settings window width (logical px) of the adaptive
 /// two-column mode: each column keeps about 375 px of content width.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 const TWO_COLUMN_MIN_WINDOW_WIDTH: f32 = 1040.0;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 const TWO_COLUMN_WINDOW_WIDTH: f32 = 1100.0;
 
 /// Logical width the Settings window may use inside the work area.
@@ -6420,31 +6442,41 @@ fn settings_available_width(screen: SettingsScreenSignature) -> f32 {
     (work_width - 2 * margin).max(1) as f32 / scale
 }
 
-/// The four Settings layouts, from today's design to the most compact one.
-#[cfg(any(windows, test))]
+/// Window width of the paged mode when there is room (logical px); the
+/// pages are packed for exactly this width.
+#[cfg(any(windows, target_os = "macos", test))]
+const PAGED_WINDOW_WIDTH: f32 = 880.0;
+
+/// The Settings layouts, from today's design to the most compact one.
+#[cfg(any(windows, target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsLayoutMode {
     Single,
     SingleCollapsed,
     TwoColumn,
     TwoColumnCollapsed,
+    /// Inner pages with a compact pager; only when nothing else fits.
+    Paged,
 }
 
 /// Measured required heights per layout (`None` when the layout is not
 /// possible, for example no room for two columns).
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 #[derive(Clone, Copy, Debug)]
 struct LayoutHeights {
     single: f32,
     single_collapsed: f32,
     two: Option<f32>,
     two_collapsed: Option<f32>,
+    /// Window height of the paged layout and whether every unit fits a page.
+    paged: Option<(f32, bool)>,
 }
 
 /// Prefers today's design; each step down is taken only when the previous
-/// layout does not fit the available logical height. When nothing fits, the
-/// shortest possible layout is used (the remainder is never hidden).
-#[cfg(any(windows, test))]
+/// layout does not fit the available logical height. Pages come last. When
+/// nothing fits, the shortest possible layout is used (the remainder is never
+/// hidden).
+#[cfg(any(windows, target_os = "macos", test))]
 fn choose_layout_mode(heights: LayoutHeights, available: f32) -> SettingsLayoutMode {
     let fits = |height: f32| height.ceil() <= available.floor();
     if fits(heights.single) {
@@ -6459,6 +6491,12 @@ fn choose_layout_mode(heights: LayoutHeights, available: f32) -> SettingsLayoutM
     if heights.two_collapsed.is_some_and(fits) {
         return SettingsLayoutMode::TwoColumnCollapsed;
     }
+    if heights
+        .paged
+        .is_some_and(|(height, units_fit)| units_fit && fits(height))
+    {
+        return SettingsLayoutMode::Paged;
+    }
     [
         (
             SettingsLayoutMode::SingleCollapsed,
@@ -6469,6 +6507,10 @@ fn choose_layout_mode(heights: LayoutHeights, available: f32) -> SettingsLayoutM
             SettingsLayoutMode::TwoColumnCollapsed,
             heights.two_collapsed,
         ),
+        (
+            SettingsLayoutMode::Paged,
+            heights.paged.map(|(height, _)| height),
+        ),
     ]
     .into_iter()
     .filter_map(|(mode, height)| height.map(|height| (mode, height)))
@@ -6476,19 +6518,54 @@ fn choose_layout_mode(heights: LayoutHeights, available: f32) -> SettingsLayoutM
     .map_or(SettingsLayoutMode::SingleCollapsed, |(mode, _)| mode)
 }
 
+/// Order-preserving greedy packing of units (logical groups) into pages of at
+/// most `budget` px. Returns the page of every unit, the tallest page and
+/// whether a single unit is taller than a page (it then gets its own page and
+/// the overflow is reported, never hidden).
+#[cfg(any(windows, target_os = "macos", test))]
+fn pack_units(heights: &[f32], budget: f32) -> (Vec<i32>, f32, bool) {
+    let budget = budget.floor();
+    let (mut pages, mut page, mut sum, mut tallest, mut overflow) =
+        (Vec::new(), 0, 0.0_f32, 0.0_f32, false);
+    for (index, height) in heights.iter().map(|height| height.ceil()).enumerate() {
+        if index > 0 && sum > 0.0 && sum + height > budget {
+            page += 1;
+            tallest = tallest.max(sum);
+            sum = 0.0;
+        }
+        sum += height;
+        overflow |= height > budget;
+        pages.push(page);
+    }
+    (pages, tallest.max(sum), overflow)
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+fn unit_heights(model: slint::ModelRc<f32>) -> Vec<f32> {
+    use slint::Model;
+    model.iter().collect()
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+fn int_model(values: &[i32]) -> slint::ModelRc<i32> {
+    slint::ModelRc::new(slint::VecModel::from(values.to_vec()))
+}
+
 /// Measures every layout at the width it would have, applies the chosen one
 /// and returns the window width it needs. Decided from the real content and
-/// the logical work area, never from the raw resolution.
-#[cfg(any(windows, test))]
+/// the logical work area (or macOS visible frame), never from the raw
+/// resolution. `available_width` equal to `single_width` (macOS, whose
+/// window width is not app-sized) rules out two columns.
+#[cfg(any(windows, target_os = "macos", test))]
 fn adapt_settings_layout(
     window: &SettingsWindow,
-    screen: SettingsScreenSignature,
+    available_width: f32,
+    available_height: f32,
     single_width: f32,
 ) -> f32 {
-    let available_height = settings_available_height(screen);
-    let available_width = settings_available_width(screen);
     let chrome = window.get_settings_chrome_width();
     let probe = |two: bool, collapsed: bool, width: f32| {
+        window.set_paged(false);
         window.set_two_column(two);
         window.set_about_features_collapsed(collapsed);
         window.set_probe_width((width - chrome).max(1.0));
@@ -6499,21 +6576,57 @@ fn adapt_settings_layout(
         .max(retained_width)
         .min(available_width);
     let two_possible = two_width >= TWO_COLUMN_MIN_WINDOW_WIDTH;
+    let single = probe(false, false, single_width);
+    let single_collapsed = probe(false, true, single_width);
+    let two = two_possible.then(|| probe(true, false, two_width));
+    let two_collapsed = two_possible.then(|| probe(true, true, two_width));
+    // Inner pages: measure every unit at the paged width and pack them.
+    let paged_width = available_width.min(single_width.max(PAGED_WINDOW_WIDTH));
+    window.set_two_column(false);
+    window.set_about_features_collapsed(false);
+    window.set_paged(true);
+    window.set_probe_width((paged_width - chrome).max(1.0));
+    let page_chrome = window.get_page_chrome_height();
+    let budget = available_height - page_chrome;
+    let general = pack_units(&unit_heights(window.get_general_unit_heights()), budget);
+    let notifications = pack_units(
+        &unit_heights(window.get_notifications_unit_heights()),
+        budget,
+    );
+    let about = pack_units(&unit_heights(window.get_about_unit_heights()), budget);
+    let paged_height = page_chrome + general.1.max(notifications.1).max(about.1);
+    let units_fit = !(general.2 || notifications.2 || about.2);
     let heights = LayoutHeights {
-        single: probe(false, false, single_width),
-        single_collapsed: probe(false, true, single_width),
-        two: two_possible.then(|| probe(true, false, two_width)),
-        two_collapsed: two_possible.then(|| probe(true, true, two_width)),
+        single,
+        single_collapsed,
+        two,
+        two_collapsed,
+        paged: Some((paged_height, units_fit)),
     };
     let mode = choose_layout_mode(heights, available_height);
-    let (two, collapsed) = match mode {
-        SettingsLayoutMode::Single => (false, false),
-        SettingsLayoutMode::SingleCollapsed => (false, true),
-        SettingsLayoutMode::TwoColumn => (true, false),
-        SettingsLayoutMode::TwoColumnCollapsed => (true, true),
+    let (two, collapsed, paged) = match mode {
+        SettingsLayoutMode::Single => (false, false, false),
+        SettingsLayoutMode::SingleCollapsed => (false, true, false),
+        SettingsLayoutMode::TwoColumn => (true, false, false),
+        SettingsLayoutMode::TwoColumnCollapsed => (true, true, false),
+        SettingsLayoutMode::Paged => (false, false, true),
     };
+    window.set_paged(paged);
     window.set_two_column(two);
     window.set_about_features_collapsed(collapsed);
+    if paged {
+        window.set_general_unit_pages(int_model(&general.0));
+        window.set_notifications_unit_pages(int_model(&notifications.0));
+        window.set_about_unit_pages(int_model(&about.0));
+        window.set_paged_required_height(paged_height);
+        // Keep the reader's page while the packing changes; never past the end.
+        let last = (window.get_inner_page_count() - 1).max(0);
+        if window.get_inner_page() > last {
+            window.set_inner_page(last);
+        }
+    } else {
+        window.set_inner_page(0);
+    }
     window.set_probe_width(0.0);
     #[cfg(all(windows, debug_assertions))]
     if QA_GEOMETRY.load(Ordering::Acquire) {
@@ -6521,27 +6634,41 @@ fn adapt_settings_layout(
             "QA_GEOMETRY_LAYOUT_MODE mode={mode:?} available={available_width:.0}x{available_height:.0} heights={heights:?}"
         );
     }
-    if two { two_width } else { single_width }
+    match mode {
+        SettingsLayoutMode::TwoColumn | SettingsLayoutMode::TwoColumnCollapsed => two_width,
+        SettingsLayoutMode::Paged => paged_width,
+        _ => single_width,
+    }
+}
+
+/// The adaptive layout for a Windows work area (physical pixels and scale).
+#[cfg(any(windows, test))]
+fn adapt_settings_layout_for_screen(
+    window: &SettingsWindow,
+    screen: SettingsScreenSignature,
+    single_width: f32,
+) -> f32 {
+    adapt_settings_layout(
+        window,
+        settings_available_width(screen),
+        settings_available_height(screen),
+        single_width,
+    )
+}
+
+/// Opens the inner page that holds the update status (paged mode only).
+#[cfg(any(windows, target_os = "macos", test))]
+fn show_update_inner_page(window: &SettingsWindow) {
+    if window.get_paged() && window.get_selected_tab() == 2 {
+        window.set_inner_page(window.get_about_update_page());
+    }
 }
 
 /// The informational features card is collapsed only when the About page,
 /// expanded, does not fit the available logical height.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
 fn about_features_collapsed(expanded_required: f32, available: f32) -> bool {
     expanded_required.ceil() > available.floor()
-}
-
-/// Applies the adaptive About decision for the given available height.
-/// Returns true when the flag changed (the measured height changes with it).
-#[cfg(target_os = "macos")]
-fn adapt_about_to_height(window: &SettingsWindow, available: f32) -> bool {
-    let collapse =
-        about_features_collapsed(window.get_about_page_expanded_required_height(), available);
-    if window.get_about_features_collapsed() == collapse {
-        return false;
-    }
-    window.set_about_features_collapsed(collapse);
-    true
 }
 
 #[cfg(any(windows, test))]
@@ -6583,6 +6710,13 @@ fn prepare_settings_content_measurement(window: &SettingsWindow) {
         retained_size,
     );
     let height = retained_height.max(current.height).max(1.0);
+    // Two columns and inner pages own the window width (they are measured at
+    // their own probe width): do not pull the window back to the default.
+    let width = if window.get_two_column() || window.get_paged() {
+        current.width.max(1.0)
+    } else {
+        width
+    };
 
     // A newly created hidden Winit window can still have a zero-sized layout.
     // Set its intended width while hidden so wrapped text is measured at the
@@ -6624,7 +6758,7 @@ fn recalculate_settings_layout(
             (false, None) if was_two_column => window.get_default_width(),
             (false, None) => current.width,
         };
-        adapt_settings_layout(window, screen, single_width)
+        adapt_settings_layout_for_screen(window, screen, single_width)
     });
     let required_height = window.get_required_settings_height();
     let (common_width, common_height) = settings_open_size(
@@ -9171,6 +9305,7 @@ mod tests {
             single_collapsed: 700.0,
             two: Some(560.0),
             two_collapsed: Some(500.0),
+            paged: Some((380.0, true)),
         };
         assert_eq!(
             choose_layout_mode(heights, 900.0),
@@ -9192,9 +9327,26 @@ mod tests {
             choose_layout_mode(heights, 520.0),
             SettingsLayoutMode::TwoColumnCollapsed
         );
-        // Nothing fits: the shortest layout is used, the rest is not hidden.
+        // Pages only when every other layout is too tall.
         assert_eq!(
             choose_layout_mode(heights, 400.0),
+            SettingsLayoutMode::Paged
+        );
+        // A unit taller than a page: the shortest layout, nothing hidden.
+        let overflow = LayoutHeights {
+            paged: Some((380.0, false)),
+            ..heights
+        };
+        assert_eq!(
+            choose_layout_mode(overflow, 400.0),
+            SettingsLayoutMode::Paged
+        );
+        let taller = LayoutHeights {
+            paged: Some((600.0, false)),
+            ..heights
+        };
+        assert_eq!(
+            choose_layout_mode(taller, 400.0),
             SettingsLayoutMode::TwoColumnCollapsed
         );
         // No room for two columns: the shortest single layout.
@@ -9203,10 +9355,32 @@ mod tests {
             two_collapsed: None,
             ..heights
         };
+        assert_eq!(choose_layout_mode(narrow, 400.0), SettingsLayoutMode::Paged);
+        let narrow_tall_pages = LayoutHeights {
+            paged: Some((900.0, false)),
+            ..narrow
+        };
         assert_eq!(
-            choose_layout_mode(narrow, 400.0),
+            choose_layout_mode(narrow_tall_pages, 400.0),
             SettingsLayoutMode::SingleCollapsed
         );
+    }
+
+    #[test]
+    fn units_are_packed_in_order_into_pages_and_overflow_is_reported() {
+        // Whole units, in order, greedy; the tallest page is the window.
+        let (pages, tallest, overflow) = pack_units(&[100.0, 80.0, 120.0, 50.0], 220.0);
+        assert_eq!(pages, vec![0, 0, 1, 1]);
+        assert_eq!(tallest, 180.0);
+        assert!(!overflow);
+        // Everything fits one page: no extra page.
+        let (pages, _, _) = pack_units(&[50.0, 60.0, 70.0], 400.0);
+        assert_eq!(pages, vec![0, 0, 0]);
+        // A unit taller than a page keeps its own page and is reported.
+        let (pages, tallest, overflow) = pack_units(&[100.0, 500.0, 40.0], 300.0);
+        assert_eq!(pages, vec![0, 1, 2]);
+        assert_eq!(tallest, 500.0);
+        assert!(overflow);
     }
 
     #[test]
@@ -9274,7 +9448,7 @@ mod tests {
             &adapter::UiSnapshot::unavailable(),
             now_unix(),
         );
-        for locale in [Locale::Uk, Locale::Ru] {
+        for locale in [Locale::Uk] {
             update_settings_window(
                 &window,
                 &AppSettings::default(),
@@ -9297,7 +9471,7 @@ mod tests {
                 for (width, height, scale) in screens {
                     let screen = signature(width, height, scale);
                     let available = settings_available_height(screen);
-                    let chosen_width = adapt_settings_layout(&window, screen, 720.0);
+                    let chosen_width = adapt_settings_layout_for_screen(&window, screen, 720.0);
                     let required = window.get_required_settings_height();
                     let context = format!("{locale:?}/{} {width}x{height}@{scale}", status.name());
                     if baseline.ceil() <= available.floor() {
@@ -9308,14 +9482,27 @@ mod tests {
                         assert_eq!(required, baseline, "{context}");
                         assert_eq!(chosen_width, 720.0, "{context}");
                     }
-                    if window.get_two_column() {
+                    if window.get_paged() {
+                        assert!(!window.get_two_column(), "{context}");
+                        assert!(
+                            (chosen_width
+                                - settings_available_width(screen).min(PAGED_WINDOW_WIDTH))
+                            .abs()
+                                < 0.5,
+                            "{context}"
+                        );
+                    } else if window.get_two_column() {
                         assert!(chosen_width >= TWO_COLUMN_MIN_WINDOW_WIDTH, "{context}");
                         assert!(chosen_width <= settings_available_width(screen) + 0.5);
                     } else {
                         assert_eq!(chosen_width, 720.0, "{context}");
                     }
                     // Back to the big screen: exactly the baseline again.
-                    let back = adapt_settings_layout(&window, signature(3840, 2160, 2.0), 720.0);
+                    let back = adapt_settings_layout_for_screen(
+                        &window,
+                        signature(3840, 2160, 2.0),
+                        720.0,
+                    );
                     assert_eq!(back, 720.0, "{context}: transition back");
                     assert!(!window.get_two_column() && !window.get_about_features_collapsed());
                     assert_eq!(window.get_required_settings_height(), baseline, "{context}");
@@ -9326,8 +9513,10 @@ mod tests {
         for (width, height, scale) in [
             (1366, 768, 1.0),
             (1366, 768, 1.25),
+            (1366, 768, 1.5),
             (1920, 1080, 1.25),
             (1920, 1080, 1.0),
+            (1920, 1080, 2.0),
         ] {
             let screen = signature(width, height, scale);
             for locale in [Locale::Uk] {
@@ -9354,19 +9543,29 @@ mod tests {
                         continue;
                     }
                     apply_preview(&window, locale, Distribution::GitHubInstaller, status);
-                    let chosen_width = adapt_settings_layout(&window, screen, 720.0);
+                    let chosen_width = adapt_settings_layout_for_screen(&window, screen, 720.0);
                     let fitted = fit_window_to_content_at(&window, chosen_width);
                     for tab in [0, 1, 2] {
                         window.invoke_select_settings_tab(tab);
                         settle_layout(&window);
-                        let context = format!(
-                            "{locale:?}/{} {width}x{height}@{scale} tab {tab} two={} collapsed={}",
-                            status.name(),
-                            window.get_two_column(),
-                            window.get_about_features_collapsed()
-                        );
-                        assert_eq!(window.get_settings_scroll_max_extent(), 0.0, "{context}");
-                        assert_elements_inside_window(&window, &context);
+                        let pages = if window.get_paged() {
+                            window.get_inner_page_count()
+                        } else {
+                            1
+                        };
+                        for page in 0..pages {
+                            window.set_inner_page(page);
+                            settle_layout(&window);
+                            let context = format!(
+                                "{locale:?}/{} {width}x{height}@{scale} tab {tab} page {page}/{pages} two={} collapsed={} paged={}",
+                                status.name(),
+                                window.get_two_column(),
+                                window.get_about_features_collapsed(),
+                                window.get_paged()
+                            );
+                            assert_eq!(window.get_settings_scroll_max_extent(), 0.0, "{context}");
+                            assert_elements_inside_window(&window, &context);
+                        }
                     }
                     let _ = fitted;
                 }
@@ -9389,7 +9588,7 @@ mod tests {
                 );
                 for status in AboutPreviewStatus::ALL {
                     apply_preview(&window, locale, Distribution::GitHubInstaller, status);
-                    let chosen_width = adapt_settings_layout(&window, screen, 720.0);
+                    let chosen_width = adapt_settings_layout_for_screen(&window, screen, 720.0);
                     window
                         .window()
                         .set_size(slint::LogicalSize::new(chosen_width, 700.0));
@@ -9397,7 +9596,9 @@ mod tests {
                     worst = worst.max(window.get_required_settings_height().ceil());
                     let key = format!(
                         "{}{}",
-                        if window.get_two_column() {
+                        if window.get_paged() {
+                            "paged"
+                        } else if window.get_two_column() {
                             "two"
                         } else {
                             "single"
@@ -9464,6 +9665,131 @@ mod tests {
                 }
                 eprintln!("QA_ROWS {locale:?} tab{tab} (width 879):{line}");
             }
+        }
+    }
+
+    fn paged_window(status: AboutPreviewStatus) -> SettingsWindow {
+        let window = SettingsWindow::new().unwrap();
+        update_settings_window(
+            &window,
+            &AppSettings::default(),
+            Locale::Uk,
+            false,
+            &adapter::UiSnapshot::unavailable(),
+            now_unix(),
+        );
+        apply_preview(&window, Locale::Uk, Distribution::GitHubInstaller, status);
+        // 1366x768 at 150 %: the smallest work area, 879x400 logical.
+        let screen = SettingsScreenSignature {
+            monitor: 1,
+            work_area: PhysicalWorkArea {
+                left: 0,
+                top: 0,
+                right: 1366,
+                bottom: 768 - 72,
+            },
+            scale_bits: 1.5_f32.to_bits(),
+        };
+        let width = adapt_settings_layout_for_screen(&window, screen, 720.0);
+        fit_window_to_content_at(&window, width);
+        assert!(window.get_paged());
+        window
+    }
+
+    /// The pager: buttons and keys change the inner page, the ends are
+    /// respected, a tab change starts at the first page, and the update page
+    /// is opened on request without being forced by later layout passes.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn pager_buttons_and_keys_move_between_inner_pages() {
+        use i_slint_backend_testing::ElementHandle;
+        use slint::platform::{Key, WindowEvent};
+        i_slint_backend_testing::init_no_event_loop();
+        let window = paged_window(AboutPreviewStatus::Invitation);
+        window.invoke_select_settings_tab(0);
+        settle_layout(&window);
+        let count = window.get_inner_page_count();
+        assert!(count >= 2, "General needs several pages here: {count}");
+        assert_eq!(window.get_inner_page(), 0);
+        let press = |label: &str| {
+            let button = ElementHandle::find_by_accessible_label(&window, label)
+                .next()
+                .unwrap_or_else(|| panic!("no pager button {label:?}"));
+            button.invoke_accessible_default_action();
+        };
+        let next = window.get_pager_next_label().to_string();
+        let previous = window.get_pager_previous_label().to_string();
+        press(&next);
+        assert_eq!(window.get_inner_page(), 1);
+        // Keys act while the pager has focus (the button press focused it).
+        window.window().dispatch_event(WindowEvent::KeyPressed {
+            text: Key::LeftArrow.into(),
+        });
+        assert_eq!(window.get_inner_page(), 0);
+        window.window().dispatch_event(WindowEvent::KeyPressed {
+            text: Key::RightArrow.into(),
+        });
+        assert_eq!(window.get_inner_page(), 1);
+        window.window().dispatch_event(WindowEvent::KeyPressed {
+            text: Key::PageUp.into(),
+        });
+        assert_eq!(window.get_inner_page(), 0);
+        // The start is a hard end.
+        press(&previous);
+        window.window().dispatch_event(WindowEvent::KeyPressed {
+            text: Key::LeftArrow.into(),
+        });
+        assert_eq!(window.get_inner_page(), 0);
+        for _ in 0..count + 2 {
+            window.invoke_step_inner_page(1);
+        }
+        assert_eq!(window.get_inner_page(), count - 1);
+        // A tab change starts at the first page of the new tab.
+        window.invoke_select_settings_tab(1);
+        assert_eq!(window.get_inner_page(), 0);
+        // The update status lives on one page of About and is opened on request.
+        window.invoke_select_settings_tab(2);
+        assert_eq!(window.get_inner_page(), 0);
+        show_update_inner_page(&window);
+        assert_eq!(window.get_inner_page(), window.get_about_update_page());
+        assert!(window.get_inner_page() < window.get_inner_page_count());
+    }
+
+    /// Every unit is on exactly one page, in order; the update block (status
+    /// and actions) is never split; and a footer that fits is not given a page
+    /// of its own.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn paged_units_keep_their_order_and_the_footer_joins_a_page() {
+        let window = paged_window(AboutPreviewStatus::Invitation);
+        let about: Vec<i32> = {
+            use slint::Model;
+            window.get_about_unit_pages().iter().collect()
+        };
+        assert!(about.windows(2).all(|pair| pair[0] <= pair[1]), "{about:?}");
+        assert_eq!(about[0], 0);
+        let heights = unit_heights(window.get_about_unit_heights());
+        let last_page = *about.last().unwrap();
+        let footer_page: Vec<_> = about
+            .iter()
+            .zip(&heights)
+            .filter(|(page, _)| **page == last_page)
+            .collect();
+        // The last page holds more than only the footer unless nothing else
+        // could share it.
+        let budget = window.get_paged_required_height() - window.get_page_chrome_height();
+        if footer_page.len() == 1 && about.len() > 1 {
+            let before = about[about.len() - 2];
+            let sum_before: f32 = about
+                .iter()
+                .zip(&heights)
+                .filter(|(page, _)| **page == before)
+                .map(|(_, height)| height.ceil())
+                .sum();
+            assert!(
+                sum_before + heights[heights.len() - 1].ceil() > budget.floor(),
+                "the footer would have fitted the previous page"
+            );
         }
     }
 

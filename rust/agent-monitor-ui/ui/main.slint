@@ -392,6 +392,104 @@ component Card inherits Rectangle {
     }
 }
 
+// One movable group of a Settings page. Rust packs the units of a tab into
+// inner pages from their measured heights when nothing else fits.
+component PageUnit inherits VerticalLayout {
+    spacing: 0px;
+    alignment: start;
+}
+
+component PagerButton inherits Rectangle {
+    in property <string> glyph;
+    in property <string> label;
+    in property <bool> enabled: true;
+    callback clicked();
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    background: touch.has-hover && root.enabled ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    Text {
+        text: root.glyph;
+        font-size: 18px;
+        color: root.enabled ? Theme.text-primary : Theme.text-muted;
+        opacity: root.enabled ? 1.0 : 0.45;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Page title; in the paged mode it carries the compact pager "‹ 1 / N ›"
+// (keyboard: Left/Right/PageUp/PageDown while it has focus).
+component PageTitle inherits HorizontalLayout {
+    in property <string> text;
+    in property <bool> paged;
+    in property <int> page;
+    in property <int> count;
+    in property <string> previous-label;
+    in property <string> next-label;
+    callback step(int);
+    height: 28px;
+    spacing: 8px;
+    Text {
+        horizontal-stretch: 1;
+        text: root.text;
+        font-size: Typography.title;
+        font-weight: 600;
+        color: Theme.text-primary;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    if root.paged: pager := FocusScope {
+        width: 28px + 56px + 28px;
+        key-pressed(event) => {
+            if (event.text == Key.LeftArrow || event.text == Key.PageUp) {
+                root.step(-1);
+                return accept;
+            }
+            if (event.text == Key.RightArrow || event.text == Key.PageDown) {
+                root.step(1);
+                return accept;
+            }
+            return reject;
+        }
+        Rectangle {
+            border-width: pager.has-focus ? 1px : 0px;
+            border-color: Theme.accent;
+            border-radius: 6px;
+            HorizontalLayout {
+                PagerButton {
+                    glyph: "‹";
+                    label: root.previous-label;
+                    enabled: root.page > 0;
+                    clicked => { pager.focus(); root.step(-1); }
+                }
+                Text {
+                    width: 56px;
+                    text: (root.page + 1) + " / " + root.count;
+                    font-size: Typography.body;
+                    color: Theme.text-secondary;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                PagerButton {
+                    glyph: "›";
+                    label: root.next-label;
+                    enabled: root.page < root.count - 1;
+                    clicked => { pager.focus(); root.step(1); }
+                }
+            }
+        }
+    }
+}
+
 component SectionLabel inherits Text {
     height: 24px;
     // macOS: a sentence-case group heading in the body size; Windows keeps the
@@ -1762,6 +1860,32 @@ export component SettingsWindow inherits Window {
     out property <length> page-width: root.probe-width > 0px ? root.probe-width : content.width;
     out property <length> settings-chrome-width: Theme.settings-sidebar-width + 1px;
     out property <length> column-gap: Theme.section-gap;
+    // Adaptive inner pages (smallest work areas; Rust decides). The units of
+    // each tab are packed into pages from their measured heights.
+    in property <bool> paged: false;
+    in-out property <int> inner-page: 0;
+    in property <[int]> general-unit-pages: [0, 0, 0, 0];
+    in property <[int]> notifications-unit-pages: [0, 0, 0];
+    in property <[int]> about-unit-pages: [0, 0, 0, 0, 0, 0];
+    in property <length> paged-required-height: 0px;
+    in property <string> pager-previous-label: "Previous page";
+    in property <string> pager-next-label: "Next page";
+    out property <length> full-width: root.page-width - 2 * Theme.page-pad-side;
+    out property <length> unit-width: root.paged ? root.full-width : (root.two-column ? root.column-width : root.full-width);
+    out property <length> page-chrome-height: Theme.page-pad-top + 28px + Theme.page-pad-bottom;
+    out property <int> inner-page-count: root.selected-tab == 0 ? max(max(root.general-unit-pages[0], root.general-unit-pages[1]), max(root.general-unit-pages[2], root.general-unit-pages[3])) + 1 : (root.selected-tab == 1 ? max(max(root.notifications-unit-pages[0], root.notifications-unit-pages[1]), root.notifications-unit-pages[2]) + 1 : max(max(max(root.about-unit-pages[0], root.about-unit-pages[1]), max(root.about-unit-pages[2], root.about-unit-pages[3])), max(root.about-unit-pages[4], root.about-unit-pages[5])) + 1);
+    out property <int> about-update-page: root.about-unit-pages[3];
+    out property <[length]> general-unit-heights: [general-u0.preferred-height, general-u1.preferred-height, general-u2.preferred-height, general-u3.preferred-height];
+    out property <[length]> notifications-unit-heights: [notifications-u0.preferred-height, notifications-u1.preferred-height, notifications-u2.preferred-height];
+    out property <[length]> about-unit-heights: [about-u0.preferred-height, about-u1.preferred-height, about-u2.preferred-height, about-u3.preferred-height, about-u4.preferred-height, about-u5.preferred-height];
+    out property <length> general-content-height: max(max(root.unit-visible(root.general-unit-pages[0]) ? general-u0.y + general-u0.height : 0px, root.unit-visible(root.general-unit-pages[1]) ? general-u1.y + general-u1.height : 0px), max(root.unit-visible(root.general-unit-pages[2]) ? general-u2.y + general-u2.height : 0px, root.unit-visible(root.general-unit-pages[3]) ? general-u3.y + general-u3.height : 0px));
+    out property <length> notifications-content-height: max(max(root.unit-visible(root.notifications-unit-pages[0]) ? notifications-u0.y + notifications-u0.height : 0px, root.unit-visible(root.notifications-unit-pages[1]) ? notifications-u1.y + notifications-u1.height : 0px), root.unit-visible(root.notifications-unit-pages[2]) ? notifications-u2.y + notifications-u2.height : 0px);
+    out property <length> about-content-height: max(max(max(root.unit-visible(root.about-unit-pages[0]) ? about-u0.y + about-u0.height : 0px, root.unit-visible(root.about-unit-pages[1]) ? about-u1.y + about-u1.height : 0px), max(root.unit-visible(root.about-unit-pages[2]) ? about-u2.y + about-u2.height : 0px, root.unit-visible(root.about-unit-pages[3]) ? about-u3.y + about-u3.height : 0px)), max(root.unit-visible(root.about-unit-pages[4]) ? about-u4.y + about-u4.height : 0px, root.unit-visible(root.about-unit-pages[5]) ? about-u5.y + about-u5.height : 0px));
+    pure function unit-visible(page: int) -> bool { return !root.paged || page == root.inner-page; }
+    public function step-inner-page(delta: int) {
+        root.inner-page = max(0, min(root.inner-page-count - 1, root.inner-page + delta));
+        content.scroll-to({ x: 0px, y: 0px }, ScrollBehavior.instant);
+    }
     out property <length> column-width: (root.page-width - 2 * Theme.page-pad-side - root.column-gap) / 2;
     out property <length> about-features-saving: about-features.preferred-height + 16px;
     out property <length> about-page-expanded-required-height: about-page.preferred-height
@@ -1773,8 +1897,8 @@ export component SettingsWindow inherits Window {
     out property <length> update-status-text-height: update-status-label.preferred-height;
     out property <length> settings-content-width: content.width;
     out property <length> settings-scroll-viewport-height: content.height;
-    out property <length> required-settings-height: max(max(general-page.preferred-height, notifications-page.preferred-height), about-page-window-required-height);
-    out property <length> active-page-required-height: root.selected-tab == 0 ? general-page.preferred-height : (root.selected-tab == 1 ? notifications-page.preferred-height : about-page.preferred-height);
+    out property <length> required-settings-height: root.paged ? root.paged-required-height : max(max(general-page.preferred-height, notifications-page.preferred-height), about-page-window-required-height);
+    out property <length> active-page-required-height: root.paged ? root.paged-required-height : root.selected-tab == 0 ? general-page.preferred-height : (root.selected-tab == 1 ? notifications-page.preferred-height : about-page.preferred-height);
     out property <length> settings-scroll-y: content.content-y;
     out property <length> settings-scroll-content-height: content.content-height;
     out property <length> settings-scroll-max-extent: max(0px, content.content-height - content.height);
@@ -1885,6 +2009,7 @@ export component SettingsWindow inherits Window {
     }
     public function select-settings-tab(tab: int) {
         root.selected-tab = tab;
+        root.inner-page = 0;
         content.scroll-to({ x: 0px, y: 0px }, ScrollBehavior.instant);
     }
     public function scroll-settings-to-bottom() {
@@ -1995,26 +2120,27 @@ export component SettingsWindow inherits Window {
             spacing: 0px;
             alignment: start;
 
-            Text {
-                height: 28px;
+            PageTitle {
                 text: root.general-label;
-                font-size: Typography.title;
-                font-weight: 600;
-                color: Theme.text-primary;
-                vertical-alignment: center;
+                paged: root.paged;
+                page: root.inner-page;
+                count: root.inner-page-count;
+                previous-label: root.pager-previous-label;
+                next-label: root.pager-next-label;
+                step(delta) => { root.step-inner-page(delta); }
             }
 
             // ── General ──
             // Two columns only in the adaptive two-column mode (Rust decides
             // from the logical work area); otherwise the blocks stack.
             general-columns := Rectangle {
-                height: root.two-column ? max(general-a.preferred-height, general-b.preferred-height) : general-a.preferred-height + general-b.preferred-height;
-                general-a := VerticalLayout {
+                height: root.general-content-height;
+                general-u0 := PageUnit {
                     x: 0px;
                     y: 0px;
-                    width: root.two-column ? root.column-width : parent.width;
+                    width: root.unit-width;
                     height: self.preferred-height;
-                    spacing: 0px;
+                    visible: root.unit-visible(root.general-unit-pages[0]);
                 // Settings cannot be saved (no persistent storage).
                 if root.storage-warning != "": Rectangle { height: Theme.section-gap; }
                 if root.storage-warning != "": Card {
@@ -2051,6 +2177,13 @@ export component SettingsWindow inherits Window {
                         }
                     }
                 }
+                }
+                general-u1 := PageUnit {
+                    x: 0px;
+                    y: (root.paged ? root.general-unit-pages[1] != root.general-unit-pages[0] : false) ? 0px : general-u0.y + general-u0.height;
+                    width: root.unit-width;
+                    height: self.preferred-height;
+                    visible: root.unit-visible(root.general-unit-pages[1]);
                 if root.startup-supported: Rectangle { height: 8px; }
                 if root.startup-supported: Card {
                     SettingsRow {
@@ -2079,12 +2212,12 @@ export component SettingsWindow inherits Window {
                     }
                 }
                 }
-                general-b := VerticalLayout {
-                    x: root.two-column ? root.column-width + root.column-gap : 0px;
-                    y: root.two-column ? 0px : general-a.preferred-height;
-                    width: root.two-column ? root.column-width : parent.width;
+                general-u2 := PageUnit {
+                    x: 0px;
+                    y: (root.paged ? root.general-unit-pages[2] != root.general-unit-pages[1] : false) ? 0px : general-u1.y + general-u1.height;
+                    width: root.unit-width;
                     height: self.preferred-height;
-                    spacing: 0px;
+                    visible: root.unit-visible(root.general-unit-pages[2]);
                 Rectangle { height: Theme.section-gap; }
                 SectionLabel { text: root.providers-label; }
                 Rectangle { height: 4px; }
@@ -2100,7 +2233,14 @@ export component SettingsWindow inherits Window {
                         toggled => { root.toggle-codex(); }
                     }
                 }
-                Rectangle { height: 8px; }
+                }
+                general-u3 := PageUnit {
+                    x: root.paged || !root.two-column ? 0px : root.column-width + root.column-gap;
+                    y: (root.paged ? root.general-unit-pages[3] != root.general-unit-pages[2] : root.two-column) ? 0px : general-u2.y + general-u2.height;
+                    width: root.unit-width;
+                    height: self.preferred-height;
+                    visible: root.unit-visible(root.general-unit-pages[3]);
+                Rectangle { height: root.two-column ? Theme.section-gap + 28px : 8px; }
                 Card {
                     VerticalLayout {
                         ProviderSettingsHeader {
@@ -2193,24 +2333,25 @@ export component SettingsWindow inherits Window {
             spacing: 0px;
             alignment: start;
 
-            Text {
-                height: 28px;
+            PageTitle {
                 text: root.notifications-label;
-                font-size: Typography.title;
-                font-weight: 600;
-                color: Theme.text-primary;
-                vertical-alignment: center;
+                paged: root.paged;
+                page: root.inner-page;
+                count: root.inner-page-count;
+                previous-label: root.pager-previous-label;
+                next-label: root.pager-next-label;
+                step(delta) => { root.step-inner-page(delta); }
             }
 
             // ── Notifications ──
             notifications-columns := Rectangle {
-                height: root.two-column ? max(notifications-a.preferred-height, notifications-b.preferred-height) : notifications-a.preferred-height + notifications-b.preferred-height;
-                notifications-a := VerticalLayout {
+                height: root.notifications-content-height;
+                notifications-u0 := PageUnit {
                     x: 0px;
                     y: 0px;
-                    width: root.two-column ? root.column-width : parent.width;
+                    width: root.unit-width;
                     height: self.preferred-height;
-                    spacing: 0px;
+                    visible: root.unit-visible(root.notifications-unit-pages[0]);
                 Rectangle { height: Theme.section-gap; }
                 Card {
                     SettingsRow {
@@ -2226,6 +2367,13 @@ export component SettingsWindow inherits Window {
                         }
                     }
                 }
+                }
+                notifications-u1 := PageUnit {
+                    x: 0px;
+                    y: (root.paged ? root.notifications-unit-pages[1] != root.notifications-unit-pages[0] : false) ? 0px : notifications-u0.y + notifications-u0.height;
+                    width: root.unit-width;
+                    height: self.preferred-height;
+                    visible: root.unit-visible(root.notifications-unit-pages[1]);
                 Rectangle { height: Theme.section-gap; }
                 SectionLabel { text: root.thresholds-label; }
                 Rectangle { height: 4px; }
@@ -2263,12 +2411,12 @@ export component SettingsWindow inherits Window {
                     }
                 }
                 }
-                notifications-b := VerticalLayout {
-                    x: root.two-column ? root.column-width + root.column-gap : 0px;
-                    y: root.two-column ? 0px : notifications-a.preferred-height;
-                    width: root.two-column ? root.column-width : parent.width;
+                notifications-u2 := PageUnit {
+                    x: root.paged || !root.two-column ? 0px : root.column-width + root.column-gap;
+                    y: (root.paged ? root.notifications-unit-pages[2] != root.notifications-unit-pages[1] : root.two-column) ? 0px : notifications-u1.y + notifications-u1.height;
+                    width: root.unit-width;
                     height: self.preferred-height;
-                    spacing: 0px;
+                    visible: root.unit-visible(root.notifications-unit-pages[2]);
                 Rectangle { height: Theme.section-gap; }
                 HorizontalLayout {
                     height: 24px;
@@ -2339,26 +2487,25 @@ export component SettingsWindow inherits Window {
             spacing: 0px;
             alignment: start;
 
-            Text {
-                height: 28px;
+            PageTitle {
                 text: root.about-label;
-                font-size: Typography.title;
-                font-weight: 600;
-                color: Theme.text-primary;
-                vertical-alignment: center;
+                paged: root.paged;
+                page: root.inner-page;
+                count: root.inner-page-count;
+                previous-label: root.pager-previous-label;
+                next-label: root.pager-next-label;
+                step(delta) => { root.step-inner-page(delta); }
             }
 
             // ── About ──
-            VerticalLayout {
-                spacing: 0px;
-                about-columns := Rectangle {
-                height: root.two-column ? max(about-a.preferred-height, about-b.preferred-height) : about-a.preferred-height + about-b.preferred-height;
-                about-a := VerticalLayout {
+            about-columns := Rectangle {
+                height: root.about-content-height;
+                about-u0 := PageUnit {
                     x: 0px;
                     y: 0px;
-                    width: root.two-column ? root.column-width : parent.width;
+                    width: root.unit-width;
                     height: self.preferred-height;
-                    spacing: 0px;
+                    visible: root.unit-visible(root.about-unit-pages[0]);
                 Rectangle { height: 10px; }
                 about-hero := HorizontalLayout {
                     height: 64px;
@@ -2393,6 +2540,13 @@ export component SettingsWindow inherits Window {
                         }
                     }
                 }
+                }
+                about-u1 := PageUnit {
+                    x: 0px;
+                    y: (root.paged ? root.about-unit-pages[1] != root.about-unit-pages[0] : false) ? 0px : about-u0.y + about-u0.height;
+                    width: root.unit-width;
+                    height: self.preferred-height;
+                    visible: root.unit-visible(root.about-unit-pages[1]);
                 Rectangle { height: 16px; }
                 about-features := Card {
                     visible: !root.about-features-collapsed;
@@ -2414,6 +2568,13 @@ export component SettingsWindow inherits Window {
                         }
                     }
                 }
+                }
+                about-u2 := PageUnit {
+                    x: 0px;
+                    y: (root.paged ? root.about-unit-pages[2] != root.about-unit-pages[1] : false) ? 0px : about-u1.y + about-u1.height;
+                    width: root.unit-width;
+                    height: self.preferred-height;
+                    visible: root.unit-visible(root.about-unit-pages[2]);
                 Rectangle { height: root.about-features-collapsed ? 0px : 16px; }
                 about-connections-title :=SectionLabel { text: root.connections-label; }
                 Rectangle { height: 4px; }
@@ -2439,13 +2600,13 @@ export component SettingsWindow inherits Window {
                     }
                 }
                 }
-                about-b := VerticalLayout {
-                    x: root.two-column ? root.column-width + root.column-gap : 0px;
-                    y: root.two-column ? 0px : about-a.preferred-height;
-                    width: root.two-column ? root.column-width : parent.width;
+                about-u3 := PageUnit {
+                    x: root.paged || !root.two-column ? 0px : root.column-width + root.column-gap;
+                    y: (root.paged ? root.about-unit-pages[3] != root.about-unit-pages[2] : root.two-column) ? 0px : about-u2.y + about-u2.height;
+                    width: root.unit-width;
                     height: self.preferred-height;
-                    spacing: 0px;
-                Rectangle { height: root.two-column ? 10px : 16px; }
+                    visible: root.unit-visible(root.about-unit-pages[3]);
+                Rectangle { height: root.two-column && !root.paged ? 10px : 16px; }
                 update-distribution-label := Text {
                     text: root.update-distribution-label;
                     font-size: Typography.caption;
@@ -2573,6 +2734,13 @@ export component SettingsWindow inherits Window {
                         }
                     }
                 }
+                }
+                about-u4 := PageUnit {
+                    x: root.paged || !root.two-column ? 0px : root.column-width + root.column-gap;
+                    y: root.paged && root.about-unit-pages[4] != root.about-unit-pages[3] ? 0px : about-u3.y + about-u3.height;
+                    width: root.unit-width;
+                    height: self.preferred-height;
+                    visible: root.unit-visible(root.about-unit-pages[4]);
                 Rectangle {
                     height: root.settings-about-gap-after-update-actions;
                 }
@@ -2611,7 +2779,12 @@ export component SettingsWindow inherits Window {
                     }
                 }
                 }
-                }
+                about-u5 := PageUnit {
+                    x: 0px;
+                    y: root.paged ? (root.about-unit-pages[5] != root.about-unit-pages[4] ? 0px : about-u4.y + about-u4.height) : (root.two-column ? max(about-u2.y + about-u2.height, about-u4.y + about-u4.height) : about-u4.y + about-u4.height);
+                    width: root.full-width;
+                    height: self.preferred-height;
+                    visible: root.unit-visible(root.about-unit-pages[5]);
                 Rectangle {
                     height: root.settings-about-gap-after-links;
                 }
@@ -2641,6 +2814,7 @@ export component SettingsWindow inherits Window {
                     color: Theme.text-muted;
                     horizontal-alignment: center;
                     wrap: word-wrap;
+                }
                 }
             }
         }
