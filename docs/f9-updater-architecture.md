@@ -714,4 +714,45 @@ Approved plan with the owner's refinements; the F9.2 core is consumed unchanged.
 
 On these configurations the overflow is **not hidden**: the window stays inside the work area and the page scrolls, as before.
 
-**Proposal for approval (minimal compact layout, nothing implemented).** The remaining overflow comes from the General page (732 px). Without shrinking fonts, controls or base spacing the only lever left is the arrangement: (a) a width-adaptive two-column arrangement of the General and Notifications cards when the logical width is at least about 1000 px (1366x768 at 100 % and 125 %, 1920x1080 at 150 %, 2560x1440 at 200 %) which brings 732 px to about 400 to 450 px; (b) for the widths below that (1366x768 at 150 %, 1920x1080 at 200 %: 911 and 960 logical px, 400 to 428 px high) there is no layout that keeps today's control sizes in so little height, so a split into more tabs or a scrolling page is the only choice. Please approve (a), and decide on (b), before it is built.
+**Two columns (owner option (a), implemented, Windows).** See 29.2. The matrix above is superseded by the one in 29.2.
+
+### 29.2 Adaptive two-column Settings (Windows)
+
+* **Rule.** `choose_layout_mode` takes the first layout whose measured height fits the logical height the work area leaves for the client: `Single` (today's design) → `SingleCollapsed` (features card collapsed) → `TwoColumn` → `TwoColumnCollapsed`. Two columns need a real logical width, not a resolution: the window may be at most `settings_available_width` wide and at least 1040 logical px (each column keeps about 375 px of content; the window is 1100 px when there is room). `adapt_settings_layout` measures every candidate at the width it would really have (`probe-width` overrides the page width for the probe only), applies the chosen one and returns the window width. It runs on open, on every measured-height change (tab, language, update state), and on a monitor or scale change, so it is also the transition between modes; going back to a large work area restores the exact single-column baseline (tested). When nothing fits, the shortest layout is used and the rest scrolls; nothing is hidden.
+* **Layout.** Each tab is two blocks. General: Appearance + Startup | Providers. Notifications: Alerts + Thresholds | Display. About: hero, features card, connections | update block + the two links; the legal footer spans both. With one column the blocks stack in the same order as before. Fonts, controls, row heights and base paddings are unchanged; the column gap is the existing 20 px section gap.
+* **Measured (Slint test backend, Installer, 4 languages, 20 states; `QA_TWOCOL`).** Window 1040 px: General 555, Notifications 431, About 562 (462 collapsed), window 562 (555 collapsed). Window 1100 px: General 555, Notifications 421, About 552. Single column for comparison: General up to 732, Notifications up to 623, About up to 833 (695 collapsed). All three tabs, all 20 states, 4 languages and 3 themes: no element outside the window horizontally or vertically, no scroll extent once fitted (`two_column_layout_measurements_and_bounds`, `two_column_layout_holds_in_every_theme`).
+* **Measured on real Windows windows** (debug `--qa-work-area=<w>x<h>` logical, `--qa-snapshot-tab`; screenshots in the QA scratchpad): work area 1366x720 (1366x768 at 100 %) and 1280x672 (1920x1080 at 150 %, 2560x1440 at 200 %): two columns, 1100 x 552 to 565, scroll extent 0 on all tabs; 1920x1032: unchanged single column 720 x 748. Real fonts are wider than the test backend: General is 565 px (Ukrainian) and 597 px (Polish, Russian) at 1061 px width.
+* **Matrix (`QA_LAYOUT`, Ukrainian and Russian, 20 states).**
+
+| Display | Logical work area | Available | Layout | Result |
+| --- | --- | --- | --- | --- |
+| 1920x1080 at 100 %; 2560x1440 at 100 %, 150 %; 3840x2160 at 150 %, 200 % | 848 to 1328 px | 848+ | single | fits, design unchanged |
+| 1920x1080 at 125 % | 752 | 752 | single, card collapsed in most states | fits |
+| 1366x768 at 100 % | 656 | 656 | two columns | fits (555) |
+| 1920x1080 at 150 %; 2560x1440 at 200 % | 608 | 608 | two columns | fits (555 in the test backend; real Ukrainian window 552 to 565; Polish and Russian not run on real windows at this size) |
+| 1366x768 at 125 % | 502 | 502 | two columns | **53 px (test) to 95 px (real Polish, Russian) hidden** on General |
+| 1366x768 at 150 % | 400 | 400 | single, collapsed | 332 px hidden (width 879 px, no room for two columns) |
+| 1920x1080 at 200 % | 428 | 428 | single, collapsed | 304 px hidden (width 928 px) |
+
+The hidden remainder scrolls inside the window (never outside the work area).
+
+### 29.3 Proposal for the smallest work areas (not implemented, needs approval)
+
+Remaining: 1366x768 at 125 % (63 to 95 px), 1366x768 at 150 % and 1920x1080 at 200 % (below 1040 logical px wide, 400 to 428 px high). Measured single-column card heights at the 879 px window of the smallest area: General cards 111 (appearance), 54 (startup), 73 (Codex), 286 (Claude); Notifications 78, 168, 164; About 122 (features), 109 (connections), 64 (links), update block 0 to about 250.
+
+1. **Step 1, balance the General columns (two-column mode only).** Move the Providers label and the Codex card under Startup in the left column and leave the Claude card alone on the right: the two columns become about equal (about 345 px each) and General drops from 555 to roughly 450 px, which fits 502 px. Single-column order is unchanged. No new component. Estimate, to be measured after approval.
+2. **Step 2, inner pages when even that does not fit (width below 1040 px).** A pager row (32 px, "‹ 1 / 3 ›", no new tab, shown only in this mode) splits each tab into inner pages. Units are whole sections and the rows of a card; they are packed greedily, in the measured order, into the height that is left (client minus 28 top padding, 28 title, 32 pager, 24 bottom padding: 288 px at 400 px, 316 px at 428 px). The page changes with the pager, the keyboard (Left/Right while the pager has focus) and automatically to the page that holds the update status while an update runs.
+
+```
+ 400 px client (1366x768 at 150 %)                 General (3 inner pages)
+ +--------------------------------------------+   p1  Appearance + Startup          ~225 px
+ | General                       [<] 1 / 3 [>]|   p2  Providers label, Codex card,
+ |--------------------------------------------|       Claude header + Background refresh  ~265 px
+ |  inner page content (<= 288 px, no scroll) |   p3  Claude: Live updates, status line,
+ |                                            |       data-source note                    ~230 px
+ +--------------------------------------------+
+ Notifications: p1 Alerts card, p2 Thresholds (label + bar + 2 rows, 196), p3 Display rows (192)
+ About:         p1 hero + (features) + connections, p2 update block + links, p3 legal note + copyright
+```
+
+Every control stays visible and reachable; fonts, controls and base paddings are unchanged; no scrollbar. Cost: a new interaction (the pager) and about 3 inner pages per tab on the two smallest configurations only. Please approve step 1 (small) and step 2 (new pager) separately.

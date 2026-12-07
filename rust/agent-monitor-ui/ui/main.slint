@@ -1753,6 +1753,16 @@ export component SettingsWindow inherits Window {
     // when the About page, expanded, is taller than the logical work area.
     // Fonts, buttons, switches and base spacing never change.
     in property <bool> about-features-collapsed: false;
+    // Adaptive two-column mode (Windows, decided by Rust from the measured
+    // content and the logical work area). Off: today's single column.
+    in property <bool> two-column: false;
+    // Rust measures a mode at the width it would have: a positive value
+    // overrides the page width for that probe only.
+    in property <length> probe-width: 0px;
+    out property <length> page-width: root.probe-width > 0px ? root.probe-width : content.width;
+    out property <length> settings-chrome-width: Theme.settings-sidebar-width + 1px;
+    out property <length> column-gap: Theme.section-gap;
+    out property <length> column-width: (root.page-width - 2 * Theme.page-pad-side - root.column-gap) / 2;
     out property <length> about-features-saving: about-features.preferred-height + 16px;
     out property <length> about-page-expanded-required-height: about-page.preferred-height
         + (root.about-features-collapsed ? root.about-features-saving : 0px);
@@ -1975,7 +1985,7 @@ export component SettingsWindow inherits Window {
         general-page := VerticalLayout {
             x: 0px;
             y: 0px;
-            width: content.width;
+            width: root.page-width;
             height: self.preferred-height;
             visible: root.selected-tab == 0;
             padding-top: Theme.page-pad-top;
@@ -1995,8 +2005,16 @@ export component SettingsWindow inherits Window {
             }
 
             // ── General ──
-            VerticalLayout {
-                spacing: 0px;
+            // Two columns only in the adaptive two-column mode (Rust decides
+            // from the logical work area); otherwise the blocks stack.
+            general-columns := Rectangle {
+                height: root.two-column ? max(general-a.preferred-height, general-b.preferred-height) : general-a.preferred-height + general-b.preferred-height;
+                general-a := VerticalLayout {
+                    x: 0px;
+                    y: 0px;
+                    width: root.two-column ? root.column-width : parent.width;
+                    height: self.preferred-height;
+                    spacing: 0px;
                 // Settings cannot be saved (no persistent storage).
                 if root.storage-warning != "": Rectangle { height: Theme.section-gap; }
                 if root.storage-warning != "": Card {
@@ -2060,6 +2078,13 @@ export component SettingsWindow inherits Window {
                         }
                     }
                 }
+                }
+                general-b := VerticalLayout {
+                    x: root.two-column ? root.column-width + root.column-gap : 0px;
+                    y: root.two-column ? 0px : general-a.preferred-height;
+                    width: root.two-column ? root.column-width : parent.width;
+                    height: self.preferred-height;
+                    spacing: 0px;
                 Rectangle { height: Theme.section-gap; }
                 SectionLabel { text: root.providers-label; }
                 Rectangle { height: 4px; }
@@ -2151,13 +2176,14 @@ export component SettingsWindow inherits Window {
                         }
                     }
                 }
+                }
             }
         }
 
         notifications-page := VerticalLayout {
             x: 0px;
             y: 0px;
-            width: content.width;
+            width: root.page-width;
             height: self.preferred-height;
             visible: root.selected-tab == 1;
             padding-top: Theme.page-pad-top;
@@ -2177,8 +2203,14 @@ export component SettingsWindow inherits Window {
             }
 
             // ── Notifications ──
-            VerticalLayout {
-                spacing: 0px;
+            notifications-columns := Rectangle {
+                height: root.two-column ? max(notifications-a.preferred-height, notifications-b.preferred-height) : notifications-a.preferred-height + notifications-b.preferred-height;
+                notifications-a := VerticalLayout {
+                    x: 0px;
+                    y: 0px;
+                    width: root.two-column ? root.column-width : parent.width;
+                    height: self.preferred-height;
+                    spacing: 0px;
                 Rectangle { height: Theme.section-gap; }
                 Card {
                     SettingsRow {
@@ -2230,6 +2262,13 @@ export component SettingsWindow inherits Window {
                         }
                     }
                 }
+                }
+                notifications-b := VerticalLayout {
+                    x: root.two-column ? root.column-width + root.column-gap : 0px;
+                    y: root.two-column ? 0px : notifications-a.preferred-height;
+                    width: root.two-column ? root.column-width : parent.width;
+                    height: self.preferred-height;
+                    spacing: 0px;
                 Rectangle { height: Theme.section-gap; }
                 HorizontalLayout {
                     height: 24px;
@@ -2283,13 +2322,14 @@ export component SettingsWindow inherits Window {
                         }
                     }
                 }
+                }
             }
         }
 
         about-page := VerticalLayout {
             x: 0px;
             y: 0px;
-            width: content.width;
+            width: root.page-width;
             height: self.preferred-height;
             visible: root.selected-tab == 2;
             padding-top: Theme.page-pad-top;
@@ -2311,6 +2351,14 @@ export component SettingsWindow inherits Window {
             // ── About ──
             VerticalLayout {
                 spacing: 0px;
+                about-columns := Rectangle {
+                height: root.two-column ? max(about-a.preferred-height, about-b.preferred-height) : about-a.preferred-height + about-b.preferred-height;
+                about-a := VerticalLayout {
+                    x: 0px;
+                    y: 0px;
+                    width: root.two-column ? root.column-width : parent.width;
+                    height: self.preferred-height;
+                    spacing: 0px;
                 Rectangle { height: 10px; }
                 about-hero := HorizontalLayout {
                     height: 64px;
@@ -2390,7 +2438,14 @@ export component SettingsWindow inherits Window {
                         }
                     }
                 }
-                Rectangle { height: 16px; }
+                }
+                about-b := VerticalLayout {
+                    x: root.two-column ? root.column-width + root.column-gap : 0px;
+                    y: root.two-column ? 0px : about-a.preferred-height;
+                    width: root.two-column ? root.column-width : parent.width;
+                    height: self.preferred-height;
+                    spacing: 0px;
+                Rectangle { height: root.two-column ? 10px : 16px; }
                 update-distribution-label := Text {
                     text: root.update-distribution-label;
                     font-size: Typography.caption;
@@ -2554,6 +2609,8 @@ export component SettingsWindow inherits Window {
                             clicked => { root.open-issues(); }
                         }
                     }
+                }
+                }
                 }
                 Rectangle {
                     height: root.settings-about-gap-after-links;

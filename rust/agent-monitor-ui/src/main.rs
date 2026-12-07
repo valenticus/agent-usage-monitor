@@ -3080,6 +3080,19 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let directory = PathBuf::from(directory);
         let _ = std::fs::create_dir_all(&directory);
+        if let Some((w, h)) = args
+            .iter()
+            .find_map(|arg| arg.strip_prefix("--qa-work-area="))
+            .and_then(|value| value.split_once('x'))
+            .and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?)))
+        {
+            let _ = QA_WORK_AREA.set((w, h));
+        }
+        let tab: i32 = args
+            .iter()
+            .find_map(|arg| arg.strip_prefix("--qa-snapshot-tab="))
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(2);
         let name = args
             .iter()
             .find_map(|arg| arg.strip_prefix("--qa-snapshot-name="))
@@ -3089,11 +3102,13 @@ fn main() -> Result<(), slint::PlatformError> {
         let panel = settings_window.as_weak();
         slint::Timer::single_shot(Duration::from_millis(1500), move || {
             if let Some(panel) = panel.upgrade() {
-                panel.invoke_select_settings_tab(2);
+                panel.invoke_select_settings_tab(tab);
                 let size = panel.window().size();
                 let scale = panel.window().scale_factor();
                 eprintln!(
-                    "QA_SNAPSHOT: {name} scale={scale} required_logical={:.1} window_px={}x{} window_logical={:.1}x{:.1} scroll_extent={} viewport={} content={}",
+                    "QA_SNAPSHOT: {name} two_column={} collapsed={} scale={scale} required_logical={:.1} window_px={}x{} window_logical={:.1}x{:.1} scroll_extent={} viewport={} content={}",
+                    panel.get_two_column(),
+                    panel.get_about_features_collapsed(),
                     panel.get_required_settings_height(),
                     size.width,
                     size.height,
@@ -6188,16 +6203,22 @@ fn windows_refit_settings_height(window: &SettingsWindow) {
     let Some(screen) = settings_screen_signature(window, false) else {
         return;
     };
-    adapt_about_to_height(window, settings_available_height(screen));
+    let was_two_column = window.get_two_column();
+    let single_width = match retained_settings_window_size() {
+        Some((width, _)) => width,
+        None if was_two_column => window.get_default_width(),
+        None => current.width,
+    };
+    let width = adapt_settings_layout(window, screen, single_width);
     let required = window.get_required_settings_height().ceil();
     let target = match retained_settings_window_size() {
         Some((_, height)) => height.max(required),
         None => required,
     };
-    if (current.height - target).abs() <= 0.5 {
+    if (current.height - target).abs() <= 0.5 && (current.width - width).abs() <= 0.5 {
         return;
     }
-    let geometry = settings_geometry(current.width, target, screen);
+    let geometry = settings_geometry(width, target, screen);
     window.set_settings_window_height(geometry.height);
     window.set_minimum_settings_window_height(geometry.minimum_height);
     window
@@ -6383,14 +6404,136 @@ fn settings_available_height(screen: SettingsScreenSignature) -> f32 {
     (work_height - 2 * margin - caption).max(1) as f32 / scale
 }
 
+/// Narrowest and preferred Settings window width (logical px) of the adaptive
+/// two-column mode: each column keeps about 375 px of content width.
+#[cfg(any(windows, test))]
+const TWO_COLUMN_MIN_WINDOW_WIDTH: f32 = 1040.0;
+#[cfg(any(windows, test))]
+const TWO_COLUMN_WINDOW_WIDTH: f32 = 1100.0;
+
+/// Logical width the Settings window may use inside the work area.
+#[cfg(any(windows, test))]
+fn settings_available_width(screen: SettingsScreenSignature) -> f32 {
+    let scale = f32::from_bits(screen.scale_bits).max(0.5);
+    let margin = (SETTINGS_MARGIN_LOGICAL * scale).round() as i32;
+    let work_width = (screen.work_area.right - screen.work_area.left).max(1);
+    (work_width - 2 * margin).max(1) as f32 / scale
+}
+
+/// The four Settings layouts, from today's design to the most compact one.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsLayoutMode {
+    Single,
+    SingleCollapsed,
+    TwoColumn,
+    TwoColumnCollapsed,
+}
+
+/// Measured required heights per layout (`None` when the layout is not
+/// possible, for example no room for two columns).
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug)]
+struct LayoutHeights {
+    single: f32,
+    single_collapsed: f32,
+    two: Option<f32>,
+    two_collapsed: Option<f32>,
+}
+
+/// Prefers today's design; each step down is taken only when the previous
+/// layout does not fit the available logical height. When nothing fits, the
+/// shortest possible layout is used (the remainder is never hidden).
+#[cfg(any(windows, test))]
+fn choose_layout_mode(heights: LayoutHeights, available: f32) -> SettingsLayoutMode {
+    let fits = |height: f32| height.ceil() <= available.floor();
+    if fits(heights.single) {
+        return SettingsLayoutMode::Single;
+    }
+    if fits(heights.single_collapsed) {
+        return SettingsLayoutMode::SingleCollapsed;
+    }
+    if heights.two.is_some_and(fits) {
+        return SettingsLayoutMode::TwoColumn;
+    }
+    if heights.two_collapsed.is_some_and(fits) {
+        return SettingsLayoutMode::TwoColumnCollapsed;
+    }
+    [
+        (
+            SettingsLayoutMode::SingleCollapsed,
+            Some(heights.single_collapsed),
+        ),
+        (SettingsLayoutMode::TwoColumn, heights.two),
+        (
+            SettingsLayoutMode::TwoColumnCollapsed,
+            heights.two_collapsed,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(mode, height)| height.map(|height| (mode, height)))
+    .min_by(|a, b| a.1.total_cmp(&b.1))
+    .map_or(SettingsLayoutMode::SingleCollapsed, |(mode, _)| mode)
+}
+
+/// Measures every layout at the width it would have, applies the chosen one
+/// and returns the window width it needs. Decided from the real content and
+/// the logical work area, never from the raw resolution.
+#[cfg(any(windows, test))]
+fn adapt_settings_layout(
+    window: &SettingsWindow,
+    screen: SettingsScreenSignature,
+    single_width: f32,
+) -> f32 {
+    let available_height = settings_available_height(screen);
+    let available_width = settings_available_width(screen);
+    let chrome = window.get_settings_chrome_width();
+    let probe = |two: bool, collapsed: bool, width: f32| {
+        window.set_two_column(two);
+        window.set_about_features_collapsed(collapsed);
+        window.set_probe_width((width - chrome).max(1.0));
+        window.get_required_settings_height()
+    };
+    let retained_width = retained_settings_window_size().map_or(0.0, |(width, _)| width);
+    let two_width = TWO_COLUMN_WINDOW_WIDTH
+        .max(retained_width)
+        .min(available_width);
+    let two_possible = two_width >= TWO_COLUMN_MIN_WINDOW_WIDTH;
+    let heights = LayoutHeights {
+        single: probe(false, false, single_width),
+        single_collapsed: probe(false, true, single_width),
+        two: two_possible.then(|| probe(true, false, two_width)),
+        two_collapsed: two_possible.then(|| probe(true, true, two_width)),
+    };
+    let mode = choose_layout_mode(heights, available_height);
+    let (two, collapsed) = match mode {
+        SettingsLayoutMode::Single => (false, false),
+        SettingsLayoutMode::SingleCollapsed => (false, true),
+        SettingsLayoutMode::TwoColumn => (true, false),
+        SettingsLayoutMode::TwoColumnCollapsed => (true, true),
+    };
+    window.set_two_column(two);
+    window.set_about_features_collapsed(collapsed);
+    window.set_probe_width(0.0);
+    #[cfg(all(windows, debug_assertions))]
+    if QA_GEOMETRY.load(Ordering::Acquire) {
+        eprintln!(
+            "QA_GEOMETRY_LAYOUT_MODE mode={mode:?} available={available_width:.0}x{available_height:.0} heights={heights:?}"
+        );
+    }
+    if two { two_width } else { single_width }
+}
+
 /// The informational features card is collapsed only when the About page,
 /// expanded, does not fit the available logical height.
+#[cfg(any(target_os = "macos", test))]
 fn about_features_collapsed(expanded_required: f32, available: f32) -> bool {
     expanded_required.ceil() > available.floor()
 }
 
 /// Applies the adaptive About decision for the given available height.
 /// Returns true when the flag changed (the measured height changes with it).
+#[cfg(target_os = "macos")]
 fn adapt_about_to_height(window: &SettingsWindow, available: f32) -> bool {
     let collapse =
         about_features_collapsed(window.get_about_page_expanded_required_height(), available);
@@ -6468,16 +6611,29 @@ fn recalculate_settings_layout(
     let monitor = settings_fit_monitor(window.window().is_visible());
     #[cfg(windows)]
     let screen = settings_screen_signature(window, monitor == SettingsMonitor::Cursor);
+    // Windows: choose the layout (single, collapsed About, two columns)
+    // from the measured content and the logical work area first.
     #[cfg(windows)]
-    if let Some(screen) = screen {
-        adapt_about_to_height(window, settings_available_height(screen));
-    }
+    let layout_width = screen.map(|screen| {
+        let scale = f32::from_bits(screen.scale_bits).max(0.5);
+        let current = window.window().size().to_logical(scale);
+        let was_two_column = window.get_two_column();
+        let single_width = match (use_common_size, retained_settings_window_size()) {
+            (_, Some((width, _))) => width,
+            (true, None) => window.get_default_width(),
+            (false, None) if was_two_column => window.get_default_width(),
+            (false, None) => current.width,
+        };
+        adapt_settings_layout(window, screen, single_width)
+    });
     let required_height = window.get_required_settings_height();
     let (common_width, common_height) = settings_open_size(
         window.get_default_width(),
         required_height,
         retained_settings_window_size(),
     );
+    #[cfg(windows)]
+    let common_width = layout_width.unwrap_or(common_width);
     #[cfg(all(windows, debug_assertions))]
     if QA_GEOMETRY.load(Ordering::Acquire) && screen.is_none() {
         eprintln!(
@@ -6491,7 +6647,7 @@ fn recalculate_settings_layout(
         } else {
             let scale = f32::from_bits(screen.scale_bits);
             let current = window.window().size().to_logical(scale);
-            (current.width, current.height)
+            (layout_width.unwrap_or(current.width), current.height)
         };
         let geometry = settings_geometry(requested_width, requested_height, screen);
         window.set_settings_window_height(geometry.height);
@@ -6644,6 +6800,21 @@ fn settings_screen_signature(
     } else {
         window.window().scale_factor()
     };
+    // Debug QA only (`--qa-work-area=<w>x<h>`, logical px): pretend the work
+    // area is that big, so a real window can be shown in a small-display mode.
+    #[cfg(debug_assertions)]
+    if let Some(&(width, height)) = QA_WORK_AREA.get() {
+        return Some(SettingsScreenSignature {
+            monitor: monitor as usize,
+            work_area: PhysicalWorkArea {
+                left: 0,
+                top: 0,
+                right: (width * scale).round() as i32,
+                bottom: (height * scale).round() as i32,
+            },
+            scale_bits: scale.to_bits(),
+        });
+    }
     Some(SettingsScreenSignature {
         monitor: monitor as usize,
         work_area: PhysicalWorkArea {
@@ -6655,6 +6826,10 @@ fn settings_screen_signature(
         scale_bits: scale.to_bits(),
     })
 }
+
+/// Debug QA only: the logical work area set by `--qa-work-area=<w>x<h>`.
+#[cfg(all(windows, debug_assertions))]
+static QA_WORK_AREA: std::sync::OnceLock<(f32, f32)> = std::sync::OnceLock::new();
 
 #[cfg(windows)]
 fn refresh_settings_layout_if_screen_changed(window: &SettingsWindow) {
@@ -7483,13 +7658,21 @@ mod tests {
     /// until it is stable (a width change can re-wrap text and grow it).
     #[cfg(any(windows, target_os = "macos"))]
     fn fit_window_to_content(window: &SettingsWindow) -> f32 {
+        fit_window_to_content_at(window, 720.0)
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn fit_window_to_content_at(window: &SettingsWindow, width: f32) -> f32 {
+        window
+            .window()
+            .set_size(slint::LogicalSize::new(width, 700.0));
         settle_layout(window);
         let mut required = window.get_required_settings_height();
         for _ in 0..4 {
             window.set_settings_window_height(required);
             window
                 .window()
-                .set_size(slint::LogicalSize::new(720.0, required));
+                .set_size(slint::LogicalSize::new(width, required));
             settle_layout(window);
             let next = window.get_required_settings_height();
             if (next - required).abs() < 0.01 {
@@ -8918,6 +9101,460 @@ mod tests {
     fn settle_layout(window: &SettingsWindow) {
         let _ = i_slint_backend_testing::ElementHandle::find_by_element_type_name(window, "Text")
             .count();
+    }
+
+    /// Measured results of the adaptive two-column layout (printed as
+    /// `QA_TWOCOL`): every update state, language, channel and theme on every
+    /// tab, at the narrowest and a comfortable two-column window width, with
+    /// the About card expanded and collapsed. Fully inside the window, no
+    /// horizontal or vertical overflow, and no scroll once fitted.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn two_column_layout_measurements_and_bounds() {
+        i_slint_backend_testing::init_no_event_loop();
+        for width in [1040.0_f32, 1100.0] {
+            for collapsed in [false, true] {
+                if width > 1040.0 && collapsed {
+                    continue;
+                }
+                let (mut general, mut notifications, mut about, mut required) =
+                    (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+                for locale in [Locale::Uk, Locale::En, Locale::Pl, Locale::Ru] {
+                    for distribution in [Distribution::GitHubInstaller] {
+                        let window = SettingsWindow::new().unwrap();
+                        window.set_two_column(true);
+                        window.set_about_features_collapsed(collapsed);
+                        update_settings_window(
+                            &window,
+                            &AppSettings::default(),
+                            locale,
+                            false,
+                            &adapter::UiSnapshot::unavailable(),
+                            now_unix(),
+                        );
+                        for status in AboutPreviewStatus::ALL {
+                            apply_preview(&window, locale, distribution, status);
+                            let fitted = fit_window_to_content_at(&window, width);
+                            general = general.max(window.get_general_page_required_height());
+                            notifications =
+                                notifications.max(window.get_notifications_page_required_height());
+                            about = about.max(window.get_about_page_window_required_height());
+                            required = required.max(fitted);
+                            for tab in [0, 1, 2] {
+                                window.invoke_select_settings_tab(tab);
+                                settle_layout(&window);
+                                let context = format!(
+                                    "two-column {width} collapsed={collapsed} {locale:?}/{distribution:?} {} tab {tab}",
+                                    status.name()
+                                );
+                                assert_eq!(
+                                    window.get_settings_scroll_max_extent(),
+                                    0.0,
+                                    "{context}"
+                                );
+                                assert_elements_inside_window(&window, &context);
+                            }
+                        }
+                    }
+                }
+                eprintln!(
+                    "QA_TWOCOL width={width} about_collapsed={collapsed}: general {general:.0}, notifications {notifications:.0}, about {about:.0}, window {required:.0}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn layout_choice_prefers_today_s_design_and_never_hides_the_overflow() {
+        let heights = LayoutHeights {
+            single: 760.0,
+            single_collapsed: 700.0,
+            two: Some(560.0),
+            two_collapsed: Some(500.0),
+        };
+        assert_eq!(
+            choose_layout_mode(heights, 900.0),
+            SettingsLayoutMode::Single
+        );
+        assert_eq!(
+            choose_layout_mode(heights, 760.0),
+            SettingsLayoutMode::Single
+        );
+        assert_eq!(
+            choose_layout_mode(heights, 720.0),
+            SettingsLayoutMode::SingleCollapsed
+        );
+        assert_eq!(
+            choose_layout_mode(heights, 600.0),
+            SettingsLayoutMode::TwoColumn
+        );
+        assert_eq!(
+            choose_layout_mode(heights, 520.0),
+            SettingsLayoutMode::TwoColumnCollapsed
+        );
+        // Nothing fits: the shortest layout is used, the rest is not hidden.
+        assert_eq!(
+            choose_layout_mode(heights, 400.0),
+            SettingsLayoutMode::TwoColumnCollapsed
+        );
+        // No room for two columns: the shortest single layout.
+        let narrow = LayoutHeights {
+            two: None,
+            two_collapsed: None,
+            ..heights
+        };
+        assert_eq!(
+            choose_layout_mode(narrow, 400.0),
+            SettingsLayoutMode::SingleCollapsed
+        );
+    }
+
+    #[test]
+    fn two_columns_need_a_real_width_not_a_high_resolution() {
+        let screen = |width: i32, scale: f32| SettingsScreenSignature {
+            monitor: 1,
+            work_area: PhysicalWorkArea {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: 1000,
+            },
+            scale_bits: scale.to_bits(),
+        };
+        // 1366 px at 125 % is 1093 logical px: room for two columns.
+        assert!(settings_available_width(screen(1366, 1.25)) >= TWO_COLUMN_MIN_WINDOW_WIDTH);
+        // 1366 px at 150 % is 911 logical px: no room.
+        assert!(settings_available_width(screen(1366, 1.5)) < TWO_COLUMN_MIN_WINDOW_WIDTH);
+        // 3840 px at 200 % is 1920 logical px: plenty.
+        assert!(settings_available_width(screen(3840, 2.0)) > TWO_COLUMN_WINDOW_WIDTH);
+    }
+
+    /// The live adaptation over the whole work-area matrix, all 20 states and
+    /// 4 languages: large work areas keep today's layout and height; the
+    /// chosen layout is the first that fits; transitions between modes on the
+    /// same window return to the exact baseline; the chosen layout keeps every
+    /// element inside the window on every tab.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn adaptive_layout_follows_the_logical_work_area_and_returns_to_the_baseline() {
+        i_slint_backend_testing::init_no_event_loop();
+        let screens: [(i32, i32, f32); 12] = [
+            (1366, 768, 1.0),
+            (1366, 768, 1.25),
+            (1366, 768, 1.5),
+            (1920, 1080, 1.0),
+            (1920, 1080, 1.25),
+            (1920, 1080, 1.5),
+            (1920, 1080, 2.0),
+            (2560, 1440, 1.0),
+            (2560, 1440, 1.5),
+            (2560, 1440, 2.0),
+            (3840, 2160, 1.5),
+            (3840, 2160, 2.0),
+        ];
+        let signature = |width: i32, height: i32, scale: f32| {
+            let taskbar = (48.0 * scale).round() as i32;
+            SettingsScreenSignature {
+                monitor: 1,
+                work_area: PhysicalWorkArea {
+                    left: 0,
+                    top: 0,
+                    right: width,
+                    bottom: height - taskbar,
+                },
+                scale_bits: scale.to_bits(),
+            }
+        };
+        let window = SettingsWindow::new().unwrap();
+        update_settings_window(
+            &window,
+            &AppSettings::default(),
+            Locale::Uk,
+            false,
+            &adapter::UiSnapshot::unavailable(),
+            now_unix(),
+        );
+        for locale in [Locale::Uk, Locale::Ru] {
+            update_settings_window(
+                &window,
+                &AppSettings::default(),
+                locale,
+                false,
+                &adapter::UiSnapshot::unavailable(),
+                now_unix(),
+            );
+            for status in AboutPreviewStatus::ALL {
+                apply_preview(&window, locale, Distribution::GitHubInstaller, status);
+                // Baseline: today's single column, no flag set.
+                window.set_two_column(false);
+                window.set_about_features_collapsed(false);
+                window.set_probe_width(0.0);
+                window
+                    .window()
+                    .set_size(slint::LogicalSize::new(720.0, 700.0));
+                settle_layout(&window);
+                let baseline = window.get_required_settings_height();
+                for (width, height, scale) in screens {
+                    let screen = signature(width, height, scale);
+                    let available = settings_available_height(screen);
+                    let chosen_width = adapt_settings_layout(&window, screen, 720.0);
+                    let required = window.get_required_settings_height();
+                    let context = format!("{locale:?}/{} {width}x{height}@{scale}", status.name());
+                    if baseline.ceil() <= available.floor() {
+                        assert!(
+                            !window.get_two_column() && !window.get_about_features_collapsed(),
+                            "{context}: a work area that fits keeps today's design"
+                        );
+                        assert_eq!(required, baseline, "{context}");
+                        assert_eq!(chosen_width, 720.0, "{context}");
+                    }
+                    if window.get_two_column() {
+                        assert!(chosen_width >= TWO_COLUMN_MIN_WINDOW_WIDTH, "{context}");
+                        assert!(chosen_width <= settings_available_width(screen) + 0.5);
+                    } else {
+                        assert_eq!(chosen_width, 720.0, "{context}");
+                    }
+                    // Back to the big screen: exactly the baseline again.
+                    let back = adapt_settings_layout(&window, signature(3840, 2160, 2.0), 720.0);
+                    assert_eq!(back, 720.0, "{context}: transition back");
+                    assert!(!window.get_two_column() && !window.get_about_features_collapsed());
+                    assert_eq!(window.get_required_settings_height(), baseline, "{context}");
+                }
+            }
+        }
+        // Element bounds in every chosen mode, every tab, every state.
+        for (width, height, scale) in [
+            (1366, 768, 1.0),
+            (1366, 768, 1.25),
+            (1920, 1080, 1.25),
+            (1920, 1080, 1.0),
+        ] {
+            let screen = signature(width, height, scale);
+            for locale in [Locale::Uk] {
+                update_settings_window(
+                    &window,
+                    &AppSettings::default(),
+                    locale,
+                    false,
+                    &adapter::UiSnapshot::unavailable(),
+                    now_unix(),
+                );
+                for status in AboutPreviewStatus::ALL {
+                    // Bounds on representative states only (the full
+                    // 20-state sweep of the two-column layout is
+                    // `two_column_layout_measurements_and_bounds`).
+                    if !matches!(
+                        status.name(),
+                        "idle"
+                            | "available-ready"
+                            | "invitation"
+                            | "downloading"
+                            | "failed-install-unconfirmed"
+                    ) {
+                        continue;
+                    }
+                    apply_preview(&window, locale, Distribution::GitHubInstaller, status);
+                    let chosen_width = adapt_settings_layout(&window, screen, 720.0);
+                    let fitted = fit_window_to_content_at(&window, chosen_width);
+                    for tab in [0, 1, 2] {
+                        window.invoke_select_settings_tab(tab);
+                        settle_layout(&window);
+                        let context = format!(
+                            "{locale:?}/{} {width}x{height}@{scale} tab {tab} two={} collapsed={}",
+                            status.name(),
+                            window.get_two_column(),
+                            window.get_about_features_collapsed()
+                        );
+                        assert_eq!(window.get_settings_scroll_max_extent(), 0.0, "{context}");
+                        assert_elements_inside_window(&window, &context);
+                    }
+                    let _ = fitted;
+                }
+            }
+        }
+        // Report the matrix for the worst state (printed as QA_LAYOUT).
+        for (width, height, scale) in screens {
+            let screen = signature(width, height, scale);
+            let available = settings_available_height(screen).floor();
+            let mut worst = 0.0_f32;
+            let mut modes = std::collections::BTreeMap::<String, usize>::new();
+            for locale in [Locale::Uk, Locale::Ru] {
+                update_settings_window(
+                    &window,
+                    &AppSettings::default(),
+                    locale,
+                    false,
+                    &adapter::UiSnapshot::unavailable(),
+                    now_unix(),
+                );
+                for status in AboutPreviewStatus::ALL {
+                    apply_preview(&window, locale, Distribution::GitHubInstaller, status);
+                    let chosen_width = adapt_settings_layout(&window, screen, 720.0);
+                    window
+                        .window()
+                        .set_size(slint::LogicalSize::new(chosen_width, 700.0));
+                    settle_layout(&window);
+                    worst = worst.max(window.get_required_settings_height().ceil());
+                    let key = format!(
+                        "{}{}",
+                        if window.get_two_column() {
+                            "two"
+                        } else {
+                            "single"
+                        },
+                        if window.get_about_features_collapsed() {
+                            "+collapsed"
+                        } else {
+                            ""
+                        }
+                    );
+                    *modes.entry(key).or_default() += 1;
+                }
+            }
+            eprintln!(
+                "QA_LAYOUT {width}x{height}@{scale}: logical {:.0}x{:.0} available_h={available:.0} modes={modes:?} worst_required={worst:.0} {}",
+                settings_available_width(screen),
+                available,
+                if worst <= available {
+                    "FITS".to_string()
+                } else {
+                    format!("STILL HIDDEN {:.0}px", worst - available)
+                }
+            );
+        }
+    }
+
+    /// Card and row heights at the smallest work area width (printed as
+    /// `QA_ROWS`), the input of the inner-page proposal.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn settings_row_heights_for_the_inner_page_proposal() {
+        use i_slint_backend_testing::ElementHandle;
+        i_slint_backend_testing::init_no_event_loop();
+        let window = SettingsWindow::new().unwrap();
+        for locale in [Locale::Uk, Locale::En] {
+            update_settings_window(
+                &window,
+                &AppSettings::default(),
+                locale,
+                false,
+                &adapter::UiSnapshot::unavailable(),
+                now_unix(),
+            );
+            apply_preview(
+                &window,
+                locale,
+                Distribution::GitHubInstaller,
+                AboutPreviewStatus::Idle,
+            );
+            fit_window_to_content_at(&window, 879.0);
+            for tab in [0, 1, 2] {
+                window.invoke_select_settings_tab(tab);
+                settle_layout(&window);
+                let mut line = String::new();
+                for element in ElementHandle::find_by_element_type_name(&window, "Card") {
+                    if element.size().height <= 0.0 || element.computed_opacity() <= 0.0 {
+                        continue;
+                    }
+                    line.push_str(&format!(
+                        " card@{:.0}={:.0}",
+                        element.absolute_position().y,
+                        element.size().height
+                    ));
+                }
+                eprintln!("QA_ROWS {locale:?} tab{tab} (width 879):{line}");
+            }
+        }
+    }
+
+    /// The three themes in the two-column layout: same bounds, no overflow.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn two_column_layout_holds_in_every_theme() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = SettingsWindow::new().unwrap();
+        window.set_two_column(true);
+        update_settings_window(
+            &window,
+            &AppSettings::default(),
+            Locale::Ru,
+            false,
+            &adapter::UiSnapshot::unavailable(),
+            now_unix(),
+        );
+        for kind in 0..3 {
+            window.set_theme_kind(kind);
+            window.invoke_apply_theme_palette();
+            for status in [
+                AboutPreviewStatus::AvailableReady,
+                AboutPreviewStatus::Invitation,
+            ] {
+                apply_preview(&window, Locale::Ru, Distribution::GitHubInstaller, status);
+                fit_window_to_content_at(&window, 1040.0);
+                for tab in [0, 1, 2] {
+                    window.invoke_select_settings_tab(tab);
+                    settle_layout(&window);
+                    let context = format!("theme {kind} {} tab {tab}", status.name());
+                    assert_eq!(window.get_settings_scroll_max_extent(), 0.0, "{context}");
+                    assert_elements_inside_window(&window, &context);
+                }
+            }
+        }
+    }
+
+    /// Block heights used by the proposal for the smallest work areas
+    /// (printed as `QA_BLOCKS`, single column at the default width).
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn settings_block_heights_for_the_inner_page_proposal() {
+        use i_slint_backend_testing::ElementHandle;
+        i_slint_backend_testing::init_no_event_loop();
+        let window = SettingsWindow::new().unwrap();
+        update_settings_window(
+            &window,
+            &AppSettings::default(),
+            Locale::Uk,
+            false,
+            &adapter::UiSnapshot::unavailable(),
+            now_unix(),
+        );
+        apply_preview(
+            &window,
+            Locale::Uk,
+            Distribution::GitHubInstaller,
+            AboutPreviewStatus::Idle,
+        );
+        fit_window_to_content(&window);
+        let mut line = String::new();
+        for id in [
+            "SettingsWindow::general-a",
+            "SettingsWindow::general-b",
+            "SettingsWindow::notifications-a",
+            "SettingsWindow::notifications-b",
+            "SettingsWindow::about-a",
+            "SettingsWindow::about-b",
+        ] {
+            window.invoke_select_settings_tab(if id.contains("notifications") {
+                1
+            } else if id.contains("about") {
+                2
+            } else {
+                0
+            });
+            settle_layout(&window);
+            let height = ElementHandle::find_by_element_id(&window, id)
+                .next()
+                .map_or(-1.0, |e| e.size().height);
+            line.push_str(&format!(
+                " {}={height:.0}",
+                id.trim_start_matches("SettingsWindow::")
+            ));
+        }
+        eprintln!(
+            "QA_BLOCKS{line} page_top_pad={} page_bottom_pad={}",
+            window.get_settings_about_top_padding(),
+            window.get_settings_about_bottom_padding()
+        );
     }
 
     /// Adaptive About: the features card collapses only when the expanded
