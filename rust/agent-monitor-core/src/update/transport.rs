@@ -216,12 +216,21 @@ impl CancelFlag {
     }
 }
 
-/// Per-operation limits the adapter applies to its own blocking calls.
-#[derive(Debug, Clone, Copy)]
+/// What the adapter must enforce for **one hop**, including while it blocks.
+///
+/// The core also checks these between reads, but a blocking call (for example
+/// waiting for response headers) can only be interrupted by the adapter, so
+/// every adapter must honour `total` and `cancel` itself and must release its
+/// resources (connection, child process) when either fires.
+#[derive(Debug, Clone)]
 pub struct Timeouts {
     pub connect: Duration,
     /// Longest wait for one send, one header block or one read.
     pub read: Duration,
+    /// What is left of the overall budget (headers and body of this hop).
+    pub total: Duration,
+    /// Raised by the user; must stop a blocked call promptly.
+    pub cancel: CancelFlag,
 }
 
 /// One answer of one hop. A redirect is reported, never followed.
@@ -284,14 +293,20 @@ impl<'a> Fetcher<'a> {
         sink: &mut dyn FnMut(&[u8]) -> Result<(), TransportError>,
     ) -> Result<u64, TransportError> {
         let started = self.clock.monotonic();
-        let timeouts = Timeouts {
-            connect: limits.stall,
-            read: limits.stall,
-        };
         let mut current = url.clone();
         let mut response = None;
         for _ in 0..=MAX_REDIRECTS {
             self.check(started, limits)?;
+            // Every hop gets only what is left of the budget.
+            let remaining = limits
+                .budget
+                .saturating_sub(self.clock.monotonic().saturating_sub(started));
+            let timeouts = Timeouts {
+                connect: limits.stall.min(remaining),
+                read: limits.stall.min(remaining),
+                total: remaining,
+                cancel: self.cancel.clone(),
+            };
             let answer = self.transport.fetch(&current, &timeouts)?;
             match answer.status {
                 200 => {
@@ -429,10 +444,14 @@ pub(super) mod mock {
     pub struct MockTransport {
         routes: Mutex<HashMap<String, Route>>,
         pub requests: Mutex<Vec<String>>,
+        /// The total budget passed with each request (seconds).
+        pub budgets: Mutex<Vec<Duration>>,
         /// Bytes delivered per `read` call.
         pub chunk: usize,
         /// Called before each body read with the bytes delivered so far.
         pub on_read: Option<ReadHook>,
+        /// Every request (hop) takes this long on the given clock.
+        pub hop_cost: Option<(Arc<crate::update::clock::ManualClock>, Duration)>,
     }
 
     impl MockTransport {
@@ -486,8 +505,12 @@ pub(super) mod mock {
     }
 
     impl Transport for MockTransport {
-        fn fetch(&self, url: &UpdateUrl, _: &Timeouts) -> Result<Response, TransportError> {
+        fn fetch(&self, url: &UpdateUrl, timeouts: &Timeouts) -> Result<Response, TransportError> {
             self.requests.lock().unwrap().push(url.as_str().to_string());
+            self.budgets.lock().unwrap().push(timeouts.total);
+            if let Some((clock, cost)) = &self.hop_cost {
+                clock.advance(*cost);
+            }
             let routes = self.routes.lock().unwrap();
             match routes.get(url.as_str()) {
                 None => Err(TransportError::Offline),
@@ -856,6 +879,36 @@ mod tests {
             fetcher.get_bytes(&doc_url(), &wide),
             Err(TransportError::Timeout)
         );
+    }
+
+    #[test]
+    fn every_hop_gets_only_what_is_left_of_the_budget() {
+        let clock = Arc::new(ManualClock::new(0));
+        let mut transport = MockTransport::new()
+            .route(DOC, Route::redirect(CDN))
+            .route(CDN, Route::ok(b"x"));
+        transport.hop_cost = Some((Arc::clone(&clock), Duration::from_secs(8)));
+        let cancel = CancelFlag::new();
+        let fetcher = Fetcher::new(&transport, clock.as_ref(), &cancel);
+        fetcher.get_bytes(&doc_url(), &limits()).unwrap();
+        let budgets = transport.budgets.lock().unwrap().clone();
+        assert_eq!(
+            budgets,
+            vec![Duration::from_secs(20), Duration::from_secs(12)]
+        );
+
+        // Slow hops exhaust the budget: the next hop is never requested.
+        let clock = Arc::new(ManualClock::new(0));
+        let mut transport = MockTransport::new()
+            .route(DOC, Route::redirect(CDN))
+            .route(CDN, Route::ok(b"x"));
+        transport.hop_cost = Some((Arc::clone(&clock), Duration::from_secs(25)));
+        let fetcher = Fetcher::new(&transport, clock.as_ref(), &cancel);
+        assert_eq!(
+            fetcher.get_bytes(&doc_url(), &limits()),
+            Err(TransportError::Timeout)
+        );
+        assert_eq!(transport.requested(), vec![DOC.to_string()]);
     }
 
     #[test]

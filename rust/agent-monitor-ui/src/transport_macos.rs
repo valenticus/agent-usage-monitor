@@ -11,7 +11,12 @@
 //!   reported, never followed (the core checks every target);
 //! * the URL is passed with `--url` as a single argument (no shell, so no
 //!   injection), it was validated by the core before;
-//! * connect timeout and a minimum speed (stall) limit from the core;
+//! * connect timeout, a minimum speed (stall) limit **and `--max-time` from the
+//!   remaining budget** of the core;
+//! * an **external hard deadline and cancellation**: a watchdog thread kills
+//!   the child at `total` (plus a short grace) or as soon as the cancel flag is
+//!   set, even while `read_head` is blocked on the header, and the child is
+//!   always killed and reaped when the response is dropped or fails;
 //! * no credentials, cookies or headers beyond `Accept` and a fixed
 //!   `User-Agent`; nothing about the user, the machine or the installed
 //!   version is sent.
@@ -24,33 +29,58 @@
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use agent_usage_monitor_core::update::{Response, Timeouts, Transport, TransportError, UpdateUrl};
 
 const MACOS_CURL: &str = "/usr/bin/curl";
 const MAX_HEAD_BYTES: usize = 16 * 1024;
 const MAX_HEAD_LINES: usize = 128;
+/// curl's own `--max-time` fires first; the watchdog is the hard backstop.
+const WATCHDOG_GRACE: Duration = Duration::from_millis(1500);
+const WATCHDOG_POLL: Duration = Duration::from_millis(20);
+
+type Launcher = Box<dyn Fn(&[String]) -> Command + Send + Sync>;
 
 pub struct CurlTransport {
-    curl: PathBuf,
+    launcher: Launcher,
 }
 
 impl CurlTransport {
     /// The system curl of macOS.
     pub fn system() -> Self {
+        Self::with_program(PathBuf::from(MACOS_CURL))
+    }
+
+    fn with_program(path: PathBuf) -> Self {
         CurlTransport {
-            curl: PathBuf::from(MACOS_CURL),
+            launcher: Box::new(move |args| {
+                let mut command = Command::new(&path);
+                command.args(args);
+                command
+            }),
         }
     }
 
+    /// A stand-in process for the watchdog tests (receives the real arguments).
     #[cfg(test)]
-    fn with_program(path: PathBuf) -> Self {
-        CurlTransport { curl: path }
+    fn with_command(launcher: impl Fn(&[String]) -> Command + Send + Sync + 'static) -> Self {
+        CurlTransport {
+            launcher: Box::new(launcher),
+        }
     }
 }
 
+/// Whole seconds, rounded up, at least one: curl cannot take less.
+fn ceil_seconds(duration: Duration) -> u64 {
+    (duration.as_secs() + u64::from(duration.subsec_nanos() > 0)).clamp(1, 24 * 3600)
+}
+
 pub(crate) fn arguments(url: &UpdateUrl, timeouts: &Timeouts) -> Vec<String> {
-    let seconds = |d: std::time::Duration| d.as_secs().clamp(1, 3600).to_string();
+    let seconds = |d: Duration| d.as_secs().clamp(1, 3600).to_string();
     vec![
         "-q".into(), // must stay first: ignore any curlrc
         "--silent".into(),
@@ -61,6 +91,9 @@ pub(crate) fn arguments(url: &UpdateUrl, timeouts: &Timeouts) -> Vec<String> {
         "--http1.1".into(),
         "--connect-timeout".into(),
         seconds(timeouts.connect),
+        // The whole transfer, from what is left of the core's budget.
+        "--max-time".into(),
+        ceil_seconds(timeouts.total).to_string(),
         "--speed-limit".into(),
         "1".into(),
         "--speed-time".into(),
@@ -158,18 +191,140 @@ pub(crate) fn read_head(reader: &mut impl BufRead) -> Result<Head, TransportErro
     }
 }
 
+const CAUSE_NONE: u8 = 0;
+const CAUSE_TIMEOUT: u8 = 1;
+const CAUSE_CANCELLED: u8 = 2;
+
+struct Shared {
+    child: Mutex<Child>,
+    done: AtomicBool,
+    cause: AtomicU8,
+}
+
+impl Shared {
+    fn kill(&self) {
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.kill();
+        }
+    }
+
+    /// Never blocks while holding the lock, so the watchdog can always kill.
+    fn try_status(&self) -> Option<std::process::ExitStatus> {
+        self.child
+            .lock()
+            .ok()
+            .and_then(|mut c| c.try_wait().ok().flatten())
+    }
+}
+
+/// Owns the child and the watchdog thread. Dropping it kills (if still
+/// running) and reaps the child and joins the watchdog.
+struct Guard {
+    shared: Arc<Shared>,
+    watchdog: Option<JoinHandle<()>>,
+}
+
+impl Guard {
+    fn start(child: Child, timeouts: &Timeouts) -> Guard {
+        let shared = Arc::new(Shared {
+            child: Mutex::new(child),
+            done: AtomicBool::new(false),
+            cause: AtomicU8::new(CAUSE_NONE),
+        });
+        let deadline = Instant::now() + timeouts.total + WATCHDOG_GRACE;
+        let cancel = timeouts.cancel.clone();
+        let watched = Arc::clone(&shared);
+        let watchdog = std::thread::spawn(move || {
+            loop {
+                if watched.done.load(Ordering::SeqCst) {
+                    return;
+                }
+                if cancel.is_cancelled() {
+                    watched.cause.store(CAUSE_CANCELLED, Ordering::SeqCst);
+                    watched.kill();
+                    return;
+                }
+                if Instant::now() >= deadline {
+                    watched.cause.store(CAUSE_TIMEOUT, Ordering::SeqCst);
+                    watched.kill();
+                    return;
+                }
+                std::thread::sleep(WATCHDOG_POLL);
+            }
+        });
+        Guard {
+            shared,
+            watchdog: Some(watchdog),
+        }
+    }
+
+    fn cause(&self) -> u8 {
+        self.shared.cause.load(Ordering::SeqCst)
+    }
+
+    /// Kills the child if it still runs and returns its exit status.
+    fn kill_and_wait(&self) -> Option<std::process::ExitStatus> {
+        self.shared.kill();
+        self.shared
+            .child
+            .lock()
+            .ok()
+            .and_then(|mut c| c.wait().ok())
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        self.shared.done.store(true, Ordering::SeqCst);
+        if self.shared.try_status().is_none() {
+            self.kill_and_wait();
+        }
+        if let Some(watchdog) = self.watchdog.take() {
+            let _ = watchdog.join();
+        }
+    }
+}
+
 struct Body {
     reader: BufReader<ChildStdout>,
-    child: Child,
+    guard: Guard,
     finished: bool,
+}
+
+impl Body {
+    /// What a failure of the child means, given why (if at all) we killed it.
+    fn killed_error(&self) -> Option<std::io::Error> {
+        match self.guard.cause() {
+            // The core sees the flag on its next check and reports Cancelled.
+            CAUSE_CANCELLED => Some(std::io::Error::from(std::io::ErrorKind::Interrupted)),
+            CAUSE_TIMEOUT => Some(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+            _ => None,
+        }
+    }
+
+    fn exit_status(&self) -> std::process::ExitStatus {
+        // The watchdog kills at the deadline, so this ends.
+        loop {
+            if let Some(status) = self.guard.shared.try_status() {
+                return status;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 }
 
 impl Read for Body {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.reader.read(buf)?;
+        let n = match self.reader.read(buf) {
+            Ok(n) => n,
+            Err(error) => return Err(self.killed_error().unwrap_or(error)),
+        };
         if n == 0 && !self.finished {
             self.finished = true;
-            let status = self.child.wait()?;
+            let status = self.exit_status();
+            if let Some(error) = self.killed_error() {
+                return Err(error);
+            }
             if !status.success() {
                 let kind = match map_exit_code(status.code()) {
                     TransportError::Timeout => std::io::ErrorKind::TimedOut,
@@ -182,26 +337,25 @@ impl Read for Body {
     }
 }
 
-impl Drop for Body {
-    fn drop(&mut self) {
-        if !self.finished {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-}
-
 impl Transport for CurlTransport {
     fn fetch(&self, url: &UpdateUrl, timeouts: &Timeouts) -> Result<Response, TransportError> {
-        let mut child = Command::new(&self.curl)
-            .args(arguments(url, timeouts))
+        if timeouts.cancel.is_cancelled() {
+            return Err(TransportError::Cancelled);
+        }
+        let mut child = (self.launcher)(&arguments(url, timeouts))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| TransportError::Offline)?;
-        let stdout = child.stdout.take().ok_or(TransportError::Offline)?;
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(TransportError::Offline);
+        };
+        let guard = Guard::start(child, timeouts);
         let mut reader = BufReader::new(stdout);
+        // The head read blocks; the watchdog ends it by killing the child.
         match read_head(&mut reader) {
             Ok(head) => Ok(Response {
                 status: head.status,
@@ -209,14 +363,23 @@ impl Transport for CurlTransport {
                 content_length: head.content_length,
                 body: Box::new(Body {
                     reader,
-                    child,
+                    guard,
                     finished: false,
                 }),
             }),
             Err(error) => {
+                match guard.cause() {
+                    CAUSE_CANCELLED => return Err(TransportError::Cancelled),
+                    CAUSE_TIMEOUT => return Err(TransportError::Timeout),
+                    _ => {}
+                }
                 // No usable answer: report curl's own verdict when it has one.
-                let _ = child.kill();
-                let status = child.wait().ok();
+                let status = guard.kill_and_wait();
+                match guard.cause() {
+                    CAUSE_CANCELLED => return Err(TransportError::Cancelled),
+                    CAUSE_TIMEOUT => return Err(TransportError::Timeout),
+                    _ => {}
+                }
                 let from_exit = status
                     .and_then(|s| s.code())
                     .map(|code| map_exit_code(Some(code)));
@@ -231,13 +394,11 @@ impl Transport for CurlTransport {
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_usage_monitor_core::update::TrustDocument;
+    use agent_usage_monitor_core::update::{CancelFlag, TrustDocument};
     use std::io::Cursor;
-    use std::time::Duration;
 
     fn head(text: &str) -> Result<Head, TransportError> {
         read_head(&mut Cursor::new(text.as_bytes()))
@@ -251,11 +412,15 @@ mod tests {
             &Timeouts {
                 connect: Duration::from_secs(20),
                 read: Duration::from_secs(30),
+                total: Duration::from_millis(7200),
+                cancel: CancelFlag::new(),
             },
         );
         assert_eq!(args[0], "-q", "no curlrc");
         let joined = args.join(" ");
         for required in [
+            // Rounded up from the remaining budget.
+            "--max-time 8",
             "--proto =https",
             "--tlsv1.2",
             "--http1.1",
@@ -338,6 +503,29 @@ mod tests {
     }
 
     #[test]
+    fn the_max_time_is_the_remaining_budget_rounded_up() {
+        let url = UpdateUrl::trust_document(TrustDocument::Manifest);
+        let max_time = |total: Duration| {
+            let args = arguments(
+                &url,
+                &Timeouts {
+                    connect: Duration::from_secs(5),
+                    read: Duration::from_secs(5),
+                    total,
+                    cancel: CancelFlag::new(),
+                },
+            );
+            let at = args.iter().position(|a| a == "--max-time").unwrap();
+            args[at + 1].clone()
+        };
+        assert_eq!(max_time(Duration::from_secs(20)), "20");
+        assert_eq!(max_time(Duration::from_millis(12_001)), "13");
+        assert_eq!(max_time(Duration::from_millis(1)), "1");
+        assert_eq!(max_time(Duration::ZERO), "1");
+        assert_eq!(max_time(Duration::from_secs(10 * 3600)), "36000");
+    }
+
+    #[test]
     fn curl_exit_codes_map_to_the_transport_vocabulary() {
         assert_eq!(map_exit_code(Some(28)), TransportError::Timeout);
         for code in [35, 51, 58, 60, 77, 83] {
@@ -374,6 +562,202 @@ mod tests {
             )
             .expect("download through curl");
         assert!(String::from_utf8(body).unwrap().contains(".exe"));
+    }
+
+    /// Deadline, cancellation and cleanup, with a stand-in process that behaves
+    /// like a stalled curl. Runs on every platform (PowerShell on Windows, `sh`
+    /// elsewhere), so the Windows CI job covers the same logic as the macOS one.
+    mod watchdog {
+        use super::*;
+        use agent_usage_monitor_core::update::{Fetcher, Limits, SystemClock};
+        use std::time::Instant;
+
+        /// Waits `delay` seconds, prints `output` (with real `\r\n`), then
+        /// stays alive for a minute, like a transfer that stalled.
+        fn sleeper(output: &str, delay: u32) -> Command {
+            #[cfg(windows)]
+            {
+                let text = output.replace("\r\n", "`r`n");
+                let script = format!(
+                    "Start-Sleep {delay}; [Console]::Out.Write(\"{text}\"); [Console]::Out.Flush(); Start-Sleep 60"
+                );
+                let mut command = Command::new("powershell");
+                command.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+                command
+            }
+            #[cfg(not(windows))]
+            {
+                let text = output.replace('\r', "\\r").replace('\n', "\\n");
+                let script = format!("sleep {delay}; printf '{text}'; exec sleep 60");
+                let mut command = Command::new("sh");
+                command.args(["-c", &script]);
+                command
+            }
+        }
+
+        fn limits(budget: Duration) -> Limits {
+            Limits {
+                max_bytes: 1024,
+                expected_len: None,
+                budget,
+                stall: Duration::from_secs(60),
+            }
+        }
+
+        const HEAD_AND_START: &str = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc";
+
+        fn fetch(
+            transport: &CurlTransport,
+            cancel: &CancelFlag,
+            budget: Duration,
+        ) -> (Result<Vec<u8>, TransportError>, Duration) {
+            let clock = SystemClock::new();
+            let started = Instant::now();
+            let result = Fetcher::new(transport, &clock, cancel).get_bytes(
+                &UpdateUrl::trust_document(TrustDocument::KeyStatus),
+                &limits(budget),
+            );
+            (result, started.elapsed())
+        }
+
+        #[test]
+        fn slow_headers_end_at_the_deadline() {
+            let transport = CurlTransport::with_command(|_| sleeper("", 0));
+            let (result, elapsed) = fetch(&transport, &CancelFlag::new(), Duration::from_secs(1));
+            assert_eq!(result.err(), Some(TransportError::Timeout));
+            assert!(elapsed < Duration::from_secs(20), "{elapsed:?}");
+        }
+
+        #[test]
+        fn a_transfer_that_hangs_in_the_body_ends_at_the_deadline() {
+            let transport = CurlTransport::with_command(|_| sleeper(HEAD_AND_START, 0));
+            let (result, elapsed) = fetch(&transport, &CancelFlag::new(), Duration::from_secs(2));
+            assert_eq!(result.err(), Some(TransportError::Timeout));
+            assert!(elapsed < Duration::from_secs(20), "{elapsed:?}");
+        }
+
+        #[test]
+        fn cancelling_while_the_header_is_being_read_stops_at_once() {
+            let transport = CurlTransport::with_command(|_| sleeper("", 0));
+            let cancel = CancelFlag::new();
+            let trigger = cancel.clone();
+            let canceller = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                trigger.cancel();
+            });
+            let (result, elapsed) = fetch(&transport, &cancel, Duration::from_secs(60));
+            canceller.join().unwrap();
+            assert_eq!(result.err(), Some(TransportError::Cancelled));
+            assert!(elapsed < Duration::from_secs(15), "{elapsed:?}");
+        }
+
+        #[test]
+        fn cancelling_in_the_middle_of_the_body_stops_at_once() {
+            let transport = CurlTransport::with_command(|_| sleeper(HEAD_AND_START, 0));
+            let cancel = CancelFlag::new();
+            let trigger = cancel.clone();
+            let canceller = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(2));
+                trigger.cancel();
+            });
+            let (result, elapsed) = fetch(&transport, &cancel, Duration::from_secs(60));
+            canceller.join().unwrap();
+            assert_eq!(result.err(), Some(TransportError::Cancelled));
+            assert!(elapsed < Duration::from_secs(20), "{elapsed:?}");
+        }
+
+        #[test]
+        fn a_cancelled_flag_starts_no_process_at_all() {
+            let started = Arc::new(AtomicBool::new(false));
+            let seen = Arc::clone(&started);
+            let transport = CurlTransport::with_command(move |_| {
+                seen.store(true, Ordering::SeqCst);
+                sleeper("", 0)
+            });
+            let cancel = CancelFlag::new();
+            cancel.cancel();
+            let (result, _) = fetch(&transport, &cancel, Duration::from_secs(30));
+            assert_eq!(result.err(), Some(TransportError::Cancelled));
+            assert!(!started.load(Ordering::SeqCst));
+        }
+
+        #[test]
+        fn every_redirect_hop_gets_only_what_is_left_of_the_budget() {
+            let max_times = Arc::new(Mutex::new(Vec::<u64>::new()));
+            let log = Arc::clone(&max_times);
+            let transport = CurlTransport::with_command(move |args| {
+                let at = args.iter().position(|a| a == "--max-time").unwrap();
+                log.lock().unwrap().push(args[at + 1].parse().unwrap());
+                if args
+                    .last()
+                    .unwrap()
+                    .contains("objects.githubusercontent.com")
+                {
+                    // The second hop stalls.
+                    sleeper("", 0)
+                } else {
+                    // The first answers after a second with a redirect.
+                    sleeper(
+                        "HTTP/1.1 302 Found\r\nLocation: https://objects.githubusercontent.com/a\r\n\r\n",
+                        1,
+                    )
+                }
+            });
+            let (result, elapsed) = fetch(&transport, &CancelFlag::new(), Duration::from_secs(5));
+            assert_eq!(result.err(), Some(TransportError::Timeout));
+            let times = max_times.lock().unwrap().clone();
+            assert_eq!(times.len(), 2, "{times:?}");
+            assert_eq!(times[0], 5);
+            assert!(times[1] < times[0], "the second hop got less: {times:?}");
+            // Total never exceeds the budget by more than the grace and slack.
+            assert!(elapsed < Duration::from_secs(20), "{elapsed:?}");
+        }
+
+        #[test]
+        fn dropping_the_guard_kills_and_reaps_the_child() {
+            let child = sleeper("", 0)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let timeouts = Timeouts {
+                connect: Duration::from_secs(5),
+                read: Duration::from_secs(5),
+                total: Duration::from_secs(60),
+                cancel: CancelFlag::new(),
+            };
+            let guard = Guard::start(child, &timeouts);
+            let shared = Arc::clone(&guard.shared);
+            assert!(shared.try_status().is_none(), "still running");
+            drop(guard);
+            assert!(shared.try_status().is_some(), "killed and reaped");
+        }
+
+        #[test]
+        fn the_watchdog_kills_the_child_when_the_flag_is_set() {
+            let child = sleeper("", 0)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let cancel = CancelFlag::new();
+            let timeouts = Timeouts {
+                connect: Duration::from_secs(5),
+                read: Duration::from_secs(5),
+                total: Duration::from_secs(60),
+                cancel: cancel.clone(),
+            };
+            let guard = Guard::start(child, &timeouts);
+            cancel.cancel();
+            let started = Instant::now();
+            while guard.shared.try_status().is_none() {
+                assert!(started.elapsed() < Duration::from_secs(10), "not killed");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(guard.cause(), CAUSE_CANCELLED);
+        }
     }
 
     /// The process handling is exercised with a fake `curl` script (POSIX only;

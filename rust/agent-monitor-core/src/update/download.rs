@@ -6,19 +6,23 @@
 //! the authorization chain (`AuthorizedArtifact` -> `PackageVerifier` ->
 //! `VerifiedPackage`). It adds no rule of its own except the order of steps:
 //!
-//! 1. a [`CheckPermit`] (consent, storage and channel gates) is required to
-//!    contact the release server at all;
+//! 1. a [`CheckPermit`] is required to contact the release server at all. It is
+//!    bound to one channel, single-use and short-lived, and the **current**
+//!    consent, storage, schedule and channel are read again when it is used;
 //! 2. the state is loaded from the store (fail closed), the statement is
 //!    verified against it, **persisted** with compare-and-swap, then the
-//!    manifest is verified and the resulting marks are persisted;
+//!    manifest is verified and the resulting marks are persisted. A lost state
+//!    is recovered only by a strictly newer signed statement;
 //! 3. a package is downloaded only for an [`AuthorizedArtifact`], streamed
-//!    into a `.part` file while size and SHA-256 are checked on the fly,
-//!    re-authorized against a freshly read state at the end, and only then
-//!    renamed to its final name. Every failure removes the partial file.
+//!    into an **exclusively created, held-open** part file (unique name, see
+//!    `secure_fs`), hashed on the fly, then **read back through the same
+//!    handle** and verified again against a freshly read state, and only then
+//!    published by a no-replace operation. Every failure removes our own part
+//!    file and nothing else.
 //!
 //! Nothing here extracts, starts or installs a package.
 
-use std::io::Write;
+use std::io::{Seek, Write};
 use std::time::Duration;
 
 use super::authorization::{
@@ -28,17 +32,18 @@ use super::channel::Channel;
 use super::clock::Clock;
 use super::consent::UpdateConsent;
 use super::manifest::MAX_MANIFEST_BYTES;
-use super::package::{PackageError, PackageVerifier};
+use super::package::{PackageError, PackageVerifier, verify_reader};
 use super::paths::{PathError, TransactionRoot, TxName};
 use super::policy::{CheckBlocked, StorageHealth, automatic_check_gate};
-use super::rollback::{OfferInputs, OfferRejected, evaluate_offer};
+use super::rollback::{OfferInputs, OfferRejected, TrustState, evaluate_offer};
+use super::secure_fs::{FsError, StagingDir};
 use super::store::{StoreError, TrustStore};
 use super::transport::{
     CancelFlag, Fetcher, Limits, Transport, TransportError, TrustDocument, UpdateUrl,
 };
 use super::trust::{
-    MAX_SIGNATURE_FILE_BYTES, MAX_STATUS_BYTES, TrustAnchors, TrustError, verify_key_status,
-    verify_manifest,
+    MAX_SIGNATURE_FILE_BYTES, MAX_STATUS_BYTES, TrustAnchors, TrustError, VerifiedKeyStatus,
+    verify_key_status, verify_manifest,
 };
 
 /// The four signed documents together must arrive within this budget.
@@ -47,36 +52,138 @@ pub const METADATA_BUDGET: Duration = Duration::from_secs(20);
 pub const STALL_LIMIT: Duration = Duration::from_secs(30);
 /// Overall budget of one package download.
 pub const DOWNLOAD_BUDGET: Duration = Duration::from_secs(60 * 60);
+/// A permit that is not used within this time is void.
+pub const PERMIT_TTL: Duration = Duration::from_secs(60);
 const STALE_RETRIES: usize = 3;
 
-/// Proof that the consent, storage and channel gates allowed contacting the
-/// release server. There is no other way to start a check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckMode {
+    /// Scheduled: consent, healthy storage and a due schedule are required.
+    Automatic,
+    /// Asked for by the user: no schedule or automatic-check consent.
+    Manual,
+}
+
+/// The conditions a check depends on, read **at the moment of use**.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Conditions {
+    pub consent: UpdateConsent,
+    pub storage: StorageHealth,
+    pub due: bool,
+    pub channel: Channel,
+}
+
+impl Conditions {
+    fn gate(&self, mode: CheckMode) -> Result<(), CheckBlocked> {
+        match mode {
+            CheckMode::Automatic => {
+                automatic_check_gate(self.consent, self.storage, self.due)?;
+                if !self.channel.may_contact_network() {
+                    return Err(CheckBlocked::Consent);
+                }
+            }
+            CheckMode::Manual => {
+                // Never in a demo/QA process, the Store build or an unknown
+                // channel.
+                if self.consent == UpdateConsent::NotApplicable
+                    || !self.channel.may_contact_network()
+                {
+                    return Err(CheckBlocked::Consent);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Where the live conditions come from (settings, process identity, schedule).
+/// Called again immediately before any request.
+pub trait ConditionSource {
+    fn conditions(&self) -> Conditions;
+}
+
+impl<F: Fn() -> Conditions> ConditionSource for F {
+    fn conditions(&self) -> Conditions {
+        self()
+    }
+}
+
+/// Proof that the gates allowed a check at the moment it was issued. It names
+/// **one channel**, can be used **once** (it is consumed by value and is
+/// neither `Clone` nor `Copy`) and expires after [`PERMIT_TTL`]. Using it
+/// re-reads the conditions, so a withdrawn consent, an unhealthy store, a
+/// schedule that is no longer due or a changed channel stops the check before
+/// any request.
+///
+/// ```compile_fail
+/// // Single use: the permit is moved by the first check.
+/// use agent_usage_monitor_core::update::*;
+/// fn twice(env: &UpdateEnv<'_>, permit: CheckPermit, src: &dyn ConditionSource) {
+///     let _ = check_for_update(env, permit, src, "0.5.0");
+///     let _ = check_for_update(env, permit, src, "0.5.0");
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use agent_usage_monitor_core::update::*;
+/// fn copy(permit: &CheckPermit) -> CheckPermit {
+///     permit.clone()
+/// }
+/// ```
+///
+/// ```compile_fail
+/// // No public constructor besides `issue`.
+/// use agent_usage_monitor_core::update::*;
+/// fn forge() -> CheckPermit {
+///     CheckPermit { mode: CheckMode::Manual }
+/// }
+/// ```
 #[derive(Debug)]
-pub struct CheckPermit(());
+pub struct CheckPermit {
+    mode: CheckMode,
+    channel: Channel,
+    issued: Duration,
+}
 
 impl CheckPermit {
-    /// An automatic (scheduled) check: consent, healthy storage, due schedule.
-    pub fn automatic(
-        consent: UpdateConsent,
-        storage: StorageHealth,
-        due: bool,
-        channel: Channel,
+    /// Issues a permit if `conditions` allow a check in `mode` right now.
+    pub fn issue(
+        mode: CheckMode,
+        conditions: &Conditions,
+        clock: &dyn Clock,
     ) -> Result<Self, CheckBlocked> {
-        automatic_check_gate(consent, storage, due)?;
-        if !channel.may_contact_network() {
-            return Err(CheckBlocked::Consent);
-        }
-        Ok(CheckPermit(()))
+        conditions.gate(mode)?;
+        Ok(CheckPermit {
+            mode,
+            channel: conditions.channel,
+            issued: clock.monotonic(),
+        })
     }
 
-    /// A check the user asked for. It does not need the automatic-check
-    /// consent, but never runs where the channel or the process forbids the
-    /// network (Store, unknown identity, demo/QA).
-    pub fn manual(consent: UpdateConsent, channel: Channel) -> Result<Self, CheckBlocked> {
-        if consent == UpdateConsent::NotApplicable || !channel.may_contact_network() {
-            return Err(CheckBlocked::Consent);
+    pub fn channel(&self) -> Channel {
+        self.channel
+    }
+
+    pub fn mode(&self) -> CheckMode {
+        self.mode
+    }
+
+    fn recheck(
+        mode: CheckMode,
+        channel: Channel,
+        issued: Duration,
+        source: &dyn ConditionSource,
+        clock: &dyn Clock,
+    ) -> Result<Channel, CheckError> {
+        if clock.monotonic().saturating_sub(issued) > PERMIT_TTL {
+            return Err(CheckError::PermitExpired);
         }
-        Ok(CheckPermit(()))
+        let now = source.conditions();
+        if now.channel != channel {
+            return Err(CheckError::ChannelChanged);
+        }
+        now.gate(mode).map_err(CheckError::Blocked)?;
+        Ok(channel)
     }
 }
 
@@ -95,6 +202,12 @@ pub enum CheckError {
     Trust(TrustError),
     Offer(OfferRejected),
     Store(StoreError),
+    /// The conditions no longer allow the check (re-read at use).
+    Blocked(CheckBlocked),
+    /// The permit was not used in time.
+    PermitExpired,
+    /// The channel is not the one the permit was issued for.
+    ChannelChanged,
 }
 
 impl std::fmt::Display for CheckError {
@@ -125,21 +238,34 @@ impl From<OfferRejected> for CheckError {
 
 impl From<StoreError> for CheckError {
     fn from(error: StoreError) -> Self {
-        CheckError::Store(error)
+        match error {
+            StoreError::Rejected(rejected) => CheckError::Offer(rejected),
+            other => CheckError::Store(other),
+        }
     }
 }
 
 /// Fetches and verifies the latest key-status and manifest and evaluates the
 /// offer for `installed`. The accepted statement and the resulting high-water
 /// marks are persisted before this returns.
+///
+/// The `permit` is consumed; `source` is read again before every attempt, and
+/// the check runs for the permit's own channel. A lost trust state
+/// ([`StoreError::Lost`]) is recovered here only by a strictly newer signed
+/// statement; the check then proceeds from the recovered state.
 pub fn check_for_update(
     env: &UpdateEnv<'_>,
-    _permit: &CheckPermit,
-    channel: Channel,
+    permit: CheckPermit,
+    source: &dyn ConditionSource,
     installed: &str,
 ) -> Result<AuthorizedOffer, CheckError> {
+    let (mode, channel, issued) = (permit.mode, permit.channel, permit.issued);
+
     let mut last = CheckError::Store(StoreError::Stale);
     for _ in 0..STALE_RETRIES {
+        // Before every attempt (and so before any request): the permit's age,
+        // its channel and the live consent, storage and schedule.
+        CheckPermit::recheck(mode, channel, issued, source, env.clock)?;
         match check_once(env, channel, installed) {
             // Another writer moved the store between read and write: start over
             // from the state it left (nothing was committed by this attempt
@@ -159,7 +285,12 @@ fn check_once(
     installed: &str,
 ) -> Result<AuthorizedOffer, CheckError> {
     // The store first: a damaged or unavailable store means no request at all.
-    let before = env.store.current(env.clock, channel)?;
+    // A lost one is the only case that proceeds, and only to recover.
+    let before = match env.store.current(env.clock, channel) {
+        Ok(current) => Some(current),
+        Err(StoreError::Lost { .. }) => None,
+        Err(other) => return Err(other.into()),
+    };
     let fetcher = Fetcher::new(env.transport, env.clock, env.cancel);
     let started = env.clock.monotonic();
     let small = |max: usize| {
@@ -179,10 +310,28 @@ fn check_once(
     let status_doc = get(TrustDocument::KeyStatus, MAX_STATUS_BYTES)?;
     let status_sig = get(TrustDocument::KeyStatusSignature, MAX_SIGNATURE_FILE_BYTES)?;
     let now = env.clock.now_unix();
-    let status = verify_key_status(&status_doc, &status_sig, env.anchors, now, before.state())?;
-    // Persist the accepted statement whatever the offer decision will be.
-    let after_status = before.state().accept_status(&status, now)?;
-    env.store.commit(before.generation(), &after_status)?;
+    let status: VerifiedKeyStatus = match &before {
+        Some(before) => {
+            let status =
+                verify_key_status(&status_doc, &status_sig, env.anchors, now, before.state())?;
+            // Persist the accepted statement whatever the offer decision is.
+            env.store.accept_status(before, &status)?;
+            status
+        }
+        None => {
+            // Lost state: the statement must verify like a first one and be
+            // strictly newer than the lost state's; the store enforces that.
+            let status = verify_key_status(
+                &status_doc,
+                &status_sig,
+                env.anchors,
+                now,
+                &TrustState::default(),
+            )?;
+            env.store.recover(&status, now)?;
+            status
+        }
+    };
 
     let manifest_doc = get(TrustDocument::Manifest, MAX_MANIFEST_BYTES)?;
     let manifest_sig = get(TrustDocument::ManifestSignature, MAX_SIGNATURE_FILE_BYTES)?;
@@ -198,7 +347,7 @@ fn check_once(
         state: base.state(),
         now_unix: now,
     })?;
-    env.store.commit(base.generation(), offer.next_state())?;
+    env.store.record_offer(&base, &offer)?;
     Ok(offer)
 }
 
@@ -218,8 +367,10 @@ pub enum DownloadError {
     Package(PackageError),
     Store(StoreError),
     Path(PathError),
-    /// The final file already exists; nothing is overwritten.
+    /// The final name already exists; nothing is overwritten.
     AlreadyExists,
+    /// The staging file system refused (link, replaced part, ...).
+    Fs(FsError),
     Io(std::io::ErrorKind),
 }
 
@@ -243,6 +394,15 @@ impl From<StoreError> for DownloadError {
     }
 }
 
+impl From<FsError> for DownloadError {
+    fn from(error: FsError) -> Self {
+        match error {
+            FsError::AlreadyExists => DownloadError::AlreadyExists,
+            other => DownloadError::Fs(other),
+        }
+    }
+}
+
 impl From<PackageError> for DownloadError {
     fn from(error: PackageError) -> Self {
         match error {
@@ -252,13 +412,51 @@ impl From<PackageError> for DownloadError {
     }
 }
 
+/// `<final>.<128 random bits>.part`: never a name another process or an earlier
+/// attempt could be using, so a part file is never adopted or removed by name.
+fn unique_part_name(final_name: &TxName) -> Result<TxName, DownloadError> {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut parts = [0u64; 2];
+    for (index, part) in parts.iter_mut().enumerate() {
+        // Each `RandomState` has its own random keys.
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(count);
+        hasher.write_u128(nanos);
+        hasher.write_u32(std::process::id());
+        hasher.write_usize(index);
+        *part = hasher.finish();
+    }
+    TxName::new(&format!(
+        "{}.{:016x}{:016x}.part",
+        final_name.as_str(),
+        parts[0],
+        parts[1]
+    ))
+    .map_err(DownloadError::Path)
+}
+
 /// Downloads `artifact` into `root/<final_name>`.
 ///
 /// Only an [`AuthorizedArtifact`] starts it; the authorization is checked
 /// against a fresh state before the first byte and again after the last one.
-/// The data is written to `<final_name>.part`, hashed on the fly and renamed
-/// only after every check passed. On any error (including cancellation) the
-/// partial file is removed. The package is neither opened nor executed.
+///
+/// The data goes into a part file that this call **created exclusively** under
+/// a unique name and keeps **open** until it is published or discarded: the
+/// object that is written is the object that is hashed again (read back through
+/// the same handle) and the object that is published, so replacing the part
+/// name by path cannot substitute different bytes. The folder is held as a
+/// verified directory handle (no link or junction on the way). Publication
+/// never replaces an existing file. On any error (including cancellation) only
+/// our own part object is removed; a foreign file is never touched. The package
+/// is neither opened nor executed.
 pub fn download_package(
     env: &UpdateEnv<'_>,
     channel: Channel,
@@ -267,46 +465,36 @@ pub fn download_package(
     final_name: &TxName,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<VerifiedPackage, DownloadError> {
-    let part_name =
-        TxName::new(&format!("{}.part", final_name.as_str())).map_err(DownloadError::Path)?;
-    let final_path = root
-        .resolve_checked(final_name)
-        .map_err(DownloadError::Path)?;
-    let part_path = root
-        .resolve_checked(&part_name)
-        .map_err(DownloadError::Path)?;
-    if std::fs::symlink_metadata(final_path.as_path()).is_ok() {
+    let staging = StagingDir::open(root)?;
+    if staging.exists(final_name)? {
         return Err(DownloadError::AlreadyExists);
-    }
-    // A leftover from an interrupted attempt is not adopted: it is removed.
-    match std::fs::remove_file(part_path.as_path()) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(DownloadError::Io(error.kind())),
     }
     // Check the authorization before creating anything.
     let start = env.store.current(env.clock, channel)?;
     let verifier = PackageVerifier::new(artifact, &start).map_err(DownloadError::Authorization)?;
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(part_path.as_path())
-        .map_err(|error| DownloadError::Io(error.kind()))?;
+    let mut part = staging.create_part(&unique_part_name(final_name)?)?;
 
-    let result =
-        download_into(env, channel, artifact, verifier, file, on_progress).and_then(|verified| {
-            // The rename never replaces an existing file.
-            if std::fs::symlink_metadata(final_path.as_path()).is_ok() {
-                return Err(DownloadError::AlreadyExists);
-            }
-            std::fs::rename(part_path.as_path(), final_path.as_path())
-                .map_err(|error| DownloadError::Io(error.kind()))?;
-            Ok(verified)
-        });
-    if result.is_err() {
-        let _ = std::fs::remove_file(part_path.as_path());
-    }
-    result
+    // Streaming verification (size and hash on the fly).
+    download_into(
+        env,
+        channel,
+        artifact,
+        verifier,
+        part.file_mut(),
+        on_progress,
+    )?;
+
+    // The same file object, read back: what is on disk is what is authorized.
+    let file = part.file_mut();
+    file.sync_all()
+        .map_err(|error| DownloadError::Io(error.kind()))?;
+    file.rewind()
+        .map_err(|error| DownloadError::Io(error.kind()))?;
+    let end = env.store.current(env.clock, channel)?;
+    let verified = verify_reader(artifact, &end, &mut *file)?;
+
+    part.publish(final_name)?;
+    Ok(verified)
 }
 
 /// The streaming core, independent of the file system (tests use writers that
@@ -436,8 +624,44 @@ mod tests {
         }
     }
 
-    fn permit() -> CheckPermit {
-        CheckPermit::manual(UpdateConsent::Enabled, WIN).unwrap()
+    fn conditions(channel: Channel) -> Conditions {
+        Conditions {
+            consent: UpdateConsent::Enabled,
+            storage: StorageHealth::Writable,
+            due: true,
+            channel,
+        }
+    }
+
+    fn src() -> impl Fn() -> Conditions {
+        || conditions(WIN)
+    }
+
+    fn manual_permit(f: &Fixture) -> CheckPermit {
+        CheckPermit::issue(CheckMode::Manual, &conditions(WIN), f.clock.as_ref()).unwrap()
+    }
+
+    fn check_with(
+        env: &UpdateEnv<'_>,
+        f: &Fixture,
+        source: &dyn ConditionSource,
+    ) -> Result<AuthorizedOffer, CheckError> {
+        check_for_update(env, manual_permit(f), source, "0.5.0")
+    }
+
+    fn check(f: &Fixture, transport: &MockTransport) -> Result<AuthorizedOffer, CheckError> {
+        check_with(&f.env(transport), f, &src())
+    }
+
+    /// Accepts the key-status statement `id` through the typed API.
+    fn accept(f: &Fixture, id: u64) {
+        let mut value = status_value();
+        value["statement_id"] = json!(id);
+        let (doc, sig) = signed_status(&value);
+        let base = f.store.current(f.clock.as_ref(), WIN).unwrap();
+        let status =
+            verify_key_status(&doc, &sig, &anchors(), f.clock.now_unix(), base.state()).unwrap();
+        f.store.accept_status(&base, &status).unwrap();
     }
 
     fn name() -> TxName {
@@ -446,68 +670,130 @@ mod tests {
 
     fn offer_for_release(f: &Fixture, id: u64) -> AuthorizedOffer {
         let transport = release_routes(MockTransport::new(), id);
-        check_for_update(&f.env(&transport), &permit(), WIN, "0.5.0").unwrap()
+        check(f, &transport).unwrap()
     }
 
     // ----------------------------------------------------------------- gates
 
     #[test]
-    fn the_permit_needs_consent_storage_schedule_and_a_network_channel() {
-        let ok = |c, s, d, ch| CheckPermit::automatic(c, s, d, ch).is_ok();
-        assert!(ok(
-            UpdateConsent::Enabled,
-            StorageHealth::Writable,
-            true,
-            WIN
-        ));
+    fn a_permit_needs_consent_storage_schedule_and_a_network_channel() {
+        let clock = ManualClock::new(NOW);
+        let auto = |c: Conditions| CheckPermit::issue(CheckMode::Automatic, &c, &clock).is_ok();
+        let base = conditions(WIN);
+        assert!(auto(base));
         for consent in [
             UpdateConsent::Disabled,
             UpdateConsent::NeedsInvitation,
             UpdateConsent::NotApplicable,
         ] {
-            assert!(
-                !ok(consent, StorageHealth::Writable, true, WIN),
-                "{consent:?}"
-            );
+            assert!(!auto(Conditions { consent, ..base }), "{consent:?}");
         }
         for storage in [
             StorageHealth::Unavailable,
             StorageHealth::Corrupt,
             StorageHealth::NotWritable,
         ] {
-            assert!(
-                !ok(UpdateConsent::Enabled, storage, true, WIN),
-                "{storage:?}"
-            );
+            assert!(!auto(Conditions { storage, ..base }), "{storage:?}");
         }
-        assert!(!ok(
-            UpdateConsent::Enabled,
-            StorageHealth::Writable,
-            false,
-            WIN
-        ));
+        assert!(!auto(Conditions { due: false, ..base }));
         for channel in [Channel::Msix, Channel::Unknown] {
-            assert!(!ok(
-                UpdateConsent::Enabled,
-                StorageHealth::Writable,
-                true,
-                channel
-            ));
-            assert!(CheckPermit::manual(UpdateConsent::Enabled, channel).is_err());
+            let c = Conditions { channel, ..base };
+            assert!(!auto(c), "{channel:?}");
+            assert!(CheckPermit::issue(CheckMode::Manual, &c, &clock).is_err());
         }
         // A user-initiated check works without the automatic consent but not
         // in a demo/QA process.
-        assert!(CheckPermit::manual(UpdateConsent::Disabled, WIN).is_ok());
-        assert!(CheckPermit::manual(UpdateConsent::NotApplicable, WIN).is_err());
+        let manual = |consent| {
+            CheckPermit::issue(CheckMode::Manual, &Conditions { consent, ..base }, &clock).is_ok()
+        };
+        assert!(manual(UpdateConsent::Disabled));
+        assert!(!manual(UpdateConsent::NotApplicable));
     }
 
+    #[test]
+    fn an_expired_permit_causes_no_request() {
+        let f = fixture();
+        let transport = release_routes(MockTransport::new(), 5);
+        let permit = manual_permit(&f);
+        f.clock.advance(PERMIT_TTL + Duration::from_secs(1));
+        let result = check_for_update(&f.env(&transport), permit, &src(), "0.5.0");
+        assert_eq!(result.err(), Some(CheckError::PermitExpired));
+        assert!(transport.requested().is_empty());
+        assert_eq!(f.store.load().unwrap().generation, 0);
+        // A permit used in time works.
+        let permit = manual_permit(&f);
+        f.clock.advance(PERMIT_TTL);
+        assert!(check_for_update(&f.env(&transport), permit, &src(), "0.5.0").is_ok());
+    }
+
+    #[test]
+    fn a_withdrawn_condition_stops_the_check_before_any_request() {
+        let f = fixture();
+        let transport = release_routes(MockTransport::new(), 5);
+        let auto = |f: &Fixture| {
+            CheckPermit::issue(CheckMode::Automatic, &conditions(WIN), f.clock.as_ref()).unwrap()
+        };
+        let cases: Vec<(Conditions, CheckError)> = vec![
+            (
+                Conditions {
+                    consent: UpdateConsent::Disabled,
+                    ..conditions(WIN)
+                },
+                CheckError::Blocked(CheckBlocked::Consent),
+            ),
+            (
+                Conditions {
+                    storage: StorageHealth::Corrupt,
+                    ..conditions(WIN)
+                },
+                CheckError::Blocked(CheckBlocked::Storage(StorageHealth::Corrupt)),
+            ),
+            (
+                Conditions {
+                    due: false,
+                    ..conditions(WIN)
+                },
+                CheckError::Blocked(CheckBlocked::NotDue),
+            ),
+            (conditions(Channel::Msix), CheckError::ChannelChanged),
+            (
+                conditions(Channel::WindowsPortable),
+                CheckError::ChannelChanged,
+            ),
+        ];
+        for (now, expected) in cases {
+            let source = move || now;
+            let result = check_for_update(&f.env(&transport), auto(&f), &source, "0.5.0");
+            assert_eq!(result.err(), Some(expected));
+        }
+        assert!(transport.requested().is_empty());
+        assert_eq!(f.store.load().unwrap().generation, 0);
+    }
+
+    #[test]
+    fn the_check_runs_for_the_channel_of_the_permit_not_a_hard_coded_one() {
+        let f = fixture();
+        let transport = release_routes(MockTransport::new(), 5);
+        let portable = Channel::WindowsPortable;
+        let permit =
+            CheckPermit::issue(CheckMode::Manual, &conditions(portable), f.clock.as_ref()).unwrap();
+        assert_eq!(permit.channel(), portable);
+        let source = || conditions(portable);
+        let offer = check_for_update(&f.env(&transport), permit, &source, "0.5.0").unwrap();
+        // The offer is bound to the permit's channel: it authorizes nothing for
+        // the installer channel.
+        let for_portable = f.store.current(f.clock.as_ref(), portable).unwrap();
+        let for_installer = f.store.current(f.clock.as_ref(), WIN).unwrap();
+        assert!(offer.authorize_artifact(&for_portable).is_ok());
+        assert!(offer.authorize_artifact(&for_installer).is_err());
+    }
     // ----------------------------------------------------------------- check
 
     #[test]
     fn a_check_verifies_persists_and_returns_the_offer() {
         let f = fixture();
         let transport = release_routes(MockTransport::new(), 5);
-        let offer = check_for_update(&f.env(&transport), &permit(), WIN, "0.5.0").unwrap();
+        let offer = check(&f, &transport).unwrap();
         assert_eq!(offer.target().to_string(), "0.5.1");
         // Statement first, marks second: two committed generations.
         let loaded = f.store.load().unwrap();
@@ -547,7 +833,7 @@ mod tests {
             cancel: &f.cancel,
             anchors: &f.anchors,
         };
-        let result = check_for_update(&env, &permit(), WIN, "0.5.0");
+        let result = check_with(&env, &f, &src());
         assert!(matches!(result, Err(CheckError::Trust(_))), "{result:?}");
         // Nothing moved backwards.
         assert_eq!(reopened.load().unwrap().state.statement_id, 6);
@@ -559,7 +845,7 @@ mod tests {
         let transport = release_routes(MockTransport::new(), 5);
         // Past the statement's validity.
         f.clock.advance(Duration::from_secs(101 * 86_400));
-        let result = check_for_update(&f.env(&transport), &permit(), WIN, "0.5.0");
+        let result = check(&f, &transport);
         assert_eq!(
             result.err(),
             Some(CheckError::Trust(TrustError::StatusExpired))
@@ -572,7 +858,7 @@ mod tests {
         let transport = release_routes(MockTransport::new(), 5)
             .route(&url(TrustDocument::Manifest), Route::ok(&tampered))
             .route(&url(TrustDocument::ManifestSignature), Route::ok(&msig));
-        let result = check_for_update(&f.env(&transport), &permit(), WIN, "0.5.0");
+        let result = check(&f, &transport);
         assert!(matches!(result, Err(CheckError::Trust(_))), "{result:?}");
         // The statement was accepted, but no marks of the bad manifest exist.
         assert_eq!(f.store.load().unwrap().state.sequence_high, 0);
@@ -589,13 +875,13 @@ mod tests {
             let f = fixture();
             let transport = release_routes(MockTransport::new(), 5)
                 .route(&url(TrustDocument::Manifest), Route::Fail(error.clone()));
-            let result = check_for_update(&f.env(&transport), &permit(), WIN, "0.5.0");
+            let result = check(&f, &transport);
             assert_eq!(result.err(), Some(CheckError::Transport(error)));
         }
         // Everything offline: nothing is stored.
         let f = fixture();
         let transport = MockTransport::new();
-        let result = check_for_update(&f.env(&transport), &permit(), WIN, "0.5.0");
+        let result = check(&f, &transport);
         assert_eq!(
             result.err(),
             Some(CheckError::Transport(TransportError::Offline))
@@ -610,7 +896,7 @@ mod tests {
         let transport = release_routes(MockTransport::new(), 5)
             .route(&url(TrustDocument::KeyStatus), Route::ok(&huge));
         assert_eq!(
-            check_for_update(&f.env(&transport), &permit(), WIN, "0.5.0").err(),
+            check(&f, &transport).err(),
             Some(CheckError::Transport(TransportError::TooLarge))
         );
         let transport = release_routes(MockTransport::new(), 5).route(
@@ -618,7 +904,7 @@ mod tests {
             Route::redirect("https://evil.example/key-status.json"),
         );
         assert_eq!(
-            check_for_update(&f.env(&transport), &permit(), WIN, "0.5.0").err(),
+            check(&f, &transport).err(),
             Some(CheckError::Transport(TransportError::RedirectNotAllowed))
         );
         assert!(!transport.requested().iter().any(|u| u.contains("evil")));
@@ -633,7 +919,7 @@ mod tests {
         )
         .unwrap();
         let transport = release_routes(MockTransport::new(), 5);
-        let result = check_for_update(&f.env(&transport), &permit(), WIN, "0.5.0");
+        let result = check(&f, &transport);
         assert_eq!(result.err(), Some(CheckError::Store(StoreError::Corrupt)));
         assert!(transport.requested().is_empty());
     }
@@ -648,7 +934,7 @@ mod tests {
             // Once: another process bumps the clock mark of the state.
             if !fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 store
-                    .update(|s| {
+                    .update_raw(|s| {
                         let mut next = s.clone();
                         next.last_seen_unix += 1;
                         Ok(next)
@@ -656,7 +942,7 @@ mod tests {
                     .unwrap();
             }
         }));
-        let offer = check_for_update(&f.env(&transport), &permit(), WIN, "0.5.0").unwrap();
+        let offer = check(&f, &transport).unwrap();
         assert_eq!(offer.target().to_string(), "0.5.1");
     }
 
@@ -882,13 +1168,11 @@ mod tests {
                 let mut value = status_value();
                 value["statement_id"] = json!(6);
                 let (doc, sig) = signed_status(&value);
-                let loaded = store.load().unwrap();
+                let base = store.current(clock.as_ref(), WIN).unwrap();
                 let status =
-                    verify_key_status(&doc, &sig, &anchors(), clock.now_unix(), &loaded.state)
+                    verify_key_status(&doc, &sig, &anchors(), clock.now_unix(), base.state())
                         .unwrap();
-                store
-                    .update(|s| s.accept_status(&status, clock.now_unix()))
-                    .unwrap();
+                store.accept_status(&base, &status).unwrap();
             }
         }));
         let result = download(&f, &transport, &artifact, &mut Vec::new());
@@ -927,12 +1211,7 @@ mod tests {
         let f = fixture();
         let artifact = authorized(&f);
         // The next statement is accepted before the download starts.
-        let mut value = status_value();
-        value["statement_id"] = json!(6);
-        let (doc, sig) = signed_status(&value);
-        let loaded = f.store.load().unwrap();
-        let status = verify_key_status(&doc, &sig, &anchors(), NOW, &loaded.state).unwrap();
-        f.store.update(|s| s.accept_status(&status, NOW)).unwrap();
+        accept(&f, 6);
         let transport = package_transport(Route::ok(PACKAGE));
         let result = download(&f, &transport, &artifact, &mut Vec::new());
         assert_eq!(
@@ -990,17 +1269,298 @@ mod tests {
         );
         assert!(transport.requested().is_empty());
         std::fs::remove_file(f.root.path().join("AUM-Setup-0.5.1.exe")).unwrap();
-        // A `.part` from an interrupted attempt is replaced, not continued.
+        // A `.part` of someone else (an older attempt, another program) is not
+        // adopted, continued, replaced or deleted: our part has its own name.
         std::fs::write(
             f.root.path().join("AUM-Setup-0.5.1.exe.part"),
             b"old partial",
         )
         .unwrap();
         download(&f, &transport, &artifact, &mut Vec::new()).unwrap();
+        let mut left = f.leftovers();
+        left.sort();
+        assert_eq!(
+            left,
+            vec![
+                "AUM-Setup-0.5.1.exe".to_string(),
+                "AUM-Setup-0.5.1.exe.part".to_string()
+            ]
+        );
+        assert_eq!(
+            std::fs::read(f.root.path().join("AUM-Setup-0.5.1.exe.part")).unwrap(),
+            b"old partial"
+        );
+        assert_eq!(
+            std::fs::read(f.root.path().join("AUM-Setup-0.5.1.exe")).unwrap(),
+            PACKAGE
+        );
+    }
+
+    // ------------------------------------------------------ races on the part
+
+    /// Our part file (the one with a random name) in the staging folder.
+    fn own_part(root: &std::path::Path) -> Option<std::path::PathBuf> {
+        std::fs::read_dir(root)
+            .ok()?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| {
+                let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                name.starts_with("AUM-Setup-0.5.1.exe.")
+                    && name.ends_with(".part")
+                    && name.len() > 30
+            })
+    }
+
+    #[test]
+    fn replacing_the_part_by_name_during_the_download_cannot_change_what_is_published() {
+        let f = fixture();
+        let artifact = authorized(&f);
+        let mut transport = package_transport(Route::ok(PACKAGE));
+        let root = f.root.path().to_path_buf();
+        let swapped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&swapped);
+        transport.on_read = Some(Arc::new(move |delivered| {
+            if delivered >= 8 && !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                if let Some(part) = own_part(&root) {
+                    // The attack: delete our part and plant another file there.
+                    if std::fs::remove_file(&part).is_ok()
+                        && std::fs::write(&part, b"planted by someone else").is_ok()
+                    {
+                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+            }
+        }));
+        let result = download(&f, &transport, &artifact, &mut Vec::new());
+        let final_path = f.root.path().join("AUM-Setup-0.5.1.exe");
+        if swapped.load(std::sync::atomic::Ordering::SeqCst) {
+            // Possible where open files can be unlinked (macOS): detected, the
+            // planted file is neither published nor deleted.
+            assert_eq!(result.err(), Some(DownloadError::Fs(FsError::Replaced)));
+            assert!(!final_path.exists());
+            let planted = own_part(f.root.path()).expect("the foreign file is untouched");
+            assert_eq!(std::fs::read(planted).unwrap(), b"planted by someone else");
+        } else {
+            // Windows: the held part cannot be deleted or renamed at all.
+            result.unwrap();
+            assert_eq!(std::fs::read(&final_path).unwrap(), PACKAGE);
+            assert_eq!(f.leftovers(), vec!["AUM-Setup-0.5.1.exe".to_string()]);
+        }
+    }
+
+    #[test]
+    fn rewriting_the_part_in_place_during_the_download_is_caught_by_the_second_hash() {
+        let f = fixture();
+        let artifact = authorized(&f);
+        let mut transport = package_transport(Route::ok(PACKAGE));
+        let root = f.root.path().to_path_buf();
+        let tampered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&tampered);
+        transport.on_read = Some(Arc::new(move |delivered| {
+            if delivered >= 12 && !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                if let Some(part) = own_part(&root) {
+                    let opened = std::fs::OpenOptions::new().write(true).open(&part);
+                    if let Ok(mut file) = opened {
+                        if file.write_all(b"EVIL").is_ok() {
+                            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                }
+            }
+        }));
+        let result = download(&f, &transport, &artifact, &mut Vec::new());
+        let final_path = f.root.path().join("AUM-Setup-0.5.1.exe");
+        if tampered.load(std::sync::atomic::Ordering::SeqCst) {
+            // Where the part can be opened for writing by name (macOS, same
+            // user) the bytes that were hashed on the way in are not the bytes
+            // in the file: the read-back through our handle refuses it.
+            assert_eq!(
+                result.err(),
+                Some(DownloadError::Package(PackageError::HashMismatch))
+            );
+            assert!(!final_path.exists());
+            assert!(f.leftovers().is_empty(), "{:?}", f.leftovers());
+        } else {
+            // Windows: no write access to the held file from outside.
+            result.unwrap();
+            assert_eq!(std::fs::read(&final_path).unwrap(), PACKAGE);
+        }
+    }
+
+    #[test]
+    fn a_link_or_junction_in_the_staging_path_is_refused_before_anything_is_written() {
+        let f = fixture();
+        let artifact = authorized(&f);
+        let outside = f._dir.path().join("outside");
+        std::fs::create_dir_all(outside.join("child")).unwrap();
+        let link = f._dir.path().join("link");
+        if !crate::update::secure_fs::dir_link(&outside, &link) {
+            eprintln!("skipped: cannot create a directory link here");
+            return;
+        }
+        let transport = package_transport(Route::ok(PACKAGE));
+        for root in [link.clone(), link.join("child")] {
+            let root = TransactionRoot::new(&root).unwrap();
+            let result = download_package(
+                &f.env(&transport),
+                WIN,
+                &artifact,
+                &root,
+                &name(),
+                &mut |_| {},
+            );
+            assert_eq!(
+                result.err(),
+                Some(DownloadError::Fs(FsError::LinkOrReparse))
+            );
+        }
+        assert!(transport.requested().is_empty());
+        assert_eq!(std::fs::read_dir(outside.join("child")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_link_in_place_of_the_final_name_is_never_followed_or_replaced() {
+        let f = fixture();
+        let artifact = authorized(&f);
+        let outside = f._dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let at = f.root.path().join("AUM-Setup-0.5.1.exe");
+        if !crate::update::secure_fs::dir_link(&outside, &at) {
+            eprintln!("skipped: cannot create a directory link here");
+            return;
+        }
+        let transport = package_transport(Route::ok(PACKAGE));
+        let result = download(&f, &transport, &artifact, &mut Vec::new());
+        assert_eq!(result.err(), Some(DownloadError::AlreadyExists));
+        assert!(transport.requested().is_empty());
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_name_planted_during_the_download_is_not_replaced() {
+        let f = fixture();
+        let artifact = authorized(&f);
+        let mut transport = package_transport(Route::ok(PACKAGE));
+        let planted = f.root.path().join("AUM-Setup-0.5.1.exe");
+        transport.on_read = Some(Arc::new({
+            let planted = planted.clone();
+            move |delivered| {
+                if delivered >= 8 {
+                    let _ = std::fs::write(&planted, b"planted");
+                }
+            }
+        }));
+        let result = download(&f, &transport, &artifact, &mut Vec::new());
+        assert_eq!(result.err(), Some(DownloadError::AlreadyExists));
+        assert_eq!(std::fs::read(&planted).unwrap(), b"planted");
+        assert_eq!(f.leftovers(), vec!["AUM-Setup-0.5.1.exe".to_string()]);
+    }
+
+    #[test]
+    fn concurrent_downloads_of_the_same_name_publish_exactly_one_file() {
+        let f = fixture();
+        let artifact = authorized(&f);
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let make = || {
+            let mut transport = package_transport(Route::ok(PACKAGE));
+            let barrier = Arc::clone(&barrier);
+            let once = std::sync::atomic::AtomicBool::new(false);
+            transport.on_read = Some(Arc::new(move |delivered| {
+                // Both downloads are in flight (each holds its own part) before
+                // either one may finish.
+                if delivered >= 8 && !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    barrier.wait();
+                }
+            }));
+            transport
+        };
+        let (t1, t2) = (make(), make());
+        let (r1, r2) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| download(&f, &t1, &artifact, &mut Vec::new()));
+            let b = scope.spawn(|| download(&f, &t2, &artifact, &mut Vec::new()));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        let outcomes = [r1.map(|_| ()), r2.map(|_| ())];
+        assert_eq!(
+            outcomes.iter().filter(|r| r.is_ok()).count(),
+            1,
+            "{outcomes:?}"
+        );
+        assert!(
+            outcomes.contains(&Err(DownloadError::AlreadyExists)),
+            "{outcomes:?}"
+        );
         assert_eq!(f.leftovers(), vec!["AUM-Setup-0.5.1.exe".to_string()]);
         assert_eq!(
             std::fs::read(f.root.path().join("AUM-Setup-0.5.1.exe")).unwrap(),
             PACKAGE
         );
+    }
+
+    #[test]
+    fn a_failed_attempt_removes_only_its_own_part() {
+        let f = fixture();
+        let artifact = authorized(&f);
+        // Someone else's files, including ones that look like a part.
+        for foreign in [
+            "AUM-Setup-0.5.1.exe.part",
+            "AUM-Setup-0.5.1.exe.old.part",
+            "other.bin",
+        ] {
+            std::fs::write(f.root.path().join(foreign), b"foreign").unwrap();
+        }
+        let mut corrupt = PACKAGE.to_vec();
+        corrupt[0] ^= 1;
+        let transport = package_transport(Route::ok(&corrupt));
+        let result = download(&f, &transport, &artifact, &mut Vec::new());
+        assert_eq!(
+            result.err(),
+            Some(DownloadError::Package(PackageError::HashMismatch))
+        );
+        let mut left = f.leftovers();
+        left.sort();
+        assert_eq!(
+            left,
+            vec![
+                "AUM-Setup-0.5.1.exe.old.part".to_string(),
+                "AUM-Setup-0.5.1.exe.part".to_string(),
+                "other.bin".to_string()
+            ]
+        );
+        for name in &left {
+            assert_eq!(std::fs::read(f.root.path().join(name)).unwrap(), b"foreign");
+        }
+    }
+
+    // ------------------------------------------------------- lost trust state
+
+    #[test]
+    fn a_lost_trust_state_blocks_updating_until_a_newer_signed_statement() {
+        let f = fixture();
+        offer_for_release(&f, 5);
+        let state_dir = f._dir.path().join("state");
+        std::fs::remove_file(state_dir.join("trust-state.json")).unwrap();
+        let before = std::fs::read_dir(&state_dir).unwrap().count();
+        // The same (replayed) statement does not recover and writes nothing.
+        let transport = release_routes(MockTransport::new(), 5);
+        let result = check(&f, &transport);
+        assert_eq!(
+            result.err(),
+            Some(CheckError::Store(StoreError::RecoveryRefused))
+        );
+        assert!(!state_dir.join("trust-state.json").exists());
+        assert_eq!(std::fs::read_dir(&state_dir).unwrap().count(), before);
+        // The next release's statement recovers, and the check proceeds.
+        let transport = release_routes(MockTransport::new(), 6);
+        let offer = check(&f, &transport).unwrap();
+        assert_eq!(offer.target().to_string(), "0.5.1");
+        assert_eq!(f.store.load().unwrap().state.statement_id, 6);
+        // And replaying the old release is refused again.
+        let transport = release_routes(MockTransport::new(), 5);
+        assert!(matches!(
+            check(&f, &transport).err(),
+            Some(CheckError::Trust(_))
+        ));
     }
 }

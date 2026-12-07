@@ -21,6 +21,7 @@ pub mod paths;
 pub mod policy;
 pub mod recovery;
 pub mod rollback;
+pub mod secure_fs;
 pub mod state;
 pub mod store;
 pub mod transport;
@@ -69,8 +70,9 @@ pub use policy::{
 };
 pub use recovery::{LeftoverAction, RecoveryAction, RecoveryFacts, leftover_action, recover};
 pub use rollback::{OfferInputs, OfferRejected, TrustState, evaluate_offer};
+pub use secure_fs::{FsError, PartFile, StagingDir};
 pub use state::{FailureKind, TransitionError, UpdateEvent, UpdateState, transition};
-pub use store::{Loaded, StoreError, TrustStore, ensure_not_older};
+pub use store::{Loaded, StoreError, TrustStore};
 pub use transport::{
     CancelFlag, Fetcher, Limits, MAX_REDIRECTS, REDIRECT_HOSTS, REQUEST_HOSTS, Response, Timeouts,
     Transport, TransportError, TrustDocument, UpdateUrl,

@@ -62,6 +62,12 @@ F9.1 Аудит наявного механізму; F9.2 Спільне ядр�
 - `check_for_update` (needs `CheckPermit`) and `download_package` (needs `AuthorizedArtifact`, `.part` file, on-the-fly SHA-256, re-authorization at start and end, cleanup on every error). No extraction, launch or install.
 - Tests: core `update::` now 247 in the full run (new: clock/store/transport/download), UI 277 (+2 `#[ignore]` live smoke tests run once by hand: WinHTTP and `curl.exe` against the public v0.4.1 `SHA256SUMS.txt`), doctests 12. macOS target `cargo check` clean (existing warnings only).
 - Limits / not verified: real macOS curl runtime and real-network conditions (proxy, captive portal, VPN, rate limits) are CI/manual QA items; deleting the state file resets that installation's protection (documented); `TrustStore` location and wiring belong to F9.3.
+## Final F9.2 remediation (audit of a7a6034; architecture section 23)
+- Closed: P1 CheckPermit (channel-bound, single-use, TTL, live condition re-check), P1 downloader TOCTOU (`secure_fs`, held handles, second hash through the same handle, no-replace publish, own-object cleanup), P2 TrustStore typed writers only, P2 curl `--max-time` + watchdog + cancel, P2 WinHTTP TLS check, P2 lost-state witness and `recover`.
+- New: windows-sys feature `Win32_Storage_FileSystem` (approved); no other dependency, Cargo.lock unchanged.
+- Tests: core 272, UI 287 (+2 ignored live smoke kept), doctests 18 incl. compile_fail; the known flaky Codex test failed once in a full default run and passed alone and with `--test-threads=4` (untouched).
+- Limits not verified by CI: macOS `secure_fs` runtime (compiled via `cargo check --target x86_64-apple-darwin`; its macOS-only tests run on the macOS jobs), real curl runtime and real network conditions, Windows junction behaviour only on the runner, local same-user attacker with full write access (documented), stale `.part` cleanup deferred to F9.4.
+
 ## Decisions taken in F9.2 (for review)
 - `factory_defaults()` now sets the update choice on Windows as well; the old test "non-macOS factory defaults == default" became "differ only in the update choice". Other defaults are unchanged.
 - Notice-only channels (Homebrew, Unmanaged) with an unset choice get `Disabled` (no invitation, no network); only self-updating channels get `NeedsInvitation`. Closing the invitation without an answer will be stored as `Some(false)` (F9.7).

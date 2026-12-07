@@ -50,6 +50,16 @@ pub(crate) fn map_error(code: u32) -> TransportError {
     }
 }
 
+/// Applies the TLS policy through `set` (which reports whether WinHTTP accepted
+/// the protocol mask): TLS 1.2 and 1.3, or TLS 1.2 alone on a system that does
+/// not know the 1.3 flag. If neither is accepted the request must not be made;
+/// a weaker or unknown policy is never used. The certificate and host name
+/// validation of the system is never relaxed.
+pub(crate) fn configure_tls(set: &mut dyn FnMut(u32) -> bool) -> bool {
+    set(WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3)
+        || set(WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2)
+}
+
 fn last_error() -> TransportError {
     map_error(unsafe { GetLastError() })
 }
@@ -136,6 +146,9 @@ fn query_text(request: *mut c_void, query: u32) -> Option<String> {
 
 impl Transport for WinHttpTransport {
     fn fetch(&self, url: &UpdateUrl, timeouts: &Timeouts) -> Result<Response, TransportError> {
+        if timeouts.cancel.is_cancelled() {
+            return Err(TransportError::Cancelled);
+        }
         unsafe {
             let agent = wide("AgentUsageMonitor-Updater");
             let session = Handle(WinHttpOpen(
@@ -148,17 +161,22 @@ impl Transport for WinHttpTransport {
             if session.0.is_null() {
                 return Err(TransportError::Offline);
             }
-            // TLS 1.2 and 1.3 only.
-            let protocols: u32 =
-                WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
-            WinHttpSetOption(
-                session.0,
-                WINHTTP_OPTION_SECURE_PROTOCOLS,
-                (&protocols as *const u32).cast(),
-                std::mem::size_of::<u32>() as u32,
-            );
+            // TLS 1.2 and 1.3 only. The result is checked: a session whose
+            // protocol policy could not be set is never used.
+            let mut set_protocols = |protocols: u32| {
+                WinHttpSetOption(
+                    session.0,
+                    WINHTTP_OPTION_SECURE_PROTOCOLS,
+                    (&protocols as *const u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                ) != 0
+            };
+            if !configure_tls(&mut set_protocols) {
+                return Err(TransportError::Tls);
+            }
             let connect = millis(timeouts.connect);
-            let read = millis(timeouts.read);
+            // One read never outlives what is left of the whole budget.
+            let read = millis(timeouts.read.min(timeouts.total));
             if WinHttpSetTimeouts(session.0, connect, connect, read, read) == 0 {
                 return Err(TransportError::Offline);
             }
@@ -248,6 +266,38 @@ mod tests {
         }
         for offline in [12007, 12029, 12030, 12152, 0] {
             assert_eq!(map_error(offline), TransportError::Offline, "{offline}");
+        }
+    }
+
+    #[test]
+    fn a_failed_tls_configuration_aborts_the_request() {
+        let tls12 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+        let both = tls12 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+        // Accepted at once: one call with 1.2 + 1.3.
+        let mut seen = Vec::new();
+        assert!(configure_tls(&mut |mask| {
+            seen.push(mask);
+            true
+        }));
+        assert_eq!(seen, vec![both]);
+        // An older system rejects the 1.3 flag: fall back to 1.2 only, never
+        // to anything weaker.
+        let mut seen = Vec::new();
+        assert!(configure_tls(&mut |mask| {
+            seen.push(mask);
+            mask == tls12
+        }));
+        assert_eq!(seen, vec![both, tls12]);
+        // Nothing accepted: the configuration failed and the caller aborts.
+        let mut seen = Vec::new();
+        assert!(!configure_tls(&mut |mask| {
+            seen.push(mask);
+            false
+        }));
+        assert_eq!(seen, vec![both, tls12]);
+        // The policy never includes TLS 1.0/1.1 or SSL.
+        for mask in seen {
+            assert_eq!(mask & !both, 0, "{mask:#x}");
         }
     }
 
