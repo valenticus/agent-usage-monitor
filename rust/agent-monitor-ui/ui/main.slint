@@ -1749,6 +1749,13 @@ export component SettingsWindow inherits Window {
     // F9.3: the window height follows the whole About content, status and
     // progress rows included, so no update state ever needs a scrollbar.
     out property <length> about-page-window-required-height: about-page.preferred-height;
+    // Adaptive About: Rust collapses the informational features card only
+    // when the About page, expanded, is taller than the logical work area.
+    // Fonts, buttons, switches and base spacing never change.
+    in property <bool> about-features-collapsed: false;
+    out property <length> about-features-saving: about-features.preferred-height + 16px;
+    out property <length> about-page-expanded-required-height: about-page.preferred-height
+        + (root.about-features-collapsed ? root.about-features-saving : 0px);
     out property <length> about-update-button-gap: update-actions.absolute-position.y
         - update-distribution-label.absolute-position.y
         - update-distribution-label.height;
@@ -2340,6 +2347,8 @@ export component SettingsWindow inherits Window {
                 }
                 Rectangle { height: 16px; }
                 about-features := Card {
+                    visible: !root.about-features-collapsed;
+                    height: root.about-features-collapsed ? 0px : self.preferred-height;
                     VerticalLayout {
                         about-feature-tray := FeatureRow {
                             icon: Icons.refresh;
@@ -2357,8 +2366,8 @@ export component SettingsWindow inherits Window {
                         }
                     }
                 }
-                Rectangle { height: 16px; }
-                about-connections-title := SectionLabel { text: root.connections-label; }
+                Rectangle { height: root.about-features-collapsed ? 0px : 16px; }
+                about-connections-title :=SectionLabel { text: root.connections-label; }
                 Rectangle { height: 4px; }
                 about-connections := Card {
                     VerticalLayout {

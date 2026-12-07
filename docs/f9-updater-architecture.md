@@ -697,12 +697,21 @@ Approved plan with the owner's refinements; the F9.2 core is consumed unchanged.
 * **Defect found and fixed.** `NotifiedStore` did not create its folder, so on a profile without the `update` folder the "told once" memory was never written and the same version was announced at every launch. It now creates the folder; test `the_notified_version_persists_even_when_its_folder_does_not_exist_yet`.
 * **Runtime QA hooks (debug builds, isolated profile).** `--qa-isolated --empty --qa-update-offer=<version>` (Windows and macOS) runs the real `Controller`, `NotifiedStore`, toast and tray paths with a fake engine that always offers that version: two automatic and one manual check, the tray item text, the real tray action (`open_update_in_settings`), then quits. On Windows it registers the AUM toast identity for the user (as every normal launch does) and reads the Notification Center count. `--qa-snapshot=<dir> [--qa-snapshot-name=<n>]` renders the About tab on Windows (the macOS one existed) and prints the real scroll extent and sizes. Neither exists in release builds; production still has `APP_UPDATES_ENABLED=false`, empty anchors and no installer adapter.
 
-### 29.1 Open decision: Settings taller than the work area
+### 29.1 Adaptive About (owner option 1) and the remaining decision
 
-Evidence is the matrix above. Fonts, paddings and control sizes stay as they are; a hidden scrollbar is not a fix. Options for the owner (none implemented):
+**Implemented.** `SettingsWindow.about-features-collapsed` (set from Rust) collapses the three-row informational features card (138 px with its 16 px gap) only when the About page, expanded, is taller than the logical height the work area leaves for the client (`settings_available_height`: work area minus 2 x 16 px margin and the 32 px caption, divided by the OS scale, so it follows the real logical work area, never the raw resolution). On a large work area nothing changes (`about_features_collapse_follows_the_logical_work_area` asserts the flag stays off wherever the tallest state fits). Fonts, buttons, switches and base spacing are untouched; no functional element is hidden (the card is informational); no scrollbar is used as the fix. The decision is re-evaluated on open, on tab and state changes and on a monitor or scale change (`windows_refit_settings_height`, `recalculate_settings_layout`; macOS `macos_fit_settings_height` from the visible frame).
 
-1. **Compact About on short work areas** (no font or spacing change): when the required height exceeds the available height, collapse the three-row "features" card (about 138 px with its gap). That removes the scroll on 1920x1080 at 125 % and on 1366x768 at 100 % for every state except the tallest (808 px: 14 px over), and shortens the rest elsewhere.
-2. **Update block first:** move the update block directly under the product header so its actions and status are visible without scrolling at any scale (about 160 px from the top instead of 465 px). Small reorder, no new component.
-3. Keep today's behaviour (scroll on short or highly scaled displays) and document it.
+**Is collapsing enough? No, not everywhere.** The test prints `QA_ADAPT` for all 20 states x 4 languages (expanded About up to 833 px, collapsed up to 695 px). The General page is up to 732 px and Notifications up to 623 px; those pages hold only functional controls, so collapsing the About card cannot shorten them.
 
-Options 1 and 2 combine. At 150 % and 200 % on 1080p even the shortened page exceeds the work area, so scrolling remains there by necessity (minimum window 420 px).
+| Display (logical work area) | Available | Result |
+| --- | --- | --- |
+| 1920x1080 at 100 % / 2560x1440 at 100 %, 150 % / 3840x2160 at 150 %, 200 % | 848 to 1328 | fits, design unchanged |
+| 1920x1080 at 125 % (1536x816) | 752 | fits (card collapses for 75 of 80 cases) |
+| 1366x768 at 100 % (1366x720) | 656 | still 76 px too tall (General page) |
+| 1920x1080 at 150 % and 2560x1440 at 200 % (1280x672) | 608 | still 124 px too tall |
+| 1366x768 at 125 % / 150 % | 502 / 400 | still 230 / 332 px too tall |
+| 1920x1080 at 200 % (960x492) | 428 | still 304 px too tall |
+
+On these configurations the overflow is **not hidden**: the window stays inside the work area and the page scrolls, as before.
+
+**Proposal for approval (minimal compact layout, nothing implemented).** The remaining overflow comes from the General page (732 px). Without shrinking fonts, controls or base spacing the only lever left is the arrangement: (a) a width-adaptive two-column arrangement of the General and Notifications cards when the logical width is at least about 1000 px (1366x768 at 100 % and 125 %, 1920x1080 at 150 %, 2560x1440 at 200 %) which brings 732 px to about 400 to 450 px; (b) for the widths below that (1366x768 at 150 %, 1920x1080 at 200 %: 911 and 960 logical px, 400 to 428 px high) there is no layout that keeps today's control sizes in so little height, so a split into more tabs or a scrolling page is the only choice. Please approve (a), and decide on (b), before it is built.

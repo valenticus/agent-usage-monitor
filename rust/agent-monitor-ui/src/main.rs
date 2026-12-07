@@ -6018,6 +6018,10 @@ fn macos_settings_client_height(
 #[cfg(target_os = "macos")]
 fn macos_fit_settings_height(window: &SettingsWindow, phase: &str) {
     let native = macos_flyout::native_client_metrics(window.window());
+    if let Some(work) = native.and_then(|metrics| metrics.work_area_height) {
+        let title = native.map_or(28.0, |metrics| metrics.title_bar_height);
+        adapt_about_to_height(window, (work - title).floor() as f32);
+    }
     let target = macos_settings_client_height(
         window.get_required_settings_height(),
         native.and_then(|metrics| metrics.work_area_height),
@@ -6181,6 +6185,10 @@ fn windows_refit_settings_height(window: &SettingsWindow) {
     }
     let scale = window.window().scale_factor().max(0.5);
     let current = window.window().size().to_logical(scale);
+    let Some(screen) = settings_screen_signature(window, false) else {
+        return;
+    };
+    adapt_about_to_height(window, settings_available_height(screen));
     let required = window.get_required_settings_height().ceil();
     let target = match retained_settings_window_size() {
         Some((_, height)) => height.max(required),
@@ -6189,9 +6197,6 @@ fn windows_refit_settings_height(window: &SettingsWindow) {
     if (current.height - target).abs() <= 0.5 {
         return;
     }
-    let Some(screen) = settings_screen_signature(window, false) else {
-        return;
-    };
     let geometry = settings_geometry(current.width, target, screen);
     window.set_settings_window_height(geometry.height);
     window.set_minimum_settings_window_height(geometry.minimum_height);
@@ -6366,6 +6371,36 @@ fn activate_window(window: &slint::Window) {
     }
 }
 
+/// Logical height the Settings client may use inside the work area (margins
+/// and caption already taken off). This, not the physical resolution, drives
+/// the adaptive About layout.
+#[cfg(any(windows, test))]
+fn settings_available_height(screen: SettingsScreenSignature) -> f32 {
+    let scale = f32::from_bits(screen.scale_bits).max(0.5);
+    let margin = (SETTINGS_MARGIN_LOGICAL * scale).round() as i32;
+    let caption = (SETTINGS_CAPTION_LOGICAL * scale).round() as i32;
+    let work_height = (screen.work_area.bottom - screen.work_area.top).max(1);
+    (work_height - 2 * margin - caption).max(1) as f32 / scale
+}
+
+/// The informational features card is collapsed only when the About page,
+/// expanded, does not fit the available logical height.
+fn about_features_collapsed(expanded_required: f32, available: f32) -> bool {
+    expanded_required.ceil() > available.floor()
+}
+
+/// Applies the adaptive About decision for the given available height.
+/// Returns true when the flag changed (the measured height changes with it).
+fn adapt_about_to_height(window: &SettingsWindow, available: f32) -> bool {
+    let collapse =
+        about_features_collapsed(window.get_about_page_expanded_required_height(), available);
+    if window.get_about_features_collapsed() == collapse {
+        return false;
+    }
+    window.set_about_features_collapsed(collapse);
+    true
+}
+
 #[cfg(any(windows, test))]
 fn settings_geometry(
     requested_width: f32,
@@ -6378,7 +6413,7 @@ fn settings_geometry(
     let work_width = (screen.work_area.right - screen.work_area.left).max(1);
     let work_height = (screen.work_area.bottom - screen.work_area.top).max(1);
     let max_width = (work_width - 2 * margin).max(1) as f32 / scale;
-    let max_height = (work_height - 2 * margin - caption).max(1) as f32 / scale;
+    let max_height = settings_available_height(screen);
     let width = requested_width.min(max_width).max(1.0);
     let height = requested_height.min(max_height).max(1.0);
     let minimum_height = SETTINGS_MIN_HEIGHT_LOGICAL.min(height);
@@ -6429,16 +6464,20 @@ fn recalculate_settings_layout(
     if use_common_size {
         prepare_settings_content_measurement(window);
     }
+    #[cfg(windows)]
+    let monitor = settings_fit_monitor(window.window().is_visible());
+    #[cfg(windows)]
+    let screen = settings_screen_signature(window, monitor == SettingsMonitor::Cursor);
+    #[cfg(windows)]
+    if let Some(screen) = screen {
+        adapt_about_to_height(window, settings_available_height(screen));
+    }
     let required_height = window.get_required_settings_height();
     let (common_width, common_height) = settings_open_size(
         window.get_default_width(),
         required_height,
         retained_settings_window_size(),
     );
-    #[cfg(windows)]
-    let monitor = settings_fit_monitor(window.window().is_visible());
-    #[cfg(windows)]
-    let screen = settings_screen_signature(window, monitor == SettingsMonitor::Cursor);
     #[cfg(all(windows, debug_assertions))]
     if QA_GEOMETRY.load(Ordering::Acquire) && screen.is_none() {
         eprintln!(
@@ -8879,6 +8918,144 @@ mod tests {
     fn settle_layout(window: &SettingsWindow) {
         let _ = i_slint_backend_testing::ElementHandle::find_by_element_type_name(window, "Text")
             .count();
+    }
+
+    /// Adaptive About: the features card collapses only when the expanded
+    /// About page does not fit the logical work area; on large work areas the
+    /// layout is untouched. Prints the sufficiency matrix (`QA_ADAPT`) for
+    /// every common resolution and scale, over all states and languages.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn about_features_collapse_follows_the_logical_work_area() {
+        i_slint_backend_testing::init_no_event_loop();
+        let screens: [(i32, i32, &[f32]); 4] = [
+            (1366, 768, &[1.0, 1.25, 1.5]),
+            (1920, 1080, &[1.0, 1.25, 1.5, 2.0]),
+            (2560, 1440, &[1.0, 1.5, 2.0]),
+            (3840, 2160, &[1.5, 2.0]),
+        ];
+        let mut expanded_all = Vec::new();
+        let mut saving = 0.0_f32;
+        let mut other_pages = 0.0_f32;
+        let mut general_h = 0.0_f32;
+        let mut notifications_h = 0.0_f32;
+        let mut collapsed_all = Vec::new();
+        for locale in [Locale::Uk, Locale::En, Locale::Pl, Locale::Ru] {
+            let window = SettingsWindow::new().unwrap();
+            window
+                .window()
+                .set_size(slint::LogicalSize::new(window.get_default_width(), 748.0));
+            update_settings_window(
+                &window,
+                &AppSettings::default(),
+                locale,
+                false,
+                &adapter::UiSnapshot::unavailable(),
+                now_unix(),
+            );
+            for status in AboutPreviewStatus::ALL {
+                for collapsed in [false, true] {
+                    window.set_about_features_collapsed(collapsed);
+                    apply_preview(&window, locale, Distribution::GitHubInstaller, status);
+                    let about = window.get_about_page_window_required_height();
+                    let expanded = window.get_about_page_expanded_required_height();
+                    saving = window.get_about_features_saving();
+                    general_h = window.get_general_page_required_height();
+                    notifications_h = window.get_notifications_page_required_height();
+                    other_pages = other_pages
+                        .max(window.get_general_page_required_height())
+                        .max(window.get_notifications_page_required_height());
+                    if collapsed {
+                        assert!(
+                            (about - (expanded - saving)).abs() < 0.5,
+                            "{locale:?}/{}: collapsing removes exactly the card and its gap",
+                            status.name()
+                        );
+                        collapsed_all.push(about);
+                        // The collapsed About keeps every element inside the
+                        // window and needs no scrollbar once sized to content.
+                        let context = format!("collapsed {locale:?}/{}", status.name());
+                        fit_window_to_content(&window);
+                        window.invoke_select_settings_tab(2);
+                        settle_layout(&window);
+                        assert_elements_inside_window(&window, &context);
+                        assert_eq!(window.get_settings_scroll_max_extent(), 0.0, "{context}");
+                        assert!(
+                            window.get_settings_about_footer_bottom()
+                                <= window.get_settings_scroll_viewport_height() + 0.1,
+                            "{context}: footer clipped"
+                        );
+                        assert!(
+                            !window.get_about_features_collapsed()
+                                || window.get_settings_about_features_height() > 0.0
+                        );
+                    } else {
+                        assert!((about - expanded).abs() < 0.5);
+                        expanded_all.push(expanded);
+                    }
+                }
+            }
+        }
+        window_free_assertions(&expanded_all);
+        let max_expanded = expanded_all.iter().cloned().fold(0.0, f32::max);
+        let max_collapsed = collapsed_all.iter().cloned().fold(0.0, f32::max);
+        eprintln!(
+            "QA_ADAPT pages (last window): general {:.0}, notifications {:.0}",
+            general_h, notifications_h
+        );
+        eprintln!(
+            "QA_ADAPT measured: expanded max {max_expanded:.0}, collapsed max {max_collapsed:.0}, saving {saving:.0}, general/notifications pages max {other_pages:.0}"
+        );
+        for (width, height, scales) in screens {
+            for &scale in scales {
+                let taskbar = (48.0 * scale).round() as i32;
+                let screen = SettingsScreenSignature {
+                    monitor: 1,
+                    work_area: PhysicalWorkArea {
+                        left: 0,
+                        top: 0,
+                        right: width,
+                        bottom: height - taskbar,
+                    },
+                    scale_bits: scale.to_bits(),
+                };
+                let available = settings_available_height(screen);
+                let collapses = expanded_all
+                    .iter()
+                    .filter(|&&e| about_features_collapsed(e, available))
+                    .count();
+                let worst_after = expanded_all
+                    .iter()
+                    .map(|&e| {
+                        if about_features_collapsed(e, available) {
+                            (e - saving).max(other_pages)
+                        } else {
+                            e.max(other_pages)
+                        }
+                    })
+                    .fold(0.0, f32::max);
+                eprintln!(
+                    "QA_ADAPT {width}x{height}@{scale}: logical {:.0}x{:.0} available={available:.0} collapsed_in={collapses}/{} worst_required={worst_after:.0} {}",
+                    width as f32 / scale,
+                    (height - taskbar) as f32 / scale,
+                    expanded_all.len(),
+                    if worst_after <= available.floor() {
+                        "FITS".to_string()
+                    } else {
+                        format!("STILL HIDDEN {:.0}px", worst_after - available.floor())
+                    }
+                );
+                if available.floor() >= max_expanded.ceil() {
+                    assert_eq!(collapses, 0, "{width}x{height}@{scale}: design unchanged");
+                }
+            }
+        }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn window_free_assertions(expanded: &[f32]) {
+        assert!(!expanded.is_empty());
+        assert!(expanded.iter().all(|&e| e > 400.0 && e < 1000.0));
     }
 
     /// The mandatory no-scroll gate: every update state, on every tab, in
