@@ -25,6 +25,7 @@
 use std::io::{Seek, Write};
 use std::time::Duration;
 
+use super::attempt::{AttemptLedger, Reservation, ReserveError};
 use super::authorization::{
     AuthorizationError, AuthorizedArtifact, AuthorizedOffer, VerifiedPackage,
 };
@@ -35,7 +36,7 @@ use super::manifest::MAX_MANIFEST_BYTES;
 use super::package::{PackageError, PackageVerifier, verify_reader};
 use super::paths::{PathError, TransactionRoot, TxName};
 use super::policy::{CheckBlocked, StorageHealth, automatic_check_gate};
-use super::rollback::{OfferInputs, OfferRejected, TrustState, evaluate_offer};
+use super::rollback::{OfferInputs, OfferRejected, evaluate_offer};
 use super::secure_fs::{FsError, StagingDir};
 use super::store::{StoreError, TrustStore};
 use super::transport::{
@@ -58,18 +59,21 @@ const STALE_RETRIES: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckMode {
-    /// Scheduled: consent, healthy storage and a due schedule are required.
+    /// Scheduled: consent, healthy storage and a **reserved** schedule slot
+    /// (see `AttemptLedger`) are required.
     Automatic,
     /// Asked for by the user: no schedule or automatic-check consent.
     Manual,
 }
 
-/// The conditions a check depends on, read **at the moment of use**.
+/// The conditions a check depends on, read **at the moment of use**. The
+/// schedule is not among them: it is decided once, atomically, by the
+/// `AttemptLedger` when an automatic check is reserved, and a reserved check is
+/// by construction no longer "due".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Conditions {
     pub consent: UpdateConsent,
     pub storage: StorageHealth,
-    pub due: bool,
     pub channel: Channel,
 }
 
@@ -77,7 +81,7 @@ impl Conditions {
     fn gate(&self, mode: CheckMode) -> Result<(), CheckBlocked> {
         match mode {
             CheckMode::Automatic => {
-                automatic_check_gate(self.consent, self.storage, self.due)?;
+                automatic_check_gate(self.consent, self.storage, true)?;
                 if !self.channel.may_contact_network() {
                     return Err(CheckBlocked::Consent);
                 }
@@ -96,13 +100,14 @@ impl Conditions {
     }
 }
 
-/// Where the live conditions come from (settings, process identity, schedule).
-/// Called again immediately before any request.
-pub trait ConditionSource {
+/// Where the live conditions come from (settings, process identity). Called
+/// again before every attempt **and before every network request, redirect
+/// hops included**.
+pub trait ConditionSource: Send + Sync {
     fn conditions(&self) -> Conditions;
 }
 
-impl<F: Fn() -> Conditions> ConditionSource for F {
+impl<F: Fn() -> Conditions + Send + Sync> ConditionSource for F {
     fn conditions(&self) -> Conditions {
         self()
     }
@@ -111,9 +116,13 @@ impl<F: Fn() -> Conditions> ConditionSource for F {
 /// Proof that the gates allowed a check at the moment it was issued. It names
 /// **one channel**, can be used **once** (it is consumed by value and is
 /// neither `Clone` nor `Copy`) and expires after [`PERMIT_TTL`]. Using it
-/// re-reads the conditions, so a withdrawn consent, an unhealthy store, a
-/// schedule that is no longer due or a changed channel stops the check before
-/// any request.
+/// re-reads the conditions, so a withdrawn consent, an unhealthy store or a
+/// changed channel stops the check before any request.
+///
+/// An automatic permit exists only for a **reserved** check
+/// ([`CheckPermit::issue_automatic`]): the schedule was evaluated and the
+/// attempt timestamp persisted atomically, across processes, before the permit
+/// was created.
 ///
 /// ```compile_fail
 /// // Single use: the permit is moved by the first check.
@@ -132,7 +141,7 @@ impl<F: Fn() -> Conditions> ConditionSource for F {
 /// ```
 ///
 /// ```compile_fail
-/// // No public constructor besides `issue`.
+/// // No public constructor besides the two `issue_*` functions.
 /// use agent_usage_monitor_core::update::*;
 /// fn forge() -> CheckPermit {
 ///     CheckPermit { mode: CheckMode::Manual }
@@ -146,15 +155,39 @@ pub struct CheckPermit {
 }
 
 impl CheckPermit {
-    /// Issues a permit if `conditions` allow a check in `mode` right now.
-    pub fn issue(
-        mode: CheckMode,
+    /// A user-initiated check.
+    pub fn issue_manual(conditions: &Conditions, clock: &dyn Clock) -> Result<Self, CheckBlocked> {
+        conditions.gate(CheckMode::Manual)?;
+        Ok(CheckPermit {
+            mode: CheckMode::Manual,
+            channel: conditions.channel,
+            issued: clock.monotonic(),
+        })
+    }
+
+    /// A scheduled check: the gates first, then the **atomic reservation** in
+    /// the ledger (schedule evaluated and timestamp persisted together). Two
+    /// parallel callers, in this or in another process, never both succeed for
+    /// one scheduled check; if the timestamp cannot be saved there is no
+    /// permit and therefore no request.
+    pub fn issue_automatic(
         conditions: &Conditions,
+        ledger: &AttemptLedger,
         clock: &dyn Clock,
     ) -> Result<Self, CheckBlocked> {
-        conditions.gate(mode)?;
+        conditions.gate(CheckMode::Automatic)?;
+        let _reservation: Reservation =
+            ledger
+                .reserve_automatic(clock.now_unix())
+                .map_err(|error| match error {
+                    ReserveError::NotDue => CheckBlocked::NotDue,
+                    ReserveError::Damaged => CheckBlocked::Storage(StorageHealth::Corrupt),
+                    ReserveError::NotPersisted(_) | ReserveError::Busy => {
+                        CheckBlocked::TimestampNotPersisted
+                    }
+                })?;
         Ok(CheckPermit {
-            mode,
+            mode: CheckMode::Automatic,
             channel: conditions.channel,
             issued: clock.monotonic(),
         })
@@ -167,23 +200,70 @@ impl CheckPermit {
     pub fn mode(&self) -> CheckMode {
         self.mode
     }
+}
 
-    fn recheck(
+/// The live conditions against the permit's mode and channel.
+fn recheck_conditions(
+    mode: CheckMode,
+    channel: Channel,
+    source: &dyn ConditionSource,
+) -> Result<(), CheckError> {
+    let now = source.conditions();
+    if now.channel != channel {
+        return Err(CheckError::ChannelChanged);
+    }
+    now.gate(mode).map_err(CheckError::Blocked)
+}
+
+/// A transport that re-reads the live conditions before **every** request,
+/// including each redirect hop and each of the signed documents. If they no
+/// longer allow the check the request is not made; the reason is kept and
+/// reported by the caller instead of the generic transport error.
+///
+/// F9.3-F9.6 wrap the transport of the download in the same way.
+pub struct GuardedTransport<'a> {
+    inner: &'a dyn Transport,
+    source: &'a dyn ConditionSource,
+    mode: CheckMode,
+    channel: Channel,
+    refusal: std::sync::Mutex<Option<CheckError>>,
+}
+
+impl<'a> GuardedTransport<'a> {
+    pub fn new(
+        inner: &'a dyn Transport,
+        source: &'a dyn ConditionSource,
         mode: CheckMode,
         channel: Channel,
-        issued: Duration,
-        source: &dyn ConditionSource,
-        clock: &dyn Clock,
-    ) -> Result<Channel, CheckError> {
-        if clock.monotonic().saturating_sub(issued) > PERMIT_TTL {
-            return Err(CheckError::PermitExpired);
+    ) -> Self {
+        GuardedTransport {
+            inner,
+            source,
+            mode,
+            channel,
+            refusal: std::sync::Mutex::new(None),
         }
-        let now = source.conditions();
-        if now.channel != channel {
-            return Err(CheckError::ChannelChanged);
+    }
+
+    /// Why a request was refused, if one was.
+    pub fn take_refusal(&self) -> Option<CheckError> {
+        self.refusal.lock().ok().and_then(|mut r| r.take())
+    }
+}
+
+impl Transport for GuardedTransport<'_> {
+    fn fetch(
+        &self,
+        url: &UpdateUrl,
+        timeouts: &super::transport::Timeouts,
+    ) -> Result<super::transport::Response, TransportError> {
+        if let Err(reason) = recheck_conditions(self.mode, self.channel, self.source) {
+            if let Ok(mut slot) = self.refusal.lock() {
+                slot.get_or_insert(reason);
+            }
+            return Err(TransportError::Refused);
         }
-        now.gate(mode).map_err(CheckError::Blocked)?;
-        Ok(channel)
+        self.inner.fetch(url, timeouts)
     }
 }
 
@@ -249,29 +329,50 @@ impl From<StoreError> for CheckError {
 /// offer for `installed`. The accepted statement and the resulting high-water
 /// marks are persisted before this returns.
 ///
-/// The `permit` is consumed; `source` is read again before every attempt, and
-/// the check runs for the permit's own channel. A lost trust state
-/// ([`StoreError::Lost`]) is recovered here only by a strictly newer signed
-/// statement; the check then proceeds from the recovered state.
+/// The `permit` is consumed; the check runs for the permit's own channel.
+/// `source` is read before every attempt and before **every request** (each
+/// document and each redirect hop). A lost trust state ([`StoreError::Lost`])
+/// is recovered here only by a strictly newer signed statement, verified
+/// against the lost state's floor; the check then proceeds from the recovered
+/// state.
 pub fn check_for_update(
     env: &UpdateEnv<'_>,
     permit: CheckPermit,
     source: &dyn ConditionSource,
     installed: &str,
 ) -> Result<AuthorizedOffer, CheckError> {
-    let (mode, channel, issued) = (permit.mode, permit.channel, permit.issued);
-
+    let CheckPermit {
+        mode,
+        channel,
+        issued,
+    } = permit;
+    let guarded = GuardedTransport::new(env.transport, source, mode, channel);
+    let guarded_env = UpdateEnv {
+        store: env.store,
+        clock: env.clock,
+        transport: &guarded,
+        cancel: env.cancel,
+        anchors: env.anchors,
+    };
     let mut last = CheckError::Store(StoreError::Stale);
     for _ in 0..STALE_RETRIES {
-        // Before every attempt (and so before any request): the permit's age,
-        // its channel and the live consent, storage and schedule.
-        CheckPermit::recheck(mode, channel, issued, source, env.clock)?;
-        match check_once(env, channel, installed) {
+        // Before every attempt (and so before any request): the permit's age
+        // and the live consent, storage and channel.
+        if env.clock.monotonic().saturating_sub(issued) > PERMIT_TTL {
+            return Err(CheckError::PermitExpired);
+        }
+        recheck_conditions(mode, channel, source)?;
+        match check_once(&guarded_env, channel, installed) {
             // Another writer moved the store between read and write: start over
             // from the state it left (nothing was committed by this attempt
             // beyond what is monotonic anyway).
             Err(CheckError::Store(StoreError::Stale)) => {
                 last = CheckError::Store(StoreError::Stale)
+            }
+            Err(CheckError::Transport(TransportError::Refused)) => {
+                return Err(guarded
+                    .take_refusal()
+                    .unwrap_or(CheckError::Blocked(CheckBlocked::Consent)));
             }
             other => return other,
         }
@@ -321,13 +422,9 @@ fn check_once(
         None => {
             // Lost state: the statement must verify like a first one and be
             // strictly newer than the lost state's; the store enforces that.
-            let status = verify_key_status(
-                &status_doc,
-                &status_sig,
-                env.anchors,
-                now,
-                &TrustState::default(),
-            )?;
+            let floor = env.store.recovery_floor()?;
+            let status =
+                verify_key_status(&status_doc, &status_sig, env.anchors, now, &floor.state)?;
             env.store.recover(&status, now)?;
             status
         }
@@ -547,6 +644,7 @@ pub(super) fn download_into<W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::update::attempt::{AttemptLedger, ReserveError};
     use crate::update::clock::ManualClock;
     use crate::update::manifest::RELEASE_URL_PREFIX;
     use crate::update::testkit::*;
@@ -571,6 +669,8 @@ mod tests {
         let (sdoc, ssig) = signed_status(&status);
         let mut manifest = manifest_value();
         manifest["key_status_id"] = json!(id);
+        // A later release carries a later sequence.
+        manifest["sequence"] = json!(10 + id - 5);
         let (mdoc, msig) = signed_manifest(&manifest);
         transport
             .route(&url(TrustDocument::KeyStatus), Route::ok(&sdoc))
@@ -628,7 +728,6 @@ mod tests {
         Conditions {
             consent: UpdateConsent::Enabled,
             storage: StorageHealth::Writable,
-            due: true,
             channel,
         }
     }
@@ -637,8 +736,16 @@ mod tests {
         || conditions(WIN)
     }
 
+    /// An automatic permit (consent and storage are part of its gate).
+    fn auto_permit(f: &Fixture) -> CheckPermit {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let ledger = AttemptLedger::open(&f._dir.path().join(format!("ledger{n}"))).unwrap();
+        CheckPermit::issue_automatic(&conditions(WIN), &ledger, f.clock.as_ref()).unwrap()
+    }
+
     fn manual_permit(f: &Fixture) -> CheckPermit {
-        CheckPermit::issue(CheckMode::Manual, &conditions(WIN), f.clock.as_ref()).unwrap()
+        CheckPermit::issue_manual(&conditions(WIN), f.clock.as_ref()).unwrap()
     }
 
     fn check_with(
@@ -675,11 +782,21 @@ mod tests {
 
     // ----------------------------------------------------------------- gates
 
+    fn ledger_dir() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
+    }
+
     #[test]
-    fn a_permit_needs_consent_storage_schedule_and_a_network_channel() {
+    fn a_permit_needs_consent_storage_and_a_network_channel() {
         let clock = ManualClock::new(NOW);
-        let auto = |c: Conditions| CheckPermit::issue(CheckMode::Automatic, &c, &clock).is_ok();
         let base = conditions(WIN);
+        // Every variation is refused for both kinds of permit; the automatic
+        // one is tried against a fresh ledger each time.
+        let auto = |c: Conditions| {
+            let d = ledger_dir();
+            let ledger = AttemptLedger::open(d.path()).unwrap();
+            CheckPermit::issue_automatic(&c, &ledger, &clock).is_ok()
+        };
         assert!(auto(base));
         for consent in [
             UpdateConsent::Disabled,
@@ -695,19 +812,103 @@ mod tests {
         ] {
             assert!(!auto(Conditions { storage, ..base }), "{storage:?}");
         }
-        assert!(!auto(Conditions { due: false, ..base }));
         for channel in [Channel::Msix, Channel::Unknown] {
             let c = Conditions { channel, ..base };
             assert!(!auto(c), "{channel:?}");
-            assert!(CheckPermit::issue(CheckMode::Manual, &c, &clock).is_err());
+            assert!(CheckPermit::issue_manual(&c, &clock).is_err());
         }
         // A user-initiated check works without the automatic consent but not
         // in a demo/QA process.
-        let manual = |consent| {
-            CheckPermit::issue(CheckMode::Manual, &Conditions { consent, ..base }, &clock).is_ok()
-        };
+        let manual =
+            |consent| CheckPermit::issue_manual(&Conditions { consent, ..base }, &clock).is_ok();
         assert!(manual(UpdateConsent::Disabled));
         assert!(!manual(UpdateConsent::NotApplicable));
+    }
+
+    #[test]
+    fn a_refused_gate_does_not_consume_the_schedule() {
+        let clock = ManualClock::new(NOW);
+        let d = ledger_dir();
+        let ledger = AttemptLedger::open(d.path()).unwrap();
+        let off = Conditions {
+            consent: UpdateConsent::Disabled,
+            ..conditions(WIN)
+        };
+        assert!(CheckPermit::issue_automatic(&off, &ledger, &clock).is_err());
+        assert!(CheckPermit::issue_automatic(&conditions(WIN), &ledger, &clock).is_ok());
+    }
+
+    #[test]
+    fn automatic_permits_are_reserved_atomically_across_threads_and_restarts() {
+        let d = ledger_dir();
+        let clock = ManualClock::new(NOW);
+        let barrier = std::sync::Barrier::new(12);
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..12)
+                .map(|_| {
+                    scope.spawn(|| {
+                        // Own ledger object per caller, like another process.
+                        let ledger = AttemptLedger::open(d.path()).unwrap();
+                        barrier.wait();
+                        CheckPermit::issue_automatic(&conditions(WIN), &ledger, &clock).map(|_| ())
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(
+            results.iter().filter(|r| r.is_ok()).count(),
+            1,
+            "{results:?}"
+        );
+        assert!(
+            results
+                .iter()
+                .all(|r| r.is_ok() || *r == Err(CheckBlocked::NotDue)),
+            "{results:?}"
+        );
+        // After an application restart the same scheduled check is not
+        // available again, a day later it is.
+        let restarted = AttemptLedger::open(d.path()).unwrap();
+        assert_eq!(
+            CheckPermit::issue_automatic(&conditions(WIN), &restarted, &clock).err(),
+            Some(CheckBlocked::NotDue)
+        );
+        clock.advance(Duration::from_secs(25 * 3600));
+        assert!(CheckPermit::issue_automatic(&conditions(WIN), &restarted, &clock).is_ok());
+    }
+
+    #[test]
+    fn an_unsaved_attempt_means_no_permit_and_no_request() {
+        let f = fixture();
+        let d = ledger_dir();
+        let broken = AttemptLedger::open(d.path()).unwrap().with_failing_writes();
+        let result = CheckPermit::issue_automatic(&conditions(WIN), &broken, f.clock.as_ref());
+        assert_eq!(result.err(), Some(CheckBlocked::TimestampNotPersisted));
+        // Without a permit there is nothing to start a check with: the
+        // transport is untouched. (Nothing was recorded either.)
+        let transport = release_routes(MockTransport::new(), 5);
+        assert!(transport.requested().is_empty());
+        let ledger = AttemptLedger::open(d.path()).unwrap();
+        assert!(CheckPermit::issue_automatic(&conditions(WIN), &ledger, f.clock.as_ref()).is_ok());
+    }
+
+    #[test]
+    fn a_reserved_check_is_not_stopped_by_the_schedule_it_just_consumed() {
+        let f = fixture();
+        let d = ledger_dir();
+        let ledger = AttemptLedger::open(d.path()).unwrap();
+        let permit =
+            CheckPermit::issue_automatic(&conditions(WIN), &ledger, f.clock.as_ref()).unwrap();
+        // The ledger now says "not due"; the reserved check must still run.
+        assert_eq!(
+            ledger.reserve_automatic(f.clock.now_unix()).err(),
+            Some(ReserveError::NotDue)
+        );
+        let transport = release_routes(MockTransport::new(), 5);
+        let offer = check_for_update(&f.env(&transport), permit, &src(), "0.5.0");
+        assert!(offer.is_ok(), "{offer:?}");
+        assert_eq!(transport.requested().len(), 4);
     }
 
     #[test]
@@ -727,12 +928,9 @@ mod tests {
     }
 
     #[test]
-    fn a_withdrawn_condition_stops_the_check_before_any_request() {
+    fn a_condition_withdrawn_before_the_check_stops_it_before_any_request() {
         let f = fixture();
         let transport = release_routes(MockTransport::new(), 5);
-        let auto = |f: &Fixture| {
-            CheckPermit::issue(CheckMode::Automatic, &conditions(WIN), f.clock.as_ref()).unwrap()
-        };
         let cases: Vec<(Conditions, CheckError)> = vec![
             (
                 Conditions {
@@ -748,13 +946,6 @@ mod tests {
                 },
                 CheckError::Blocked(CheckBlocked::Storage(StorageHealth::Corrupt)),
             ),
-            (
-                Conditions {
-                    due: false,
-                    ..conditions(WIN)
-                },
-                CheckError::Blocked(CheckBlocked::NotDue),
-            ),
             (conditions(Channel::Msix), CheckError::ChannelChanged),
             (
                 conditions(Channel::WindowsPortable),
@@ -763,11 +954,106 @@ mod tests {
         ];
         for (now, expected) in cases {
             let source = move || now;
-            let result = check_for_update(&f.env(&transport), auto(&f), &source, "0.5.0");
+            let result = check_for_update(&f.env(&transport), auto_permit(&f), &source, "0.5.0");
             assert_eq!(result.err(), Some(expected));
         }
         assert!(transport.requested().is_empty());
         assert_eq!(f.store.load().unwrap().generation, 0);
+    }
+
+    /// Conditions that are fine for the first `allowed` reads and then change.
+    fn changing_after(allowed: usize, then: Conditions) -> impl Fn() -> Conditions {
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        move || {
+            if reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < allowed {
+                conditions(WIN)
+            } else {
+                then
+            }
+        }
+    }
+
+    #[test]
+    fn conditions_are_read_again_before_every_request_including_redirect_hops() {
+        let cdn = "https://objects.githubusercontent.com/x/status.json";
+        let first = url(TrustDocument::KeyStatus);
+        let changes: Vec<(Conditions, CheckError)> = vec![
+            (
+                Conditions {
+                    consent: UpdateConsent::Disabled,
+                    ..conditions(WIN)
+                },
+                CheckError::Blocked(CheckBlocked::Consent),
+            ),
+            (
+                Conditions {
+                    storage: StorageHealth::NotWritable,
+                    ..conditions(WIN)
+                },
+                CheckError::Blocked(CheckBlocked::Storage(StorageHealth::NotWritable)),
+            ),
+            (conditions(Channel::Unknown), CheckError::ChannelChanged),
+        ];
+        for (then, expected) in changes {
+            let f = fixture();
+            // The first document redirects to the CDN. Reads: 1 = start of the
+            // attempt, 2 = the first hop; the third (the redirect hop) is
+            // refused and no request is made.
+            let transport =
+                release_routes(MockTransport::new(), 5).route(&first, Route::redirect(cdn));
+            let source = changing_after(2, then);
+            let result = check_for_update(&f.env(&transport), auto_permit(&f), &source, "0.5.0");
+            assert_eq!(result.err(), Some(expected));
+            assert_eq!(transport.requested(), vec![first.clone()]);
+            assert_eq!(f.store.load().unwrap().generation, 0);
+        }
+    }
+
+    #[test]
+    fn conditions_changing_between_the_signed_documents_stop_the_next_request() {
+        let f = fixture();
+        let transport = release_routes(MockTransport::new(), 5);
+        // Reads: 1 = attempt, 2 and 3 = status and its signature; the manifest
+        // request (the 4th read) is refused.
+        let source = changing_after(
+            3,
+            Conditions {
+                consent: UpdateConsent::Disabled,
+                ..conditions(WIN)
+            },
+        );
+        let result = check_for_update(&f.env(&transport), auto_permit(&f), &source, "0.5.0");
+        assert_eq!(
+            result.err(),
+            Some(CheckError::Blocked(CheckBlocked::Consent))
+        );
+        assert_eq!(
+            transport.requested(),
+            vec![
+                url(TrustDocument::KeyStatus),
+                url(TrustDocument::KeyStatusSignature)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_restart_between_permit_and_use_needs_a_new_permit() {
+        // The permit lives in memory only: a restarted application has none and
+        // cannot reuse the reservation; the persisted attempt keeps the next
+        // automatic check away for the interval.
+        let d = ledger_dir();
+        let clock = ManualClock::new(NOW);
+        let ledger = AttemptLedger::open(d.path()).unwrap();
+        let _lost_in_the_crash =
+            CheckPermit::issue_automatic(&conditions(WIN), &ledger, &clock).unwrap();
+        drop(ledger);
+        let restarted = AttemptLedger::open(d.path()).unwrap();
+        assert_eq!(
+            CheckPermit::issue_automatic(&conditions(WIN), &restarted, &clock).err(),
+            Some(CheckBlocked::NotDue)
+        );
+        // A manual check is still possible.
+        assert!(CheckPermit::issue_manual(&conditions(WIN), &clock).is_ok());
     }
 
     #[test]
@@ -775,8 +1061,7 @@ mod tests {
         let f = fixture();
         let transport = release_routes(MockTransport::new(), 5);
         let portable = Channel::WindowsPortable;
-        let permit =
-            CheckPermit::issue(CheckMode::Manual, &conditions(portable), f.clock.as_ref()).unwrap();
+        let permit = CheckPermit::issue_manual(&conditions(portable), f.clock.as_ref()).unwrap();
         assert_eq!(permit.channel(), portable);
         let source = || conditions(portable);
         let offer = check_for_update(&f.env(&transport), permit, &source, "0.5.0").unwrap();
@@ -787,6 +1072,7 @@ mod tests {
         assert!(offer.authorize_artifact(&for_portable).is_ok());
         assert!(offer.authorize_artifact(&for_installer).is_err());
     }
+
     // ----------------------------------------------------------------- check
 
     #[test]
@@ -1240,10 +1526,12 @@ mod tests {
         let f = fixture();
         let artifact = authorized(&f);
         let mut transport = package_transport(Route::ok(PACKAGE));
-        let path = f._dir.path().join("state").join("trust-state.json");
+        let dir = f._dir.path().join("state");
         transport.on_read = Some(Arc::new(move |delivered| {
             if delivered >= 8 {
-                std::fs::write(&path, b"damaged").unwrap();
+                for name in ["trust-state.json", "trust-state.floor"] {
+                    std::fs::write(dir.join(name), b"damaged").unwrap();
+                }
             }
         }));
         let result = download(&f, &transport, &artifact, &mut Vec::new());

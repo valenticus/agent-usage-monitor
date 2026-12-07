@@ -68,6 +68,11 @@ F9.1 Аудит наявного механізму; F9.2 Спільне ядр�
 - Tests: core 272, UI 287 (+2 ignored live smoke kept), doctests 18 incl. compile_fail; the known flaky Codex test failed once in a full default run and passed alone and with `--test-threads=4` (untouched).
 - Limits not verified by CI: macOS `secure_fs` runtime (compiled via `cargo check --target x86_64-apple-darwin`; its macOS-only tests run on the macOS jobs), real curl runtime and real network conditions, Windows junction behaviour only on the runner, local same-user attacker with full write access (documented), stale `.part` cleanup deferred to F9.4.
 
+## Final F9.2 remediation round 2 (audit of ee33941; architecture sections 24 and 25)
+- P1 trust state: crash-consistent protocol (full ahead-written floor copy + state, resolution table, roll-forward, repair, `Lost` only when the state file is really lost, recovery from the floor with revocations kept, strictly newer statement only). P2 permit: `AttemptLedger` atomic cross-process reservation, timestamp persisted before any request, live consent/storage/channel re-check before every request including redirect hops (`GuardedTransport`), no `due` in the permit, TTL 60 s and single use kept.
+- Acceptance gate F9.4-F9.6 recorded as architecture section 25.
+- No new dependencies; Cargo.lock unchanged; APP_UPDATES_ENABLED=false, version 0.4.1.
+
 ## Decisions taken in F9.2 (for review)
 - `factory_defaults()` now sets the update choice on Windows as well; the old test "non-macOS factory defaults == default" became "differ only in the update choice". Other defaults are unchanged.
 - Notice-only channels (Homebrew, Unmanaged) with an unset choice get `Disabled` (no invitation, no network); only self-updating channels get `NeedsInvitation`. Closing the invitation without an answer will be stored as `Some(false)` (F9.7).

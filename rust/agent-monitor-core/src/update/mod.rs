@@ -9,12 +9,14 @@
 //! is false) and nothing here installs a package.
 //! See `docs/f9-updater-architecture.md`.
 pub mod artifact;
+pub mod attempt;
 pub mod authorization;
 pub mod channel;
 pub mod clock;
 pub mod consent;
 pub mod download;
 pub mod journal;
+pub mod lockfile;
 pub mod manifest;
 pub mod package;
 pub mod paths;
@@ -39,6 +41,7 @@ mod testkit;
 mod trust_tests;
 
 pub use artifact::{SelectError, artifact_key_for};
+pub use attempt::{AttemptLedger, Reservation, ReserveError};
 pub use authorization::{
     AuthorizationError, AuthorizedArtifact, AuthorizedOffer, Current, VerifiedPackage,
 };

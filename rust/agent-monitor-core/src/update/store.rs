@@ -2,11 +2,39 @@
 //!
 //! The high-water marks, the statement identity and the revocations must
 //! survive restarts, otherwise a replayed old manifest would be accepted after
-//! the next launch. Two small files live in the distribution's data folder:
+//! the next launch.
 //!
-//! * `trust-state.json`: `{ schema, generation, state, sha256 }`;
-//! * `trust-state.init`: `{ schema, generation, statement_id }`, the witness
-//!   that a state was **once initialised** (see "Lost state" below).
+//! # Two full copies, written ahead
+//!
+//! Two files live in the distribution's data folder, both the same envelope
+//! `{ schema, generation, state, sha256 }`:
+//!
+//! * `trust-state.floor`: the **floor**, a full copy of the state, written
+//!   **first**;
+//! * `trust-state.json`: the state, written **second**.
+//!
+//! Each file is replaced atomically (temporary file, `sync_all`, rename); the
+//! generation grows by one per write. Because the floor is a *complete* copy
+//! and is always written before the state, every interruption leaves a
+//! readable picture and nothing that was ever recorded can be lost:
+//!
+//! | state file | floor file | meaning | result |
+//! |---|---|---|---|
+//! | missing | missing | first run | generation 0, empty state |
+//! | gen *n* | gen *n* (same bytes) | normal | state |
+//! | gen *n* | gen *n*+k | interrupted write (state not yet replaced), or an older state copy | the **floor** (never lower marks); the state file is rewritten |
+//! | gen *n*+k | gen *n* / missing / damaged | stale or lost floor (someone else's tampering; the protocol itself never produces this) | the state; the floor is rewritten |
+//! | missing | gen 1 | first write interrupted before the state file existed | the floor |
+//! | missing | gen > 1 | the state file was lost (it is never absent between two writes) | **[`StoreError::Lost`]** |
+//! | damaged | valid | the state file is damaged | **[`StoreError::Lost`]** |
+//! | damaged / either unreadable | missing or damaged | nothing trustworthy left | the error (fail closed) |
+//! | same generation, different content | | inconsistent | `Corrupt` |
+//!
+//! The rewriting of a lagging copy ("repair") happens under the lock at the
+//! next [`TrustStore::current`] and with every write. Readers take no lock and
+//! may see the two files at different points of a concurrent write; both
+//! orders resolve to the newer of the two, so a reader never sees a state
+//! older than one that was committed.
 //!
 //! # Writing
 //!
@@ -18,11 +46,11 @@
 //! * [`TrustStore::record_offer`] needs an `AuthorizedOffer` (issued only by
 //!   `evaluate_offer`) and re-checks it against the stored state;
 //! * [`TrustStore::recover`] needs a `VerifiedKeyStatus` that is strictly
-//!   newer than anything the lost state had seen.
+//!   newer than the lost state's floor.
 //!
-//! Every write is **atomic** (temporary file, `sync_all`, rename), a
-//! **compare-and-swap** on the generation the caller read (`Stale` otherwise),
-//! **monotonic** ([`ensure_not_older`]) and serialised by a lock file.
+//! Every write is a **compare-and-swap** on the generation the caller read
+//! (`Stale` otherwise), **monotonic** (`ensure_not_older`) and serialised
+//! across threads and processes by a lock file.
 //!
 //! ```compile_fail
 //! // No public way to write an arbitrary state.
@@ -50,34 +78,34 @@
 //! # Reading and failing closed
 //!
 //! An unreadable, truncated, damaged, oversized, linked or semantically invalid
-//! file is an error and is **never** replaced by a default state (that would
-//! silently drop the replay protection).
+//! file is never replaced by a default state (that would silently drop the
+//! replay protection).
 //!
-//! # Lost state (first run vs deleted state)
+//! # Lost state and recovery
 //!
-//! A missing state file is the *first run* only if the witness is missing too.
-//! If the witness exists (or the state is older than the witness proves), the
-//! state was lost or rolled back: [`StoreError::Lost`] blocks **updating** (the
-//! rest of AUM is unaffected) and nothing is reset. Safe recovery is
-//! [`TrustStore::recover`]: it accepts only a `B`-signed statement with a
-//! `statement_id` strictly newer than the witness's, and starts from an empty
-//! state under that statement (the same rule as the marks recovery of
-//! `TrustState::accept_status`); the generation counter continues. In normal
-//! operation the next release's statement does this automatically.
+//! [`StoreError::Lost`] blocks **updating only**; the rest of AUM is
+//! unaffected and nothing is reset. The floor still holds the complete last
+//! state, so recovery loses nothing:
+//! [`TrustStore::recovery_floor`] returns it, the caller verifies the newly
+//! downloaded statement **against that floor** (replay, expiry, clock rollback
+//! and revoked keys are judged exactly as before the loss), and
+//! [`TrustStore::recover`] accepts it only if its `statement_id` is **strictly
+//! newer** than the floor's. The new state is `floor.accept_status(statement)`:
+//! revoked keys and versions and the clock mark are carried over, only the
+//! poisoned-mark relief of a strictly newer statement applies. Used, older or
+//! replayed statements are refused and the updater stays blocked.
 //!
 //! # What this does and does not protect
 //!
-//! The SHA-256 in the file detects **accidental** damage (truncation, bit rot,
-//! a half-written file). It is a checksum, not authentication: anyone who can
-//! write the folder can write a consistent file. The witness only separates a
-//! first run from an accidental or careless loss (a cleanup tool, a profile
-//! restore, a partial copy). A local process running as the same user with
-//! full write access to the folder can still delete both files, or replace
-//! them with an older consistent pair, and thereby reset the protection of
-//! *that user's installation*; such a process could equally replace the
+//! The SHA-256 in the files detects **accidental** damage (truncation, bit
+//! rot). It is a checksum, not authentication: anyone who can write the folder
+//! can write a consistent file. A local process running as the same user with
+//! full write access can delete **both** files (indistinguishable from a first
+//! run) or put back an older consistent pair, and thereby reset the protection
+//! of *that user's installation*; such a process could equally replace the
 //! application binary, which is outside this protection. The bound that
-//! remains: a rolled-back state accepts only what a currently valid `B`-signed
-//! statement (at most 365 days) and its manifest allow.
+//! remains: a reset installation accepts only what a currently valid
+//! `B`-signed statement (at most 365 days) and its manifest allow.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -89,23 +117,20 @@ use sha2::{Digest, Sha256};
 use super::authorization::{AuthorizationError, AuthorizedOffer, Current};
 use super::channel::Channel;
 use super::clock::Clock;
+use super::lockfile::{DEFAULT_LOCK_WAIT, FileLock, LockError};
 use super::manifest::parse_release_version;
 use super::paths::is_link_or_reparse;
 use super::rollback::{OfferRejected, TrustState};
 use super::trust::VerifiedKeyStatus;
 
 const STATE_FILE: &str = "trust-state.json";
-const WITNESS_FILE: &str = "trust-state.init";
-const TEMP_FILE: &str = "trust-state.json.tmp";
-const WITNESS_TEMP_FILE: &str = "trust-state.init.tmp";
+const FLOOR_FILE: &str = "trust-state.floor";
+const STATE_TEMP: &str = "trust-state.json.tmp";
+const FLOOR_TEMP: &str = "trust-state.floor.tmp";
 const LOCK_FILE: &str = "trust-state.lock";
 const SCHEMA: u32 = 1;
 /// Revoked lists are bounded (1024 versions, 256 key ids): far below this.
 pub const MAX_STATE_FILE_BYTES: u64 = 256 * 1024;
-const MAX_WITNESS_BYTES: u64 = 1024;
-const LOCK_STALE: Duration = Duration::from_secs(60);
-const DEFAULT_LOCK_WAIT: Duration = Duration::from_secs(5);
-const LOCK_POLL: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreError {
@@ -118,14 +143,15 @@ pub enum StoreError {
     UnsupportedSchema,
     /// The state inside is malformed (`TrustState::validate`).
     InvalidState,
-    /// The state existed before but is gone or older than the witness proves.
-    /// Updating is blocked until [`TrustStore::recover`] succeeds.
+    /// The state existed before but its file is gone or damaged. Updating is
+    /// blocked until [`TrustStore::recover`] succeeds.
     Lost {
         /// Statements up to this id may not be used to recover.
         floor_statement_id: u64,
         generation: u64,
     },
-    /// The statement is not strictly newer than the lost state's.
+    /// The statement is not strictly newer than the lost state's, or there is
+    /// nothing to recover from.
     RecoveryRefused,
     /// Another writer holds the lock.
     Busy,
@@ -159,6 +185,15 @@ impl From<OfferRejected> for StoreError {
     }
 }
 
+impl From<LockError> for StoreError {
+    fn from(error: LockError) -> Self {
+        match error {
+            LockError::Busy => StoreError::Busy,
+            LockError::Io(kind) => StoreError::Unavailable(kind),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Envelope {
@@ -166,14 +201,6 @@ struct Envelope {
     generation: u64,
     state: TrustState,
     sha256: String,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Witness {
-    schema: u32,
-    generation: u64,
-    statement_id: u64,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -185,6 +212,31 @@ fn checksum(state: &TrustState) -> Result<String, StoreError> {
     Ok(hex(&Sha256::digest(bytes)))
 }
 
+fn parse_envelope(bytes: &[u8]) -> Result<(TrustState, u64), StoreError> {
+    let envelope: Envelope = serde_json::from_slice(bytes).map_err(|_| StoreError::Corrupt)?;
+    if envelope.schema != SCHEMA {
+        return Err(StoreError::UnsupportedSchema);
+    }
+    if envelope.generation == 0 || envelope.sha256 != checksum(&envelope.state)? {
+        return Err(StoreError::Corrupt);
+    }
+    envelope
+        .state
+        .validate()
+        .map_err(|_| StoreError::InvalidState)?;
+    Ok((envelope.state, envelope.generation))
+}
+
+fn encode(state: &TrustState, generation: u64) -> Result<Vec<u8>, StoreError> {
+    let envelope = Envelope {
+        schema: SCHEMA,
+        generation,
+        state: state.clone(),
+        sha256: checksum(state)?,
+    };
+    serde_json::to_vec_pretty(&envelope).map_err(|_| StoreError::Corrupt)
+}
+
 /// A state read from the store together with its generation (0 = first run).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Loaded {
@@ -193,14 +245,84 @@ pub struct Loaded {
 }
 
 /// Where a simulated failure is injected in tests; production passes none.
+/// A hook that fails at a stage stands for a crash at exactly that point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum WriteStage {
-    /// The temporary state file is complete and flushed, the rename did not
-    /// happen.
-    TempWritten,
+    /// The temporary floor is complete and flushed, not yet renamed.
+    FloorTemp,
+    /// The floor is replaced; the state file is still the old one.
+    FloorPublished,
+    /// The temporary state file is complete and flushed, not yet renamed.
+    StateTemp,
+    /// Both files are replaced.
+    StatePublished,
 }
 
+#[cfg(test)]
+pub(super) const ALL_STAGES: [WriteStage; 4] = [
+    WriteStage::FloorTemp,
+    WriteStage::FloorPublished,
+    WriteStage::StateTemp,
+    WriteStage::StatePublished,
+];
+
 type Hook<'a> = &'a dyn Fn(WriteStage) -> std::io::Result<()>;
+
+/// What one of the two files holds.
+enum Slot {
+    Missing,
+    Damaged(StoreError),
+    Valid(TrustState, u64),
+}
+
+/// Which copy lags behind the effective state and must be rewritten.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Repair {
+    Nothing,
+    Floor,
+    State,
+}
+
+enum Outcome {
+    Ready {
+        state: TrustState,
+        generation: u64,
+        repair: Repair,
+    },
+    Lost {
+        floor: TrustState,
+        generation: u64,
+    },
+}
+
+/// The table of the module documentation.
+fn resolve(state: Slot, floor: Slot) -> Result<Outcome, StoreError> {
+    use Slot::{Damaged, Missing, Valid};
+    let ready = |state, generation, repair| {
+        Ok(Outcome::Ready {
+            state,
+            generation,
+            repair,
+        })
+    };
+    match (state, floor) {
+        (Missing, Missing) => ready(TrustState::default(), 0, Repair::Nothing),
+        (Valid(s, sg), Missing | Damaged(_)) => ready(s, sg, Repair::Floor),
+        (Valid(s, sg), Valid(f, fg)) => match sg.cmp(&fg) {
+            std::cmp::Ordering::Equal if s == f => ready(s, sg, Repair::Nothing),
+            std::cmp::Ordering::Equal => Err(StoreError::Corrupt),
+            std::cmp::Ordering::Greater => ready(s, sg, Repair::Floor),
+            // The floor is the newer complete copy: never use the older state.
+            std::cmp::Ordering::Less => ready(f, fg, Repair::State),
+        },
+        (Missing, Valid(f, 1)) => ready(f, 1, Repair::State),
+        (Missing | Damaged(_), Valid(f, fg)) => Ok(Outcome::Lost {
+            floor: f,
+            generation: fg,
+        }),
+        (Damaged(error), _) | (Missing, Damaged(error)) => Err(error),
+    }
+}
 
 pub struct TrustStore {
     dir: PathBuf,
@@ -233,97 +355,117 @@ impl TrustStore {
         self.dir.join(STATE_FILE)
     }
 
-    fn witness_file(&self) -> PathBuf {
-        self.dir.join(WITNESS_FILE)
+    fn floor_file(&self) -> PathBuf {
+        self.dir.join(FLOOR_FILE)
     }
 
-    fn read_small(&self, path: &Path, limit: u64) -> Result<Option<Vec<u8>>, StoreError> {
+    fn read_slot(&self, path: &Path) -> Result<Slot, StoreError> {
         let metadata = match std::fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Slot::Missing),
             Err(error) => return Err(error.into()),
         };
         if is_link_or_reparse(&metadata) || !metadata.is_file() {
-            return Err(StoreError::Corrupt);
+            return Ok(Slot::Damaged(StoreError::Corrupt));
         }
-        if metadata.len() > limit {
-            return Err(StoreError::TooLarge);
+        if metadata.len() > MAX_STATE_FILE_BYTES {
+            return Ok(Slot::Damaged(StoreError::TooLarge));
         }
+        // An access failure is not damage: it propagates.
         let bytes = std::fs::read(path)?;
-        if bytes.len() as u64 > limit {
-            return Err(StoreError::TooLarge);
+        if bytes.len() as u64 > MAX_STATE_FILE_BYTES {
+            return Ok(Slot::Damaged(StoreError::TooLarge));
         }
-        Ok(Some(bytes))
+        Ok(match parse_envelope(&bytes) {
+            Ok((state, generation)) => Slot::Valid(state, generation),
+            Err(error) => Slot::Damaged(error),
+        })
     }
 
-    fn read_witness(&self) -> Result<Option<Witness>, StoreError> {
-        let Some(bytes) = self.read_small(&self.witness_file(), MAX_WITNESS_BYTES)? else {
-            return Ok(None);
-        };
-        let witness: Witness = serde_json::from_slice(&bytes).map_err(|_| StoreError::Corrupt)?;
-        if witness.schema != SCHEMA || witness.generation == 0 {
-            return Err(StoreError::Corrupt);
-        }
-        Ok(Some(witness))
-    }
-
-    fn read_state_file(&self) -> Result<Option<(TrustState, u64)>, StoreError> {
-        let Some(bytes) = self.read_small(&self.file(), MAX_STATE_FILE_BYTES)? else {
-            return Ok(None);
-        };
-        let envelope: Envelope = serde_json::from_slice(&bytes).map_err(|_| StoreError::Corrupt)?;
-        if envelope.schema != SCHEMA {
-            return Err(StoreError::UnsupportedSchema);
-        }
-        if envelope.generation == 0 || envelope.sha256 != checksum(&envelope.state)? {
-            return Err(StoreError::Corrupt);
-        }
-        envelope
-            .state
-            .validate()
-            .map_err(|_| StoreError::InvalidState)?;
-        Ok(Some((envelope.state, envelope.generation)))
+    fn outcome(&self) -> Result<Outcome, StoreError> {
+        // Either order of reading resolves to the newer copy; no lock needed.
+        let floor = self.read_slot(&self.floor_file())?;
+        let state = self.read_slot(&self.file())?;
+        resolve(state, floor)
     }
 
     /// Reads and validates the persisted state. First run (neither file):
-    /// `generation` 0 and the empty state. A lost or rolled-back state is
+    /// `generation` 0 and the empty state. A lost state is
     /// [`StoreError::Lost`]; anything else that is wrong fails too.
     pub fn load(&self) -> Result<Loaded, StoreError> {
-        let state = self.read_state_file()?;
-        let witness = self.read_witness()?;
-        match (state, witness) {
-            (None, None) => Ok(Loaded {
-                state: TrustState::default(),
-                generation: 0,
+        match self.outcome()? {
+            Outcome::Ready {
+                state, generation, ..
+            } => Ok(Loaded { state, generation }),
+            Outcome::Lost { floor, generation } => Err(StoreError::Lost {
+                floor_statement_id: floor.statement_id,
+                generation,
             }),
-            (None, Some(w)) => Err(StoreError::Lost {
-                floor_statement_id: w.statement_id,
-                generation: w.generation,
-            }),
-            (Some((state, generation)), witness) => {
-                // The witness is written after the state, so it is never ahead
-                // of an intact state; if it is, the state was replaced by an
-                // older copy.
-                if let Some(w) = witness {
-                    if generation < w.generation || state.statement_id < w.statement_id {
-                        return Err(StoreError::Lost {
-                            floor_statement_id: w.statement_id,
-                            generation: w.generation,
-                        });
-                    }
-                }
-                Ok(Loaded { state, generation })
-            }
         }
     }
 
+    /// The complete last state of a lost store, to verify a new statement
+    /// against and to recover from. `RecoveryRefused` when nothing is lost.
+    pub fn recovery_floor(&self) -> Result<Loaded, StoreError> {
+        match self.outcome()? {
+            Outcome::Lost { floor, generation } => Ok(Loaded {
+                state: floor,
+                generation,
+            }),
+            Outcome::Ready { .. } => Err(StoreError::RecoveryRefused),
+        }
+    }
+
+    fn lock(&self) -> Result<FileLock, StoreError> {
+        Ok(FileLock::acquire(
+            &self.dir.join(LOCK_FILE),
+            self.lock_wait,
+        )?)
+    }
+
+    /// Rewrites the lagging copy at the same generation (under the lock).
+    fn repair(&self) -> Result<(), StoreError> {
+        let _lock = self.lock()?;
+        if let Outcome::Ready {
+            state,
+            generation,
+            repair,
+        } = self.outcome()?
+        {
+            let bytes = encode(&state, generation)?;
+            let none: Hook<'_> = &|_| Ok(());
+            match repair {
+                Repair::Nothing => {}
+                Repair::Floor => self.write_atomic(FLOOR_FILE, FLOOR_TEMP, &bytes, none, None)?,
+                Repair::State => self.write_atomic(STATE_FILE, STATE_TEMP, &bytes, none, None)?,
+            }
+        }
+        Ok(())
+    }
+
     /// The authoritative [`Current`]: the persisted state, the clock now and a
-    /// freshly classified channel. Fails closed with the store.
+    /// freshly classified channel. Fails closed with the store. A lagging copy
+    /// is repaired on the way (best effort: a busy lock does not fail a read).
     pub fn current(&self, clock: &dyn Clock, channel: Channel) -> Result<Current, StoreError> {
-        let loaded = self.load()?;
+        let (state, generation, repair) = match self.outcome()? {
+            Outcome::Ready {
+                state,
+                generation,
+                repair,
+            } => (state, generation, repair),
+            Outcome::Lost { floor, generation } => {
+                return Err(StoreError::Lost {
+                    floor_statement_id: floor.statement_id,
+                    generation,
+                });
+            }
+        };
+        if repair != Repair::Nothing {
+            let _ = self.repair();
+        }
         Ok(Current::from_store(
-            loaded.state,
-            loaded.generation,
+            state,
+            generation,
             clock.now_unix(),
             channel,
         ))
@@ -368,28 +510,17 @@ impl TrustStore {
     }
 
     /// Recovery from [`StoreError::Lost`]: only a `B`-signed statement that is
-    /// strictly newer than the lost state's witness is accepted; the new state
-    /// starts empty under that statement and the generation continues.
+    /// strictly newer than the lost state's is accepted. The new state is the
+    /// floor advanced by that statement (revocations and the clock mark are
+    /// carried over); the generation continues.
     pub fn recover(&self, status: &VerifiedKeyStatus, now_unix: i64) -> Result<u64, StoreError> {
         let _lock = self.lock()?;
-        let (floor, generation) = match self.load() {
-            Err(StoreError::Lost {
-                floor_statement_id,
-                generation,
-            }) => (floor_statement_id, generation),
-            // Nothing to recover from.
-            Ok(_) => return Err(StoreError::RecoveryRefused),
-            Err(other) => return Err(other),
-        };
-        if status.status().statement_id <= floor {
+        let floor = self.recovery_floor()?;
+        if status.status().statement_id <= floor.state.statement_id {
             return Err(StoreError::RecoveryRefused);
         }
-        let next = TrustState::default().accept_status(status, now_unix)?;
-        let from = Loaded {
-            state: TrustState::default(),
-            generation,
-        };
-        self.write_locked(&from, &next, &|_| Ok(()))
+        let next = floor.state.accept_status(status, now_unix)?;
+        self.write_locked(&floor, &next, &|_| Ok(()))
     }
 
     /// Test-only raw writers (absent from every non-test build).
@@ -428,12 +559,16 @@ impl TrustStore {
         self.write_locked(&loaded, next, hook)
     }
 
+    /// Temp file, flush, (stage), rename, (stage). A failing hook stands for a
+    /// crash: the files stay exactly as they are at that point (only a
+    /// leftover temporary file of our own is tidied).
     fn write_atomic(
         &self,
         name: &str,
         temp: &str,
         bytes: &[u8],
         hook: Hook<'_>,
+        stages: Option<(WriteStage, WriteStage)>,
     ) -> Result<(), StoreError> {
         let temp = self.dir.join(temp);
         let result = (|| -> Result<(), StoreError> {
@@ -442,8 +577,13 @@ impl TrustStore {
                 file.write_all(bytes)?;
                 file.sync_all()?;
             }
-            hook(WriteStage::TempWritten)?;
+            if let Some((written, _)) = stages {
+                hook(written)?;
+            }
             std::fs::rename(&temp, self.dir.join(name))?;
+            if let Some((_, published)) = stages {
+                hook(published)?;
+            }
             Ok(())
         })();
         if result.is_err() {
@@ -452,6 +592,7 @@ impl TrustStore {
         result
     }
 
+    /// Floor first, state second (see the module documentation).
     fn write_locked(
         &self,
         loaded: &Loaded,
@@ -464,72 +605,22 @@ impl TrustStore {
             .generation
             .checked_add(1)
             .ok_or(StoreError::Corrupt)?;
-        let envelope = Envelope {
-            schema: SCHEMA,
-            generation,
-            state: next.clone(),
-            sha256: checksum(next)?,
-        };
-        let bytes = serde_json::to_vec_pretty(&envelope).map_err(|_| StoreError::Corrupt)?;
-        // State first, witness second: the witness is never ahead of the state.
-        self.write_atomic(STATE_FILE, TEMP_FILE, &bytes, hook)?;
-        let witness = Witness {
-            schema: SCHEMA,
-            generation,
-            statement_id: next.statement_id,
-        };
-        let witness_bytes = serde_json::to_vec(&witness).map_err(|_| StoreError::Corrupt)?;
-        self.write_atomic(WITNESS_FILE, WITNESS_TEMP_FILE, &witness_bytes, &|_| Ok(()))?;
+        let bytes = encode(next, generation)?;
+        self.write_atomic(
+            FLOOR_FILE,
+            FLOOR_TEMP,
+            &bytes,
+            hook,
+            Some((WriteStage::FloorTemp, WriteStage::FloorPublished)),
+        )?;
+        self.write_atomic(
+            STATE_FILE,
+            STATE_TEMP,
+            &bytes,
+            hook,
+            Some((WriteStage::StateTemp, WriteStage::StatePublished)),
+        )?;
         Ok(generation)
-    }
-
-    fn lock(&self) -> Result<LockGuard, StoreError> {
-        let path = self.dir.join(LOCK_FILE);
-        let started = std::time::Instant::now();
-        loop {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(_) => return Ok(LockGuard(path)),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let abandoned = std::fs::metadata(&path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|modified| modified.elapsed().ok())
-                        .is_some_and(|age| age > LOCK_STALE);
-                    if abandoned {
-                        // A crashed writer left it; the generation check still
-                        // protects against a lost update.
-                        let _ = std::fs::remove_file(&path);
-                        continue;
-                    }
-                    if started.elapsed() >= self.lock_wait {
-                        return Err(StoreError::Busy);
-                    }
-                    std::thread::sleep(LOCK_POLL);
-                }
-                // Windows reports a lock file that another writer has just
-                // removed (delete pending) as "access denied": it is contention,
-                // not a permanent refusal; a real one still ends the wait.
-                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                    if started.elapsed() >= self.lock_wait {
-                        return Err(error.into());
-                    }
-                    std::thread::sleep(LOCK_POLL);
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-    }
-}
-
-struct LockGuard(PathBuf);
-
-impl Drop for LockGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -588,6 +679,7 @@ pub(super) fn ensure_not_older(old: &TrustState, new: &TrustState) -> Result<(),
 mod tests {
     use super::*;
     use crate::update::clock::ManualClock;
+    use crate::update::lockfile::LOCK_STALE;
     use crate::update::testkit::*;
     use crate::update::trust::verify_key_status;
     use std::sync::Arc;
@@ -869,25 +961,6 @@ mod tests {
     }
 
     #[test]
-    fn an_interrupted_atomic_write_leaves_the_previous_state() {
-        let (_dir, store) = store();
-        let old = accepted(5);
-        let g = store.commit_raw(0, &old).unwrap();
-        let result = store.commit_with_hook(g, &accepted(6), &|stage| {
-            assert_eq!(stage, WriteStage::TempWritten);
-            Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
-        });
-        assert!(result.is_err());
-        let loaded = store.load().unwrap();
-        assert_eq!((loaded.generation, loaded.state), (g, old.clone()));
-        assert!(!store.dir.join(TEMP_FILE).exists(), "cleaned up");
-        std::fs::write(store.dir.join(TEMP_FILE), b"half a write").unwrap();
-        assert_eq!(store.load().unwrap().state, old);
-        let g2 = store.commit_raw(g, &accepted(6)).unwrap();
-        assert_eq!(store.load().unwrap().generation, g2);
-    }
-
-    #[test]
     fn concurrent_updates_are_serialised_and_none_is_lost() {
         let (_dir, store) = store();
         let store = Arc::new(store);
@@ -937,6 +1010,17 @@ mod tests {
                             // is already outdated: both are final answers for
                             // an older id.
                             Err(StoreError::Stale | StoreError::Busy) => continue,
+                            Err(StoreError::RecoveryRefused) => {
+                                // Refused for good only while it is lost and
+                                // this statement is not newer; otherwise
+                                // someone recovered first: go on normally.
+                                match store.load() {
+                                    Err(StoreError::Lost {
+                                        floor_statement_id, ..
+                                    }) if floor_statement_id >= id => return,
+                                    _ => continue,
+                                }
+                            }
                             Err(StoreError::Rejected(OfferRejected::StatusReplay)) => break,
                             Err(other) => panic!("{other:?}"),
                         }
@@ -993,13 +1077,147 @@ mod tests {
         }
     }
 
+    /// A state with marks and revocations, so that losing any of them shows.
+    fn rich(statement: u64, sequence: u64) -> TrustState {
+        let mut state = accepted(statement);
+        state.sequence_high = sequence;
+        state.manifest_digest = Some(sha_hex(format!("m{sequence}").as_bytes()));
+        state.revoked_versions = vec!["0.5.0".into()];
+        state.revoked_key_ids = vec![id(P2).as_str().to_string()];
+        state
+    }
+
+    fn fail_at(stage: WriteStage) -> impl Fn(WriteStage) -> std::io::Result<()> {
+        move |reached| {
+            if reached == stage {
+                Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    fn files_agree(store: &TrustStore) -> bool {
+        std::fs::read(store.file()).unwrap() == std::fs::read(store.floor_file()).unwrap()
+    }
+
+    #[test]
+    fn a_crash_at_every_stage_never_lowers_the_marks_or_forgets_revocations() {
+        for stage in ALL_STAGES {
+            let (dir, store) = store();
+            let old = rich(5, 10);
+            let g = store.commit_raw(0, &old).unwrap();
+            let new = rich(5, 11);
+            let result = store.commit_with_hook(g, &new, &fail_at(stage));
+            assert!(result.is_err(), "{stage:?}");
+            // A leftover temporary file of the crashed write must not matter.
+            std::fs::write(store.dir.join(FLOOR_TEMP), b"half").unwrap();
+            std::fs::write(store.dir.join(STATE_TEMP), b"half").unwrap();
+            // "Restart": a new store object on the same folder.
+            let reopened = TrustStore::open(&dir.path().join("update")).unwrap();
+            let loaded = reopened.load().unwrap();
+            let expected = match stage {
+                // The floor was not replaced yet: still the old complete state.
+                WriteStage::FloorTemp => (&old, g),
+                // From here the new state is complete in the floor.
+                _ => (&new, g + 1),
+            };
+            assert_eq!((&loaded.state, loaded.generation), expected, "{stage:?}");
+            assert!(loaded.state.sequence_high >= old.sequence_high, "{stage:?}");
+            assert_eq!(loaded.state.revoked_versions, old.revoked_versions);
+            assert_eq!(loaded.state.revoked_key_ids, old.revoked_key_ids);
+            // Reading repairs the lagging copy; both files agree afterwards.
+            reopened
+                .current(&ManualClock::new(NOW), Channel::WindowsInstaller)
+                .unwrap();
+            assert!(files_agree(&reopened), "{stage:?}");
+            assert_eq!(reopened.load().unwrap(), loaded, "{stage:?}");
+            // And the store works: the next write continues the generation.
+            let again = reopened
+                .commit_raw(loaded.generation, &rich(5, 12))
+                .unwrap();
+            assert_eq!(again, loaded.generation + 1, "{stage:?}");
+        }
+    }
+
+    #[test]
+    fn a_crash_at_every_stage_of_the_first_write_is_not_a_loss() {
+        for stage in ALL_STAGES {
+            let (dir, store) = store();
+            let first = rich(5, 10);
+            assert!(store.commit_with_hook(0, &first, &fail_at(stage)).is_err());
+            let reopened = TrustStore::open(&dir.path().join("update")).unwrap();
+            let loaded = reopened.load().unwrap();
+            match stage {
+                // Nothing was ever recorded: the first run.
+                WriteStage::FloorTemp => assert_eq!(loaded.generation, 0, "{stage:?}"),
+                _ => assert_eq!((loaded.state, loaded.generation), (first, 1), "{stage:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_state_newer_than_the_floor_is_used_and_the_floor_is_repaired() {
+        let (_dir, store) = store();
+        let g1 = store.commit_raw(0, &rich(5, 10)).unwrap();
+        let stale_floor = std::fs::read(store.floor_file()).unwrap();
+        let g2 = store.commit_raw(g1, &rich(6, 3)).unwrap();
+        std::fs::write(store.floor_file(), stale_floor).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!((loaded.generation, loaded.state.statement_id), (g2, 6));
+        store
+            .current(&ManualClock::new(NOW), Channel::WindowsInstaller)
+            .unwrap();
+        assert!(files_agree(&store));
+        // Thanks to the repair, losing the state afterwards recovers from the
+        // *current* floor, not from the stale one.
+        std::fs::remove_file(store.file()).unwrap();
+        assert_eq!(store.load().err(), Some(lost(6, g2)));
+        assert_eq!(
+            store.recover(&status(6), NOW),
+            Err(StoreError::RecoveryRefused)
+        );
+    }
+
+    #[test]
+    fn a_floor_newer_than_the_state_is_used_and_marks_never_go_down() {
+        let (_dir, store) = store();
+        let g1 = store.commit_raw(0, &rich(5, 10)).unwrap();
+        let old_state = std::fs::read(store.file()).unwrap();
+        let g2 = store.commit_raw(g1, &rich(5, 40)).unwrap();
+        // The state file is replaced by an older copy (two generations behind
+        // is as good as one).
+        std::fs::write(store.file(), old_state).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!((loaded.generation, loaded.state.sequence_high), (g2, 40));
+        store
+            .current(&ManualClock::new(NOW), Channel::WindowsInstaller)
+            .unwrap();
+        assert!(files_agree(&store));
+    }
+
+    #[test]
+    fn a_missing_floor_with_a_present_state_does_not_block_and_is_rewritten() {
+        let (_dir, store) = store();
+        let g = store.commit_raw(0, &rich(5, 10)).unwrap();
+        std::fs::remove_file(store.floor_file()).unwrap();
+        assert_eq!(store.load().unwrap().generation, g);
+        store
+            .current(&ManualClock::new(NOW), Channel::WindowsInstaller)
+            .unwrap();
+        assert!(store.floor_file().exists() && files_agree(&store));
+        // A damaged floor is repaired the same way; the state stays in charge.
+        std::fs::write(store.floor_file(), b"{").unwrap();
+        assert_eq!(store.load().unwrap().generation, g);
+        store.update_raw(|s| Ok(s.clone())).unwrap();
+        assert!(files_agree(&store));
+    }
+
     #[test]
     fn a_deleted_state_is_lost_not_a_first_run() {
         let (_dir, store) = store();
-        let mut state = accepted(5);
-        state.sequence_high = 10;
-        state.manifest_digest = Some(sha_hex(b"m"));
-        let g = store.commit_raw(0, &state).unwrap();
+        let g1 = store.commit_raw(0, &rich(5, 10)).unwrap();
+        let g = store.commit_raw(g1, &rich(5, 11)).unwrap();
         std::fs::remove_file(store.file()).unwrap();
         assert_eq!(store.load().err(), Some(lost(5, g)));
         assert_eq!(
@@ -1011,64 +1229,183 @@ mod tests {
         // Nothing may write a default over it, and nothing was created.
         assert!(store.commit_raw(0, &accepted(5)).is_err());
         assert!(!store.file().exists());
+        // The floor still holds everything.
+        let floor = store.recovery_floor().unwrap();
+        assert_eq!((floor.generation, floor.state), (g, rich(5, 11)));
     }
 
     #[test]
-    fn an_older_copy_of_the_state_is_detected_as_a_rollback() {
+    fn a_state_lost_after_an_interrupted_write_recovers_from_the_newer_floor() {
         let (_dir, store) = store();
-        let g1 = store.commit_raw(0, &accepted(5)).unwrap();
-        let old_copy = std::fs::read(store.file()).unwrap();
-        let g2 = store.commit_raw(g1, &accepted(6)).unwrap();
-        std::fs::write(store.file(), old_copy).unwrap();
-        assert_eq!(store.load().err(), Some(lost(6, g2)));
-    }
-
-    #[test]
-    fn a_missing_witness_alone_does_not_block() {
-        let (_dir, store) = store();
-        store.commit_raw(0, &accepted(5)).unwrap();
-        std::fs::remove_file(store.witness_file()).unwrap();
-        assert_eq!(store.load().unwrap().state.statement_id, 5);
-        // The next write restores it.
-        let g = store.update_raw(|s| Ok(s.clone())).unwrap();
-        assert_eq!(store.read_witness().unwrap().unwrap().generation, g);
-        // A damaged witness fails closed.
-        std::fs::write(store.witness_file(), b"{").unwrap();
-        assert_eq!(store.load().err(), Some(StoreError::Corrupt));
-    }
-
-    #[test]
-    fn recovery_needs_a_strictly_newer_signed_statement() {
-        let (_dir, store) = store();
-        let g = store.commit_raw(0, &accepted(5)).unwrap();
+        let g = store.commit_raw(0, &rich(5, 10)).unwrap();
+        // The write of generation g+1 stopped after the floor was replaced.
+        let new = rich(5, 11);
+        assert!(
+            store
+                .commit_with_hook(g, &new, &fail_at(WriteStage::FloorPublished))
+                .is_err()
+        );
         std::fs::remove_file(store.file()).unwrap();
-        // Not a loss, nothing to recover: refused.
-        let healthy =
-            TrustStore::open(store.dir.parent().unwrap().join("other").as_path()).unwrap();
+        // The newer floor is the floor: the used marks are not lost.
+        assert_eq!(store.load().err(), Some(lost(5, g + 1)));
+        assert_eq!(store.recovery_floor().unwrap().state, new);
+        // A statement that is not newer than it cannot recover.
         assert_eq!(
-            healthy.recover(&status(9), NOW),
+            store.recover(&status(5), NOW),
             Err(StoreError::RecoveryRefused)
         );
-        // The same or an older statement does not recover and writes nothing.
-        for id in [3, 5] {
-            assert_eq!(
-                store.recover(&status(id), NOW),
-                Err(StoreError::RecoveryRefused)
-            );
-        }
-        assert!(!store.file().exists());
-        assert_eq!(store.load().err(), Some(lost(5, g)));
-        // A newer one does; the generation continues and the marks start empty.
         let g2 = store.recover(&status(6), NOW).unwrap();
-        assert_eq!(g2, g + 1);
+        assert_eq!(g2, g + 2);
         let loaded = store.load().unwrap();
         assert_eq!(loaded.state.statement_id, 6);
-        assert_eq!(loaded.state.sequence_high, 0);
-        // And it is a normal state again: replays of statement 5 are refused.
+        assert_eq!(loaded.state.revoked_versions, new.revoked_versions);
+        assert_eq!(loaded.state.revoked_key_ids, new.revoked_key_ids);
+    }
+
+    #[test]
+    fn a_damaged_copy_is_a_loss_only_while_the_other_is_whole() {
+        let (_dir, store) = store();
+        let g1 = store.commit_raw(0, &rich(5, 10)).unwrap();
+        let g = store.commit_raw(g1, &rich(5, 11)).unwrap();
+        // Damaged state, whole floor: lost, recoverable.
+        std::fs::write(store.file(), b"damaged").unwrap();
+        assert_eq!(store.load().err(), Some(lost(5, g)));
+        // Both damaged: nothing trustworthy, the error, never a first run.
+        std::fs::write(store.floor_file(), b"damaged").unwrap();
+        assert_eq!(store.load().err(), Some(StoreError::Corrupt));
+        assert!(store.recover(&status(9), NOW).is_err());
+        // State missing, floor damaged: the same.
+        std::fs::remove_file(store.file()).unwrap();
+        assert_eq!(store.load().err(), Some(StoreError::Corrupt));
+        // Same generation, different content: inconsistent.
+        let other = TrustStore::open(&_dir.path().join("second")).unwrap();
+        let a = other.commit_raw(0, &rich(5, 10)).unwrap();
+        let first = String::from_utf8(std::fs::read(other.file()).unwrap()).unwrap();
+        other.commit_raw(a, &rich(5, 11)).unwrap();
+        // A floor that claims generation 2 but holds the other content.
+        std::fs::write(
+            other.floor_file(),
+            first.replace("\"generation\": 1", "\"generation\": 2"),
+        )
+        .unwrap();
+        assert_eq!(other.load().err(), Some(StoreError::Corrupt));
+    }
+
+    #[test]
+    fn recovery_keeps_revocations_and_the_clock_mark() {
+        let (_dir, store) = store();
+        let mut state = rich(5, 10);
+        state.last_seen_unix = NOW + 1000;
+        let g1 = store.commit_raw(0, &accepted(5)).unwrap();
+        let g = store.commit_raw(g1, &state).unwrap();
+        std::fs::remove_file(store.file()).unwrap();
+        let recovered_at = store.recover(&status(6), NOW).unwrap();
+        assert_eq!(recovered_at, g + 1);
+        let after = store.load().unwrap().state;
+        assert_eq!(after.revoked_versions, state.revoked_versions);
+        assert_eq!(after.revoked_key_ids, state.revoked_key_ids);
+        assert!(after.last_seen_unix >= state.last_seen_unix);
+        assert_eq!(after.statement_id, 6);
+    }
+
+    #[test]
+    fn recovery_refuses_used_older_and_replayed_statements_and_repeats_safely() {
+        let (_dir, store) = store();
+        let g1 = store.commit_raw(0, &rich(5, 10)).unwrap();
+        let g = store.commit_raw(g1, &rich(6, 2)).unwrap();
+        std::fs::remove_file(store.file()).unwrap();
+        for id in [1, 5, 6] {
+            assert_eq!(
+                store.recover(&status(id), NOW),
+                Err(StoreError::RecoveryRefused),
+                "{id}"
+            );
+        }
+        assert_eq!(store.load().err(), Some(lost(6, g)));
+        store.recover(&status(7), NOW).unwrap();
+        // Healthy again: a second recovery has nothing to recover from, and the
+        // used statements are replays.
         assert_eq!(
-            store.accept_status(&cur(&store), &status(5)),
-            Err(StoreError::Rejected(OfferRejected::StatusReplay))
+            store.recover(&status(8), NOW),
+            Err(StoreError::RecoveryRefused)
         );
+        for id in [5, 6] {
+            assert_eq!(
+                store.accept_status(&cur(&store), &status(id)).err(),
+                Some(StoreError::Rejected(OfferRejected::StatusReplay)),
+                "{id}"
+            );
+        }
+        // Lost again later: the floor is the recovered state, 7 is used now.
+        std::fs::remove_file(store.file()).unwrap();
+        assert_eq!(
+            store.recover(&status(7), NOW),
+            Err(StoreError::RecoveryRefused)
+        );
+        store.recover(&status(8), NOW).unwrap();
+        assert_eq!(store.load().unwrap().state.statement_id, 8);
+    }
+
+    #[test]
+    fn concurrent_writers_and_recoverers_end_in_one_consistent_newest_state() {
+        let (dir, store) = store();
+        let g1 = store.commit_raw(0, &rich(5, 10)).unwrap();
+        store.commit_raw(g1, &rich(5, 11)).unwrap();
+        std::fs::remove_file(store.file()).unwrap();
+        drop(store);
+        let path = dir.path().join("update");
+        let threads: Vec<_> = (6..=10u64)
+            .map(|id| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let status = status(id);
+                    for _ in 0..400 {
+                        let store = TrustStore::open(&path).unwrap();
+                        let clock = ManualClock::new(NOW);
+                        let outcome = match store.current(&clock, Channel::WindowsInstaller) {
+                            Err(StoreError::Lost { .. }) => store.recover(&status, NOW),
+                            Ok(base) => store.accept_status(&base, &status),
+                            Err(other) => Err(other),
+                        };
+                        match outcome {
+                            Ok(_) | Err(StoreError::Rejected(OfferRejected::StatusReplay)) => {
+                                return;
+                            }
+                            Err(StoreError::Stale | StoreError::Busy) => continue,
+                            Err(StoreError::RecoveryRefused) => {
+                                // Refused for good only while it is lost and
+                                // this statement is not newer; otherwise
+                                // someone recovered first: go on normally.
+                                match store.load() {
+                                    Err(StoreError::Lost {
+                                        floor_statement_id, ..
+                                    }) if floor_statement_id >= id => return,
+                                    _ => continue,
+                                }
+                            }
+                            Err(other) => panic!("{id}: {other:?}"),
+                        }
+                    }
+                    panic!("{id}: never settled");
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let store = TrustStore::open(&path).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.state.statement_id, 10);
+        assert_eq!(loaded.state.revoked_versions, vec!["0.5.0".to_string()]);
+        assert_eq!(
+            loaded.state.revoked_key_ids,
+            vec![id(P2).as_str().to_string()]
+        );
+        store
+            .current(&ManualClock::new(NOW), Channel::WindowsInstaller)
+            .unwrap();
+        assert!(files_agree(&store));
+        assert!(!path.join(LOCK_FILE).exists());
     }
 
     #[test]
@@ -1078,7 +1415,7 @@ mod tests {
         let (_dir, store) = store();
         store.commit_raw(0, &accepted(5)).unwrap();
         std::fs::remove_file(store.file()).unwrap();
-        std::fs::remove_file(store.witness_file()).unwrap();
+        std::fs::remove_file(store.floor_file()).unwrap();
         assert_eq!(store.load().unwrap().generation, 0);
     }
 }

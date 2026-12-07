@@ -67,6 +67,9 @@ pub enum TransportError {
     /// The connection ended before the declared end of the body.
     Incomplete,
     Cancelled,
+    /// The caller's conditions (consent, channel) no longer allow the request;
+    /// it was not made.
+    Refused,
     /// A local I/O error (adapter, sink).
     Io(std::io::ErrorKind),
     /// The sink ran out of disk space.
