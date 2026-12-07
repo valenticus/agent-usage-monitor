@@ -9761,6 +9761,7 @@ mod tests {
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn paged_units_keep_their_order_and_the_footer_joins_a_page() {
+        i_slint_backend_testing::init_no_event_loop();
         let window = paged_window(AboutPreviewStatus::Invitation);
         let about: Vec<i32> = {
             use slint::Model;
