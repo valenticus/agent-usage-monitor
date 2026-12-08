@@ -600,4 +600,4 @@ impl ChannelOps for PortableOps<'_> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

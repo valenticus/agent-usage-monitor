@@ -654,10 +654,12 @@ fn f9_4c_the_adapter_hands_over_to_a_real_helper_that_waits_for_the_application_
     let area = UpdateArea::new(layout.update_dir.clone());
     let env = AdapterEnv {
         area: area.clone(),
-        layout: layout.clone(),
-        registry: {
-            let reg = reg.clone();
-            Box::new(move || Box::new(reg.clone()))
+        target: crate::update_helper::adapter::Target::Installer {
+            layout: layout.clone(),
+            registry: {
+                let reg = reg.clone();
+                Box::new(move || Box::new(reg.clone()))
+            },
         },
         host: {
             let mutex = mutex.clone();

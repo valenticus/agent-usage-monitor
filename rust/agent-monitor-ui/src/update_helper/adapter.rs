@@ -22,18 +22,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use agent_usage_monitor_core::update::{Journal, JournalPhase, TxId};
+use agent_usage_monitor_core::update::{Channel, Journal, JournalPhase, TxId};
 
 use super::apply;
 use super::backup::{Faults, Layout};
 use super::engine::{
-    Authorizer, EXIT_WAIT, Engine, Host, InnoOps, NotReady, Outcome, recovery_marked_broken,
+    Authorizer, ChannelOps, EXIT_WAIT, Engine, Host, InnoOps, NotReady, Outcome,
+    recovery_marked_broken,
 };
 use super::fsx::PinnedDir;
 use super::lock::{GATE_WAIT, HELPER_START_GRACE_SECONDS, UpdateArea};
+use super::portable_adapter::{self, HeldPackage, NoPackage};
+use super::portable_ops::{PortableChecks, PortableLayout, PortableOps};
 use super::registry::Registry;
 use super::setup_runner::HeldInstaller;
-use super::staging::{STAGING_DIR, cleanup_transaction};
+use super::staging::STAGING_DIR;
 use crate::update_service::{InstallError, InstallEvent, InstallerAdapter, OfferInfo};
 
 /// The Windows installer adapter is complete but **not enabled**: the product
@@ -118,8 +121,8 @@ pub type ExitApp = Box<dyn Fn(ExitRequest) + Send + Sync>;
 /// code runs against the real machine and against an isolated test tree.
 pub struct AdapterEnv {
     pub area: UpdateArea,
-    pub layout: Layout,
-    pub registry: Box<dyn Fn() -> Box<dyn Registry> + Send + Sync>,
+    /// Which channel this adapter serves and where its files live.
+    pub target: Target,
     pub host: Box<dyn Fn() -> Box<dyn Host> + Send + Sync>,
     /// Builds the fresh-authorization gate over the held installer.
     pub authorizer: AuthorizerFactory,
@@ -135,18 +138,83 @@ pub struct AdapterEnv {
     pub wait: Option<WaitPolicy>,
 }
 
+/// The channel an adapter serves. The engine, the journal, the helper and the
+/// recovery are the same for both; only the channel operations differ.
+pub enum Target {
+    Installer {
+        layout: Layout,
+        registry: Box<dyn Fn() -> Box<dyn Registry> + Send + Sync>,
+    },
+    Portable(PortableTarget),
+}
+
+/// The Windows Portable channel (F9.5e).
+pub struct PortableTarget {
+    pub layout: PortableLayout,
+    pub checks: Box<dyn Fn() -> Box<dyn PortableChecks> + Send + Sync>,
+    /// DP-8: this process was started with an explicit `--enable-claude-bridge`.
+    /// Only that one argument is carried over to the restarted application.
+    pub carry_bridge: bool,
+}
+
+impl Target {
+    pub fn channel(&self) -> Channel {
+        match self {
+            Target::Installer { .. } => Channel::WindowsInstaller,
+            Target::Portable(_) => Channel::WindowsPortable,
+        }
+    }
+}
+
+/// Runs `f` with the channel operations of `env`. `held` is the verified package
+/// (only the Portable preparation reads it).
+pub(super) fn with_ops<R>(
+    env: &AdapterEnv,
+    held: Option<Arc<Mutex<HeldInstaller>>>,
+    f: impl for<'a> FnOnce(Box<dyn ChannelOps + 'a>) -> R,
+) -> R {
+    match &env.target {
+        Target::Installer { layout, registry } => {
+            let mut registry = registry();
+            let mut setup = NotReady;
+            f(Box::new(InnoOps {
+                layout,
+                registry: &mut *registry,
+                setup: &mut setup,
+            }))
+        }
+        Target::Portable(portable) => {
+            let checks = (portable.checks)();
+            match held {
+                Some(held) => f(Box::new(PortableOps {
+                    layout: &portable.layout,
+                    package: &HeldPackage(held),
+                    checks: &*checks,
+                })),
+                None => f(Box::new(PortableOps {
+                    layout: &portable.layout,
+                    package: &NoPackage,
+                    checks: &*checks,
+                })),
+            }
+        }
+    }
+}
+
 pub struct WindowsInstallerAdapter {
     env: AdapterEnv,
     ready: bool,
 }
 
 impl WindowsInstallerAdapter {
-    /// The production adapter: ready only when [`WINDOWS_ADAPTER_READY`] says so.
+    /// The production adapter: ready only when the constant of its channel says so
+    /// ([`WINDOWS_ADAPTER_READY`], [`portable_adapter::PORTABLE_ADAPTER_READY`]).
     pub fn production(env: AdapterEnv) -> Self {
-        WindowsInstallerAdapter {
-            env,
-            ready: WINDOWS_ADAPTER_READY,
-        }
+        let ready = match env.target {
+            Target::Installer { .. } => WINDOWS_ADAPTER_READY,
+            Target::Portable(_) => portable_adapter::PORTABLE_ADAPTER_READY,
+        };
+        WindowsInstallerAdapter { env, ready }
     }
 
     /// Tests (and the isolated QA harness) enable the adapter explicitly.
@@ -160,7 +228,7 @@ impl WindowsInstallerAdapter {
         let journal = Journal::read(&self.env.area.journal_path()).ok()??;
         (journal.phase == JournalPhase::Verified
             && journal.to_version == offer.version
-            && journal.channel == agent_usage_monitor_core::update::Channel::WindowsInstaller
+            && journal.channel == self.env.target.channel()
             && journal.staged.is_some())
         .then_some(journal)
     }
@@ -192,7 +260,15 @@ impl WindowsInstallerAdapter {
         {
             let _ = journal.write_atomic(&self.env.area.journal_path());
         }
-        cleanup_transaction(self.env.area.root(), &journal);
+        self.cleanup(&journal);
+    }
+
+    /// What a finished transaction left behind: the update area's files and, for
+    /// Portable, the transaction's own folder in the hidden `_aum-update` (only with
+    /// this authoritative terminal journal, DP-6; a pending removal is retried at
+    /// the next start).
+    fn cleanup(&self, journal: &Journal) {
+        portable_adapter::cleanup(&self.env, journal);
     }
 }
 
@@ -214,6 +290,11 @@ impl InstallerAdapter for WindowsInstallerAdapter {
         // start leaves the previous version intact: `Reverted`.
         let journal = self.verified_journal(offer).ok_or(InstallError::Reverted)?;
         let tx = journal.tx_id.clone();
+        // Portable: where the folder is, bound to this transaction, before the hand-over.
+        if portable_adapter::write_target(&self.env, &journal).is_err() {
+            self.abandon(&tx);
+            return Err(InstallError::Reverted);
+        }
         let prepared = self.prepare_and_hand_over(&journal);
         if prepared.is_err() {
             self.abandon(&tx);
@@ -364,7 +445,7 @@ impl WindowsInstallerAdapter {
     /// what a finished transaction left behind is removed.
     fn close(&self, journal: &Journal, error: InstallError) -> InstallError {
         super::startup::mark_reported(&self.env.area, &journal.tx_id);
-        cleanup_transaction(self.env.area.root(), journal);
+        self.cleanup(journal);
         error
     }
 }
@@ -378,28 +459,25 @@ impl WindowsInstallerAdapter {
         let held = Arc::new(Mutex::new(
             HeldInstaller::open(&staging, staged.as_str()).map_err(|_| ())?,
         ));
-        let mut auth = (self.env.authorizer)(journal, held);
-        let mut registry = (self.env.registry)();
+        let mut auth = (self.env.authorizer)(journal, held.clone());
         let host = (self.env.host)();
-        let (mut setup, mut launcher) = (NotReady, NotReady);
+        let mut launcher = NotReady;
         let mut faults = (self.env.faults)();
-        let mut engine = Engine {
-            area: &self.env.area,
-            ops: Box::new(InnoOps {
-                layout: &self.env.layout,
-                registry: &mut *registry,
-                setup: &mut setup,
-            }),
-            auth: &mut *auth,
-            host: &*host,
-            launcher: &mut launcher,
-            faults: &mut faults,
-        };
-        match engine.prepare() {
-            Ok(Outcome::Nothing) => {}
-            _ => return Err(()),
-        }
-        engine.hand_over().map_err(|_| ())
+        with_ops(&self.env, Some(held), |ops| {
+            let mut engine = Engine {
+                area: &self.env.area,
+                ops,
+                auth: &mut *auth,
+                host: &*host,
+                launcher: &mut launcher,
+                faults: &mut faults,
+            };
+            match engine.prepare() {
+                Ok(Outcome::Nothing) => {}
+                _ => return Err(()),
+            }
+            engine.hand_over().map_err(|_| ())
+        })
     }
 }
 
@@ -415,8 +493,10 @@ pub fn production_env(exit_app: ExitApp) -> Option<AdapterEnv> {
     let spawn_dir = update_dir;
     Some(AdapterEnv {
         area,
-        layout,
-        registry: Box::new(|| Box::new(super::registry::CurrentUserRegistry)),
+        target: Target::Installer {
+            layout,
+            registry: Box::new(|| Box::new(super::registry::CurrentUserRegistry)),
+        },
         host: Box::new(|| {
             Box::new(super::host::SystemHost::new(
                 super::host::APP_MUTEX_NAME,

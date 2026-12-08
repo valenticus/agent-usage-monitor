@@ -376,8 +376,10 @@ impl Lab {
         let host_switches = self.switches.clone();
         AdapterEnv {
             area: self.area.clone(),
-            layout: self.layout.clone(),
-            registry: Box::new(move || Box::new(reg.clone())),
+            target: super::adapter::Target::Installer {
+                layout: self.layout.clone(),
+                registry: Box::new(move || Box::new(reg.clone())),
+            },
             host: Box::new(move || {
                 Box::new(TestHost {
                     running: running.clone(),

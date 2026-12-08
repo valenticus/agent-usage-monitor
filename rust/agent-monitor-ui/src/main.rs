@@ -5754,9 +5754,25 @@ fn start_update_service(wiring: UpdateWiring, window: &SettingsWindow) -> Option
         // other channel keeps `UnavailableInstaller`. Not ready in this build.
         #[cfg(windows)]
         let (engine, installer): (CoreEngine, Arc<dyn update_service::InstallerAdapter>) =
-            if channel == agent_usage_monitor_core::update::Channel::WindowsInstaller {
+            if channel == agent_usage_monitor_core::update::Channel::WindowsPortable {
+                // F9.5e: the same helper architecture; the channel operations replace files
+                // by rename. Only an explicit `--enable-claude-bridge` is carried (DP-8).
                 (
-                    update_helper::with_windows_staging(engine),
+                    update_helper::with_windows_staging(engine, channel),
+                    update_helper::windows_portable_adapter(
+                        Box::new(|request| {
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if request.still_wanted() {
+                                    let _ = slint::quit_event_loop();
+                                }
+                            });
+                        }),
+                        claude_bridge_argument(),
+                    ),
+                )
+            } else if channel == agent_usage_monitor_core::update::Channel::WindowsInstaller {
+                (
+                    update_helper::with_windows_staging(engine, channel),
                     // The exit is executed on the UI thread, which may be late: it is
                     // asked again there whether this transaction still wants it (F-1).
                     update_helper::windows_installer_adapter(Box::new(|request| {

@@ -46,7 +46,7 @@ fn marker_text(version: &str, app: &[u8], bridge: &[u8]) -> Vec<u8> {
 }
 
 /// The five files of a version.
-fn version_files(version: &str, tag: &str) -> BTreeMap<String, Vec<u8>> {
+pub(crate) fn version_files(version: &str, tag: &str) -> BTreeMap<String, Vec<u8>> {
     let app = format!("{tag}-application-image-{}", "x".repeat(600)).into_bytes();
     let bridge = format!("{tag}-bridge-image-{}", "y".repeat(300)).into_bytes();
     let mut files = BTreeMap::new();
@@ -65,7 +65,7 @@ fn version_files(version: &str, tag: &str) -> BTreeMap<String, Vec<u8>> {
 }
 
 /// A package ZIP in the exact shape the strict reader accepts (STORE entries).
-fn zip_of(files: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
+pub(crate) fn zip_of(files: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
     let crc = |data: &[u8]| {
         let mut crc = flate2::Crc::new();
         crc.update(data);

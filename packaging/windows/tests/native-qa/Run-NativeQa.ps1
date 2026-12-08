@@ -92,7 +92,7 @@ function Invoke-Cycle([string]$tag, [string]$fault = 'none', [int]$timeout = 150
             $o.Wizards++
             if (-not $wizShot) { $wizShot = $true; Mark 'Inno Setup window visible'; $o.Shots += (Shot "$tag-wizard" $wiz) }
             if ($fault -eq 'kill-setup' -and -not $killedSetup) {
-                Start-Sleep -Milliseconds 900; $killedSetup = $true
+                Start-Sleep -Milliseconds 100; $killedSetup = $true
                 foreach ($p in (Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'AUMLab-*setup*' -or $_.Name -like 'is-*.tmp' -or $_.ExecutablePath -like "$env:TEMP\is-*" })) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
                 Mark 'Setup process tree killed'
             }

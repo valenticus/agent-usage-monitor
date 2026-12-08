@@ -14,6 +14,7 @@ pub mod engine;
 pub mod fsx;
 pub mod host;
 pub mod lock;
+pub mod portable_adapter;
 pub mod portable_ops;
 pub mod registry;
 pub mod setup_runner;
@@ -54,12 +55,30 @@ pub fn report_health_if_pending(qa_isolated: bool) {
 /// Wires the Windows installer channel into the update engine: the package is
 /// staged under the transaction journal's name together with its signed
 /// documents. `None` outside the confirmed Windows installer channel.
-pub fn with_windows_staging(engine: CoreEngine) -> CoreEngine {
+pub fn with_windows_staging(
+    engine: CoreEngine,
+    channel: agent_usage_monitor_core::update::Channel,
+) -> CoreEngine {
     match crate::settings::settings_directory() {
-        Some(root) => engine.with_staging(Arc::new(staging::WindowsStaging::new(
+        Some(root) => engine.with_staging(Arc::new(staging::WindowsStaging::for_channel(
             lock::UpdateArea::new(root.join(lock::UPDATE_DIR)),
+            channel,
         ))),
         None => engine,
+    }
+}
+
+/// The Portable adapter of the running application (same architecture as the installer
+/// adapter, channel operations of [`portable_ops`]). `carry_bridge` is true only when this
+/// process was started with an explicit `--enable-claude-bridge` (DP-8). Not ready in this
+/// build (`portable_adapter::PORTABLE_ADAPTER_READY`).
+pub fn windows_portable_adapter(
+    exit_app: adapter::ExitApp,
+    carry_bridge: bool,
+) -> Arc<dyn InstallerAdapter> {
+    match portable_adapter::production_env(exit_app, carry_bridge) {
+        Some(env) => Arc::new(adapter::WindowsInstallerAdapter::production(env)),
+        None => Arc::new(UnavailableInstaller),
     }
 }
 
@@ -88,7 +107,12 @@ pub fn recover_at_start(qa_isolated: bool, needs_recovery: bool) -> bool {
     if !startup::journal_present(&area) {
         return false;
     }
-    let Some(env) = adapter::production_env(Box::new(|_| {})) else {
+    let env = match startup::journal_channel(&area) {
+        Some(agent_usage_monitor_core::update::Channel::WindowsPortable) => startup::journal(&area)
+            .and_then(|journal| portable_adapter::recovery_env(&area, &journal)),
+        _ => adapter::production_env(Box::new(|_| {})),
+    };
+    let Some(env) = env else {
         return false;
     };
     startup::recover_at_start(&env, needs_recovery, env!("CARGO_PKG_VERSION"))

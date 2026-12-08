@@ -149,12 +149,23 @@ pub fn parse_transaction(args: &[String]) -> Option<TxId> {
 /// Starts the installed application detached from the helper.
 pub struct ProcessLauncher {
     pub exe: PathBuf,
+    /// The arguments of the start. Empty for the installer channel; Portable carries at most
+    /// the explicit `--enable-claude-bridge` of the original start (DP-8).
+    args: Vec<String>,
     child: Option<std::process::Child>,
 }
 
 impl ProcessLauncher {
     pub fn new(exe: PathBuf) -> Self {
-        ProcessLauncher { exe, child: None }
+        Self::with_args(exe, Vec::new())
+    }
+
+    pub fn with_args(exe: PathBuf, args: Vec<String>) -> Self {
+        ProcessLauncher {
+            exe,
+            args,
+            child: None,
+        }
     }
 }
 
@@ -176,6 +187,7 @@ impl Relauncher for ProcessLauncher {
             return Err("the application file is missing".to_string());
         }
         let child = std::process::Command::new(&self.exe)
+            .args(&self.args)
             .current_dir(parent)
             .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
             .stdin(std::process::Stdio::null())
@@ -252,8 +264,20 @@ fn run_transaction(tx_id: &TxId) -> Option<i32> {
         let _lock = area.lock_gate(super::lock::GATE_WAIT).ok()?;
         Journal::read(&area.journal_path()).ok()??
     };
-    if journal.tx_id != *tx_id || journal.channel != Channel::WindowsInstaller {
+    if journal.tx_id != *tx_id {
         return None;
+    }
+    match journal.channel {
+        Channel::WindowsInstaller => {}
+        Channel::WindowsPortable => {
+            return Some(
+                match super::portable_adapter::run_helper(&area, &update_dir, &journal)? {
+                    Ok(outcome) => outcome_code(outcome),
+                    Err(_) => exit::OTHER,
+                },
+            );
+        }
+        _ => return None,
     }
     let mut registry = CurrentUserRegistry;
     let (layout, installed_exe) = installed_layout(&registry, &update_dir)?;

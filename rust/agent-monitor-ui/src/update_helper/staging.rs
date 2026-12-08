@@ -105,6 +105,7 @@ fn map_journal(error: JournalError) -> Failure {
 
 pub struct WindowsStaging {
     area: UpdateArea,
+    channel: Channel,
     now: Box<dyn Fn() -> i64 + Send + Sync>,
     new_tx: Box<dyn Fn() -> TxId + Send + Sync>,
     current: Mutex<Option<Journal>>,
@@ -112,11 +113,23 @@ pub struct WindowsStaging {
 
 impl WindowsStaging {
     pub fn new(area: UpdateArea) -> Self {
+        Self::for_channel(area, Channel::WindowsInstaller)
+    }
+
+    /// Staging of the self-updating Windows channel `channel` (Installer or Portable).
+    pub fn for_channel(area: UpdateArea, channel: Channel) -> Self {
         Self::with(
             area,
             Box::new(super::host::unix_now),
             Box::new(random_tx_id),
         )
+        .with_channel(channel)
+    }
+
+    /// The same staging for another self-updating Windows channel.
+    pub fn with_channel(mut self, channel: Channel) -> Self {
+        self.channel = channel;
+        self
     }
 
     pub fn with(
@@ -126,6 +139,7 @@ impl WindowsStaging {
     ) -> Self {
         WindowsStaging {
             area,
+            channel: Channel::WindowsInstaller,
             now,
             new_tx,
             current: Mutex::new(None),
@@ -149,7 +163,7 @@ impl StagingPolicy for WindowsStaging {
         let previous = Journal::read(&self.area.journal_path()).map_err(|_| Failure::Storage)?;
         let journal = Journal::begin(
             previous.as_ref(),
-            Channel::WindowsInstaller,
+            self.channel,
             installed,
             &offer.version,
             (self.new_tx)(),

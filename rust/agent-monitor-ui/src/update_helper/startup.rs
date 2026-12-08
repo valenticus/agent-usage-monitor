@@ -19,12 +19,12 @@
 
 use agent_usage_monitor_core::update::{Journal, JournalPhase, TxId};
 
-use super::adapter::AdapterEnv;
+use super::adapter::{AdapterEnv, with_ops};
 use super::backup::Faults;
-use super::engine::{Engine, InnoOps, NotReady, recovery_marked_broken};
+use super::engine::{Engine, NotReady, recovery_marked_broken};
 use super::fsx::PinnedDir;
 use super::lock::{GATE_WAIT, JOURNAL_FILE, UpdateArea};
-use super::staging::cleanup_transaction;
+use super::portable_adapter;
 use crate::update_service::Failure;
 
 /// What the caller (the application's start-up) must do next.
@@ -52,6 +52,16 @@ fn read_journal(area: &UpdateArea) -> Option<Journal> {
     Journal::read(&area.journal_path()).ok()?
 }
 
+/// The channel of the journal, when there is one (nothing is created).
+pub fn journal_channel(area: &UpdateArea) -> Option<agent_usage_monitor_core::update::Channel> {
+    read_journal(area).map(|journal| journal.channel)
+}
+
+/// The journal, when there is one (nothing is created).
+pub fn journal(area: &UpdateArea) -> Option<Journal> {
+    read_journal(area)
+}
+
 /// `needs_recovery` is the start gate's verdict (a transaction past the point
 /// where the application may run, with no live helper and none starting).
 /// `running_version` is this application's version.
@@ -62,7 +72,9 @@ pub fn recover_at_start(env: &AdapterEnv, needs_recovery: bool, running_version:
     };
     match journal.phase {
         phase if phase.is_terminal() => {
-            cleanup_transaction(area.root(), &journal);
+            // Also the retry of a Portable folder whose removal was pending (DP-6: only
+            // by the name of this finished transaction).
+            portable_adapter::cleanup(env, &journal);
             Startup::Continue
         }
         JournalPhase::Downloading | JournalPhase::Verified | JournalPhase::Prepared => {
@@ -102,26 +114,23 @@ fn hand_over(env: &AdapterEnv, tx: &TxId) -> Startup {
 /// Nothing was replaced yet: the engine's recovery closes the transaction and
 /// the cleanup removes its backup and staged files.
 fn close_before_hand_over(env: &AdapterEnv) {
-    let mut registry = (env.registry)();
     let host = (env.host)();
     // The held-installer gate is not needed to *close* a transaction.
-    let (mut setup, mut auth, mut launcher) = (NotReady, NotReady, NotReady);
+    let (mut auth, mut launcher) = (NotReady, NotReady);
     let mut faults = Faults::none();
-    let mut engine = Engine {
-        area: &env.area,
-        ops: Box::new(InnoOps {
-            layout: &env.layout,
-            registry: &mut *registry,
-            setup: &mut setup,
-        }),
-        auth: &mut auth,
-        host: &*host,
-        launcher: &mut launcher,
-        faults: &mut faults,
-    };
-    let _ = engine.recover_on_start(false);
+    with_ops(env, None, |ops| {
+        let mut engine = Engine {
+            area: &env.area,
+            ops,
+            auth: &mut auth,
+            host: &*host,
+            launcher: &mut launcher,
+            faults: &mut faults,
+        };
+        let _ = engine.recover_on_start(false);
+    });
     if let Some(after) = read_journal(&env.area) {
-        cleanup_transaction(env.area.root(), &after);
+        portable_adapter::cleanup(env, &after);
     }
 }
 
