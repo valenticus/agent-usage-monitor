@@ -34,6 +34,7 @@ mod macos_shutdown;
 mod macos_wake;
 mod notifications;
 mod packaged;
+mod portable_channel;
 mod provider_icons;
 mod settings;
 mod theme;

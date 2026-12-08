@@ -221,3 +221,19 @@ carry the effective opt-in; F9.8 confirms that by test rather than by assumption
   `remove_tree`; the helper must stop the new image before a rollback rename (S1 V6).
 
 F9.5b starts only after the owner approves these results.
+
+## Owner decisions (F9.5a accepted with conditions)
+
+* **DP-1, DP-3, DP-4, DP-7 approved.** DP-7: update folder `_aum-update` with the hidden attribute.
+* **DP-2:** in-tree strict ZIP reader on `flate2`. MSRV stays 1.85. The `zip` crate is not added to production.
+  Conditions for F9.5c: all 34 fixtures as permanent tests; a deterministic mutation test in CI; an
+  independent differential check (scratch only); `forbid(unsafe_code)`; size and inflate limits; header
+  consistency checks; rejection of duplicates, symlinks, reparse points and foreign entries.
+* **DP-5:** REMOTE and UNC are refused. REMOVABLE, FAT and exFAT are not allowed to self-update without
+  confirmed native QA. An unsupported configuration shows a message and a release link, with no self-replace.
+  OneDrive: bounded read waits and safe cleanup of leftovers; the UI is never blocked indefinitely.
+* **DP-6: A.** Without an authoritative journal there is no automatic restore, delete or replace. A suspicious
+  mixed state is `Unconfirmed`, and no new automatic update is allowed until it is resolved safely.
+* **DP-8: A.** Only a confirmed explicit `--enable-claude-bridge` is passed on. No other argument is passed
+  and no persistent user setting changes.
+* The marker `aum-portable.json` and its hashes never replace the cryptographic package authorization of F9.2.

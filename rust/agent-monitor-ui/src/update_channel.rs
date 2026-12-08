@@ -45,11 +45,20 @@ pub fn detect(qa_isolated: bool, demo: bool) -> Channel {
         crate::packaged::PackageState::Unknown => PackageIdentity::Unknown,
     };
     let dev_or_qa = qa_isolated || demo || cfg!(debug_assertions);
-    classify(&ChannelEvidence {
+    let channel = classify(&ChannelEvidence {
         package,
         dev_or_qa,
         platform: platform_facts(),
-    })
+    });
+    // F9.5b: core classifies Portable by exclusion; it only counts when the marker,
+    // the files, the volume and the rename right are positively there.
+    match std::env::current_exe() {
+        Ok(exe) => {
+            crate::portable_channel::apply_gate(channel, &exe, Some(env!("CARGO_PKG_VERSION")))
+        }
+        Err(_) if channel == Channel::WindowsPortable => Channel::Unmanaged,
+        Err(_) => channel,
+    }
 }
 
 /// The channel of an **installed** executable, for a process that is not that
@@ -70,11 +79,14 @@ pub fn detect_installed(exe: &Path) -> Channel {
         )),
         Err(_) => Platform::Other,
     };
-    classify(&ChannelEvidence {
+    let channel = classify(&ChannelEvidence {
         package,
         dev_or_qa: cfg!(debug_assertions),
         platform,
-    })
+    });
+    // The helper runs from a copy of another version, so no version comparison here;
+    // the marker, files, volume and rename right are still required.
+    crate::portable_channel::apply_gate(channel, exe, None)
 }
 
 #[cfg(windows)]

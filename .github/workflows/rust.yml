@@ -134,6 +134,17 @@ jobs:
             -TargetDirectory "$env:RUNNER_TEMP\aum-target"
           if ($LASTEXITCODE -ne 0) { throw "build-installer.ps1 exited with $LASTEXITCODE" }
 
+      # F9.5b: strict byte-level check of the portable ZIP (entry list, flags, no extras,
+      # marker hashes), determinism (two builds identical) and hostile mutations.
+      - name: Portable ZIP strict check, determinism and hostile mutations
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem "$env:RUNNER_TEMP\aum-out" -Filter '*-portable.zip' | Select-Object -First 1
+          if (-not $zip) { throw 'portable ZIP not found' }
+          $version = $zip.Name -replace '^AgentUsageMonitor-(\d+\.\d+\.\d+)-.*$', '$1'
+          ./packaging/windows/tests/portable-package/Test-PortableZip.ps1 `
+            -Zip $zip.FullName -StageDirectory "$env:RUNNER_TEMP\aum-out\stage" -Version $version -SelfTest
+
       # F9.4a: the REAL installer script, compiled with isolated identities, is run
       # silently (install, upgrade, same version, locked file, held mutex). It
       # guards the silent-mode patch the updater depends on.
