@@ -1,0 +1,156 @@
+<#
+.SYNOPSIS
+  Builds one ISOLATED lab version of AUM and its REAL Inno Setup installer (F9.4d).
+
+.DESCRIPTION
+  Native QA needs two consecutive AUM versions that can update each other
+  without touching the real installation, the real settings or production
+  trust. The repository is never changed: the tracked files are COPIED into a
+  disposable folder and patched there, and only that copy is compiled.
+
+  What the copy changes (every patch is asserted, a drift in the source fails
+  the build instead of silently producing a different lab):
+
+    * identity: single-instance mutex, Inno AppId and uninstall key, migration
+      key, Run value, Start-menu shortcut, AppUserModelID, data folder and
+      installer name are renamed to "AUMLab" (the real AUM keeps
+      "AgentUsageMonitor"); the real application can run at the same time;
+    * version: the crates report the lab version, so the health check of an
+      update really compares two different executables;
+    * trust: the production anchor list gets ONE throw-away root key made for
+      this run and the anchors use the `test` channel, so a lab document can
+      never verify in a production build and vice versa. All signature,
+      key-status, rollback and SHA-256 checks run unchanged;
+    * transport: requests are answered from the folder named by AUM_LAB_DIR
+      (the signed documents and installers), instead of github.com;
+    * the two production switches (APP_UPDATES_ENABLED, WINDOWS_ADAPTER_READY)
+      are on, because the lab must exercise the real adapter.
+
+  The committed source keeps APP_UPDATES_ENABLED=false, WINDOWS_ADAPTER_READY=false,
+  the empty production anchors and version 0.4.1.
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$Version,
+    [Parameter(Mandatory)][string]$RootPublicKeyHex,
+    [Parameter(Mandatory)][string]$Iscc,
+    # Disposable work folder shared by the builds of one lab (the Cargo target is shared).
+    [Parameter(Mandatory)][string]$WorkDirectory,
+    # Folder that receives AUMLab-<version>-setup.exe and the stage folder.
+    [Parameter(Mandatory)][string]$OutputDirectory
+)
+$ErrorActionPreference = 'Stop'
+$repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')).Path
+$work = [IO.Path]::GetFullPath($WorkDirectory)
+$out = [IO.Path]::GetFullPath($OutputDirectory)
+$src = Join-Path $work "src-$Version"
+$labGuid = '7B3D5E10-51AA-4C2E-9F10-0A51000000D4'
+if ($RootPublicKeyHex -notmatch '^[0-9a-f]{64}$') { throw 'The root public key is 64 lowercase hex digits.' }
+if (Test-Path $src) { throw "Refusing to reuse a lab source folder: $src" }
+New-Item -ItemType Directory -Force -Path $src, $out | Out-Null
+
+# 1. Copy the tracked tree as it is on disk now.
+Push-Location $repo
+try {
+    $files = git ls-files -- rust packaging LICENSE README.md Cargo.toml
+    foreach ($file in $files) {
+        $from = Join-Path $repo $file
+        if (-not (Test-Path -LiteralPath $from)) { continue }
+        $to = Join-Path $src $file
+        New-Item -ItemType Directory -Force -Path (Split-Path $to) | Out-Null
+        Copy-Item -LiteralPath $from -Destination $to
+    }
+} finally { Pop-Location }
+
+# 2. Patches, each asserted.
+function Patch([string]$relative, [string]$from, [string]$to, [int]$count = 1) {
+    $path = Join-Path $src $relative
+    $text = [IO.File]::ReadAllText($path)
+    $found = ([regex]::Matches($text, [regex]::Escape($from))).Count
+    if ($found -lt 1 -or ($count -gt 0 -and $found -ne $count)) {
+        throw "Lab patch drifted: '$from' occurs $found time(s) in $relative (expected $count)."
+    }
+    [IO.File]::WriteAllText($path, $text.Replace($from, $to), (New-Object Text.UTF8Encoding($false)))
+}
+$ui = 'rust\agent-monitor-ui\src'
+$core = 'rust\agent-monitor-core'
+# identity
+Patch "$ui\main.rs" 'AgentUsageMonitor.Singleton' 'AUMLab.Singleton' 2
+Patch "$ui\update_helper\host.rs" 'AgentUsageMonitor.Singleton' 'AUMLab.Singleton' 1
+Patch "$ui\update_channel.rs" '{11666F0A-E4E2-413E-B875-2472A4EFDB84}' "{$labGuid}" 0
+Patch "$ui\update_helper\apply.rs" '{11666F0A-E4E2-413E-B875-2472A4EFDB84}' "{$labGuid}" 0
+Patch "$ui\update_helper\apply.rs" 'Software\Valenticus\AgentUsageMonitor\InstallerMigration' 'Software\Valenticus\AUMLab\InstallerMigration' 1
+Patch "$ui\update_helper\apply.rs" 'pub const RUN_VALUE: &str = "AgentUsageMonitor";' 'pub const RUN_VALUE: &str = "AUMLab";' 1
+Patch "$ui\update_helper\apply.rs" 'pub const SHORTCUT_NAME: &str = "AgentUsageMonitor.lnk";' 'pub const SHORTCUT_NAME: &str = "AUMLab.lnk";' 1
+Patch "$ui\installer_migration.rs" 'Software\Valenticus\AgentUsageMonitor\InstallerMigration' 'Software\Valenticus\AUMLab\InstallerMigration' 1
+Patch "$ui\autostart.rs" 'const VALUE_NAME: &str = "AgentUsageMonitor";' 'const VALUE_NAME: &str = "AUMLab";' 1
+Patch "$ui\notifications.rs" 'pub const APP_USER_MODEL_ID: &str = "Valenticus.AgentUsageMonitor";' 'pub const APP_USER_MODEL_ID: &str = "Valenticus.AUMLab";' 1
+Patch "$ui\settings.rs" 'const UNPACKAGED_FOLDER: &str = "Agent Usage Monitor";' 'const UNPACKAGED_FOLDER: &str = "AUM-Lab";' 1
+# version
+Patch "rust\agent-monitor-ui\Cargo.toml" 'version = "0.4.1"' "version = `"$Version`"" 1
+Patch "$core\Cargo.toml" 'version = "0.4.1"' "version = `"$Version`"" 1
+# the two production switches
+Patch "$ui\update_checker.rs" 'pub const APP_UPDATES_ENABLED: bool = false;' 'pub const APP_UPDATES_ENABLED: bool = true;' 1
+Patch "$ui\update_helper\adapter.rs" 'pub const WINDOWS_ADAPTER_READY: bool = false;' 'pub const WINDOWS_ADAPTER_READY: bool = true;' 1
+# trust: one throw-away root, `test` channel
+$bytes = (0..31 | ForEach-Object { '0x' + $RootPublicKeyHex.Substring($_ * 2, 2) }) -join ', '
+Patch "$core\src\update\trust.rs" 'const PRODUCTION_ROOT_KEYS: &[[u8; 32]] = &[];' "const PRODUCTION_ROOT_KEYS: &[[u8; 32]] = &[[$bytes]];" 1
+Patch "$core\src\update\trust.rs" 'Self::from_keys(TrustChannel::Production, PRODUCTION_ROOT_KEYS)' 'Self::from_keys(TrustChannel::Test, PRODUCTION_ROOT_KEYS)' 1
+# transport: local folder
+$fetch = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'lab_transport.rs.txt'))
+Patch "$ui\transport_winhttp.rs" '    fn fetch(&self, url: &UpdateUrl, timeouts: &Timeouts) -> Result<Response, TransportError> {
+        if timeouts.cancel.is_cancelled() {
+            return Err(TransportError::Cancelled);
+        }
+        unsafe {
+            let agent = wide("AgentUsageMonitor-Updater");' "$fetch        if timeouts.cancel.is_cancelled() {
+            return Err(TransportError::Cancelled);
+        }
+        unsafe {
+            let agent = wide(`"AgentUsageMonitor-Updater`");" 1
+# the signing tool
+Copy-Item (Join-Path $PSScriptRoot 'lab_tool.rs') (Join-Path $src "$core\src\bin\lab_tool.rs")
+Add-Content (Join-Path $src "$core\Cargo.toml") "`n[[bin]]`nname = `"lab_tool`"`npath = `"src/bin/lab_tool.rs`"`n"
+
+# 3. Build (shared target folder, release: the debug build is never an installer channel).
+Push-Location (Join-Path $src 'rust')
+$previous = $env:CARGO_TARGET_DIR
+try {
+    $env:CARGO_TARGET_DIR = Join-Path $work 'target'
+    cargo build --release --offline --target x86_64-pc-windows-msvc -p agent-usage-monitor-ui -p agent-usage-monitor-core --bins
+    if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
+} finally { $env:CARGO_TARGET_DIR = $previous; Pop-Location }
+$release = Join-Path $work 'target\x86_64-pc-windows-msvc\release'
+
+# 4. Stage, like build-installer.ps1.
+$stage = Join-Path $out "stage-$Version"
+New-Item -ItemType Directory -Force -Path $stage | Out-Null
+Copy-Item (Join-Path $release 'agent-usage-monitor.exe'), (Join-Path $release 'agent-usage-monitor-claude-bridge.exe') $stage
+Copy-Item (Join-Path $src 'LICENSE'), (Join-Path $src 'README.md') $stage
+$icon = Get-ChildItem (Join-Path $release 'build') -Recurse -Filter 'aum-app.ico' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+Copy-Item $icon.FullName (Join-Path $stage 'aum.ico')
+Copy-Item (Join-Path $release 'lab_tool.exe') (Join-Path $out 'lab_tool.exe') -Force
+
+# 5. The REAL installer script with the identities renamed (same technique as silent-update).
+$iss = [IO.File]::ReadAllText((Join-Path $src 'packaging\windows\AgentUsageMonitor.iss'), [Text.Encoding]::UTF8)
+function Sub([string]$from, [string]$to) {
+    if (-not $script:iss.Contains($from)) { throw "The installer script no longer contains: $from" }
+    $script:iss = $script:iss.Replace($from, $to)
+}
+Sub '{11666F0A-E4E2-413E-B875-2472A4EFDB84}' "{$labGuid}"
+Sub '#define AppName "AgentUsageMonitor"' '#define AppName "AUMLab"'
+Sub '#define AumDefaultDirName "{autopf}\AgentUsageMonitor"' '#define AumDefaultDirName "{autopf}\AUMLab"'
+Sub '#define StartMenuGroup "AgentUsageMonitor"' '#define StartMenuGroup "AUMLab"'
+Sub '#define AppUserModelID "Valenticus.AgentUsageMonitor"' '#define AppUserModelID "Valenticus.AUMLab"'
+Sub '#define AppMutexName "Local\AgentUsageMonitor.Singleton"' '#define AppMutexName "Local\AUMLab.Singleton"'
+Sub '#define InstallerMutexName "Local\AgentUsageMonitor.Setup"' '#define InstallerMutexName "Local\AUMLab.Setup"'
+Sub 'Software\Valenticus\AgentUsageMonitor\InstallerMigration' 'Software\Valenticus\AUMLab\InstallerMigration'
+Sub '#define RunValueName "AgentUsageMonitor"' '#define RunValueName "AUMLab"'
+Sub '#define AppDataDirectory "{userappdata}\Agent Usage Monitor"' '#define AppDataDirectory "{userappdata}\AUM-Lab"'
+Sub '#define OutputBaseFilename "AgentUsageMonitor-" + AppVersion + "-win-x64-setup"' '#define OutputBaseFilename "AUMLab-" + AppVersion + "-setup"'
+Sub 'Compression=lzma2/max' 'Compression=lzma2/fast'
+$issPath = Join-Path $work "lab-$Version.iss"
+[IO.File]::WriteAllText($issPath, $iss, (New-Object Text.UTF8Encoding($true)))
+& $Iscc "/DAppVersion=$Version" "/DStageDir=$stage" "/DOutputDir=$out" $issPath | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
+Write-Host "Lab $Version built: $(Join-Path $out "AUMLab-$Version-setup.exe")"

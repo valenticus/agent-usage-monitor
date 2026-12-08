@@ -21,7 +21,9 @@ use agent_usage_monitor_core::update::{
     expected_staged_name,
 };
 
-use super::adapter::{AdapterEnv, WINDOWS_ADAPTER_READY, WindowsInstallerAdapter};
+use super::adapter::{
+    AdapterEnv, RealClock, WINDOWS_ADAPTER_READY, WaitClock, WindowsInstallerAdapter,
+};
 use super::authorizer::{ProductionAuthorizer, TrustCheck, bundle_names};
 use super::backup::{Faults, Layout};
 use super::engine::{
@@ -263,6 +265,7 @@ struct Lab {
     running: Arc<AtomicBool>,
     switches: Arc<Switches>,
     spawned: Arc<Mutex<Vec<TxId>>>,
+    install_returned: AtomicBool,
     exits: Arc<AtomicU32>,
     launches: Arc<AtomicU32>,
     staging: WindowsStaging,
@@ -327,6 +330,7 @@ impl Lab {
             running: Arc::new(AtomicBool::new(true)),
             switches: Arc::new(Switches::default()),
             spawned: Arc::new(Mutex::new(Vec::new())),
+            install_returned: AtomicBool::new(false),
             exits: Arc::new(AtomicU32::new(0)),
             launches: Arc::new(AtomicU32::new(0)),
         }
@@ -1017,6 +1021,7 @@ fn quick() -> WaitPolicy {
         total: Duration::from_secs(4),
         poll: Duration::from_millis(5),
         helper_grace: Duration::from_millis(250),
+        clock: RealClock::start(),
     }
 }
 
@@ -1031,6 +1036,7 @@ impl Lab {
         let mut env = self.env();
         env.wait = Some(policy);
         let adapter = WindowsInstallerAdapter::with_ready(env, true);
+        self.install_returned.store(false, Ordering::SeqCst);
         let mut events = Vec::new();
         let started = Instant::now();
         let result = std::thread::scope(|scope| {
@@ -1045,6 +1051,7 @@ impl Lab {
             });
             let result = adapter.install(&offer(), &mut |e| events.push(e));
             let took = started.elapsed();
+            self.install_returned.store(true, Ordering::SeqCst);
             handle.join().unwrap();
             (result, took)
         });
@@ -1144,30 +1151,64 @@ fn p2_a_helper_that_dies_mid_setup_is_unconfirmed_and_blocks_a_second_update() {
     lab.assert_user_data_untouched();
 }
 
+/// Time that only moves when the wait pauses: the bound is exact and does not
+/// depend on how fast or loaded the machine is.
+struct VirtualClock {
+    now: Mutex<Duration>,
+    pauses: AtomicU32,
+}
+
+impl VirtualClock {
+    fn new() -> Arc<VirtualClock> {
+        Arc::new(VirtualClock {
+            now: Mutex::new(Duration::ZERO),
+            pauses: AtomicU32::new(0),
+        })
+    }
+}
+
+impl WaitClock for VirtualClock {
+    fn elapsed(&self) -> Duration {
+        *self.now.lock().unwrap()
+    }
+    fn pause(&self, duration: Duration) {
+        *self.now.lock().unwrap() += duration;
+        self.pauses.fetch_add(1, Ordering::SeqCst);
+        // Yield so a helper thread is not starved; no real time is waited.
+        std::thread::yield_now();
+    }
+}
+
 #[test]
 fn p2_a_helper_that_hangs_cannot_keep_restarting_forever() {
     let lab = Lab::new();
     lab.stage();
+    let clock = VirtualClock::new();
     let policy = WaitPolicy {
-        total: Duration::from_millis(600),
-        ..quick()
+        total: Duration::from_secs(90),
+        poll: Duration::from_millis(250),
+        helper_grace: Duration::from_secs(20),
+        clock: clock.clone(),
     };
-    let released: Mutex<Option<Instant>> = Mutex::new(None);
-    let begun = Instant::now();
-    let (result, _, took) = lab.install_with_helper(policy, |lab| {
-        // Alive (owns `helper.lock`) but not finishing for a long time.
+    let (result, _, _) = lab.install_with_helper(policy, |lab| {
+        // Alive (owns `helper.lock`) and never finishing: it holds the lock
+        // until the application side has given up.
         let _alive = lab.area.try_helper_lock().unwrap().unwrap();
-        std::thread::sleep(Duration::from_millis(4000));
-        *released.lock().unwrap() = Some(Instant::now());
+        let until = Instant::now() + Duration::from_secs(60);
+        while !lab.install_returned.load(Ordering::SeqCst) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     });
     assert_eq!(result, Err(InstallError::Unconfirmed));
-    // The wait ended by its own limit, long before the helper let go (the time
-    // of the preparation before the hand-over varies, so no absolute bound).
-    let released = released.lock().unwrap().expect("the helper ended");
+    // The exact upper bound: the wait ended after the configured total and
+    // not one poll later, and it read the journal once per poll.
+    let elapsed = clock.elapsed();
     assert!(
-        released > begun + took + Duration::from_millis(1500),
-        "bounded by the wait, not by the helper: {took:?}"
+        elapsed >= Duration::from_secs(90)
+            && elapsed < Duration::from_secs(90) + Duration::from_millis(250),
+        "virtual time spent: {elapsed:?}"
     );
+    assert_eq!(clock.pauses.load(Ordering::SeqCst), 360);
     // Still active: it blocks a second update and is recovered at the next start.
     assert_eq!(lab.phase(), JournalPhase::WaitingForExit);
     assert_eq!(lab.staging.begin(&offer(), OLD).unwrap_err(), Failure::Busy);

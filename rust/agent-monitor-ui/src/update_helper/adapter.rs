@@ -167,7 +167,7 @@ impl InstallerAdapter for WindowsInstallerAdapter {
 /// helper's real outcome. The application normally ends during this wait (the
 /// process is gone and nothing is reported); if it does not, the wait ends with
 /// a confirmed answer instead of an endless "Restarting".
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone)]
 pub struct WaitPolicy {
     /// Longest total wait.
     pub total: Duration,
@@ -176,6 +176,36 @@ pub struct WaitPolicy {
     /// How long a helper may take to show up (own `helper.lock`) after the
     /// hand-over before it is considered dead.
     pub helper_grace: Duration,
+    /// The time source of the wait. Production uses the real clock; a test
+    /// drives a virtual one, so the upper bound is checked exactly and never
+    /// depends on how fast the machine is.
+    pub clock: Arc<dyn WaitClock>,
+}
+
+/// Time as the wait sees it.
+pub trait WaitClock: Send + Sync {
+    /// Time elapsed since this clock started.
+    fn elapsed(&self) -> Duration;
+    /// Lets `duration` pass.
+    fn pause(&self, duration: Duration);
+}
+
+/// The real clock.
+pub struct RealClock(Instant);
+
+impl RealClock {
+    pub fn start() -> Arc<dyn WaitClock> {
+        Arc::new(RealClock(Instant::now()))
+    }
+}
+
+impl WaitClock for RealClock {
+    fn elapsed(&self) -> Duration {
+        self.0.elapsed()
+    }
+    fn pause(&self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
 }
 
 impl WaitPolicy {
@@ -186,6 +216,7 @@ impl WaitPolicy {
             total: EXIT_WAIT + Duration::from_secs(30),
             poll: Duration::from_millis(250),
             helper_grace: Duration::from_secs(HELPER_START_GRACE_SECONDS as u64),
+            clock: RealClock::start(),
         }
     }
 }
@@ -204,7 +235,7 @@ impl WindowsInstallerAdapter {
     /// update can begin until it is closed (by the helper or by the next start).
     fn await_result(&self, tx: &TxId, policy: &WaitPolicy) -> Result<(), InstallError> {
         let area = &self.env.area;
-        let started = Instant::now();
+        let started = policy.clock.elapsed();
         loop {
             let journal = {
                 let _lock = area.lock_gate(GATE_WAIT).ok();
@@ -229,7 +260,7 @@ impl WindowsInstallerAdapter {
                             return Err(self.close(&journal, InstallError::Unconfirmed));
                         }
                         let helper_gone = matches!(area.helper_alive(), Ok(false));
-                        if helper_gone && started.elapsed() >= policy.helper_grace {
+                        if helper_gone && policy.clock.elapsed() - started >= policy.helper_grace {
                             if phase == JournalPhase::WaitingForExit {
                                 // It never started: nothing was replaced. Closing
                                 // the transaction re-checks the phase under the
@@ -245,10 +276,10 @@ impl WindowsInstallerAdapter {
                 // The journal is gone or belongs to another transaction.
                 Some(_) | None => return Err(InstallError::Unconfirmed),
             }
-            if started.elapsed() >= policy.total {
+            if policy.clock.elapsed() - started >= policy.total {
                 return Err(InstallError::Unconfirmed);
             }
-            std::thread::sleep(policy.poll);
+            policy.clock.pause(policy.poll);
         }
     }
 
