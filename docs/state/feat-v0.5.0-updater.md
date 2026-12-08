@@ -151,7 +151,7 @@ Plan only, no code. Audit of `AgentUsageMonitor.iss` found: silent mode never wa
 - Finding F-1 (P3, product behaviour, not changed): a quit queued while the UI thread is blocked runs after the helper has given up, so AUM can end without update and without relaunch. Proposed: conditional exit request (see the report).
 - Next (only after the owner accepts F9.4d): F9.5.
 
-## F9.4d accepted (HEAD 57be57a) and the three closing tasks (report `docs/f9-4d-native-qa.md`, follow-up section; F-1, F-3 and the button design closed)
+## F9.4d accepted (HEAD 57be57a) and the three closing tasks (report `docs/f9-4d-native-qa.md`, follow-up section; F-1, F-3 and the button design closed; ACCEPTED, see below)
 - F-1 fixed: `ExitRequest` bound to one transaction, re-checked on the UI thread at execution time (void after a failed/abandoned hand-over, wrong transaction or unreadable journal; live phases WaitingForExit..Healthy keep the exit). Deterministic tests `f1_*` plus assertions in `p2_*`. Native X1 repeated: PASS, the process was still alive 8 s after the UI thread was released, UI answering.
 - Updates tab buttons: equal width, a single button fills the row (height, type, paddings, colours, accent unchanged). Test `update_actions_have_equal_widths_and_fill_the_row` (4 languages x 3 themes x 20 states). Native screenshots in three themes: `docs/qa/f9-4d-followup/`.
 - Native UI QA on the lab: real toast, tray item (opens the Updates tab), download progress, Reverted text after a rollback, UI Automation reachability after a failure: PASS. Live `Restarting` and `Unconfirmed`, screen reader, high contrast, DPI, keyboard-only: NOT TESTED (record for F9.8).
@@ -159,6 +159,13 @@ Plan only, no code. Audit of `AgentUsageMonitor.iss` found: silent mode never wa
 - Owner approved the final button design in three themes: no accent fill, standard AUM button style and theme tokens, equal width and height 32. Three final screenshots were given to the owner; copies in `docs/qa/f9-4d-followup/` (`10`..`16`, `08`).
 - Test-only fix: the hang test retries the helper lock, which can meet the adapter's own probe.
 - Invariants unchanged: `APP_UPDATES_ENABLED=false`, `WINDOWS_ADAPTER_READY=false`, `is_ready=false`, empty anchors, 0.4.1. PR #33 stays Draft. F9.5 not started.
+
+## F9.4 ACCEPTED (HEAD 55c9fa1, independent audit PASS) and F9.5 Windows Portable: audit and plan (docs/f9-5-portable-plan.md, architecture section 31; awaiting owner approval)
+- F9.4 accepted at 55c9fa1: 742 tests passed, 0 failed, 3 ignored; all 8 CI jobs green; F-1, F-3 and all earlier findings closed. Final button design approved (standard AUM buttons, no accent fill).
+- F9.5 step 1 is audit and plan only: no code, no repository change except docs. Invariants unchanged: APP_UPDATES_ENABLED=false, installer adapter inactive (WINDOWS_ADAPTER_READY=false, is_ready false), production anchors empty, version 0.4.1, F9.2 core frozen, five tabs / buttons / colours / updater states untouched. PR #33 stays Draft; no merge, no release.
+- Audit findings: the portable ZIP is built by Compress-Archive (not deterministic, no marker, no inner hashes); the channel is defined by exclusion, not positively; no ZIP reader exists and zip is not in Cargo.lock; zip 7.3.0 (D1) is inside the affected range of RUSTSEC-2026-0546 / CVE-2026-115908 (extract and extract_unwrapped_root_dir, patched >= 9.0.0) although unreachable if never called; zip 9.x needs Rust 1.88/1.89 against the workspace 1.85; the architecture names the bridge wrongly (fixed); the bridge opt-in launch flag is per launch and must be carried by the relaunch.
+- Plan: spikes S1-S5 (F9.5a), package + positive channel (F9.5b), strict ZIP reader and safe extraction (F9.5c), engine seam + rename-swap ops (F9.5d), adapter/helper/recovery (F9.5e), native QA (F9.5f); owner decisions DP-1..DP-8 (recommended: marker-based positive channel, in-tree strict reader instead of zip, helper target sidecar, rename-based backup in a hidden .aum-update, launch-flag carry).
+- Next: owner decisions on DP-1..DP-8, then F9.5a. Nothing else started.
 
 ## Decisions taken in F9.2 (for review)
 - `factory_defaults()` now sets the update choice on Windows as well; the old test "non-macOS factory defaults == default" became "differ only in the update choice". Other defaults are unchanged.
