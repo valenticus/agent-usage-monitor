@@ -32,6 +32,8 @@ use std::time::{Duration, Instant};
 
 use agent_usage_monitor_core::update::{Journal, JournalError, JournalPhase};
 
+use super::fsx::{FsxError, PinnedDir};
+
 pub const UPDATE_DIR: &str = "update";
 pub const GATE_LOCK: &str = "update.lock";
 pub const HELPER_LOCK: &str = "helper.lock";
@@ -51,16 +53,19 @@ pub enum LockError {
 }
 
 /// An exclusive OS lock on an open file; dropping it releases it. The file is
-/// permanent and empty and is never deleted by this code.
+/// permanent and empty and is never deleted by this code. The lock also keeps
+/// the **update folder pinned** (and so its ancestors), so the path-based
+/// journal I/O of the core that runs under the lock cannot be redirected.
 pub struct UpdateLock {
     file: File,
+    _pin: PinnedDir,
 }
 
 impl UpdateLock {
-    pub fn acquire(path: &Path, wait: Duration) -> Result<UpdateLock, LockError> {
+    pub fn acquire_in(dir: PinnedDir, name: &str, wait: Duration) -> Result<UpdateLock, LockError> {
         let started = Instant::now();
         loop {
-            match Self::try_acquire(path)? {
+            match Self::try_acquire_in(dir.try_clone().map_err(fs_error)?, name)? {
                 Some(lock) => return Ok(lock),
                 None if started.elapsed() >= wait => return Err(LockError::Busy),
                 None => std::thread::sleep(POLL),
@@ -69,13 +74,20 @@ impl UpdateLock {
     }
 
     /// `Ok(None)` when somebody else holds it right now.
-    pub fn try_acquire(path: &Path) -> Result<Option<UpdateLock>, LockError> {
-        let file = open_lock_file(path).map_err(|error| LockError::Io(error.kind()))?;
+    pub fn try_acquire_in(dir: PinnedDir, name: &str) -> Result<Option<UpdateLock>, LockError> {
+        let file = dir.open_lock_file(name).map_err(fs_error)?;
         match try_lock(&file) {
-            Ok(true) => Ok(Some(UpdateLock { file })),
+            Ok(true) => Ok(Some(UpdateLock { file, _pin: dir })),
             Ok(false) => Ok(None),
             Err(error) => Err(LockError::Io(error.kind())),
         }
+    }
+}
+
+fn fs_error(error: FsxError) -> LockError {
+    match error {
+        FsxError::Io(error) => LockError::Io(error.kind()),
+        _ => LockError::Io(std::io::ErrorKind::InvalidInput),
     }
 }
 
@@ -83,26 +95,6 @@ impl Drop for UpdateLock {
     fn drop(&mut self) {
         unlock(&self.file);
     }
-}
-
-fn open_lock_file(path: &Path) -> std::io::Result<File> {
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    };
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        // No delete or rename of the lock file while anyone holds it open.
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 {
-        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
-    }
-    Ok(file)
 }
 
 fn try_lock(file: &File) -> std::io::Result<bool> {
@@ -170,13 +162,22 @@ impl UpdateArea {
         self.root.join(HELPER_LOCK)
     }
 
+    fn pinned(&self) -> Result<PinnedDir, LockError> {
+        PinnedDir::open(&self.root).map_err(fs_error)
+    }
+
     pub fn lock_gate(&self, wait: Duration) -> Result<UpdateLock, LockError> {
-        UpdateLock::acquire(&self.gate_lock_path(), wait)
+        UpdateLock::acquire_in(self.pinned()?, GATE_LOCK, wait)
+    }
+
+    /// The helper's life-long lock; `Ok(None)` when another helper owns it.
+    pub fn try_helper_lock(&self) -> Result<Option<UpdateLock>, LockError> {
+        UpdateLock::try_acquire_in(self.pinned()?, HELPER_LOCK)
     }
 
     /// True while a live helper owns `helper.lock`.
     pub fn helper_alive(&self) -> Result<bool, LockError> {
-        Ok(UpdateLock::try_acquire(&self.helper_lock_path())?.is_none())
+        Ok(self.try_helper_lock()?.is_none())
     }
 }
 
@@ -203,10 +204,17 @@ pub enum Entry {
 /// The decision of an application start (see the module documentation).
 pub fn enter(area: &UpdateArea, now_unix: i64) -> Entry {
     let journal_path = area.journal_path();
-    // No journal: no transaction exists. The journal is always written before
-    // the application exits for an update, so an absent file cannot hide one.
-    if !journal_path.exists() {
-        return Entry::Proceed(None);
+    // No update folder or no journal: no transaction exists. The journal is
+    // always written before the application exits for an update, so an absent
+    // file cannot hide one.
+    match PinnedDir::open(area.root()) {
+        Ok(dir) => match dir.exists(JOURNAL_FILE) {
+            Ok(false) => return Entry::Proceed(None),
+            Ok(true) => {}
+            Err(_) => {}
+        },
+        Err(error) if error.is_not_found() => return Entry::Proceed(None),
+        Err(_) => {}
     }
     let lock = match area.lock_gate(GATE_WAIT) {
         Ok(lock) => lock,
@@ -248,22 +256,30 @@ mod tests {
     #[test]
     fn a_second_owner_of_the_lock_is_refused_until_the_first_drops() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(GATE_LOCK);
-        let first = UpdateLock::acquire(&path, Duration::from_millis(50)).unwrap();
+        let open = || PinnedDir::open(dir.path()).unwrap();
+        let first = UpdateLock::acquire_in(open(), GATE_LOCK, Duration::from_millis(50)).unwrap();
         assert_eq!(
-            UpdateLock::acquire(&path, Duration::from_millis(60)).err(),
+            UpdateLock::acquire_in(open(), GATE_LOCK, Duration::from_millis(60)).err(),
             Some(LockError::Busy)
         );
-        assert!(UpdateLock::try_acquire(&path).unwrap().is_none());
+        assert!(
+            UpdateLock::try_acquire_in(open(), GATE_LOCK)
+                .unwrap()
+                .is_none()
+        );
         drop(first);
-        assert!(UpdateLock::try_acquire(&path).unwrap().is_some());
+        assert!(
+            UpdateLock::try_acquire_in(open(), GATE_LOCK)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
     fn the_lock_file_is_a_plain_file_and_is_never_deleted_by_release() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(HELPER_LOCK);
-        drop(UpdateLock::acquire(&path, Duration::from_millis(50)).unwrap());
-        assert!(path.is_file());
+        let pinned = PinnedDir::open(dir.path()).unwrap();
+        drop(UpdateLock::acquire_in(pinned, HELPER_LOCK, Duration::from_millis(50)).unwrap());
+        assert!(dir.path().join(HELPER_LOCK).is_file());
     }
 }

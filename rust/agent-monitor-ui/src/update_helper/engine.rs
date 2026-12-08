@@ -101,6 +101,17 @@ pub trait Authorizer {
     fn recheck(&mut self) -> Result<(), String>;
 }
 
+/// Starts and stops the application around the installation (F9.4b).
+pub trait Relauncher {
+    /// Starts the installed application (new version after an install, old
+    /// version after a rollback).
+    fn launch(&mut self) -> Result<(), String>;
+    /// True while the process started by the last `launch` is running.
+    fn alive(&mut self) -> bool;
+    /// Ends that process (and nothing else).
+    fn stop(&mut self);
+}
+
 /// What the helper observes about the host.
 pub trait Host {
     fn now_unix(&self) -> i64;
@@ -118,6 +129,16 @@ impl SetupRunner for NotReady {
     fn run(&mut self, _request: &SetupRequest) -> Result<i32, TxError> {
         Err(TxError::SetupKilled)
     }
+}
+
+impl Relauncher for NotReady {
+    fn launch(&mut self) -> Result<(), String> {
+        Err("the Windows installer adapter is not available in this build".to_string())
+    }
+    fn alive(&mut self) -> bool {
+        false
+    }
+    fn stop(&mut self) {}
 }
 
 impl Authorizer for NotReady {
@@ -146,7 +167,48 @@ pub struct Engine<'a> {
     pub setup: &'a mut dyn SetupRunner,
     pub auth: &'a mut dyn Authorizer,
     pub host: &'a dyn Host,
+    pub launcher: &'a mut dyn Relauncher,
     pub faults: &'a mut Faults,
+}
+
+/// How long the new version has to report that it started well: the 30 s of the
+/// core's recovery rules (`HEALTH_DEADLINE_SECONDS`, architecture 17), polled 5x a second.
+pub const HEALTH_SECONDS: u32 = 30;
+pub const HEALTH_POLLS: u32 = HEALTH_SECONDS * 5;
+const HEALTH_POLL: Duration = Duration::from_millis(200);
+const HEALTH_MAX_BYTES: u64 = 4096;
+
+fn health_file(tx_id: &TxId) -> String {
+    format!("health-{}.json", tx_id.as_str())
+}
+
+#[derive(Serialize, Deserialize)]
+struct HealthReport {
+    tx_id: String,
+    version: String,
+}
+
+/// Called by the **new** application once it is up: records that this version
+/// of this transaction started. Does nothing unless the journal says
+/// `Installed` for exactly this version. Returns whether a report was written.
+pub fn report_health_in(area: &UpdateArea, running_version: &str) -> Result<bool, TxError> {
+    let lock = area.lock_gate(GATE_WAIT)?;
+    let Some(journal) = Journal::read(&area.journal_path())? else {
+        return Ok(false);
+    };
+    if journal.phase != JournalPhase::Installed || journal.to_version != running_version {
+        return Ok(false);
+    }
+    let dir = PinnedDir::open(area.root()).map_err(BackupError::from)?;
+    let report = HealthReport {
+        tx_id: journal.tx_id.as_str().to_string(),
+        version: running_version.to_string(),
+    };
+    let bytes = serde_json::to_vec(&report).map_err(|_| TxError::Broken)?;
+    dir.write_atomic(&health_file(&journal.tx_id), &bytes)
+        .map_err(BackupError::from)?;
+    drop(lock);
+    Ok(true)
 }
 
 /// How a run ended.
@@ -154,6 +216,8 @@ pub struct Engine<'a> {
 pub enum Outcome {
     /// The new version is installed and awaits the health report (F9.4b).
     Installed,
+    /// The new version is installed, started and reported healthy.
+    Healthy,
     /// The previous version was restored.
     RolledBack,
     /// Failed before anything was replaced.
@@ -185,6 +249,13 @@ impl Engine<'_> {
         let _lock = self.lock()?;
         journal.write_atomic(&self.journal_path())?;
         Ok(())
+    }
+
+    /// The installed application file is there (Setup reported success).
+    fn app_present(&self) -> bool {
+        PinnedDir::open(&self.layout.app_dir)
+            .and_then(|dir| dir.exists(&self.layout.app_exe))
+            .unwrap_or(false)
     }
 
     fn installed_version(&self) -> Result<Option<String>, TxError> {
@@ -262,31 +333,15 @@ impl Engine<'_> {
         self.save(journal)
     }
 
-    /// Removes this transaction's own backup folder, and only if it is a real
-    /// folder (never through a junction or symlink) with flat content.
+    /// Removes this transaction's own backup folder through the pinned update
+    /// folder: a link in its place is removed as a link, never followed.
     fn remove_own_backup(&self, journal: &Journal) {
         let Ok(name) = Self::names(journal) else {
             return;
         };
-        let Ok(parent) = PinnedDir::open(&self.layout.update_dir) else {
-            return;
-        };
-        let folder = parent.path().join(name.as_str());
-        match std::fs::symlink_metadata(&folder) {
-            Ok(metadata) if metadata.is_dir() && !super::is_link(&metadata) => {}
-            _ => return,
+        if let Ok(parent) = PinnedDir::open(&self.layout.update_dir) {
+            let _ = parent.remove_subdir(name.as_str());
         }
-        if let Ok(entries) = std::fs::read_dir(&folder) {
-            for entry in entries.flatten() {
-                if let Ok(metadata) = std::fs::symlink_metadata(entry.path())
-                    && metadata.is_file()
-                    && !super::is_link(&metadata)
-                {
-                    let _ = std::fs::remove_file(entry.path());
-                }
-            }
-        }
-        let _ = std::fs::remove_dir(&folder);
     }
 
     /// AUM side, after `Prepared`: hand the transaction to the helper.
@@ -303,8 +358,7 @@ impl Engine<'_> {
     /// Helper side: wait for AUM to exit, install, and roll back on failure.
     pub fn run_helper(&mut self) -> Result<Outcome, TxError> {
         // One helper at a time; the lock is released by the system if we die.
-        let _helper =
-            UpdateLock::try_acquire(&self.area.helper_lock_path())?.ok_or(TxError::HelperBusy)?;
+        let _helper = self.area.try_helper_lock()?.ok_or(TxError::HelperBusy)?;
         self.faults.point()?;
         let mut journal = self
             .load()?
@@ -344,16 +398,88 @@ impl Engine<'_> {
         };
         self.faults.point()?;
         let installed_ok = exit == Some(0)
-            && self.installed_version()?.as_deref() == Some(journal.to_version.as_str());
+            && self.installed_version()?.as_deref() == Some(journal.to_version.as_str())
+            && self.app_present();
         if installed_ok {
             journal.advance(JournalPhase::Installed, self.host.now_unix())?;
             self.save(&journal)?;
-            return Ok(Outcome::Installed);
+            return self.after_install(journal);
         }
-        if exit.is_none() {
-            // The installer died: the state may be mixed. Fall into rollback.
-        }
+        // A non-zero exit, a killed installer or a wrong version: the state may
+        // be mixed, so the files are restored from the backup.
         self.rollback(journal, FailureKind::Install)
+    }
+
+    /// The new version is installed: start it and wait (bounded) for its health
+    /// report. Without one, or when it dies, the old version comes back.
+    fn after_install(&mut self, journal: Journal) -> Result<Outcome, TxError> {
+        self.faults.point()?;
+        if self.launcher.launch().is_err() {
+            return self.roll_back_installed(journal);
+        }
+        for _ in 0..HEALTH_POLLS {
+            self.faults.point()?;
+            if self.health_reported(&journal) {
+                return self.finish_healthy(journal);
+            }
+            if !self.launcher.alive() {
+                break;
+            }
+            self.host.sleep(HEALTH_POLL);
+        }
+        // One last look: a report may have arrived with the last poll.
+        if self.health_reported(&journal) {
+            return self.finish_healthy(journal);
+        }
+        self.roll_back_installed(journal)
+    }
+
+    fn health_reported(&self, journal: &Journal) -> bool {
+        let Ok(dir) = PinnedDir::open(&self.layout.update_dir) else {
+            return false;
+        };
+        let name = health_file(&journal.tx_id);
+        if !dir.exists(&name).unwrap_or(false) {
+            return false;
+        }
+        let Ok(file) = dir.open_read(&name) else {
+            return false;
+        };
+        let mut bytes = Vec::new();
+        if std::io::Read::read_to_end(&mut std::io::Read::take(file, HEALTH_MAX_BYTES), &mut bytes)
+            .is_err()
+        {
+            return false;
+        }
+        serde_json::from_slice::<HealthReport>(&bytes).is_ok_and(|report| {
+            report.tx_id == journal.tx_id.as_str() && report.version == journal.to_version
+        })
+    }
+
+    fn finish_healthy(&mut self, mut journal: Journal) -> Result<Outcome, TxError> {
+        journal.advance(JournalPhase::Healthy, self.host.now_unix())?;
+        self.save(&journal)?;
+        // The backup, the marker and the counters are of no further use.
+        self.remove_own_backup(&journal);
+        if let Ok(dir) = PinnedDir::open(&self.layout.update_dir) {
+            let _ = dir.remove(&health_file(&journal.tx_id));
+            let _ = dir.remove(&recovery_file(&journal.tx_id));
+        }
+        Ok(Outcome::Healthy)
+    }
+
+    /// The new version failed to start or to report: stop it, restore the old
+    /// files, registry and shortcut, and start the old version again.
+    fn roll_back_installed(&mut self, mut journal: Journal) -> Result<Outcome, TxError> {
+        self.launcher.stop();
+        journal.fail(FailureKind::Relaunch, self.host.now_unix())?;
+        self.save(&journal)?;
+        self.faults.point()?;
+        let outcome = self.restore_phase(journal)?;
+        if outcome == Outcome::RolledBack {
+            let _ = self.launcher.launch();
+        }
+        Ok(outcome)
     }
 
     /// Under `update.lock`: the mutex must be absent and the journal must still
@@ -403,7 +529,12 @@ impl Engine<'_> {
             self.save(&journal)?;
         }
         self.faults.point()?;
-        self.restore_phase(journal)
+        let outcome = self.restore_phase(journal)?;
+        // The application was closed for the update: the old version comes back.
+        if outcome == Outcome::RolledBack {
+            let _ = self.launcher.launch();
+        }
+        Ok(outcome)
     }
 
     /// Restores the backup (bounded by [`MAX_RESTORE_RUNS`]) and records `RolledBack`.
@@ -466,6 +597,7 @@ impl Engine<'_> {
         };
         if exit == Some(0)
             && self.installed_version()?.as_deref() == Some(journal.to_version.as_str())
+            && self.app_present()
         {
             // The target version is installed after all: the journal returns to
             // `Installed` and the normal health window applies.
@@ -473,7 +605,7 @@ impl Engine<'_> {
             journal.failure = None;
             journal.updated_unix = self.host.now_unix();
             self.save(&journal)?;
-            return Ok(Outcome::Installed);
+            return self.after_install(journal);
         }
         state.broken = true;
         self.save_recovery_state(&state)?;
@@ -681,6 +813,8 @@ mod tests {
         PartialHelperDies,
         /// Exits with the code without touching anything (second instance, mutex held).
         Exit(i32),
+        /// Reports success and the new version, but the executable is gone.
+        SuccessWithoutExecutable,
     }
 
     struct FakeSetup {
@@ -688,11 +822,20 @@ mod tests {
         app: PathBuf,
         script: VecDeque<Act>,
         runs: u32,
+        /// Cross-process tests: how long the "installer" takes, or that it hangs.
+        delay_ms: u64,
+        hang: bool,
     }
 
     impl SetupRunner for FakeSetup {
         fn run(&mut self, _request: &SetupRequest) -> Result<i32, TxError> {
             self.runs += 1;
+            if self.hang {
+                std::thread::sleep(Duration::from_secs(600));
+            }
+            if self.delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(self.delay_ms));
+            }
             let act = self.script.pop_front().unwrap_or(Act::Exit(1));
             let write = |name: &str, text: &str| std::fs::write(self.app.join(name), text).unwrap();
             match act {
@@ -708,6 +851,14 @@ mod tests {
                     Ok(0)
                 }
                 Act::Exit(code) => Ok(code),
+                Act::SuccessWithoutExecutable => {
+                    let _ = std::fs::remove_file(self.app.join("AgentUsageMonitor.exe"));
+                    self.reg
+                        .clone()
+                        .set_value(UNINSTALL, "DisplayVersion", &sz(NEW))
+                        .unwrap();
+                    Ok(0)
+                }
                 Act::Partial(code) => {
                     self.partial();
                     Ok(code)
@@ -734,6 +885,71 @@ mod tests {
                 .clone()
                 .set_value(UNINSTALL, "Partial", &sz("yes"))
                 .unwrap();
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Health {
+        /// The new version reports as soon as it is started.
+        Immediately,
+        /// ... after this many liveness polls.
+        AfterPolls(u32),
+        /// It runs but never reports.
+        Never,
+        /// It exits at once.
+        Dies,
+        /// It cannot be started.
+        LaunchFails,
+    }
+
+    struct FakeRelauncher {
+        mode: Health,
+        area: UpdateArea,
+        launches: u32,
+        stops: u32,
+        polls: u32,
+    }
+
+    impl FakeRelauncher {
+        fn new(mode: Health, area: UpdateArea) -> Self {
+            FakeRelauncher {
+                mode,
+                area,
+                launches: 0,
+                stops: 0,
+                polls: 0,
+            }
+        }
+    }
+
+    impl Relauncher for FakeRelauncher {
+        fn launch(&mut self) -> Result<(), String> {
+            self.launches += 1;
+            // The first start is the NEW version; later ones are the old one again.
+            if self.launches == 1 {
+                match self.mode {
+                    Health::LaunchFails => return Err("cannot start".to_string()),
+                    Health::Immediately => {
+                        report_health_in(&self.area, NEW).map_err(|e| format!("{e:?}"))?;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        fn alive(&mut self) -> bool {
+            self.polls += 1;
+            match self.mode {
+                Health::Dies => false,
+                Health::AfterPolls(count) if self.polls == count => {
+                    let _ = report_health_in(&self.area, NEW);
+                    true
+                }
+                _ => true,
+            }
+        }
+        fn stop(&mut self) {
+            self.stops += 1;
         }
     }
 
@@ -787,6 +1003,7 @@ mod tests {
         area: UpdateArea,
         reg: SharedReg,
         setup: FakeSetup,
+        launcher: FakeRelauncher,
         auth: FakeAuth,
         host: FakeHost,
         faults: Faults,
@@ -840,18 +1057,12 @@ mod tests {
                 reg.set_value("Software\\Run", "AgentUsageMonitor", &sz("old-run"))
                     .unwrap();
             }
-            let layout = Layout {
-                app_dir: app.clone(),
-                update_dir: update.clone(),
-                shortcut: programs.join("Agent Usage Monitor.lnk"),
-                registry_keys: vec![UNINSTALL.to_string()],
-                run_key: "Software\\Run".to_string(),
-                run_value: "AgentUsageMonitor".to_string(),
-                uninstall_key: UNINSTALL.to_string(),
-            };
+            let layout = Fx::layout_for(&root);
             let files_before = files_of(&app);
             let reg_before = format!("{:?}", reg.0.borrow().keys);
             let user_before = files_of(&user);
+            let launcher =
+                FakeRelauncher::new(Health::Immediately, UpdateArea::new(update.clone()));
             Fx {
                 _dir: dir,
                 root,
@@ -861,9 +1072,12 @@ mod tests {
                     app,
                     script: script.into(),
                     runs: 0,
+                    delay_ms: 0,
+                    hang: false,
                 },
                 reg,
                 layout,
+                launcher,
                 auth: FakeAuth {
                     calls: 0,
                     ok_calls: u32::MAX,
@@ -879,6 +1093,20 @@ mod tests {
             }
         }
 
+        /// The layout of a fixture tree (also rebuilt by cross-process children).
+        fn layout_for(root: &Path) -> Layout {
+            Layout {
+                app_dir: root.join("app"),
+                update_dir: root.join("data").join("update"),
+                shortcut: root.join("programs").join("Agent Usage Monitor.lnk"),
+                registry_keys: vec![UNINSTALL.to_string()],
+                run_key: "Software\\Run".to_string(),
+                run_value: "AgentUsageMonitor".to_string(),
+                uninstall_key: UNINSTALL.to_string(),
+                app_exe: "AgentUsageMonitor.exe".to_string(),
+            }
+        }
+
         fn engine(&mut self) -> Engine<'_> {
             Engine {
                 area: &self.area,
@@ -887,6 +1115,7 @@ mod tests {
                 setup: &mut self.setup,
                 auth: &mut self.auth,
                 host: &self.host,
+                launcher: &mut self.launcher,
                 faults: &mut self.faults,
             }
         }
@@ -1133,8 +1362,8 @@ mod tests {
         let mut fx = Fx::new(vec![Act::Install]);
         fx.host.running_polls.set(3);
         fx.ready();
-        assert_eq!(fx.engine().run_helper().unwrap(), Outcome::Installed);
-        assert_eq!(fx.phase(), JournalPhase::Installed);
+        assert_eq!(fx.engine().run_helper().unwrap(), Outcome::Healthy);
+        assert_eq!(fx.phase(), JournalPhase::Healthy);
         assert_eq!(fx.host.sleeps.get(), 3, "the helper waited for AUM to exit");
         fx.assert_new();
         fx.assert_user_data_untouched();
@@ -1255,9 +1484,7 @@ mod tests {
     fn f23_a_second_helper_is_refused_and_a_second_transaction_cannot_begin() {
         let mut fx = Fx::new(vec![Act::Install]);
         fx.ready();
-        let held = UpdateLock::try_acquire(&fx.area.helper_lock_path())
-            .unwrap()
-            .unwrap();
+        let held = fx.area.try_helper_lock().unwrap().unwrap();
         assert!(matches!(fx.engine().run_helper(), Err(TxError::HelperBusy)));
         assert_eq!(fx.setup.runs, 0);
         assert_eq!(fx.phase(), JournalPhase::WaitingForExit);
@@ -1275,7 +1502,7 @@ mod tests {
             )
             .is_err()
         );
-        assert_eq!(fx.engine().run_helper().unwrap(), Outcome::Installed);
+        assert_eq!(fx.engine().run_helper().unwrap(), Outcome::Healthy);
         assert_eq!(fx.setup.runs, 1, "exactly one transaction ran");
     }
 
@@ -1309,6 +1536,15 @@ mod tests {
     }
 
     #[test]
+    fn a_reported_success_without_the_executable_is_rolled_back() {
+        let mut fx = Fx::new(vec![Act::SuccessWithoutExecutable]);
+        fx.ready();
+        assert_eq!(fx.engine().run_helper().unwrap(), Outcome::RolledBack);
+        fx.assert_old();
+        assert_eq!(fx.launcher.launches, 1, "only the old version was started");
+    }
+
+    #[test]
     fn f32_a_second_installer_or_held_mutex_changes_nothing_and_runs_one_transaction() {
         for code in [1, 7] {
             let mut fx = Fx::new(vec![Act::Exit(code)]);
@@ -1332,9 +1568,7 @@ mod tests {
         // A helper is starting (fresh journal, no helper lock yet): refuse.
         assert!(matches!(lock::enter(&fx.area, now), Entry::Refuse));
         // A live helper: refuse.
-        let _alive = UpdateLock::try_acquire(&fx.area.helper_lock_path())
-            .unwrap()
-            .unwrap();
+        let _alive = fx.area.try_helper_lock().unwrap().unwrap();
         assert!(matches!(lock::enter(&fx.area, now + 1000), Entry::Refuse));
         // A journal that blocks start, a dead helper and an old journal: recovery.
         drop(_alive);
@@ -1404,15 +1638,16 @@ mod tests {
                     setup: &mut fx.setup,
                     auth: &mut fx.auth,
                     host: &host,
+                    launcher: &mut fx.launcher,
                     faults: &mut fx.faults,
                 };
                 let outcome = engine.run_helper();
                 helper_done.store(true, Ordering::SeqCst);
-                assert_eq!(outcome.unwrap(), Outcome::Installed);
+                assert_eq!(outcome.unwrap(), Outcome::Healthy);
             });
             assert_eq!(violations.load(Ordering::SeqCst), 0, "round {round}");
             // After the transition (Installed) the gate no longer blocks.
-            assert_eq!(fx.phase(), JournalPhase::Installed);
+            assert_eq!(fx.phase(), JournalPhase::Healthy);
         }
     }
 
@@ -1436,9 +1671,9 @@ mod tests {
         fx.ready();
         // Damage the backup after the helper starts: do it through the setup run.
         corrupt_backup(&fx);
-        assert_eq!(fx.engine().run_helper().unwrap(), Outcome::Installed);
+        assert_eq!(fx.engine().run_helper().unwrap(), Outcome::Healthy);
         assert_eq!(fx.setup.runs, 2);
-        assert_eq!(fx.phase(), JournalPhase::Installed);
+        assert_eq!(fx.phase(), JournalPhase::Healthy);
         fx.assert_new();
         assert_eq!(
             fx.auth.calls, 3,
@@ -1483,4 +1718,123 @@ mod tests {
         assert_eq!(fx.setup.runs, 2, "no infinite recovery loop");
         assert!(fx.area.journal_path().is_file(), "the journal is preserved");
     }
+
+    // ------------------------------------------------- health check (F9.4b)
+
+    fn backup_folders(fx: &Fx) -> usize {
+        std::fs::read_dir(&fx.layout.update_dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.path().is_dir())
+            .count()
+    }
+
+    #[test]
+    fn a_healthy_new_version_ends_the_transaction_and_removes_the_backup() {
+        let mut fx = Fx::new(vec![Act::Install]);
+        fx.ready();
+        assert_eq!(fx.engine().run_helper().unwrap(), Outcome::Healthy);
+        assert_eq!(fx.phase(), JournalPhase::Healthy);
+        assert_eq!(fx.launcher.launches, 1);
+        assert_eq!(backup_folders(&fx), 0, "the backup was cleaned up");
+        let leftovers: Vec<_> = std::fs::read_dir(&fx.layout.update_dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("health-") || name.starts_with("recovery-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        fx.assert_new();
+        fx.assert_user_data_untouched();
+    }
+
+    #[test]
+    fn a_late_report_inside_the_window_is_still_healthy() {
+        let mut fx = Fx::new(vec![Act::Install]);
+        fx.launcher.mode = Health::AfterPolls(120);
+        fx.ready();
+        assert_eq!(fx.engine().run_helper().unwrap(), Outcome::Healthy);
+        assert_eq!(fx.host.sleeps.get(), 120, "it reported on the 120th poll");
+    }
+
+    #[test]
+    fn no_report_within_thirty_seconds_restores_the_old_version_and_starts_it() {
+        for mode in [Health::Never, Health::Dies, Health::LaunchFails] {
+            let mut fx = Fx::new(vec![Act::Install]);
+            fx.launcher.mode = mode;
+            fx.ready();
+            assert_eq!(
+                fx.engine().run_helper().unwrap(),
+                Outcome::RolledBack,
+                "{mode:?}"
+            );
+            assert_eq!(fx.phase(), JournalPhase::RolledBack);
+            fx.assert_old();
+            assert_eq!(fx.launcher.stops, 1, "the new version was stopped");
+            assert_eq!(fx.launcher.launches, 2, "the old version was started again");
+            if matches!(mode, Health::Never) {
+                assert_eq!(
+                    fx.host.sleeps.get(),
+                    HEALTH_POLLS,
+                    "the whole window was used"
+                );
+            }
+            fx.assert_user_data_untouched();
+        }
+    }
+
+    #[test]
+    fn a_forged_or_foreign_health_report_does_not_count() {
+        let mut fx = Fx::new(vec![Act::Install]);
+        fx.launcher.mode = Health::Never;
+        fx.ready();
+        let journal = Journal::read(&fx.area.journal_path()).unwrap().unwrap();
+        let other = "fedcba9876543210fedcba9876543210";
+        // Forged reports are checked by `health_reported`: another transaction, another version.
+        for (tx, version) in [(other, NEW), (journal.tx_id.as_str(), "9.9.9")] {
+            let report = format!("{{\"tx_id\":\"{tx}\",\"version\":\"{version}\"}}");
+            std::fs::write(
+                fx.layout.update_dir.join(health_file(&journal.tx_id)),
+                report,
+            )
+            .unwrap();
+            assert!(!fx.engine().health_reported(&journal), "{tx} {version}");
+        }
+        std::fs::write(
+            fx.layout.update_dir.join(health_file(&journal.tx_id)),
+            vec![b'x'; 10_000],
+        )
+        .unwrap();
+        assert!(!fx.engine().health_reported(&journal), "oversized");
+        std::fs::remove_file(fx.layout.update_dir.join(health_file(&journal.tx_id))).unwrap();
+        assert_eq!(fx.engine().run_helper().unwrap(), Outcome::RolledBack);
+        fx.assert_old();
+    }
+
+    #[test]
+    fn only_the_installed_version_of_the_installed_transaction_may_report() {
+        let mut fx = Fx::new(vec![Act::Install]);
+        fx.ready();
+        let area = fx.area.clone();
+        // Not installed yet: refused.
+        assert!(!report_health_in(&area, NEW).unwrap());
+        fx.launcher.mode = Health::Never;
+        let mut journal = Journal::read(&area.journal_path()).unwrap().unwrap();
+        journal.advance(JournalPhase::Installing, NOW).unwrap();
+        journal.advance(JournalPhase::Installed, NOW).unwrap();
+        journal.write_atomic(&area.journal_path()).unwrap();
+        assert!(
+            !report_health_in(&area, "0.4.9").unwrap(),
+            "another version"
+        );
+        assert!(report_health_in(&area, NEW).unwrap());
+        assert!(
+            fx.layout
+                .update_dir
+                .join(health_file(&journal.tx_id))
+                .is_file()
+        );
+    }
+
+    pub(crate) mod race;
 }

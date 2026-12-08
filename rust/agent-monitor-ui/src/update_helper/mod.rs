@@ -6,11 +6,15 @@
 //! changes. The real Setup runner, health report and relaunch are F9.4b.
 #![allow(dead_code)]
 
+pub mod apply;
+pub mod authorizer;
 pub mod backup;
 pub mod engine;
 pub mod fsx;
+pub mod host;
 pub mod lock;
 pub mod registry;
+pub mod setup_runner;
 
 /// True for symlinks and junctions (reparse points).
 pub(crate) fn is_link(metadata: &std::fs::Metadata) -> bool {
@@ -18,13 +22,22 @@ pub(crate) fn is_link(metadata: &std::fs::Metadata) -> bool {
     metadata.file_type().is_symlink() || metadata.file_attributes() & 0x400 != 0
 }
 
-/// Entry of `--apply-update`: without a ready adapter it refuses safely.
-pub fn run_apply_update() -> i32 {
-    let mut not_ready = engine::NotReady;
-    match engine::Authorizer::recheck(&mut not_ready) {
-        Ok(()) => 0,
-        Err(_) => 2,
+/// Entry of `--apply-update` (see [`apply`]).
+pub fn run_apply_update(args: &[String]) -> i32 {
+    apply::run(args)
+}
+
+/// Called by the running application a few seconds after it started: when the
+/// journal says this very version was just installed, report that it is healthy.
+pub fn report_health_if_pending(qa_isolated: bool) {
+    if qa_isolated || !crate::packaged::is_confirmed_unpackaged() {
+        return;
     }
+    let Some(root) = crate::settings::settings_directory() else {
+        return;
+    };
+    let area = lock::UpdateArea::new(root.join(lock::UPDATE_DIR));
+    let _ = engine::report_health_in(&area, env!("CARGO_PKG_VERSION"));
 }
 
 /// The result of the application's start gate (see [`lock`]).

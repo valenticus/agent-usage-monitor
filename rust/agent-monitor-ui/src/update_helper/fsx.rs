@@ -1,27 +1,31 @@
-//! Race-resistant file operations below a **pinned directory**.
+//! Handle-relative, no-follow file operations below a **pinned directory**.
 //!
 //! The contract of the F9.4 adapters (architecture 17.3 and 25): no operation
-//! may trust a path that was checked earlier. The mechanism used here:
+//! may trust a path that was checked earlier, and no operation resolves a path
+//! string below the pinned directory at all. The mechanism:
 //!
-//! * The directory is opened once, without following a reparse point, with
-//!   **no delete sharing**. While that handle is open Windows refuses to
-//!   rename, delete or replace the directory **and any of its ancestors**, so a
-//!   junction cannot be swapped in above it.
-//! * Every file below it has a single, validated name component (no separator,
-//!   no `..`, no device name); it is opened with `FILE_FLAG_OPEN_REPARSE_POINT`,
-//!   must not be a reparse point, and its **final path** (read from the open
-//!   handle) must still be exactly `pinned-dir\name` (so a hard-link or reparse
-//!   trick that leads elsewhere is detected on the object itself).
-//! * Content is written to a sibling temporary name and renamed over the target
+//! * [`PinnedDir::open`] walks the path **one component at a time** from the
+//!   volume root: every component is opened *relative to the handle of its
+//!   parent* (`NtCreateFile` with `RootDirectory`), with `FILE_OPEN_REPARSE_POINT`
+//!   (a link is opened as the link, never followed) and **without delete
+//!   sharing**; a component that is a reparse point is refused (`Escaped`).
+//!   All handles of the chain are kept, so while the directory is pinned
+//!   Windows refuses to rename, delete or replace it **or any ancestor**.
+//! * Every operation below the directory (read, create, copy, rename, delete,
+//!   list, sub-directory) is performed **relative to the pinned handle**, with a
+//!   single validated name component. Rename and delete act on the *open
+//!   handle* of the file (`NtSetInformationFile`), not on a path, so there is
+//!   no window between "check" and "use" in which a name can be re-pointed.
+//! * Content is written to a sibling temporary file and renamed over the target
 //!   only after its SHA-256 matched; replacing a file never leaves a half file.
 //!
 //! The weakness that remains is the documented one: a process of the **same
 //! user** with full write access to the folder may still delete or edit the
 //! files that are not held open (the same limit as the store, architecture 26).
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use agent_usage_monitor_core::update::TxName;
 use sha2::{Digest, Sha256};
@@ -31,7 +35,7 @@ pub enum FsxError {
     Io(std::io::Error),
     /// The name is not a single plain component.
     BadName,
-    /// A link or reparse point, or a handle whose real path is elsewhere.
+    /// A link or reparse point, or a path that is not absolute and plain.
     Escaped,
     /// A directory or other non-file where a regular file is required.
     NotAFile,
@@ -42,6 +46,12 @@ pub enum FsxError {
 impl From<std::io::Error> for FsxError {
     fn from(error: std::io::Error) -> Self {
         FsxError::Io(error)
+    }
+}
+
+impl FsxError {
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, FsxError::Io(error) if error.kind() == std::io::ErrorKind::NotFound)
     }
 }
 
@@ -77,30 +87,201 @@ pub fn plain_name(name: &str) -> Result<&str, FsxError> {
     Ok(name)
 }
 
-fn final_path(file: &File) -> std::io::Result<PathBuf> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
-    let handle = file.as_raw_handle() as _;
-    let mut buffer = vec![0u16; 1024];
-    loop {
-        let length = unsafe {
-            GetFinalPathNameByHandleW(handle, buffer.as_mut_ptr(), buffer.len() as u32, 0)
-        };
-        if length == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if (length as usize) < buffer.len() {
-            let text = String::from_utf16_lossy(&buffer[..length as usize]);
-            let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
-            return Ok(PathBuf::from(text));
-        }
-        buffer.resize(length as usize + 1, 0);
-    }
-}
+/// The native calls. Everything is relative to an open directory handle.
+mod nt {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
 
-fn same_path(a: &Path, b: &Path) -> bool {
-    a.to_string_lossy()
-        .eq_ignore_ascii_case(&b.to_string_lossy())
+    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT,
+        FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile, NtQueryDirectoryFile, NtSetInformationFile,
+    };
+    use windows_sys::Win32::Foundation::UNICODE_STRING;
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+    pub const FILE_OPEN: u32 = 1;
+    pub const FILE_CREATE: u32 = 2;
+    pub const FILE_OPEN_IF: u32 = 3;
+
+    pub const ACCESS_READ_DATA: u32 = 0x0012_0089; // FILE_GENERIC_READ
+    pub const ACCESS_WRITE_DATA: u32 = 0x0012_0116; // FILE_GENERIC_WRITE
+    pub const ACCESS_DELETE: u32 = 0x0001_0000;
+    pub const ACCESS_ATTRIBUTES: u32 = 0x0010_0080; // SYNCHRONIZE | FILE_READ_ATTRIBUTES
+    pub const ACCESS_LIST_DIR: u32 = 0x0010_00A1; // SYNCHRONIZE | READ_ATTR | TRAVERSE | LIST
+
+    pub const SHARE_READ: u32 = 1;
+    pub const SHARE_WRITE: u32 = 2;
+    pub const SHARE_DELETE: u32 = 4;
+
+    pub const AS_FILE: u32 =
+        FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT;
+    pub const AS_ANY: u32 = FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT;
+    pub const AS_DIR: u32 =
+        FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT;
+
+    const OBJ_CASE_INSENSITIVE: u32 = 0x40;
+    const STATUS_NO_MORE_FILES: i32 = 0x8000_0006u32 as i32;
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlNtStatusToDosError(status: i32) -> u32;
+    }
+
+    pub fn status_error(status: i32) -> std::io::Error {
+        let code = unsafe { RtlNtStatusToDosError(status) };
+        std::io::Error::from_raw_os_error(code as i32)
+    }
+
+    /// Opens (or creates) `name` relative to the directory handle `root`.
+    /// `name` is a single component; it is never interpreted as a path.
+    pub fn open_relative(
+        root: &std::fs::File,
+        name: &str,
+        access: u32,
+        share: u32,
+        disposition: u32,
+        options: u32,
+    ) -> std::io::Result<std::fs::File> {
+        let wide: Vec<u16> = name.encode_utf16().collect();
+        let bytes = (wide.len() * 2) as u16;
+        let mut unicode = UNICODE_STRING {
+            Length: bytes,
+            MaximumLength: bytes,
+            Buffer: wide.as_ptr() as *mut u16,
+        };
+        let attributes = OBJECT_ATTRIBUTES {
+            Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: root.as_raw_handle() as _,
+            ObjectName: &mut unicode,
+            Attributes: OBJ_CASE_INSENSITIVE,
+            SecurityDescriptor: std::ptr::null(),
+            SecurityQualityOfService: std::ptr::null(),
+        };
+        let mut handle = std::ptr::null_mut();
+        let mut status_block: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+        let status = unsafe {
+            NtCreateFile(
+                &mut handle,
+                access,
+                &attributes,
+                &mut status_block,
+                std::ptr::null(),
+                0,
+                share,
+                disposition,
+                options,
+                std::ptr::null(),
+                0,
+            )
+        };
+        if status < 0 {
+            return Err(status_error(status));
+        }
+        Ok(unsafe { std::fs::File::from_raw_handle(handle as _) })
+    }
+
+    /// Renames the open `file` to `new_name` inside `dir`, replacing a target
+    /// (the handle needs DELETE access). Handle-relative: no path is resolved.
+    pub fn rename_into(
+        file: &std::fs::File,
+        dir: &std::fs::File,
+        new_name: &str,
+    ) -> std::io::Result<()> {
+        let wide: Vec<u16> = new_name.encode_utf16().collect();
+        // FILE_RENAME_INFORMATION: Flags (4, padded to 8), RootDirectory (8),
+        // FileNameLength (4), FileName.
+        let mut buffer = vec![0u8; 20 + wide.len() * 2 + 2];
+        buffer[0] = 1; // ReplaceIfExists
+        buffer[8..16].copy_from_slice(&(dir.as_raw_handle() as usize as u64).to_le_bytes());
+        buffer[16..20].copy_from_slice(&((wide.len() * 2) as u32).to_le_bytes());
+        for (index, unit) in wide.iter().enumerate() {
+            buffer[20 + index * 2..22 + index * 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        let mut status_block: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+        let status = unsafe {
+            NtSetInformationFile(
+                file.as_raw_handle() as _,
+                &mut status_block,
+                buffer.as_ptr().cast(),
+                buffer.len() as u32,
+                windows_sys::Wdk::Storage::FileSystem::FileRenameInformation,
+            )
+        };
+        if status < 0 {
+            return Err(status_error(status));
+        }
+        Ok(())
+    }
+
+    /// Marks the open `file` (opened with DELETE access) for deletion.
+    pub fn mark_delete(file: &std::fs::File) -> std::io::Result<()> {
+        let flag: u32 = 1; // FILE_DISPOSITION_INFORMATION { DeleteFile }
+        let mut status_block: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+        let status = unsafe {
+            NtSetInformationFile(
+                file.as_raw_handle() as _,
+                &mut status_block,
+                (&flag as *const u32).cast(),
+                1,
+                windows_sys::Wdk::Storage::FileSystem::FileDispositionInformation,
+            )
+        };
+        if status < 0 {
+            return Err(status_error(status));
+        }
+        Ok(())
+    }
+
+    /// The names of the entries of an open directory (without `.` and `..`).
+    pub fn list_names(dir: &std::fs::File) -> std::io::Result<Vec<String>> {
+        let mut names = Vec::new();
+        let mut buffer = vec![0u8; 64 * 1024];
+        let mut restart = true;
+        loop {
+            let mut status_block: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+            let status = unsafe {
+                NtQueryDirectoryFile(
+                    dir.as_raw_handle() as _,
+                    std::ptr::null_mut(),
+                    None,
+                    std::ptr::null(),
+                    &mut status_block,
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len() as u32,
+                    windows_sys::Wdk::Storage::FileSystem::FileNamesInformation,
+                    false,
+                    std::ptr::null(),
+                    restart,
+                )
+            };
+            restart = false;
+            if status == STATUS_NO_MORE_FILES {
+                break;
+            }
+            if status < 0 {
+                return Err(status_error(status));
+            }
+            let mut offset = 0usize;
+            loop {
+                let next = u32::from_le_bytes(buffer[offset..offset + 4].try_into().unwrap());
+                let length = u32::from_le_bytes(buffer[offset + 8..offset + 12].try_into().unwrap())
+                    as usize;
+                let units: Vec<u16> = buffer[offset + 12..offset + 12 + length]
+                    .chunks_exact(2)
+                    .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                    .collect();
+                let name = String::from_utf16_lossy(&units);
+                if name != "." && name != ".." {
+                    names.push(name);
+                }
+                if next == 0 {
+                    break;
+                }
+                offset += next as usize;
+            }
+        }
+        Ok(names)
+    }
 }
 
 fn is_reparse(file: &File) -> std::io::Result<bool> {
@@ -109,70 +290,133 @@ fn is_reparse(file: &File) -> std::io::Result<bool> {
 }
 
 /// A directory held open so that it (and its ancestors) cannot be replaced.
+/// Every operation is relative to its handle.
 #[derive(Debug)]
 pub struct PinnedDir {
-    _handle: File,
-    path: PathBuf,
+    /// Handles from the volume root down to this directory (the last one).
+    chain: Vec<File>,
+    /// For messages only; never used to open anything.
+    display: PathBuf,
 }
 
 impl PinnedDir {
+    /// Opens `path` (absolute, drive-letter) component by component, refusing
+    /// any reparse point on the way, and pins every component.
     pub fn open(path: &Path) -> Result<PinnedDir, FsxError> {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
-            FILE_SHARE_WRITE,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
         };
-        let handle = OpenOptions::new()
+        let mut letter = None;
+        let mut has_root = false;
+        let mut names: Vec<String> = Vec::new();
+        for component in path.components() {
+            match component {
+                Component::Prefix(prefix) => match prefix.kind() {
+                    Prefix::Disk(letter_byte) | Prefix::VerbatimDisk(letter_byte) => {
+                        letter = Some(letter_byte as char);
+                    }
+                    _ => return Err(FsxError::Escaped),
+                },
+                Component::RootDir => has_root = true,
+                Component::CurDir => {}
+                Component::ParentDir => return Err(FsxError::Escaped),
+                Component::Normal(name) => {
+                    let name = name.to_str().ok_or(FsxError::BadName)?;
+                    if name.is_empty() || name.contains(':') {
+                        return Err(FsxError::BadName);
+                    }
+                    names.push(name.to_string());
+                }
+            }
+        }
+        let (Some(letter), true) = (letter, has_root) else {
+            return Err(FsxError::Escaped);
+        };
+        let root = std::fs::OpenOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)?;
-        if is_reparse(&handle)? || !handle.metadata()?.is_dir() {
-            return Err(FsxError::Escaped);
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(format!(r"\\?\{letter}:\"))?;
+        let mut chain = vec![root];
+        for name in &names {
+            let parent = chain.last().expect("the chain starts with the volume root");
+            let next = nt::open_relative(
+                parent,
+                name,
+                nt::ACCESS_LIST_DIR,
+                nt::SHARE_READ | nt::SHARE_WRITE,
+                nt::FILE_OPEN,
+                nt::AS_DIR,
+            )?;
+            if is_reparse(&next)? || !next.metadata()?.is_dir() {
+                return Err(FsxError::Escaped);
+            }
+            chain.push(next);
         }
-        let real = final_path(&handle)?;
         Ok(PinnedDir {
-            _handle: handle,
-            path: real,
+            chain,
+            display: path.to_path_buf(),
         })
     }
 
-    /// The real path of the pinned directory (as the system reports it).
+    fn dir(&self) -> &File {
+        self.chain.last().expect("the chain is never empty")
+    }
+
+    /// A second pin of the same directory (all handles duplicated).
+    pub fn try_clone(&self) -> Result<PinnedDir, FsxError> {
+        let mut chain = Vec::with_capacity(self.chain.len());
+        for handle in &self.chain {
+            chain.push(handle.try_clone()?);
+        }
+        Ok(PinnedDir {
+            chain,
+            display: self.display.clone(),
+        })
+    }
+
+    /// The path this directory was opened as (for messages only).
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.display
     }
 
-    fn file_path(&self, name: &str) -> Result<PathBuf, FsxError> {
-        Ok(self.path.join(plain_name(name)?))
-    }
-
-    /// Opens an existing regular file below the directory for reading.
-    pub fn open_read(&self, name: &str) -> Result<File, FsxError> {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
-        };
-        let path = self.file_path(name)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&path)?;
-        self.check_object(&file, name)?;
+    fn open_file_with(
+        &self,
+        name: &str,
+        access: u32,
+        share: u32,
+        disposition: u32,
+    ) -> Result<File, FsxError> {
+        plain_name(name)?;
+        let file = nt::open_relative(self.dir(), name, access, share, disposition, nt::AS_FILE)?;
+        self.check_regular(&file)?;
         Ok(file)
     }
 
-    fn check_object(&self, file: &File, name: &str) -> Result<(), FsxError> {
+    fn check_regular(&self, file: &File) -> Result<(), FsxError> {
         if is_reparse(file)? {
             return Err(FsxError::Escaped);
         }
         if !file.metadata()?.is_file() {
             return Err(FsxError::NotAFile);
         }
-        if !same_path(&final_path(file)?, &self.file_path(name)?) {
-            return Err(FsxError::Escaped);
-        }
         Ok(())
+    }
+
+    /// Opens an existing regular file below the directory for reading.
+    pub fn open_read(&self, name: &str) -> Result<File, FsxError> {
+        self.open_file_with(name, nt::ACCESS_READ_DATA, nt::SHARE_READ, nt::FILE_OPEN)
+    }
+
+    /// Opens (creating it empty if needed) a permanent file for locking.
+    pub fn open_lock_file(&self, name: &str) -> Result<File, FsxError> {
+        self.open_file_with(
+            name,
+            nt::ACCESS_READ_DATA | nt::ACCESS_WRITE_DATA,
+            nt::SHARE_READ | nt::SHARE_WRITE,
+            nt::FILE_OPEN_IF,
+        )
     }
 
     /// Length and SHA-256 of a file, through one open handle.
@@ -182,7 +426,15 @@ impl PinnedDir {
     }
 
     pub fn exists(&self, name: &str) -> Result<bool, FsxError> {
-        match std::fs::symlink_metadata(self.file_path(name)?) {
+        plain_name(name)?;
+        match nt::open_relative(
+            self.dir(),
+            name,
+            nt::ACCESS_ATTRIBUTES,
+            nt::SHARE_READ | nt::SHARE_WRITE | nt::SHARE_DELETE,
+            nt::FILE_OPEN,
+            nt::AS_ANY,
+        ) {
             Ok(_) => Ok(true),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error.into()),
@@ -194,28 +446,103 @@ impl PinnedDir {
     /// only flat folders.
     pub fn list_files(&self) -> Result<Vec<String>, FsxError> {
         let mut names = Vec::new();
-        for entry in std::fs::read_dir(&self.path)? {
-            let entry = entry?;
-            let metadata = std::fs::symlink_metadata(entry.path())?;
-            if super::is_link(&metadata) || !metadata.is_file() {
+        for name in nt::list_names(self.dir())? {
+            plain_name(&name)?;
+            let entry = nt::open_relative(
+                self.dir(),
+                &name,
+                nt::ACCESS_ATTRIBUTES,
+                nt::SHARE_READ | nt::SHARE_WRITE | nt::SHARE_DELETE,
+                nt::FILE_OPEN,
+                nt::AS_ANY,
+            )?;
+            if is_reparse(&entry)? || !entry.metadata()?.is_file() {
                 return Err(FsxError::NotAFile);
             }
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| FsxError::BadName)?;
-            plain_name(&name)?;
             names.push(name);
         }
         names.sort();
         Ok(names)
     }
 
-    /// Writes `bytes` as `name`: a sibling temporary file, flushed, hash
-    /// checked, then renamed over the target.
+    /// Opens a sub-directory (never through a link) and pins it as well.
+    pub fn open_subdir(&self, name: &str) -> Result<PinnedDir, FsxError> {
+        plain_name(name)?;
+        let child = nt::open_relative(
+            self.dir(),
+            name,
+            nt::ACCESS_LIST_DIR,
+            nt::SHARE_READ | nt::SHARE_WRITE,
+            nt::FILE_OPEN,
+            nt::AS_DIR,
+        )?;
+        self.adopt(child, name)
+    }
+
+    /// Creates a new sub-directory; fails with `AlreadyExists` when the name is taken.
+    pub fn create_subdir(&self, name: &str) -> Result<PinnedDir, FsxError> {
+        plain_name(name)?;
+        let child = nt::open_relative(
+            self.dir(),
+            name,
+            nt::ACCESS_LIST_DIR,
+            nt::SHARE_READ | nt::SHARE_WRITE,
+            nt::FILE_CREATE,
+            nt::AS_DIR,
+        )?;
+        self.adopt(child, name)
+    }
+
+    fn adopt(&self, child: File, name: &str) -> Result<PinnedDir, FsxError> {
+        if is_reparse(&child)? || !child.metadata()?.is_dir() {
+            return Err(FsxError::Escaped);
+        }
+        let mut chain = Vec::with_capacity(self.chain.len() + 1);
+        for handle in &self.chain {
+            chain.push(handle.try_clone()?);
+        }
+        chain.push(child);
+        Ok(PinnedDir {
+            chain,
+            display: self.display.join(name),
+        })
+    }
+
+    /// Removes a flat sub-directory with its files. Never follows a link: a
+    /// link in its place is removed as a link and its target is not touched.
+    pub fn remove_subdir(&self, name: &str) -> Result<(), FsxError> {
+        plain_name(name)?;
+        match self.open_subdir(name) {
+            Ok(child) => {
+                for file in child.list_files()? {
+                    child.remove(&file)?;
+                }
+            }
+            Err(error) if error.is_not_found() => return Ok(()),
+            // A link or file in place of the folder: only that entry is removed below.
+            Err(_) => {}
+        }
+        match nt::open_relative(
+            self.dir(),
+            name,
+            nt::ACCESS_DELETE | nt::ACCESS_ATTRIBUTES,
+            nt::SHARE_READ | nt::SHARE_WRITE | nt::SHARE_DELETE,
+            nt::FILE_OPEN,
+            nt::AS_ANY,
+        ) {
+            Ok(entry) => nt::mark_delete(&entry)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
+
+    /// Writes `bytes` as `name`: a sibling temporary file, flushed, then renamed over the target.
     pub fn write_atomic(&self, name: &str, bytes: &[u8]) -> Result<(), FsxError> {
         let temp_name = format!("{}.aum-tmp", plain_name(name)?);
-        self.write_via_temp(&temp_name, name, |file| Ok(file.write_all(bytes)?))
+        self.write_via_temp(&temp_name, name, &mut |_| Ok(()), |file, _| {
+            Ok(file.write_all(bytes)?)
+        })
     }
 
     /// Copies `source` (an open file) into this directory as `name`, verifying
@@ -229,7 +556,7 @@ impl PinnedDir {
     ) -> Result<u64, FsxError> {
         let temp_name = format!("{}.aum-tmp", plain_name(name)?);
         let mut written = 0u64;
-        self.write_via_temp_with(&temp_name, name, hooks, |file, hooks| {
+        self.write_via_temp(&temp_name, name, hooks, |file, hooks| {
             let mut hasher = Sha256::new();
             let mut buffer = vec![0u8; 256 * 1024];
             loop {
@@ -254,55 +581,61 @@ impl PinnedDir {
         &self,
         temp_name: &str,
         name: &str,
-        fill: impl FnOnce(&mut File) -> Result<(), FsxError>,
-    ) -> Result<(), FsxError> {
-        self.write_via_temp_with(temp_name, name, &mut |_| Ok(()), |file, _| fill(file))
-    }
-
-    fn write_via_temp_with(
-        &self,
-        temp_name: &str,
-        name: &str,
         hooks: &mut dyn FnMut(Step) -> std::io::Result<()>,
         fill: impl FnOnce(
             &mut File,
             &mut dyn FnMut(Step) -> std::io::Result<()>,
         ) -> Result<(), FsxError>,
     ) -> Result<(), FsxError> {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        plain_name(name)?;
+        plain_name(temp_name)?;
+        let create = |this: &Self| {
+            this.open_file_with(
+                temp_name,
+                nt::ACCESS_WRITE_DATA | nt::ACCESS_DELETE | nt::ACCESS_ATTRIBUTES,
+                nt::SHARE_READ,
+                nt::FILE_CREATE,
+            )
         };
-        let temp_path = self.file_path(temp_name)?;
-        let target = self.file_path(name)?;
+        let mut file = match create(self) {
+            Ok(file) => file,
+            Err(FsxError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                // A leftover of an interrupted run (power loss): replace it.
+                self.remove(temp_name)?;
+                create(self)?
+            }
+            Err(error) => return Err(error),
+        };
         let result = (|| -> Result<(), FsxError> {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .share_mode(FILE_SHARE_READ)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(&temp_path)?;
-            self.check_object(&file, temp_name)?;
             fill(&mut file, hooks)?;
             file.flush()?;
             file.sync_all()?;
-            drop(file);
             hooks(Step::BeforeRename)?;
-            std::fs::rename(&temp_path, &target)?;
+            nt::rename_into(&file, self.dir(), name)?;
             Ok(())
         })();
         if result.is_err() {
             // Never leave a half file behind; an unremovable one is harmless
             // (it has the `.aum-tmp` suffix and is ignored and cleaned later).
-            let _ = std::fs::remove_file(&temp_path);
+            let _ = nt::mark_delete(&file);
         }
+        drop(file);
         result
     }
 
+    /// Deletes the file `name` (a missing file is fine). A link is deleted as
+    /// a link; its target is never touched.
     pub fn remove(&self, name: &str) -> Result<(), FsxError> {
-        match std::fs::remove_file(self.file_path(name)?) {
-            Ok(()) => Ok(()),
+        plain_name(name)?;
+        match nt::open_relative(
+            self.dir(),
+            name,
+            nt::ACCESS_DELETE | nt::ACCESS_ATTRIBUTES,
+            nt::SHARE_READ | nt::SHARE_WRITE | nt::SHARE_DELETE,
+            nt::FILE_OPEN,
+            nt::AS_ANY,
+        ) {
+            Ok(entry) => Ok(nt::mark_delete(&entry)?),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),
         }
@@ -329,6 +662,17 @@ pub fn hash_reader(reader: &mut impl Read) -> Result<(u64, String), FsxError> {
         length += read as u64;
     }
     Ok((length, hex(&hasher.finalize())))
+}
+
+#[cfg(test)]
+pub(crate) fn make_junction(link: &Path, target: &Path) -> bool {
+    std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -401,17 +745,111 @@ mod tests {
         let target = dir.path().join("target");
         std::fs::create_dir(&target).unwrap();
         let link = dir.path().join("link");
-        let made = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(&link)
-            .arg(&target)
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false);
-        if !made {
+        if !make_junction(&link, &target) {
             eprintln!("skipped: junctions cannot be created here");
             return;
         }
         assert!(matches!(PinnedDir::open(&link), Err(FsxError::Escaped)));
+    }
+
+    #[test]
+    fn a_junction_in_an_ancestor_component_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(real.join("inner")).unwrap();
+        std::fs::write(real.join("inner").join("secret.txt"), "x").unwrap();
+        let link = dir.path().join("link");
+        if !make_junction(&link, &real) {
+            eprintln!("skipped: junctions cannot be created here");
+            return;
+        }
+        // `link` is in the MIDDLE of the path: the old code followed it.
+        assert!(matches!(
+            PinnedDir::open(&link.join("inner")),
+            Err(FsxError::Escaped)
+        ));
+        assert!(matches!(PinnedDir::open(&link), Err(FsxError::Escaped)));
+    }
+
+    #[test]
+    fn relative_paths_dot_dot_and_stream_names_are_refused() {
+        assert!(PinnedDir::open(Path::new("relative\\dir")).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        assert!(PinnedDir::open(&dir.path().join("..")).is_err());
+        assert!(PinnedDir::open(&dir.path().join("a:stream")).is_err());
+    }
+
+    #[test]
+    fn a_link_in_place_of_a_file_is_never_followed_or_deleted_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("victim.txt"), "keep").unwrap();
+        let link = dir.path().join("a.txt");
+        if !make_junction(&link, outside.path()) {
+            eprintln!("skipped: junctions cannot be created here");
+            return;
+        }
+        let pinned = PinnedDir::open(dir.path()).unwrap();
+        // The junction stands where a file is expected.
+        assert!(pinned.open_read("a.txt").is_err());
+        assert!(matches!(pinned.list_files(), Err(FsxError::NotAFile)));
+        // Removing it removes the link only.
+        pinned.remove("a.txt").unwrap();
+        assert!(!link.exists());
+        assert_eq!(
+            std::fs::read(outside.path().join("victim.txt")).unwrap(),
+            b"keep"
+        );
+    }
+
+    #[test]
+    fn sub_directories_are_created_listed_and_removed_through_the_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let pinned = PinnedDir::open(dir.path()).unwrap();
+        let child = pinned.create_subdir("backup-1").unwrap();
+        child.write_atomic("f.txt", b"data").unwrap();
+        assert!(matches!(
+            pinned.create_subdir("backup-1"),
+            Err(FsxError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists
+        ));
+        assert_eq!(
+            pinned
+                .open_subdir("backup-1")
+                .unwrap()
+                .list_files()
+                .unwrap(),
+            vec!["f.txt".to_string()]
+        );
+        drop(child);
+        pinned.remove_subdir("backup-1").unwrap();
+        assert!(!dir.path().join("backup-1").exists());
+        // Removing it again is fine.
+        pinned.remove_subdir("backup-1").unwrap();
+    }
+
+    #[test]
+    fn a_subdir_junction_is_removed_as_a_link_and_its_target_is_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("victim.txt"), "keep").unwrap();
+        if !make_junction(&dir.path().join("sub"), outside.path()) {
+            eprintln!("skipped: junctions cannot be created here");
+            return;
+        }
+        let pinned = PinnedDir::open(dir.path()).unwrap();
+        assert!(matches!(pinned.open_subdir("sub"), Err(FsxError::Escaped)));
+        pinned.remove_subdir("sub").unwrap();
+        assert!(!dir.path().join("sub").exists());
+        assert!(outside.path().join("victim.txt").exists());
+    }
+
+    #[test]
+    fn a_stale_temporary_file_does_not_block_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt.aum-tmp"), "stale").unwrap();
+        let pinned = PinnedDir::open(dir.path()).unwrap();
+        pinned.write_atomic("a.txt", b"fresh").unwrap();
+        assert_eq!(std::fs::read(dir.path().join("a.txt")).unwrap(), b"fresh");
+        assert!(!dir.path().join("a.txt.aum-tmp").exists());
     }
 }

@@ -52,6 +52,31 @@ pub fn detect(qa_isolated: bool, demo: bool) -> Channel {
     })
 }
 
+/// The channel of an **installed** executable, for a process that is not that
+/// executable (the updater helper runs from a copy of AUM in the update area,
+/// so `detect` would look at the wrong folder).
+#[cfg(windows)]
+pub fn detect_installed(exe: &Path) -> Channel {
+    let package = match crate::packaged::state() {
+        crate::packaged::PackageState::Packaged => PackageIdentity::Packaged,
+        crate::packaged::PackageState::Unpackaged => PackageIdentity::Unpackaged,
+        crate::packaged::PackageState::Unknown => PackageIdentity::Unknown,
+    };
+    let platform = match exe.canonicalize() {
+        Ok(exe) => Platform::Windows(windows_facts(
+            &exe,
+            &windows_protected_roots(),
+            inno_install_location(),
+        )),
+        Err(_) => Platform::Other,
+    };
+    classify(&ChannelEvidence {
+        package,
+        dev_or_qa: cfg!(debug_assertions),
+        platform,
+    })
+}
+
 #[cfg(windows)]
 fn platform_facts() -> Platform {
     match std::env::current_exe().and_then(|exe| exe.canonicalize()) {

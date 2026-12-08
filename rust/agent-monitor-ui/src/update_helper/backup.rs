@@ -35,6 +35,8 @@ pub struct Layout {
     pub run_value: String,
     /// Where Inno stores the installed version (`DisplayVersion`).
     pub uninstall_key: String,
+    /// File name of the application executable inside `app_dir`.
+    pub app_exe: String,
 }
 
 #[derive(Debug)]
@@ -190,6 +192,39 @@ fn shortcut_dir_and_name(shortcut: &Path) -> Result<(PathBuf, String), BackupErr
     Ok((dir.to_path_buf(), name.to_string()))
 }
 
+/// Opens a directory that may legitimately not exist (the Start-menu folder).
+fn open_optional(path: &Path) -> Result<Option<PinnedDir>, BackupError> {
+    match PinnedDir::open(path) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(error) if error.is_not_found() => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Opens the directory, creating a missing LAST component one level at a time
+/// (parents are never created through a link).
+fn ensure_dir(path: &Path) -> Result<PinnedDir, BackupError> {
+    match PinnedDir::open(path) {
+        Ok(dir) => Ok(dir),
+        Err(error) if error.is_not_found() => {
+            let parent = path.parent().ok_or(BackupError::Corrupt("shortcut path"))?;
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or(BackupError::Corrupt("shortcut path"))?;
+            let parent = ensure_dir(parent)?;
+            match parent.create_subdir(name) {
+                Ok(dir) => Ok(dir),
+                Err(FsxError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    Ok(parent.open_subdir(name)?)
+                }
+                Err(error) => Err(error.into()),
+            }
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Creates the backup of this transaction under `layout.update_dir`.
 /// A half-written folder is removed on every failure and never reported as complete.
 pub fn create(
@@ -200,39 +235,29 @@ pub fn create(
     faults: &mut Faults,
 ) -> Result<Snapshot, BackupError> {
     let parent = PinnedDir::open(&layout.update_dir)?;
-    let folder = parent.path().join(backup_name.as_str());
-    match std::fs::create_dir(&folder) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+    let store = match parent.create_subdir(backup_name.as_str()) {
+        Ok(store) => store,
+        Err(FsxError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             return Err(BackupError::AlreadyExists);
         }
         Err(error) => return Err(error.into()),
-    }
-    let result = fill(layout, registry, &folder, tx_id, faults);
+    };
+    let result = fill(layout, registry, &store, tx_id, faults);
+    drop(store);
     if result.is_err() {
         // Remove only this transaction's own folder, and only its flat content.
-        remove_folder(&folder);
+        let _ = parent.remove_subdir(backup_name.as_str());
     }
     result
-}
-
-fn remove_folder(folder: &Path) {
-    if let Ok(entries) = std::fs::read_dir(folder) {
-        for entry in entries.flatten() {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
-    let _ = std::fs::remove_dir(folder);
 }
 
 fn fill(
     layout: &Layout,
     registry: &dyn Registry,
-    folder: &Path,
+    store: &PinnedDir,
     tx_id: &TxId,
     faults: &mut Faults,
 ) -> Result<Snapshot, BackupError> {
-    let store = PinnedDir::open(folder)?;
     let app = PinnedDir::open(&layout.app_dir)?;
     let mut files = Vec::new();
     for name in list_app_files(&app)? {
@@ -257,19 +282,15 @@ fn fill(
     faults.point()?;
     let shortcut = {
         let (dir, name) = shortcut_dir_and_name(&layout.shortcut)?;
-        if dir.is_dir() {
-            let dir = PinnedDir::open(&dir)?;
-            if dir.exists(&name)? {
+        match open_optional(&dir)? {
+            Some(dir) if dir.exists(&name)? => {
                 let (len, sha256) = dir.hash(&name)?;
                 let mut source = dir.open_read(&name)?;
                 let mut hook = faults.copy_hook();
                 store.copy_in(&mut source, SHORTCUT_COPY, &sha256, &mut hook)?;
                 Some(FileRecord { name, len, sha256 })
-            } else {
-                None
             }
-        } else {
-            None
+            _ => None,
         }
     };
     faults.point()?;
@@ -299,7 +320,7 @@ fn fill(
 /// Reads and validates the manifest of a backup folder (untrusted input).
 pub fn load(layout: &Layout, backup_name: &TxName, tx_id: &TxId) -> Result<Snapshot, BackupError> {
     let parent = PinnedDir::open(&layout.update_dir)?;
-    let store = PinnedDir::open(&parent.path().join(backup_name.as_str()))?;
+    let store = parent.open_subdir(backup_name.as_str())?;
     let mut file = store.open_read(SNAPSHOT_FILE)?;
     if file.metadata()?.len() > MAX_SNAPSHOT_BYTES {
         return Err(BackupError::Corrupt("manifest too large"));
@@ -329,7 +350,7 @@ pub fn verify(
     snapshot: &Snapshot,
 ) -> Result<(), BackupError> {
     let parent = PinnedDir::open(&layout.update_dir)?;
-    let store = PinnedDir::open(&parent.path().join(backup_name.as_str()))?;
+    let store = parent.open_subdir(backup_name.as_str())?;
     for record in &snapshot.files {
         let (len, hash) = store.hash(&record.name)?;
         if len != record.len || hash != record.sha256 {
@@ -358,7 +379,7 @@ pub fn restore(
     // Nothing is touched unless the backup itself is intact.
     verify(layout, backup_name, snapshot)?;
     let parent = PinnedDir::open(&layout.update_dir)?;
-    let store = PinnedDir::open(&parent.path().join(backup_name.as_str()))?;
+    let store = parent.open_subdir(backup_name.as_str())?;
     let app = PinnedDir::open(&layout.app_dir)?;
     // 1. files
     for record in &snapshot.files {
@@ -394,8 +415,7 @@ pub fn restore(
     let (dir, name) = shortcut_dir_and_name(&layout.shortcut)?;
     match &snapshot.shortcut {
         Some(record) => {
-            std::fs::create_dir_all(&dir)?;
-            let dir = PinnedDir::open(&dir)?;
+            let dir = ensure_dir(&dir)?;
             let same = dir.exists(&name)? && dir.hash(&name)?.1 == record.sha256;
             if !same {
                 let mut source = store.open_read(SHORTCUT_COPY)?;
@@ -404,8 +424,8 @@ pub fn restore(
             }
         }
         None => {
-            if dir.is_dir() {
-                PinnedDir::open(&dir)?.remove(&name)?;
+            if let Some(dir) = open_optional(&dir)? {
+                dir.remove(&name)?;
             }
         }
     }
@@ -451,15 +471,9 @@ pub fn differences(
         out.push("run value".to_string());
     }
     let (dir, name) = shortcut_dir_and_name(&layout.shortcut)?;
-    let current = if dir.is_dir() {
-        let dir = PinnedDir::open(&dir)?;
-        if dir.exists(&name)? {
-            Some(dir.hash(&name)?.1)
-        } else {
-            None
-        }
-    } else {
-        None
+    let current = match open_optional(&dir)? {
+        Some(dir) if dir.exists(&name)? => Some(dir.hash(&name)?.1),
+        _ => None,
     };
     if current
         != snapshot

@@ -1645,7 +1645,7 @@ fn main() -> Result<(), slint::PlatformError> {
     // F9.4: the updater helper entry. Nothing launches it in this build.
     #[cfg(windows)]
     if args.iter().any(|arg| arg == "--apply-update") {
-        std::process::exit(update_helper::run_apply_update());
+        std::process::exit(update_helper::run_apply_update(&args));
     }
     // The start gate and the single-instance mutex are taken under one lock, so
     // an installer transaction and a starting application cannot both win.
@@ -3435,6 +3435,12 @@ fn main() -> Result<(), slint::PlatformError> {
     let worker = Arc::new(Mutex::new(worker));
     #[cfg(target_os = "macos")]
     let unregister_quit = macos_shutdown::observe_native_quit(cancellation.clone(), worker.clone());
+
+    // F9.4: after an update, tell the helper that this version started well.
+    #[cfg(windows)]
+    slint::Timer::single_shot(Duration::from_secs(5), move || {
+        update_helper::report_health_if_pending(qa_isolated)
+    });
 
     let result = slint::run_event_loop_until_quit();
     #[cfg(windows)]
