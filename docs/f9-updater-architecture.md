@@ -748,7 +748,7 @@ The hidden remainder scrolls inside the window (never outside the work area).
 * **macOS.** The same engine (`adapt_settings_layout`) runs in `macos_fit_settings_height` with the visible frame minus the title bar as the available height and the current width as the available width: single, collapsed About and paged are possible, two columns are not (the macOS window width is not app-sized). Only compiled and unit-tested here; behaviour on a small visible frame (More Space, small MacBook) needs the native QA in `docs/f9-3-macos-qa.md`.
 * **Not covered / recorded.** If a single unit were taller than a page it keeps its own page and the engine reports it (`pack_units` overflow, the layout with the least height wins and the rest scrolls); no such unit exists in the measured configurations. Below about 400 px of client height (smaller than any work area in the matrix) this is not verified.
 
-### 29.4 Five logical tabs (current design; functionally approved, screenshots awaiting approval)
+### 29.4 Five logical tabs (current design; approved by the owner, committed in 5a4ce94)
 
 Left menu: General / Agents / Notifications / Updates / About (UA: Загальні / Агенти / Сповіщення / Оновлення / Про програму). The name "Providers" is not used.
 
@@ -764,3 +764,258 @@ Geometry: one 720 logical px column, no scroll, no pagers, no horizontal mode, u
 Measured (test backend, worst of 20 updater states x 4 languages x 3 themes; real Windows fonts are wider): General 301, Agents 483, Notifications 623, Updates 307, About 600 logical px. Real debug window (UA, Graphite): required 606, window 720x720, scroll extent 0 on all five tabs in all 20 states. Test: `five_tab_pages_fit_a_vertical_window_without_scroll_or_clipping`.
 
 Final decision (owner): the standard window is 720x720 or taller; one column; no horizontal widening, two columns, pagers or horizontal scroll; fonts, paddings and controls are not shrunk. Vertical scroll is an approved exception only when a physically limited work area cannot hold all the content (available client height = work area minus 32 px margins and the 32 px caption, logical px; for example 1366x768 at 125 % = 502, 1920x1080 at 200 % = 428). On normal screens scroll extent is 0, nothing is clipped and every functional element is reachable. Native Windows 125/150/200 % and macOS runtime are not verified.
+
+## 30. F9.4 Windows Installer: audit of the existing installer and implementation plan (plan only, no code)
+
+Status: **plan approved by the owner, including decisions O1-O6 (30.11); spike S1 is the only step started, no adapter code before its results are recorded.** F9.3 is accepted at `5a4ce94`. F9.2 (core, trust, store, transport, `secure_fs`, `FileLock`) is frozen and only consumed; the approved design, version 0.4.1, `APP_UPDATES_ENABLED = false` and the empty production anchors do not change. No `.iss` change (D7) and no adapter code is part of this step. Scope is the Windows **installer** channel (`Channel::WindowsInstaller`); portable (F9.5), macOS (F9.6) and Store/Homebrew (F9.7) are separate.
+
+### 30.1 Audit of `packaging/windows/AgentUsageMonitor.iss` (1503 lines, read in full for the paths below)
+
+Facts relevant to an unattended update, with the line of the script:
+
+| # | Fact | Consequence for F9.4 |
+| --- | --- | --- |
+| A1 | `PrivilegesRequired=lowest`, `DefaultDirName={autopf}\AgentUsageMonitor`, `DisableDirPage=yes`, `UsePreviousAppDir=yes`; stable `AppId` `{11666F0A-E4E2-413E-B875-2472A4EFDB84}` | Upgrade in place, no UAC, install folder kept. Setup must be started **without** `/DIR`. |
+| A2 | `[Files]` installs five files into `{app}`: `agent-usage-monitor-claude-bridge.exe` (first), `agent-usage-monitor.exe`, `LICENSE`, `aum.ico`, `README.md`. Inno adds `unins000.exe/.dat/.msg`. | The bridge is `agent-usage-monitor-claude-bridge.exe`; sections 6.1 and 12 call it `claude_status_line_bridge.exe` (that is only the Cargo source file name). **Documentation correction; the snapshot must list the real names.** |
+| A3 | `InitializeSetup` (L912-945) reads `DisplayVersion` and `Inno Setup: App Path` from the `_is1` key; a missing or unparsable value or **a newer installed version** shows a `MsgBox` and aborts; the **same** version is allowed. | With `/SUPPRESSMSGBOXES` the box gets its default answer and Setup ends with exit code 1 and no useful text. The helper must never start Setup for a version that is not strictly newer and must read the log. |
+| A4 | `PrepareToInstall` (L1167-1207): `InstallPathMismatch` when the stored `App Path` differs from `{app}`; `InstallPathOccupied`; `WaitForAumReservation(not WizardSilent, ...)`. **In silent mode `AllowWait` is false**: if the AUM mutex `Local\AgentUsageMonitor.Singleton` is held, Setup returns an error (Inno exit code 7) instead of waiting. | Confirms D7: AUM must have fully exited and **released the mutex** before Setup starts. The helper itself checks the mutex before launching Setup and waits (bounded), so no Setup-side wait is needed. |
+| A5 | `SetupMutex=Local\AgentUsageMonitor.Setup`: a second Setup run exits immediately. | A concurrent manual Setup makes the update fail with a clear exit code; the helper maps it to `Install` failure with rollback (nothing was changed) and does not retry. |
+| A6 | `WriteMigrationMarker` in `PrepareToInstall` and `WriteCompletedMigrationMarker` at `ssPostInstall`; markers under `HKCU\Software\Valenticus\AgentUsageMonitor\InstallerMigration` are **terminal** (never rewritten). A `[Registry]` entry creates the key with `uninsdeletekey dontcreatekey`. | For a normal 0.5.0 to 0.5.1 update the marker already exists and is not touched. The snapshot still captures it (a failed Setup could write it before it rolls back; see matrix F14). |
+| A7 | `CurStepChanged` (L1357-1400): `ssPostInstall` releases the mutex; **no relaunch when `WizardSilent`** (L1385); no `[Run]` entry. | The helper must start the new AUM itself (as the current user, not elevated, no inherited handles). |
+| A8 | No `[Run]`/`[UninstallRun]`; the Run (autostart) value is written only by the app, and Setup writes it never (except the pre-0.3.0 migration path L1065 `RemoveMigratedRunFlag` that edits an old value). | Autostart is expected to be unchanged after Setup; the helper **verifies** it (value and command) and rolls back if Setup changed it unexpectedly. |
+| A9 | `RefreshOwnedStartMenuShortcut` (L1046) rewrites the Start Menu `.lnk` only with migration evidence; the `[Icons]` entry uses `Check: ShouldCreateStartMenuShortcut`. | The `.lnk` (with `AppUserModelID`) is part of the snapshot and of the post-check. |
+| A10 | `CloseApplications=no`, `RestartApplications=no`; the file replacement uses Inno's normal retry flow; the comment at L216 says no reboot-replacement and no atomic rollback is promised. A locked `bridge.exe` (Claude running it) triggers an Abort/Retry box. | With `/SUPPRESSMSGBOXES` the documented default for Abort/Retry is **Abort** (exit 4 or 5 after Inno's own rollback of copied files); the matrix covers a locked bridge. |
+| A11 | `ShowLanguageDialog=yes` and `UsePreviousLanguage=no` only matter interactively; `/SILENT` never shows the language list. The wizard compact layout code (`ApplyWizardLayout`, L418) is tied to pages; in silent mode only Inno's progress window is shown. | **Unverified:** the visual result of the compact progress window in `/SILENT` (see spike S1). |
+| A12 | The script is covered by `packaging/windows/tests/uninstall-guard/*` (harness `.iss` + PowerShell) and `installer_migration` unit tests; CI job `windows-packaging` builds ZIP, installer and MSIX. | These stay green and unmodified; F9.4 adds tests beside them, never inside the `.iss`. |
+
+Inno Setup documented exit codes used by the helper (to be confirmed by spike S1 on Inno 6.7.3, not assumed): 0 success; 1 failed to initialize; 2 cancelled before install; 3 fatal error preparing the next phase; 4 fatal error during install; 5 cancelled/aborted during install; 7 `PrepareToInstall` refused; 8 same plus restart needed. **Only 0 is success**; everything else is a failed install and goes through verification and rollback. The helper always passes `/LOG=<file>` below the transaction root and records the tail in the journal for diagnostics (no paths of the user in the UI text).
+
+Gaps found by the audit (none is a blocker, each has a decision below):
+
+1. **No per-file hashes in the signed manifest.** The artifact record has `name`, `url`, `size` and the installer SHA-256 only. Section 12 step 3 ("expected SHA-256 of both new EXEs from the signed manifest") cannot be implemented without changing the F9.2 manifest. The installed files are produced by the signed, hash-verified installer, so the post-install check uses: Setup exit code 0, `DisplayVersion` equals the offered version, `InstallLocation`/`App Path` unchanged, the PE `FileVersion` of **both** EXEs equals the offered version, `unins000.exe` exists, and the new AUM's own health report (30.5). Hashes of the installed EXEs are computed and journalled **for rollback**, not as proof of authenticity (decision O1).
+2. **Documentation said the bridge name wrongly** (A2); corrected here and in the snapshot list.
+3. **`/SILENT` progress window and mutex behaviour are unobserved** (A4, A11); spike S1 below runs before any adapter code.
+4. **No `--apply-update` mode exists yet** (grep of `main.rs`: none). `UnavailableInstaller` is the only `InstallerAdapter`; `InstallError::{NotReady, Reverted, Unconfirmed}` already map to the approved About texts.
+
+### 30.2 Process and state model
+
+Journal phases (frozen in F9.2) map to the user-visible states of section 6.2:
+
+| Journal phase | Owner of the step | UI state | Notes |
+| --- | --- | --- | --- |
+| `Downloading` to `Verified` | AUM (F9.3, done) | Downloading, Verifying | Staged installer already published with `secure_fs`. |
+| `Prepared` | AUM | Preparing | Gate re-check, helper copy, backup (30.3). |
+| `WaitingForExit` | AUM then helper | WaitingForExit | AUM exits; helper waits for the mutex. |
+| `Installing` | helper | Installing | Setup `/SILENT` running. |
+| `Installed` | helper | Restarting | New AUM started, health pending (deadline 30 s). |
+| `Healthy` | new AUM | Done | Helper exits; backup deleted at the next successful start. |
+| `RollingBack` to `RolledBack`/`Failed` | helper (or recovery helper) | RolledBack | Old version relaunched; version blocked 24 h. |
+
+One transaction at a time: `can_begin_transaction`, a new random `TxId` per attempt (OS random), the `FileLock` on the journal, names only via `TxName`.
+
+### 30.3 Step-by-step flow
+
+**In AUM (before it exits), progress shown in the About/Updates block:**
+
+1. *Channel check.* `update_channel::detect()` must return `Channel::WindowsInstaller` **and** `packaged::is_packaged()` false; the install folder (`current_exe` canonical) must equal the `Inno Setup: App Path` and `InstallLocation` of `_is1` (fact `windows_facts` already measures this). Any other result (portable, Store/MSIX, unknown, dev/QA build) stops with `NotReady`; nothing is written.
+2. *Authorization (gate 25.1-25.3).* Load a fresh `TrustState` from the store (`Lost`/`Busy`/error block), re-detect the channel, call `VerifiedPackage::ensure_current`. Repeated after every wait (the user's click, the helper start) and once more inside the helper.
+3. *Installer file identity (gate 25.4, TOCTOU).* Open the staged installer through `secure_fs` handle-relative from the verified `StagingDir`, with `FILE_SHARE_READ` only (no write or delete sharing), keep that handle, and recompute the SHA-256 and size **through that handle**. The same handle is kept until Setup has started (see 30.6).
+4. *Helper copy.* Copy `agent-usage-monitor.exe` (the running image) into `update\helper-<TxId>\aum-update-helper.exe`, created exclusively below the transaction root with the same handle-relative primitives; re-hash the copy against the running image hash. The helper is the **same binary** (R13, one exe for all distributions), selected by `--apply-update`.
+5. *Backup (30.4)*, journal `Prepared` with `backup.complete = true` only after every item was verified.
+6. *Start the helper* with `--apply-update <journal-file-name>` (a name, never a path; the helper derives the root from its own known data folder and validates the name with `TxName`). Flags `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`, no inherited handles, `CREATE_BREAKAWAY_FROM_JOB` when allowed (a refusal is reported as `Prepare` failure, never ignored). Journal `WaitingForExit`.
+7. *Exit AUM cleanly:* stop workers, flush settings, destroy the tray icon, release `Local\AgentUsageMonitor.Singleton`. The helper is not allowed to terminate AUM; if AUM does not exit within 60 s the helper ends the transaction as `Failed(Prepare)` (nothing was replaced), relaunches nothing and leaves AUM running.
+
+**In the helper:**
+
+8. *Wait* for the mutex to become free (`TryReserveAumMutex` equivalent: create the mutex, hold it for the whole Setup run so a user cannot start AUM in the middle, release it just before the relaunch). Re-run the authorization gate (step 2) and re-verify the installer handle (step 3) after the wait.
+9. *Pre-flight:* `_is1` `DisplayVersion` equals `from_version` and is **strictly older** than `to_version` (prevents A3 message-box failure), `App Path` unchanged, free disk space for installer plus backup, `{app}` writable.
+10. *Journal `Installing`* then start `Setup.exe /SILENT /SUPPRESSMSGBOXES /NORESTART /NOCANCEL /SP- /LOG=<log>` through `CreateProcessW` on the held handle's path inside a **Job Object** (kill-on-close is not used: a helper crash must not kill Setup half-way; the job only lets the helper wait for the whole tree, because Inno Setup normally re-launches itself from a temp folder; to be confirmed in S1).
+11. *Wait* for Setup with a 10 minute ceiling and a progress heartbeat in the journal; Inno's own progress window is the visible progress (D2: strictly sequential windows, no extra confirmation in the normal path).
+12. *Verify* (30.5). Failure or non-zero exit: rollback (30.4), relaunch the old version, record `RolledBack`.
+13. *Relaunch* the new AUM as the current user (`CreateProcessW`, not elevated, working directory `{app}`, fresh environment, no handles), journal `Installed`.
+14. *Health check:* the new AUM, as its first activity (`recover_on_start`), reads the journal; when `phase == Installed` and the running version equals `to_version`, it reports `Healthy` after tray creation, provider workers and the settings load succeeded (not before). The helper waits up to 30 s (`HEALTH_DEADLINE_SECONDS`); no `Healthy` in time, or the new process died, means rollback.
+15. The helper deletes the transaction's staging after `Healthy`; the **backup is kept until the next successful start** of the new version (section 12 step 5), then removed by the new AUM.
+
+### 30.4 Backup and rollback (files, registry, shortcut)
+
+Snapshot folder: `backup-windows-installer-<from>-<TxId>` below the transaction root `%APPDATA%\Agent Usage Monitor\update\`, created handle-relative; never inside `{app}`.
+
+| Item | How it is captured | How it is restored |
+| --- | --- | --- |
+| Every file in `{app}` incl. `unins000.exe/.dat/.msg` | Copy through handles, SHA-256 list in the snapshot manifest (also records files that did **not** exist) | Write to a temp name next to the target, flush, verify hash, rename over the target; delete files that did not exist before. |
+| `_is1` key (all values, types preserved: `REG_SZ`, `REG_EXPAND_SZ`, `REG_DWORD`) | `RegEnumValueW`/`RegQueryValueExW` into a typed list | `RegSetValueExW` of each value, delete values absent from the snapshot; key deleted if it did not exist. |
+| `InstallerMigration` key | Same typed export (may not exist) | Same; an existing terminal marker is restored byte-exact, never "completed". |
+| Start Menu `.lnk` | File copy | File replace; deleted when absent in the snapshot. |
+| `Run` value `AgentUsageMonitor` | **Read-only** capture for verification | Restored only if its value changed during the transaction. |
+| `AppUserModelId` key | Read-only presence check | Not restored (created by the app at runtime). |
+| `settings.json`, provider-icons, trust state, journal, `update\` folder | **Never touched** | Never touched (verified by a before/after hash in tests). |
+
+Rollback is resumable and idempotent: it records `RollingBack`, restores files, then registry, then the shortcut, re-verifies every hash/value, and only then relaunches the old version (`RolledBack`). After a successful rollback the version is blocked for 24 h (`FailureKind::Install`/`Relaunch` already `blocks_version`). If rollback itself cannot be verified the outcome is `Failed` with `InstallError::Unconfirmed` (the approved text asks the user to restart and check) and **no file is deleted further**.
+
+### 30.5 Verification after Setup (decision O1)
+
+Exit code 0; `DisplayVersion == to_version`; `Inno Setup: App Path` and `InstallLocation` unchanged; both EXEs exist, are regular files below `{app}` (no reparse points) and carry PE `FileVersion == to_version`; `unins000.exe` exists; the Start Menu shortcut still targets `{app}\agent-usage-monitor.exe`; the Run value is unchanged; the migration marker is unchanged or newly terminal. Then the new AUM's `Healthy`. Everything is compared against facts recorded in the journal/snapshot before Setup.
+
+### 30.6 TOCTOU protections (acceptance gate 17.3 and 25)
+
+- Staging, backup, helper copy and logs are created and opened **only** through handle-relative operations on a verified directory handle (extending `secure_fs`: `NtCreateFile` with `RootDirectory` or `CreateFileW` + `FILE_FLAG_OPEN_REPARSE_POINT`, then `GetFinalPathNameByHandleW` below the root); `resolve_checked` stays diagnostic.
+- The installer is hashed through the **held handle** with write/delete sharing denied; a changed size or hash between hash time and `CreateProcess` is impossible while the handle is held, and the Setup process maps the image from that same file object. After Setup exits the handle is closed and the file removed through the handle.
+- The helper image is copied by AUM with exclusive creation and re-hashed; it runs from a folder only the user can write (same user, so a same-user attacker with full write access is an accepted limit, as in section 26).
+- The journal is untrusted: read through `Journal::read` (size cap, schema, names re-derived from the id, versions parsed); a journal whose names, versions, channel or `TxId` do not match is rejected and **not** repaired; the helper receives a file **name**, never a path.
+- Registry and `{app}` operations never follow links: a reparse point on any component of `{app}` aborts before the first write.
+- Checks are repeated after every wait (user click, helper start, mutex wait), as required by 25.
+- A race harness (see 30.9) swaps the staged file, a directory component and the journal while the operation runs.
+
+### 30.7 Recovery after interruption
+
+`recover_on_start()` runs **before** any other startup work in every AUM process (and in `--apply-update --recover`). It loads the journal through `FileLock`, measures `RecoveryFacts` (hashes of `{app}` against the snapshot manifest = old; PE version and `DisplayVersion` = new; staging intact) and applies the pure `update::recover` decision:
+
+| Journal phase on start | Typical interruption | Result |
+| --- | --- | --- |
+| `Downloading` | AUM killed while downloading | Discard staging, idle. |
+| `Verified` / `Prepared` / `WaitingForExit` | AUM or helper died before Setup | Old version intact: ask for a fresh confirmation or discard. |
+| `Installing` | Setup or helper killed mid-copy | Old files intact: discard; mixed files: restore the backup via a **helper copy** (the running image may be one of the replaced files) and relaunch the old version. |
+| `Installed` within 30 s and running version is new | Helper died after relaunch | `AwaitHealthReport` and report `Healthy` when ready. |
+| `Installed` after 30 s without health, or the clock went backwards | New version cannot start or hangs | Restore the backup, relaunch the old version, block the version. |
+| `RollingBack` | Power loss during restore | Resume the restore (idempotent). |
+| `Healthy` | Backup not yet deleted | Delete the backup. |
+| No backup or incomplete backup and files match neither version | | `ReportBrokenInstall`, no file touched, About shows the "reinstall manually" text. |
+
+Foreign folders under `update\` (other `TxId`, no journal) are `DiscardNeverReuse`. A journal from a newer schema is ignored with a diagnostic and never deleted.
+
+### 30.8 Dependencies, files and seams
+
+No new crates. New `windows-sys` features need approval (owner decision O3), by purpose: registry (`Win32_System_Registry`), job objects and process creation (`Win32_System_JobObjects`, `Win32_System_Threading` if not already enabled), handle-relative opens (`Win32_Foundation`, `Win32_Security`, `Win32_System_IO`, `Win32_Storage_FileSystem`; the last two are already used by `secure_fs`/`FileLock`). The PE `FileVersion` is read by a small hand-written `VS_VERSIONINFO` parser (no `version.dll` linkage). The exact final set is stated at the start of F9.4a, before any code that needs it.
+
+Files (UI crate, `cfg(windows)`, behind `windows_installer` module): `update_windows_installer.rs` (the `InstallerAdapter`: steps 1 to 7, `is_ready()` true only for `Channel::WindowsInstaller` and never while `APP_UPDATES_ENABLED = false`), `update_helper.rs` (`--apply-update`, steps 8 to 15, rollback, recover), `update_registry.rs` (typed export/import), `update_fault.rs` (fault injection, `cfg(debug_assertions)` and a QA-only environment gate, compiled out of release). Core receives **no** change; if one proves unavoidable it is raised as a separate owner decision. `main.rs` only dispatches `--apply-update` before any UI or single-instance code.
+
+### 30.9 Test matrix with deliberate failures
+
+Unit/integration tests run on a temporary tree and a **fake Setup** (a tiny test executable that copies files, writes registry values in a test hive path, and exits with a chosen code or sleeps), plus a real-Inno disposable-profile run (QA, Windows only, not CI). Every row asserts the final state of files, registry values, shortcut, journal and the process list (old or new version running, never none unless reported).
+
+| ID | Injected fault (phase) | Expected outcome |
+| --- | --- | --- |
+| F1 | Channel is portable/Store/dev/unknown | `NotReady`, nothing written. |
+| F2 | `TrustState` Lost/Busy/error; channel changed; revoked version; wrong asset | Stop before any file change (each gate separately, before and after the waits). |
+| F3 | Staged installer replaced after the first hash (same name, other content) | Held handle prevents it, or the second hash rejects; no Setup run. |
+| F4 | Staged installer truncated or hash wrong | `Verify` failure, staging discarded, version not blocked beyond policy. |
+| F5 | Directory component of the transaction root replaced by a junction | `LinkOrReparsePoint`, abort before writes. |
+| F6 | Journal edited: foreign names, other `TxId`, version mismatch, huge, malformed, newer schema | Rejected, not repaired, no file touched. |
+| F7 | Disk full while copying the backup | `Prepare` failure, old version keeps running, partial backup removed. |
+| F8 | Backup item unreadable (locked bridge exe read) | `Prepare` failure with a clear reason; no Setup run. |
+| F9 | AUM does not exit in 60 s | `Failed(Prepare)`, AUM keeps running, nothing replaced. |
+| F10 | User starts AUM while the helper holds the mutex | New instance exits quietly; update continues. |
+| F11 | Setup exit codes 1, 2, 3, 4, 5, 7, 8 and unknown | Verification, rollback, old version relaunched, version blocked 24 h. |
+| F12 | Setup killed mid-copy (new bridge written, AUM exe old) | Mixed state detected by hashes; restore; old version relaunched. |
+| F13 | Locked `agent-usage-monitor-claude-bridge.exe` (held open) | Setup aborts per default; rollback; message in log. |
+| F14 | Setup writes the migration marker, then fails | Snapshot restores the previous marker state exactly. |
+| F15 | Setup changes the Run value or the shortcut unexpectedly | Detected by post-check; rollback. |
+| F16 | Read-only file in `{app}` (e.g. `README.md`) | Setup fails or succeeds as Inno decides; either way state is verified, and rolled back on failure. |
+| F17 | Setup succeeds, `DisplayVersion` or PE version mismatch | Rollback. |
+| F18 | Setup succeeds, new AUM never reports `Healthy` (crashes at start, hangs, 31 s) | Rollback after 30 s; old relaunched. |
+| F19 | New AUM starts but the helper was killed | Next start: `AwaitHealthReport` then `Healthy`, or restore after the deadline. |
+| F20 | Helper killed at each journal phase (parametrized over all phases) | `recover_on_start` converges to old or new version, idempotent when repeated. |
+| F21 | Helper killed during restore (every step of 30.4) | Restore resumes and finishes. |
+| F22 | Power loss simulated between the temp-file write and the rename | Temp files ignored/removed; restore resumes. |
+| F23 | Second helper started concurrently / second AUM starts an update | `FileLock` `Busy`, second one exits; one transaction only. |
+| F24 | Clock goes backwards during the health window | Not trusted as in time; rollback path (existing `awaiting_health` rule). |
+| F25 | Antivirus-style lock on a restored file | Retry with bounded backoff, then `Unconfirmed` and no further deletion. |
+| F26 | Long path / non-ASCII user name / OneDrive-redirected `%APPDATA%` | Works or fails closed; no path escapes the root. |
+| F27 | Same-version or older installer offered (policy bypass attempt) | Refused before Setup (A3 pre-flight), no message box. |
+| F28 | `settings.json`, trust state, provider icons | Hash identical before and after in every scenario above. |
+| F29 | Autostart present/absent before | Same state after success and after rollback. |
+| F30 | Rollback of a rollback (second failure while restoring) | `Unconfirmed`, nothing more deleted, the user gets the manual-reinstall text. |
+
+Race harness (separate from the fault table): a thread swaps the staged file, a directory and the journal at randomized points around steps 3, 8, 10 and 12 while the real handle-relative code runs; zero accepted swaps is the pass criterion.
+
+### 30.10 Staged delivery and gates
+
+| Step | Content | Gate |
+| --- | --- | --- |
+| **S1 spike** (no product code) | Disposable profile, two **test** installers built from a branch build with test version numbers, run by hand: `Setup.exe /SILENT /SUPPRESSMSGBOXES /NORESTART /NOCANCEL /SP- /LOG=...` with AUM running and not running, locked bridge, killed Setup, `/SILENT` progress window, exit codes, what Setup changes in registry/shortcut. Result is written into this section. | Owner reviews the findings. If a silent-mode problem the helper cannot absorb appears, a backward-compatible `.iss` change is a **separate** decision (D7). |
+| F9.4a | `--apply-update` dispatch, helper copy, journal I/O, `update_registry`, backup/restore engine with the fake Setup and all fault tests F5-F8, F20-F23, F28. | Tests green in CI (`windows-x64`). |
+| F9.4b | Setup runner (job object, held-handle execution), post-checks, health report, relaunch, rollback tests F9-F19, F24-F27, F29-F30. | Tests green; race harness green. |
+| F9.4c | `WindowsInstallerAdapter` wired to `InstallerAdapter` (`is_ready` still false in production), recovery at startup, UI messages (`Reverted`/`Unconfirmed` already exist), docs. | All gates; `APP_UPDATES_ENABLED` still false. |
+| F9.4d | Native QA on a real Windows profile (v0.5.0 test build to test v0.5.1) with the real Inno Setup; results in the state document. | Required before the Windows Installer channel counts as accepted (section 8 QA matrix): `settings.json`, autostart, shortcut, Run value, bridge opt-in kept; rollback proven by killing Setup and by a failing health check. |
+
+Native QA that CI cannot do stays an explicit limitation until done: real `/SILENT` progress window and DPI, antivirus/SmartScreen behaviour, OneDrive-redirected folders, multiple monitors, real power loss. Native Windows 125/150/200 % and macOS QA from F9.3 remain **mandatory pre-release checks** (state document). No production signing, release or manifest publication is part of F9.4; the empty production anchors still block any real update (F9.8 key ceremony).
+
+### 30.11 Owner decisions O1-O6: all approved as recommended (spike S1 started)
+
+| ID | Question | Recommendation |
+| --- | --- | --- |
+| O1 | Post-install proof without per-file hashes in the signed manifest (30.1 gap 1): accept `DisplayVersion` + PE `FileVersion` + health report, or change the frozen F9.2 manifest to carry `files[]` hashes. | Accept the version-based proof now; hashes of installed EXEs are recorded for rollback only. Revisit only if the owner wants post-install authenticity. |
+| O2 | Spike S1 before any code (real Inno runs on a disposable profile). | Yes; it settles A4/A11 and the exit-code table. |
+| O3 | `windows-sys` features listed in 30.8 (no new crate). | Approve the final list at the start of F9.4a. |
+| O4 | AUM prepares and backs up before exiting (progress visible in AUM) and the helper does the rest, versus the helper doing the backup after AUM exited. | AUM prepares (the user sees real progress); the helper owns everything after `WaitingForExit`. |
+| O5 | Visible gap between AUM exiting and Inno's window appearing (a few seconds, no window of ours). | Accept; do not add a third window (D2). |
+| O6 | Correct sections 6.1 and 12 for the bridge executable name. | Done in this section; the older text stays as history. |
+
+### 30.12 Spike S1 results (real Inno Setup 6.7.3, disposable identity) and the refined plan
+
+**Method.** `AgentUsageMonitor.iss` was copied and **only identities were renamed** (AppId, app name, install folder `%LOCALAPPDATA%\Programs\AUMSpike`, both mutexes `Local\AUMSpike.*`, migration key, Run value name, data folder `%APPDATA%\AUM-Spike`, Start Menu shortcut); compression was lowered to `lzma2/fast`. The code of the script is otherwise the production code. Two test installers (0.5.0 and 0.5.1, about 65 MB each) carried **stand-in executables** (a tiny Rust program, 30 MB of random padding per EXE so the copy takes visible time) instead of AUM; the stand-in can hold a named mutex. The real AUM installation (it has no Inno uninstall key on this machine), its keys and its data folder were never touched (checked after the runs: the spike left no files, keys or shortcuts). A harness (PowerShell, outside the repository) started Setup non-elevated, polled the process tree and all visible windows every 25 ms, took screenshots and diffed files (SHA-256), the `_is1` and migration keys, the `Run` value, the shortcut and a planted `settings.json` before and after every run. Everything ran on one Windows 11 machine, Ukrainian UI, no antivirus test.
+
+| # | Experiment | Observation |
+| --- | --- | --- |
+| E0 | **Unmodified script, `/SILENT /SUPPRESSMSGBOXES /NORESTART /NOCANCEL /SP-` (also `/VERYSILENT`, also without `/SUPPRESSMSGBOXES`)** on a clean profile | **Exit code 1 after about 1.2 s; nothing installed; no window, no dialog.** Log: `Failed to proceed to next wizard page; aborting. Got EAbort exception.` Cause found by bisecting the script: `WizardForm.NextButton.Visible := False;` in `CurPageChanged` (line 693). Hiding the same button only in `InitializeWizard` is harmless. **The v0.4.1 installer script cannot run silently at all**; the CI step with `/VERYSILENT` installs Inno Setup, not AUM, and the uninstall-guard tests use a harness script. |
+| E1 | Same script with the minimal patch below, fresh install | Exit 0; files, `_is1` key, migration marker `State=Done` and the shortcut created; autostart (`Run`) untouched; **no AUM process started** (silent mode never relaunches, confirmed). |
+| E2 | Upgrade 0.5.0 to 0.5.1, app not running | Exit 0 in 3.4 to 6.1 s (65 MB payload). Changed: the five payload files, `unins000.dat/.exe` and `DisplayVersion` only. **Unchanged: `settings.json`, the `Run` value, the shortcut, the migration marker, `InstallLocation`, `App Path`.** |
+| E3 | AUM mutex `Local\...Singleton` held by another process (this is what a helper holding it would do) | Setup starts, then **exits 7** after 2.8 s from `PrepareToInstall` ("close AUM first" text; suppressed box), **no file or registry change**, no wait. After the holder exits, the same Setup run succeeds (exit 0). |
+| E14 | Mutex presence while Setup runs (probed with `OpenMutex`, 100 ms) | Absent for the first 1.5 s (Setup start-up and extraction), **present from `PrepareToInstall` until `ssPostInstall`** (Setup itself reserves it for the whole copy), absent afterwards. |
+| E4 | Same version over same version | Exit 0 (a reinstall). |
+| E4 | **Downgrade** 0.5.0 over 0.5.1 | **Hangs on a modal task dialog** ("installed version is newer ... downgrade blocked") with `/SUPPRESSMSGBOXES` **not** suppressing it: the script's own `MsgBox` calls in `InitializeSetup` are not suppressible, only Inno's own boxes are. Setup waits forever; no change on disk. |
+| E5 | Second Setup started while the first one runs | Second exits with code 1 within a second (the `SetupMutex` prompt takes its suppressed default, Cancel); the first finishes with exit 0. |
+| E6 | Installed `agent-usage-monitor-claude-bridge.exe` opened without delete/write sharing | Inno retried for about 7 s, then took the suppressed default (Cancel): **exit 5**, "Rolling back changes", **state identical to before** (verified by hashes). |
+| E7 | Installed bridge EXE running (image in use, access denied) | Same as E6: exit 5, rolled back, state identical. |
+| E8 | Setup process tree killed 1.4 s into the run, right after the bridge EXE was replaced | **Mixed state:** new bridge EXE, old `agent-usage-monitor.exe`, old `unins000.dat`, `DisplayVersion` still 0.5.0, temporary `is-*.tmp` files in `{app}`; no Setup process left. Inno did not roll back. **Re-running the same Setup repaired everything (exit 0).** |
+| E-UAC | All runs | `User privileges: None`, `Administrative install mode: No`, install below `%LOCALAPPDATA%`; no `consent.exe` process and no elevation prompt in any run. |
+| E-UI | Visible windows | Success path: exactly one top-level window class `TWizardForm` (about 496x221, the compact AUM layout with the icon, "extracting files" text and a real progress bar) plus Inno's hidden `TApplication`; it appears about 1.5 to 2 s after the process starts (extraction of the 65 MB package) and stays until the copy ends. **No other dialog in any success path.** With `/NOCANCEL` the Cancel button is disabled. |
+| E-process | Process tree | The outer `Setup.exe` starts a child `...setup.tmp` from `%TEMP%\is-*.tmp` and propagates its exit code (7, 5 and 1 above were all seen on the outer process). |
+| E-locale | Log encoding | The `/LOG` file is written in the ANSI/OEM code page and follows the system language; the helper must read it as bytes and never show it to the user. |
+
+Screenshots of the real window (patched script): `01-progress-window-upgrade.png`, `02-progress-window-final-patch.png` (Next button hidden), and the downgrade dialog `03-downgrade-dialog-not-suppressed.png`. They are in `settings-s1-results.zip` next to the harness output.
+
+**Minimal patch proposed (decision D7-bis, not applied to the repository).** The cause is one line (`CurPageChanged`, line 693); the tested variant changes both places that hide the button (`InitializeWizard` line 635 and line 693) for symmetry, and F9.4a may reduce it to line 693 after a re-test. Replace `WizardForm.NextButton.Visible := False;` with the following, which changes nothing for interactive runs and keeps the control present but invisible during silent runs:
+`WizardForm.NextButton.Visible := WizardSilent; if WizardSilent then WizardForm.NextButton.SetBounds(0, 0, 0, 0);`
+Tested: silent fresh install and upgrade pass (exit 0), the window shows no Next button (screenshot 02); the interactive path is the same expression with `WizardSilent = False`, so it still hides the button. Verification still required in F9.4a: the existing `packaging/windows/tests/uninstall-guard` suite, the interactive installer by hand (license page, accept button, Preparing/Retry page) and a CI step that runs **the real installer silently** (install, upgrade, same-version, locked file) so the regression cannot return.
+
+**What S1 changes in the plan (supersedes the corresponding statements above):**
+
+1. **D7 is reopened.** "No `.iss` change" cannot hold: without the patch the installer cannot be driven by `/SILENT`. The patch is two lines, does not touch the migration, uninstall-guard or mutex logic, and does not change the command line (frozen standard switches). Because the updater always runs the **new** version's installer, the fix only has to be in the installer of the first target version (0.5.1); putting it in the 0.5.0 release as well is recommended so that every shipped installer behaves the same.
+2. **The helper must not hold the AUM mutex while Setup runs** (E3: exit 7). Step 8 of 30.3 is replaced: after AUM exited the helper takes only its own exclusive guard (the journal `FileLock` plus a journal phase `WaitingForExit`/`Installing`), releases nothing else, and starts Setup. AUM's startup checks that journal state first and **refuses to start** (no window, exit 0, optional diagnostic) while an update is in `WaitingForExit`, `Installing` or `RollingBack`; this closes the roughly 1.5 s gap in which the mutex is absent but Setup has not reserved it yet (E14). If the race is still lost, Setup exits 7 with no change; the helper records `Install` failure with `Reverted` (nothing changed) and the user's own AUM keeps running.
+3. **Pre-flight is mandatory, not optional** (A3 corrected): script `MsgBox` calls in `InitializeSetup` are **not** suppressed and block forever (downgrade, unreadable version). The helper must refuse to start Setup unless `DisplayVersion` is parseable and strictly older, and it **kills the Setup tree** after the 10 minute ceiling (job object); a hung dialog is mapped to `Install` failure and rollback.
+4. **Exit codes (observed on 6.7.3).** 0 success (also a same-version reinstall); 1 init failure or second instance; 5 aborted during install after a suppressed Abort/Cancel default, **Inno's own rollback restored the previous state in both lock tests**; 7 `PrepareToInstall` refused (mutex, path mismatch); -1 forced kill. 2, 3, 4, 8 were not provoked; the helper treats every non-zero code identically (verify state, then rollback), so the table is diagnostic only. A failed Setup that reports exit 5 or 7 is **not** assumed unchanged: the helper still compares hashes (the kill case E8 shows that a dead Setup can leave a mixed state without any exit code).
+5. **Recovery gains a second path.** After E8 a second run of the same verified installer repaired the mixed state. The primary rollback stays the journalled backup restore (it works without the installer and without network), but `RestoreBackupAndRelaunchOld` may fall back to "re-run the verified installer" only when the backup cannot be restored and the installer file is still present and re-verifies (owner decision O7).
+6. **Temporary files.** A killed Setup leaves `is-*.tmp` files in `{app}` and in `%TEMP%`; the snapshot comparison must ignore only names matching `is-*.tmp` and delete those that are not in the snapshot during restore.
+7. **Visible progress is Inno's own window** (E-UI), about 1.5 s after the helper starts Setup; before that nothing is shown (decision O5 accepted). No third window.
+8. **Unproven by S1:** behaviour with the real AUM EXE (PE version resource, tray, autostart relaunch), antivirus locks, OneDrive-redirected `%APPDATA%`, non-ASCII user names, long paths, the `/SILENT` window at 125/150/200 % DPI, real power loss, and Setup language other than Ukrainian. They stay in F9.4d (native QA).
+
+**Refined staged delivery:**
+
+| Step | Content (changes against 30.10 in bold) | Gate |
+| --- | --- | --- |
+| **F9.4-0 (decision)** | **Owner approves D7-bis (two-line `.iss` patch) and O7 (installer re-run as a fallback).** | Approval before any change to the script. |
+| F9.4a | **The `.iss` patch plus a CI test that installs and upgrades the real installer silently on `windows-packaging` (isolated `/DIR`, `HKCU` cleaned afterwards) and keeps `uninstall-guard` green**; `--apply-update` dispatch, helper copy, journal I/O, typed registry export/import, backup/restore engine with a fake Setup; tests F5-F8, F20-F23, F28 and **F31-F33**. | CI green on all four gates; interactive installer checked by hand. |
+| F9.4b | Setup runner (job object, **no AUM mutex held**, held-handle execution), pre-flight, post-checks, health report, relaunch, rollback; tests F9-F19, F24-F27, F29-F30. | Tests and race harness green. |
+| F9.4c | `WindowsInstallerAdapter` wired to `InstallerAdapter` (`is_ready` false in production), **AUM startup refusal during an update**, recovery at startup, UI texts; `APP_UPDATES_ENABLED` still false. | All gates. |
+| F9.4d | Native QA on a real profile with the **real** AUM EXEs and real Inno (v0.5.0 to test v0.5.1), killing Setup and failing health on purpose; DPI and screen-reader checks of the progress window. | Required before the Windows Installer channel is accepted. |
+
+**Added test rows:** F31 downgrade/unparsable version offered (helper refuses before Setup; if forced, a hung dialog is killed after the ceiling and rolled back); F32 second Setup or manual installer started during an update (exit 1/7, no change, one transaction only); F33 user starts AUM in the 1.5 s gap (startup refusal; if the mutex race is lost, Setup exit 7, no change); F34 a package installer **without** the patch is used (exit 1, no change, reported as `Install` failure, version blocked 24 h).
+
+**Decisions requested:** D7-bis (apply the two-line patch, F9.4a), O7 (installer re-run as a recovery fallback).
+
+### 30.13 Owner decisions D7-bis and O7 (approved) and F9.4a result
+
+**D7-bis: approved.** The minimal patch of `packaging/windows/AgentUsageMonitor.iss` is applied at both places that hid the button (`InitializeWizard` and `CurPageChanged`): `NextButton.Visible := WizardSilent;` plus `if WizardSilent then NextButton.SetBounds(0, 0, 0, 0);`. Interactive runs evaluate the same expression with `WizardSilent = False`, so they keep hiding the button. No change to the command line, the migration, the uninstall guard or the mutex logic. Verified: `Test-UninstallGuard.ps1` (19 of 19 PASS) and the new `Test-SilentUpdate.ps1`. **Not automatable, kept as an explicit limitation:** a person clicking through the interactive installer (license page, accept button, Preparing/Retry page, upgrade over an existing install, uninstall from Settings) must be checked by hand before the release.
+
+**O7: approved, with these conditions (implemented in `update_helper/engine.rs`).**
+1. One automatic re-run of the verified installer, and only when restoring from the backup failed (bounded restore attempts, then the single retry).
+2. Before the re-run the authorization is checked again (`Authorizer::recheck`: trust state, channel, signature chain, SHA-256 of the installer file object). If it is not current, there is no retry and the transaction ends `Broken`.
+3. The decision is persisted per transaction (`recovery-<tx>.json`: `restore_runs`, `installer_retry_used`, `broken`). A damaged or foreign state file counts as exhausted. After `Broken` no later start repeats anything: no endless recovery loop.
+4. An unconfirmed installation is never started; backup, journal and user data are never deleted by a failed recovery.
+
+**Measured in F9.4a (real installer, `Test-SilentUpdate.ps1`, Inno 6.7.3):** silent install, upgrade and same-version reinstall exit 0; Setup against a **locked** executable exits 5 and leaves a **mix of both versions** (the unlocked bridge is replaced, the registry version is unchanged): Inno keeps no rollback here, so the journalled backup restore is required, not optional; with the application mutex held Setup exits 7 and changes nothing; data folder files survive every step.
+
+**Start gate (race-free).** AUM start and the helper's `WaitingForExit -> Installing` transition decide under one OS lock (`update.lock`, `LockFileEx`), and AUM creates its single-instance mutex while still holding it (`main.rs`). The helper writes `Installing` only while the mutex is absent and the journal still says `WaitingForExit`. Checking that a journal exists is not used as the guard. A 150-round two-thread test (`f33_the_start_gate_and_the_installing_transition_never_overlap`) shows the mutex never appears after `Installing`.
+
+**F9.4a delivered.** `.iss` patch; `Test-SilentUpdate.ps1` plus a `windows-packaging` CI step; `--apply-update` dispatch (production stand-ins refuse safely: `NotReady`); `update_helper` module (`lock`, `fsx` pinned-directory file operations, `registry` typed export/restore, `backup` create/verify/restore with crash injection, `engine`); tests F5, F6, F7, F8, F20 (every crash point, plus Setup killed half-way), F21 (restore killed at every step), F22, F23, F28 (user data hash identical in every scenario), F31, F32, F33 (gate and race), and the O7 cases. Not in F9.4a: the real Setup runner, health report, relaunch, UI wiring, the production `Authorizer` (F9.4b to F9.4d); recovery on start for a dead helper is wired in F9.4c (the gate lets such a start proceed; the single-instance mutex still refuses it while a Setup runs).

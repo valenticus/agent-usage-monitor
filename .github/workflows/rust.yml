@@ -134,6 +134,17 @@ jobs:
             -TargetDirectory "$env:RUNNER_TEMP\aum-target"
           if ($LASTEXITCODE -ne 0) { throw "build-installer.ps1 exited with $LASTEXITCODE" }
 
+      # F9.4a: the REAL installer script, compiled with isolated identities, is run
+      # silently (install, upgrade, same version, locked file, held mutex). It
+      # guards the silent-mode patch the updater depends on.
+      - name: Silent install and upgrade of the real installer script (isolated)
+        shell: pwsh
+        run: |
+          ./packaging/windows/tests/silent-update/Test-SilentUpdate.ps1 `
+            -Iscc (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe') `
+            -StageDirectory "$env:RUNNER_TEMP\aum-out\stage"
+          if ($LASTEXITCODE -ne 0) { throw "Test-SilentUpdate.ps1 exited with $LASTEXITCODE" }
+
       - uses: actions/upload-artifact@v4
         with:
           name: agent-usage-monitor-windows-packages-${{ github.sha }}

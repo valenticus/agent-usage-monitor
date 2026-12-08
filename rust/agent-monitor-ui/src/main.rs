@@ -44,6 +44,8 @@ mod tray;
 mod tray_menu;
 mod update_channel;
 mod update_checker;
+#[cfg(windows)]
+mod update_helper;
 mod update_service;
 mod update_ui;
 mod winrt;
@@ -1640,9 +1642,25 @@ fn main() -> Result<(), slint::PlatformError> {
         Ordering::Release,
     );
 
+    // F9.4: the updater helper entry. Nothing launches it in this build.
+    #[cfg(windows)]
+    if args.iter().any(|arg| arg == "--apply-update") {
+        std::process::exit(update_helper::run_apply_update());
+    }
+    // The start gate and the single-instance mutex are taken under one lock, so
+    // an installer transaction and a starting application cannot both win.
+    #[cfg(windows)]
+    let update_gate = update_helper::start_gate(qa_isolated);
+    #[cfg(windows)]
+    if update_gate.refused() {
+        return Ok(());
+    }
     #[cfg(windows)]
     let _instance_guard = match SingleInstance::acquire(qa_isolated) {
-        Ok(Some(guard)) => guard,
+        Ok(Some(guard)) => {
+            update_gate.release();
+            guard
+        }
         Ok(None) => return Ok(()),
         Err(()) => {
             eprintln!("Could not establish the single-instance guard.");
