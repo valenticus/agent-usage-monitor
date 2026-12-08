@@ -120,6 +120,10 @@ pub trait Host {
     fn sleep(&self, duration: Duration);
     /// The staged installer still exists and re-verifies.
     fn staged_intact(&self) -> Fact;
+    /// How long the helper waits for the application to exit.
+    fn exit_wait(&self) -> Duration {
+        EXIT_WAIT
+    }
 }
 
 /// Production stand-ins of this build: nothing can be installed yet.
@@ -436,7 +440,7 @@ impl Engine<'_> {
             match self.try_begin_installing(&mut journal) {
                 Ok(true) => break,
                 Ok(false) => {
-                    if started.elapsed() >= EXIT_WAIT {
+                    if started.elapsed() >= self.host.exit_wait() {
                         return self.fail_before_install(journal);
                     }
                     self.host.sleep(EXIT_POLL);
@@ -473,7 +477,7 @@ impl Engine<'_> {
     fn wait_for_exit(&mut self) -> Result<(), TxError> {
         let started = std::time::Instant::now();
         while self.host.aum_running() {
-            if started.elapsed() >= EXIT_WAIT {
+            if started.elapsed() >= self.host.exit_wait() {
                 return Err(TxError::AumStillRunning);
             }
             self.host.sleep(EXIT_POLL);

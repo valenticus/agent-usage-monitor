@@ -687,6 +687,7 @@ fn f9_4c_the_adapter_hands_over_to_a_real_helper_that_waits_for_the_application_
             })
         },
         faults: Box::new(Faults::none),
+        wait: None,
     };
 
     // The download's result: the transaction at `Verified`, package and documents staged.

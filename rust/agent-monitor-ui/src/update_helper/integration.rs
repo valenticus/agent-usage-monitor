@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -96,10 +96,15 @@ struct Switches {
     channel_changed: AtomicBool,
     /// The helper process cannot be started.
     helper_cannot_start: AtomicBool,
+    /// The application ignores the request to exit (its mutex stays).
+    app_cannot_exit: AtomicBool,
+    /// How long the helper waits for the application (0: the production value).
+    exit_wait_ms: AtomicU64,
 }
 
 struct TestHost {
     running: Arc<AtomicBool>,
+    switches: Arc<Switches>,
 }
 
 impl Host for TestHost {
@@ -114,6 +119,12 @@ impl Host for TestHost {
     }
     fn staged_intact(&self) -> Fact {
         Fact::Yes
+    }
+    fn exit_wait(&self) -> Duration {
+        match self.switches.exit_wait_ms.load(Ordering::SeqCst) {
+            0 => super::engine::EXIT_WAIT,
+            ms => Duration::from_millis(ms),
+        }
     }
 }
 
@@ -354,6 +365,8 @@ impl Lab {
         let spawned = self.spawned.clone();
         let exits = self.exits.clone();
         let running_for_exit = self.running.clone();
+        let cannot_exit = self.switches.clone();
+        let host_switches = self.switches.clone();
         AdapterEnv {
             area: self.area.clone(),
             layout: self.layout.clone(),
@@ -361,6 +374,7 @@ impl Lab {
             host: Box::new(move || {
                 Box::new(TestHost {
                     running: running.clone(),
+                    switches: host_switches.clone(),
                 })
             }),
             authorizer: {
@@ -380,9 +394,12 @@ impl Lab {
             exit_app: Box::new(move || {
                 exits.fetch_add(1, Ordering::SeqCst);
                 // The application exits: its single-instance mutex goes away.
-                running_for_exit.store(false, Ordering::SeqCst);
+                if !cannot_exit.app_cannot_exit.load(Ordering::SeqCst) {
+                    running_for_exit.store(false, Ordering::SeqCst);
+                }
             }),
             faults: Box::new(Faults::none),
+            wait: None,
         }
     }
 
@@ -436,6 +453,7 @@ impl Lab {
         };
         let host = TestHost {
             running: self.running.clone(),
+            switches: self.switches.clone(),
         };
         let mut faults = faults;
         let outcome = Engine {
@@ -905,6 +923,7 @@ fn f9_4c_an_application_that_died_before_the_hand_over_is_closed_by_the_next_sta
         let mut reg = lab.reg.clone();
         let host = TestHost {
             running: lab.running.clone(),
+            switches: lab.switches.clone(),
         };
         let (mut setup, mut launcher) = (NotReady, NotReady);
         let mut faults = Faults::none();
@@ -986,4 +1005,196 @@ impl Lab {
     fn restart_application_without_journal(&self) -> Startup {
         startup::recover_at_start(&self.env(), false, OLD)
     }
+}
+
+// ------------------------------------------- P2: no endless "Restarting"
+
+use super::adapter::WaitPolicy;
+use std::time::Instant;
+
+fn quick() -> WaitPolicy {
+    WaitPolicy {
+        total: Duration::from_secs(4),
+        poll: Duration::from_millis(5),
+        helper_grace: Duration::from_millis(250),
+    }
+}
+
+impl Lab {
+    /// The application side (waiting for the verdict, as in production) in this
+    /// thread, the helper in another one once it has been started.
+    fn install_with_helper(
+        &self,
+        policy: WaitPolicy,
+        helper: impl FnOnce(&Lab) + Send,
+    ) -> (Result<(), InstallError>, Vec<InstallEvent>, Duration) {
+        let mut env = self.env();
+        env.wait = Some(policy);
+        let adapter = WindowsInstallerAdapter::with_ready(env, true);
+        let mut events = Vec::new();
+        let started = Instant::now();
+        let result = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                let until = Instant::now() + Duration::from_secs(10);
+                while self.spawned.lock().unwrap().is_empty() && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                if !self.spawned.lock().unwrap().is_empty() {
+                    helper(self);
+                }
+            });
+            let result = adapter.install(&offer(), &mut |e| events.push(e));
+            let took = started.elapsed();
+            handle.join().unwrap();
+            (result, took)
+        });
+        (result.0, events, result.1)
+    }
+}
+
+#[test]
+fn p2_a_normal_exit_ends_in_the_helpers_confirmed_success() {
+    let lab = Lab::new();
+    lab.stage();
+    let (result, events, took) = lab.install_with_helper(quick(), |lab| {
+        let (outcome, _) = lab.run_helper(vec![Act::Install], Health::Immediately, Faults::none());
+        assert_eq!(outcome.unwrap(), Outcome::Healthy);
+    });
+    // Success is reported only because the helper wrote `Healthy`; the old
+    // process is asked to exit once more.
+    assert_eq!(result, Ok(()));
+    assert_eq!(events.last(), Some(&InstallEvent::Restarting));
+    assert_eq!(lab.phase(), JournalPhase::Healthy);
+    assert!(lab.exits.load(Ordering::SeqCst) >= 2);
+    lab.assert_new();
+    assert!(took < Duration::from_secs(4), "{took:?}");
+}
+
+#[test]
+fn p2_an_application_that_does_not_exit_ends_in_a_confirmed_reverted() {
+    let lab = Lab::new();
+    let tx = lab.stage();
+    lab.switches.app_cannot_exit.store(true, Ordering::SeqCst);
+    lab.switches.exit_wait_ms.store(300, Ordering::SeqCst);
+    let (result, events, took) = lab.install_with_helper(quick(), |lab| {
+        let (outcome, _) = lab.run_helper(vec![Act::Install], Health::Immediately, Faults::none());
+        // The helper gave up waiting: nothing was installed.
+        assert!(
+            matches!(outcome, Ok(Outcome::Failed(FailureKind::Prepare))),
+            "{outcome:?}"
+        );
+    });
+    assert_eq!(result, Err(InstallError::Reverted));
+    assert_eq!(events.last(), Some(&InstallEvent::Restarting));
+    assert_eq!(lab.phase(), JournalPhase::Failed);
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    lab.assert_old();
+    lab.assert_user_data_untouched();
+    lab.assert_clean(&tx);
+    // The outcome was shown now; it is not shown again, and the transaction is closed.
+    assert!(startup::unreported_outcome(&lab.area).is_none());
+    // (The core still applies its own retry delay to the same version.)
+    assert_eq!(
+        lab.staging.begin(&offer(), OLD).unwrap_err(),
+        Failure::Blocked
+    );
+}
+
+#[test]
+fn p2_a_helper_that_never_runs_times_out_in_a_confirmed_reverted() {
+    let lab = Lab::new();
+    let tx = lab.stage();
+    // The helper process was "started" but never takes its lock.
+    let (result, _, took) = lab.install_with_helper(quick(), |_| {});
+    assert_eq!(result, Err(InstallError::Reverted));
+    assert_eq!(lab.phase(), JournalPhase::Failed);
+    assert_eq!(lab.journal().failure, Some(FailureKind::Prepare));
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    lab.assert_old();
+    lab.assert_clean(&tx);
+    // A helper that starts after the transaction was closed does nothing.
+    let (outcome, _) = lab.run_helper(vec![Act::Install], Health::Immediately, Faults::none());
+    assert!(outcome.is_err(), "{outcome:?}");
+    lab.assert_old();
+}
+
+#[test]
+fn p2_a_helper_that_dies_mid_setup_is_unconfirmed_and_blocks_a_second_update() {
+    let lab = Lab::new();
+    lab.stage();
+    let (result, _, took) = lab.install_with_helper(quick(), |lab| {
+        // Killed right after Setup replaced part of the files (point 3).
+        let (outcome, _) = lab.run_helper(
+            vec![Act::Partial(5)],
+            Health::Immediately,
+            Faults::crash_at(3),
+        );
+        assert!(matches!(outcome, Err(TxError::Crashed)), "{outcome:?}");
+    });
+    assert_eq!(result, Err(InstallError::Unconfirmed));
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    // The transaction is still active: no second update can begin ...
+    assert_eq!(lab.phase(), JournalPhase::Installing);
+    assert_eq!(lab.staging.begin(&offer(), OLD).unwrap_err(), Failure::Busy);
+    // ... until the next start recovers it and the files are exactly the old ones.
+    assert_eq!(lab.restart_application(NEW), Startup::HandedOver);
+    let (outcome, _) = lab.run_helper(vec![], Health::Immediately, Faults::none());
+    assert_eq!(outcome.unwrap(), Outcome::RolledBack);
+    lab.assert_old();
+    lab.assert_user_data_untouched();
+}
+
+#[test]
+fn p2_a_helper_that_hangs_cannot_keep_restarting_forever() {
+    let lab = Lab::new();
+    lab.stage();
+    let policy = WaitPolicy {
+        total: Duration::from_millis(600),
+        ..quick()
+    };
+    let (result, _, took) = lab.install_with_helper(policy, |lab| {
+        // Alive (owns `helper.lock`) but never finishing within the wait.
+        let _alive = lab.area.try_helper_lock().unwrap().unwrap();
+        std::thread::sleep(Duration::from_millis(1200));
+    });
+    assert_eq!(result, Err(InstallError::Unconfirmed));
+    assert!(
+        took >= Duration::from_millis(600) && took < Duration::from_millis(1100),
+        "bounded by the wait, not by the helper: {took:?}"
+    );
+    // Still active: it blocks a second update and is recovered at the next start.
+    assert_eq!(lab.phase(), JournalPhase::WaitingForExit);
+    assert_eq!(lab.staging.begin(&offer(), OLD).unwrap_err(), Failure::Busy);
+}
+
+#[test]
+fn p2_a_restore_that_was_declared_broken_is_unconfirmed() {
+    let lab = Lab::new();
+    let tx = lab.stage();
+    let (result, _, took) = lab.install_with_helper(quick(), |lab| {
+        // The helper reports a rollback it could not complete.
+        std::fs::write(
+            lab.update_dir()
+                .join(format!("recovery-{}.json", tx.as_str())),
+            serde_json::to_vec(&serde_json::json!({
+                "tx_id": tx.as_str(),
+                "restore_runs": 3,
+                "installer_retry_used": true,
+                "broken": true
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut journal = lab.journal();
+        journal.advance(JournalPhase::Installing, NOW).unwrap();
+        journal.fail(FailureKind::Install, NOW).unwrap();
+        journal.write_atomic(&lab.area.journal_path()).unwrap();
+    });
+    assert_eq!(result, Err(InstallError::Unconfirmed));
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    assert_eq!(
+        lab.phase(),
+        JournalPhase::RollingBack,
+        "kept for the next start"
+    );
 }

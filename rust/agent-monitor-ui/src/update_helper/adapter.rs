@@ -19,14 +19,17 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use agent_usage_monitor_core::update::{Journal, JournalPhase, TxId};
 
 use super::apply;
 use super::backup::{Faults, Layout};
-use super::engine::{Authorizer, Engine, Host, NotReady, Outcome};
+use super::engine::{
+    Authorizer, EXIT_WAIT, Engine, Host, NotReady, Outcome, recovery_marked_broken,
+};
 use super::fsx::PinnedDir;
-use super::lock::{GATE_WAIT, UpdateArea};
+use super::lock::{GATE_WAIT, HELPER_START_GRACE_SECONDS, UpdateArea};
 use super::registry::Registry;
 use super::setup_runner::HeldInstaller;
 use super::staging::{STAGING_DIR, cleanup_transaction};
@@ -56,6 +59,10 @@ pub struct AdapterEnv {
     pub exit_app: Box<dyn Fn() + Send + Sync>,
     /// Failure injection for tests; the production value injects nothing.
     pub faults: Box<dyn Fn() -> Faults + Send + Sync>,
+    /// How long `install` waits for the helper's verdict after asking the
+    /// application to exit. Production always waits (`WaitPolicy::production`);
+    /// `None` only lets a test drive both halves one after the other.
+    pub wait: Option<WaitPolicy>,
 }
 
 pub struct WindowsInstallerAdapter {
@@ -149,7 +156,108 @@ impl InstallerAdapter for WindowsInstallerAdapter {
         }
         events(InstallEvent::Restarting);
         (self.env.exit_app)();
-        Ok(())
+        match &self.env.wait {
+            Some(policy) => self.await_result(&tx, policy),
+            None => Ok(()),
+        }
+    }
+}
+
+/// How long this process waits, after asking the application to exit, for the
+/// helper's real outcome. The application normally ends during this wait (the
+/// process is gone and nothing is reported); if it does not, the wait ends with
+/// a confirmed answer instead of an endless "Restarting".
+#[derive(Debug, Clone, Copy)]
+pub struct WaitPolicy {
+    /// Longest total wait.
+    pub total: Duration,
+    /// How often the journal is read.
+    pub poll: Duration,
+    /// How long a helper may take to show up (own `helper.lock`) after the
+    /// hand-over before it is considered dead.
+    pub helper_grace: Duration,
+}
+
+impl WaitPolicy {
+    /// The helper waits up to [`EXIT_WAIT`] for the application to go and then
+    /// needs a moment to write its verdict; the margin covers both.
+    pub fn production() -> Self {
+        WaitPolicy {
+            total: EXIT_WAIT + Duration::from_secs(30),
+            poll: Duration::from_millis(250),
+            helper_grace: Duration::from_secs(HELPER_START_GRACE_SECONDS as u64),
+        }
+    }
+}
+
+impl WindowsInstallerAdapter {
+    /// Reads the helper's verdict from the journal until it is final or the
+    /// wait is over. Only a **confirmed** state is reported as such:
+    ///
+    /// * `RolledBack`, or `Failed` (nothing was replaced): `Reverted`;
+    /// * a restore that was declared broken, a helper that died with files
+    ///   possibly replaced, or no verdict in time: `Unconfirmed`;
+    /// * `Healthy` while this old process still runs: the exit is asked for
+    ///   again (the new version is up; this process must not linger).
+    ///
+    /// A transaction that is still active stays in the journal, so no second
+    /// update can begin until it is closed (by the helper or by the next start).
+    fn await_result(&self, tx: &TxId, policy: &WaitPolicy) -> Result<(), InstallError> {
+        let area = &self.env.area;
+        let started = Instant::now();
+        loop {
+            let journal = {
+                let _lock = area.lock_gate(GATE_WAIT).ok();
+                Journal::read(&area.journal_path()).ok().flatten()
+            };
+            match journal {
+                Some(journal) if journal.tx_id == *tx => match journal.phase {
+                    JournalPhase::Healthy => {
+                        (self.env.exit_app)();
+                        return Ok(());
+                    }
+                    JournalPhase::RolledBack | JournalPhase::Failed => {
+                        let error = if recovery_marked_broken(area, tx) {
+                            InstallError::Unconfirmed
+                        } else {
+                            InstallError::Reverted
+                        };
+                        return Err(self.close(&journal, error));
+                    }
+                    phase => {
+                        if phase == JournalPhase::RollingBack && recovery_marked_broken(area, tx) {
+                            return Err(self.close(&journal, InstallError::Unconfirmed));
+                        }
+                        let helper_gone = matches!(area.helper_alive(), Ok(false));
+                        if helper_gone && started.elapsed() >= policy.helper_grace {
+                            if phase == JournalPhase::WaitingForExit {
+                                // It never started: nothing was replaced. Closing
+                                // the transaction re-checks the phase under the
+                                // lock, so a helper that starts now still wins.
+                                self.abandon(tx);
+                                continue;
+                            }
+                            // It died with the installation possibly replaced.
+                            return Err(self.close(&journal, InstallError::Unconfirmed));
+                        }
+                    }
+                },
+                // The journal is gone or belongs to another transaction.
+                Some(_) | None => return Err(InstallError::Unconfirmed),
+            }
+            if started.elapsed() >= policy.total {
+                return Err(InstallError::Unconfirmed);
+            }
+            std::thread::sleep(policy.poll);
+        }
+    }
+
+    /// The outcome is shown now: it is not shown again at the next start, and
+    /// what a finished transaction left behind is removed.
+    fn close(&self, journal: &Journal, error: InstallError) -> InstallError {
+        super::startup::mark_reported(&self.env.area, &journal.tx_id);
+        cleanup_transaction(self.env.area.root(), journal);
+        error
     }
 }
 
@@ -214,6 +322,7 @@ pub fn production_env(exit_app: Box<dyn Fn() + Send + Sync>) -> Option<AdapterEn
         spawn_helper: Box::new(move |tx| apply::spawn_helper(&spawn_dir, tx)),
         exit_app,
         faults: Box::new(Faults::none),
+        wait: Some(WaitPolicy::production()),
     })
 }
 

@@ -1289,6 +1289,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn p2_restarting_is_left_for_the_confirmed_state_when_the_application_keeps_running() {
+        for (error, failure) in [
+            (InstallError::Reverted, Failure::Reverted),
+            (InstallError::Unconfirmed, Failure::Unconfirmed),
+        ] {
+            let engine = FakeEngine::new();
+            engine.push_check(Ok(CheckOutcome::Available(offer("0.5.1"))));
+            // The adapter asked the application to exit, then learned the real verdict.
+            let controller = controller(
+                &engine,
+                ready(
+                    vec![
+                        InstallEvent::Preparing,
+                        InstallEvent::Installing,
+                        InstallEvent::Restarting,
+                    ],
+                    Err(error),
+                ),
+            );
+            controller.run_check(CheckKind::Manual, &mut |_| {});
+            let mut seen = Vec::new();
+            controller.run_update(&mut |event| seen.push(event));
+            assert!(seen.contains(&Event::Phase(Phase::Restarting)));
+            assert_eq!(
+                controller.phase(),
+                Phase::Failed {
+                    stage: Stage::Install,
+                    failure
+                },
+                "never left in Restarting"
+            );
+            assert!(!controller.phase().is_busy());
+            assert!(!controller.is_busy(), "a new operation may start");
+        }
+    }
+
+    #[test]
     fn an_installer_failure_is_reported_with_its_stage() {
         let engine = FakeEngine::new();
         engine.push_check(Ok(CheckOutcome::Available(offer("0.5.1"))));
