@@ -21,7 +21,7 @@ use agent_usage_monitor_core::update::{Journal, JournalPhase, TxId};
 
 use super::adapter::AdapterEnv;
 use super::backup::Faults;
-use super::engine::{Engine, NotReady, recovery_marked_broken};
+use super::engine::{Engine, InnoOps, NotReady, recovery_marked_broken};
 use super::fsx::PinnedDir;
 use super::lock::{GATE_WAIT, JOURNAL_FILE, UpdateArea};
 use super::staging::cleanup_transaction;
@@ -109,9 +109,11 @@ fn close_before_hand_over(env: &AdapterEnv) {
     let mut faults = Faults::none();
     let mut engine = Engine {
         area: &env.area,
-        layout: &env.layout,
-        registry: &mut *registry,
-        setup: &mut setup,
+        ops: Box::new(InnoOps {
+            layout: &env.layout,
+            registry: &mut *registry,
+            setup: &mut setup,
+        }),
         auth: &mut auth,
         host: &*host,
         launcher: &mut launcher,

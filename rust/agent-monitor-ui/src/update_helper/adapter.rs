@@ -27,7 +27,7 @@ use agent_usage_monitor_core::update::{Journal, JournalPhase, TxId};
 use super::apply;
 use super::backup::{Faults, Layout};
 use super::engine::{
-    Authorizer, EXIT_WAIT, Engine, Host, NotReady, Outcome, recovery_marked_broken,
+    Authorizer, EXIT_WAIT, Engine, Host, InnoOps, NotReady, Outcome, recovery_marked_broken,
 };
 use super::fsx::PinnedDir;
 use super::lock::{GATE_WAIT, HELPER_START_GRACE_SECONDS, UpdateArea};
@@ -385,9 +385,11 @@ impl WindowsInstallerAdapter {
         let mut faults = (self.env.faults)();
         let mut engine = Engine {
             area: &self.env.area,
-            layout: &self.env.layout,
-            registry: &mut *registry,
-            setup: &mut setup,
+            ops: Box::new(InnoOps {
+                layout: &self.env.layout,
+                registry: &mut *registry,
+                setup: &mut setup,
+            }),
             auth: &mut *auth,
             host: &*host,
             launcher: &mut launcher,

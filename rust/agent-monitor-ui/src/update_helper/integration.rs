@@ -27,8 +27,8 @@ use super::adapter::{
 use super::authorizer::{ProductionAuthorizer, TrustCheck, bundle_names};
 use super::backup::{Faults, Layout};
 use super::engine::{
-    Authorizer, Engine, Host, NotReady, Outcome, Relauncher, SetupRequest, SetupRunner, TxError,
-    report_health_in,
+    Authorizer, Engine, Host, InnoOps, NotReady, Outcome, Relauncher, SetupRequest, SetupRunner,
+    TxError, report_health_in,
 };
 use super::fsx::PinnedDir;
 use super::lock::{self, Entry, UpdateArea};
@@ -475,9 +475,11 @@ impl Lab {
         let mut faults = faults;
         let outcome = Engine {
             area: &self.area,
-            layout: &self.layout,
-            registry: &mut reg,
-            setup: &mut setup,
+            ops: Box::new(InnoOps {
+                layout: &self.layout,
+                registry: &mut reg,
+                setup: &mut setup,
+            }),
             auth: &mut *auth,
             host: &host,
             launcher: &mut launcher,
@@ -946,9 +948,11 @@ fn f9_4c_an_application_that_died_before_the_hand_over_is_closed_by_the_next_sta
         let mut faults = Faults::none();
         let outcome = Engine {
             area: &lab.area,
-            layout: &lab.layout,
-            registry: &mut reg,
-            setup: &mut setup,
+            ops: Box::new(InnoOps {
+                layout: &lab.layout,
+                registry: &mut reg,
+                setup: &mut setup,
+            }),
             auth: &mut *auth,
             host: &host,
             launcher: &mut launcher,

@@ -17,7 +17,7 @@ use agent_usage_monitor_core::update::{
 
 use super::authorizer::{CoreTrust, ProductionAuthorizer};
 use super::backup::{Faults, Layout};
-use super::engine::{Engine, Outcome, Relauncher};
+use super::engine::{Engine, InnoOps, Outcome, Relauncher};
 use super::fsx::PinnedDir;
 use super::host::{APP_MUTEX_NAME, SystemHost};
 use super::lock::UpdateArea;
@@ -273,9 +273,11 @@ fn run_transaction(tx_id: &TxId) -> Option<i32> {
     let mut faults = Faults::none();
     let mut engine = Engine {
         area: &area,
-        layout: &layout,
-        registry: &mut registry,
-        setup: &mut setup,
+        ops: Box::new(InnoOps {
+            layout: &layout,
+            registry: &mut registry,
+            setup: &mut setup,
+        }),
         auth: &mut auth,
         host: &host,
         launcher: &mut launcher,

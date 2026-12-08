@@ -384,9 +384,11 @@ pub(crate) fn child_entry() {
             let mut registry = reg.clone();
             let mut engine = Engine {
                 area: &area,
-                layout: &layout,
-                registry: &mut registry,
-                setup: &mut setup,
+                ops: Box::new(InnoOps {
+                    layout: &layout,
+                    registry: &mut registry,
+                    setup: &mut setup,
+                }),
                 auth: &mut auth,
                 host: &host,
                 launcher: &mut launcher,

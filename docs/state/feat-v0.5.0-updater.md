@@ -207,3 +207,6 @@ Plan only, no code. Audit of `AgentUsageMonitor.iss` found: silent mode never wa
 ### F9.5b accepted; F9.5c done (strict ZIP reader; awaiting acceptance, F9.5d not started)
 - F9.5b accepted at `cf44125` (all 8 CI jobs and the separate Portable ZIP strict check confirmed via GitHub).
 - F9.5c: `portable_zip.rs` in the UI crate, see `docs/f9-5c-zip-reader.md`: strict one-shape reader on the existing `flate2` (only a dependency edge in `Cargo.lock`, no new crate, MSRV 1.85, no `zip` crate), `forbid(unsafe_code)`, limits, header consistency, all-or-nothing, 35 fixtures with expected reasons, deterministic mutation tests, real PowerShell 5.1 and pwsh 7 packages, differential check against `zip 9.9.0`, .NET Framework 4 and .NET 11 (0 content differences, 0 production-only accepts). Nothing is written to disk by the reader; extraction, swap and hand-over are F9.5d and later.
+
+### F9.5c accepted; F9.5d started
+- F9.5c accepted at `a69004b` (all 8 CI jobs independently confirmed). F9.5d (transactional Portable file replacement and rollback) starts with a separate behaviour-preserving `ChannelOps` refactor commit; F9.5e integration and F9.5f native QA need separate acceptance.

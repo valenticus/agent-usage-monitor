@@ -21,7 +21,7 @@ use agent_usage_monitor_core::update::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::backup::{self, BackupError, Faults, Layout, Snapshot};
+use super::backup::{self, BackupError, Faults, Layout};
 use super::fsx::PinnedDir;
 use super::lock::{GATE_WAIT, LockError, UpdateArea, UpdateLock};
 use super::registry::{RegError, Registry};
@@ -186,11 +186,123 @@ pub fn recovery_marked_broken(area: &UpdateArea, tx_id: &TxId) -> bool {
     }
 }
 
-pub struct Engine<'a> {
-    pub area: &'a UpdateArea,
+/// Everything the engine needs that is specific to one channel: what is installed,
+/// how the old state is backed up, restored and compared, and what "install"
+/// means. The **order** of the steps, the journal, the locks, the waits, the health
+/// check and the bounded recovery stay in [`Engine`] and are shared by every channel.
+/// [`InnoOps`] is the Windows Installer channel (behaviour of F9.4, moved unchanged).
+pub trait ChannelOps {
+    /// The installed application file is there.
+    fn app_present(&self) -> bool;
+    /// The installed version, when it can be read.
+    fn installed_version(&self) -> Result<Option<String>, TxError>;
+    /// Creates the backup of this transaction and verifies it.
+    fn create_backup(&mut self, journal: &Journal, faults: &mut Faults) -> Result<(), TxError>;
+    /// Removes this transaction's own backup (best effort, never follows links).
+    fn remove_backup(&self, journal: &Journal);
+    /// The backup of this transaction can be loaded and is intact.
+    fn backup_loadable(&self, journal: &Journal) -> Result<bool, TxError>;
+    /// One idempotent restore attempt.
+    fn restore_backup(&mut self, journal: &Journal, faults: &mut Faults) -> Result<(), TxError>;
+    /// After a restore: the installed state equals the backup exactly.
+    fn matches_backup(&self, journal: &Journal) -> Result<bool, TxError>;
+    /// The installed state compared with the backup, for recovery decisions.
+    fn installed_matches_old(&self, journal: &Journal) -> Fact;
+    /// Performs the installation (Setup for Inno). `Err(SetupKilled)` when it died.
+    fn run_install(&mut self, request: &SetupRequest) -> Result<i32, TxError>;
+    /// Whether the verified installer may be run once more after a failed restore (O7).
+    fn install_retry_allowed(&self) -> bool {
+        true
+    }
+}
+
+/// The Windows Installer channel: Inno layout, registry and Setup.
+pub struct InnoOps<'a> {
     pub layout: &'a Layout,
     pub registry: &'a mut dyn Registry,
     pub setup: &'a mut dyn SetupRunner,
+}
+
+impl InnoOps<'_> {
+    fn name(journal: &Journal) -> Result<TxName, TxError> {
+        Engine::names(journal)
+    }
+}
+
+impl ChannelOps for InnoOps<'_> {
+    fn app_present(&self) -> bool {
+        PinnedDir::open(&self.layout.app_dir)
+            .and_then(|dir| dir.exists(&self.layout.app_exe))
+            .unwrap_or(false)
+    }
+
+    fn installed_version(&self) -> Result<Option<String>, TxError> {
+        Ok(self
+            .registry
+            .read_value(&self.layout.uninstall_key, "DisplayVersion")?
+            .and_then(|value| value.as_text()))
+    }
+
+    fn create_backup(&mut self, journal: &Journal, faults: &mut Faults) -> Result<(), TxError> {
+        let name = Self::name(journal)?;
+        let snapshot = backup::create(self.layout, self.registry, &name, &journal.tx_id, faults)?;
+        backup::verify(self.layout, &name, &snapshot)?;
+        Ok(())
+    }
+
+    fn remove_backup(&self, journal: &Journal) {
+        let Ok(name) = Self::name(journal) else {
+            return;
+        };
+        if let Ok(parent) = PinnedDir::open(&self.layout.update_dir) {
+            let _ = parent.remove_subdir(name.as_str());
+        }
+    }
+
+    fn backup_loadable(&self, journal: &Journal) -> Result<bool, TxError> {
+        let name = Self::name(journal)?;
+        match backup::load(self.layout, &name, &journal.tx_id) {
+            Ok(_) => Ok(true),
+            Err(BackupError::Crashed) => Err(TxError::Crashed),
+            Err(_) => Ok(false),
+        }
+    }
+
+    fn restore_backup(&mut self, journal: &Journal, faults: &mut Faults) -> Result<(), TxError> {
+        let name = Self::name(journal)?;
+        let snapshot = backup::load(self.layout, &name, &journal.tx_id)?;
+        backup::restore(self.layout, self.registry, &name, &snapshot, faults)?;
+        Ok(())
+    }
+
+    fn matches_backup(&self, journal: &Journal) -> Result<bool, TxError> {
+        let name = Self::name(journal)?;
+        let snapshot = backup::load(self.layout, &name, &journal.tx_id)?;
+        Ok(backup::differences(self.layout, self.registry, &snapshot)?.is_empty())
+    }
+
+    fn installed_matches_old(&self, journal: &Journal) -> Fact {
+        let snapshot = Self::name(journal)
+            .ok()
+            .and_then(|name| backup::load(self.layout, &name, &journal.tx_id).ok());
+        match snapshot {
+            Some(snapshot) => match backup::differences(self.layout, self.registry, &snapshot) {
+                Ok(diffs) if diffs.is_empty() => Fact::Yes,
+                Ok(_) => Fact::No,
+                Err(_) => Fact::Unknown,
+            },
+            None => Fact::Unknown,
+        }
+    }
+
+    fn run_install(&mut self, request: &SetupRequest) -> Result<i32, TxError> {
+        self.setup.run(request)
+    }
+}
+
+pub struct Engine<'a> {
+    pub area: &'a UpdateArea,
+    pub ops: Box<dyn ChannelOps + 'a>,
     pub auth: &'a mut dyn Authorizer,
     pub host: &'a dyn Host,
     pub launcher: &'a mut dyn Relauncher,
@@ -288,18 +400,18 @@ impl Engine<'_> {
         Ok(())
     }
 
-    /// The installed application file is there (Setup reported success).
+    /// The installed application file is there (the installation reported success).
     fn app_present(&self) -> bool {
-        PinnedDir::open(&self.layout.app_dir)
-            .and_then(|dir| dir.exists(&self.layout.app_exe))
-            .unwrap_or(false)
+        self.ops.app_present()
     }
 
     fn installed_version(&self) -> Result<Option<String>, TxError> {
-        Ok(self
-            .registry
-            .read_value(&self.layout.uninstall_key, "DisplayVersion")?
-            .and_then(|value| value.as_text()))
+        self.ops.installed_version()
+    }
+
+    /// Where this transaction's own files (health, recovery state) live.
+    fn update_dir(&self) -> &std::path::Path {
+        self.area.root()
     }
 
     /// Setup is started only for a strictly newer, parseable version (its own
@@ -356,15 +468,7 @@ impl Engine<'_> {
     fn prepare_steps(&mut self, journal: &mut Journal) -> Result<(), TxError> {
         self.auth.recheck().map_err(TxError::NotAuthorized)?;
         self.preflight(journal)?;
-        let name = Self::names(journal)?;
-        let snapshot = backup::create(
-            self.layout,
-            self.registry,
-            &name,
-            &journal.tx_id,
-            self.faults,
-        )?;
-        backup::verify(self.layout, &name, &snapshot)?;
+        self.ops.create_backup(journal, self.faults)?;
         journal.record_backup(true)?;
         journal.advance(JournalPhase::Prepared, self.host.now_unix())?;
         self.save(journal)
@@ -373,12 +477,7 @@ impl Engine<'_> {
     /// Removes this transaction's own backup folder through the pinned update
     /// folder: a link in its place is removed as a link, never followed.
     fn remove_own_backup(&self, journal: &Journal) {
-        let Ok(name) = Self::names(journal) else {
-            return;
-        };
-        if let Ok(parent) = PinnedDir::open(&self.layout.update_dir) {
-            let _ = parent.remove_subdir(name.as_str());
-        }
+        self.ops.remove_backup(journal);
     }
 
     /// AUM side, after `Prepared`: hand the transaction to the helper.
@@ -454,7 +553,7 @@ impl Engine<'_> {
             to_version: journal.to_version.clone(),
             tx_id: journal.tx_id.clone(),
         };
-        let exit = match self.setup.run(&request) {
+        let exit = match self.ops.run_install(&request) {
             Ok(code) => Some(code),
             Err(TxError::SetupKilled) => None,
             Err(other) => return Err(other),
@@ -510,7 +609,7 @@ impl Engine<'_> {
     }
 
     fn health_reported(&self, journal: &Journal) -> bool {
-        let Ok(dir) = PinnedDir::open(&self.layout.update_dir) else {
+        let Ok(dir) = PinnedDir::open(self.update_dir()) else {
             return false;
         };
         let name = health_file(&journal.tx_id);
@@ -536,7 +635,7 @@ impl Engine<'_> {
         self.save(&journal)?;
         // The backup, the marker and the counters are of no further use.
         self.remove_own_backup(&journal);
-        if let Ok(dir) = PinnedDir::open(&self.layout.update_dir) {
+        if let Ok(dir) = PinnedDir::open(self.update_dir()) {
             let _ = dir.remove(&health_file(&journal.tx_id));
             let _ = dir.remove(&recovery_file(&journal.tx_id));
         }
@@ -618,27 +717,19 @@ impl Engine<'_> {
         if state.broken {
             return Ok(Outcome::Broken);
         }
-        let name = Self::names(&journal)?;
-        let snapshot = match backup::load(self.layout, &name, &journal.tx_id) {
-            Ok(snapshot) => Some(snapshot),
-            Err(BackupError::Crashed) => return Err(TxError::Crashed),
-            Err(_) => None,
-        };
-        if let Some(snapshot) = snapshot {
+        if self.ops.backup_loadable(&journal)? {
             while state.restore_runs < MAX_RESTORE_RUNS {
                 state.restore_runs += 1;
                 self.save_recovery_state(&state)?;
-                match backup::restore(self.layout, self.registry, &name, &snapshot, self.faults) {
+                match self.ops.restore_backup(&journal, self.faults) {
                     Ok(()) => {
-                        let differences =
-                            backup::differences(self.layout, self.registry, &snapshot)?;
-                        if differences.is_empty() {
+                        if self.ops.matches_backup(&journal)? {
                             journal.advance(JournalPhase::RolledBack, self.host.now_unix())?;
                             self.save(&journal)?;
                             return Ok(Outcome::RolledBack);
                         }
                     }
-                    Err(BackupError::Crashed) => return Err(TxError::Crashed),
+                    Err(TxError::Crashed) => return Err(TxError::Crashed),
                     Err(_) => {}
                 }
             }
@@ -654,7 +745,10 @@ impl Engine<'_> {
         mut journal: Journal,
         mut state: RecoveryState,
     ) -> Result<Outcome, TxError> {
-        if state.installer_retry_used || self.auth.recheck().is_err() {
+        if state.installer_retry_used
+            || !self.ops.install_retry_allowed()
+            || self.auth.recheck().is_err()
+        {
             state.broken = true;
             self.save_recovery_state(&state)?;
             return Ok(Outcome::Broken);
@@ -665,7 +759,7 @@ impl Engine<'_> {
             to_version: journal.to_version.clone(),
             tx_id: journal.tx_id.clone(),
         };
-        let exit = match self.setup.run(&request) {
+        let exit = match self.ops.run_install(&request) {
             Ok(code) => Some(code),
             Err(TxError::SetupKilled) => None,
             Err(other) => return Err(other),
@@ -688,7 +782,7 @@ impl Engine<'_> {
     }
 
     fn recovery_state(&self, journal: &Journal) -> Result<RecoveryState, TxError> {
-        let dir = PinnedDir::open(&self.layout.update_dir).map_err(BackupError::from)?;
+        let dir = PinnedDir::open(self.update_dir()).map_err(BackupError::from)?;
         let name = recovery_file(&journal.tx_id);
         if !dir.exists(&name).map_err(BackupError::from)? {
             return Ok(RecoveryState {
@@ -715,7 +809,7 @@ impl Engine<'_> {
     }
 
     fn save_recovery_state(&self, state: &RecoveryState) -> Result<(), TxError> {
-        let dir = PinnedDir::open(&self.layout.update_dir).map_err(BackupError::from)?;
+        let dir = PinnedDir::open(self.update_dir()).map_err(BackupError::from)?;
         let tx = TxId::new(&state.tx_id).map_err(|e| TxError::Journal(JournalError::Path(e)))?;
         let bytes = serde_json::to_vec(state).map_err(|_| TxError::Broken)?;
         dir.write_atomic(&recovery_file(&tx), &bytes)
@@ -747,18 +841,7 @@ impl Engine<'_> {
         ) {
             return self.discard(journal);
         }
-        let name = Self::names(&journal).ok();
-        let snapshot = name
-            .as_ref()
-            .and_then(|name| backup::load(self.layout, name, &journal.tx_id).ok());
-        let installed_matches_old = match &snapshot {
-            Some(snapshot) => match backup::differences(self.layout, self.registry, snapshot) {
-                Ok(diffs) if diffs.is_empty() => Fact::Yes,
-                Ok(_) => Fact::No,
-                Err(_) => Fact::Unknown,
-            },
-            None => Fact::Unknown,
-        };
+        let installed_matches_old = self.ops.installed_matches_old(&journal);
         let installed_matches_new = match self.installed_version() {
             Ok(Some(version)) if version == journal.to_version => Fact::Yes,
             Ok(_) => Fact::No,
@@ -833,11 +916,6 @@ impl Engine<'_> {
         }
         Ok(Outcome::Failed(kind))
     }
-}
-
-pub fn snapshot_of(engine: &Engine<'_>, journal: &Journal) -> Option<Snapshot> {
-    let name = Engine::names(journal).ok()?;
-    backup::load(engine.layout, &name, &journal.tx_id).ok()
 }
 
 #[cfg(test)]
@@ -1194,9 +1272,11 @@ mod tests {
         fn engine(&mut self) -> Engine<'_> {
             Engine {
                 area: &self.area,
-                layout: &self.layout,
-                registry: &mut self.reg,
-                setup: &mut self.setup,
+                ops: Box::new(InnoOps {
+                    layout: &self.layout,
+                    registry: &mut self.reg,
+                    setup: &mut self.setup,
+                }),
                 auth: &mut self.auth,
                 host: &self.host,
                 launcher: &mut self.launcher,
@@ -1717,9 +1797,11 @@ mod tests {
                 let mut reg = fx.reg.clone();
                 let mut engine = Engine {
                     area: &fx.area,
-                    layout: &fx.layout,
-                    registry: &mut reg,
-                    setup: &mut fx.setup,
+                    ops: Box::new(InnoOps {
+                        layout: &fx.layout,
+                        registry: &mut reg,
+                        setup: &mut fx.setup,
+                    }),
                     auth: &mut fx.auth,
                     host: &host,
                     launcher: &mut fx.launcher,
