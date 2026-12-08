@@ -142,8 +142,10 @@ and is unchanged." with **Try again** and **Open release**. The late quit was vo
 ### Updates tab buttons
 
 The row is a `HorizontalLayout` whose width is divided equally among the visible buttons
-(`update-button-row.button-width`); a single button takes the whole row. Height 32, text,
-paddings, colours and the accent on **Update** are unchanged. Test
+(`update-button-row.button-width`); a single button takes the whole row. Height 32, text and paddings are unchanged. Final design (owner, after
+review of the three themes): the grey-blue accent fill of **Update** / **Try again** is removed, all
+update buttons use the standard AUM button style and theme tokens (`button-bg`, `input-border`,
+`text-primary`); `primary: true` is no longer used (the source guard asserts its absence). Test
 `update_actions_have_equal_widths_and_fill_the_row`: 4 languages x 3 themes x all 20 preview
 states, button height 32, equal widths, row filled (sum plus gaps = width of the row).
 Natively checked in the lab in the three themes (screenshots 10 to 16): Update and Open release
@@ -153,7 +155,7 @@ have equal width, Try again and Open release too.
 
 | Item | Result | Evidence |
 | --- | --- | --- |
-| Real notification about an available update | PASS | a real system banner "AUM update available / New version v0.5.1. Open Settings, About." appeared above the tray after the automatic check (`08`, cropped to the banner only; the full screen frames are private and not stored) |
+| Real notification about an available update | PASS | a real system banner "AUM update available / New version v0.5.1. Open Settings, Updates." appeared above the tray after the automatic check (`08`, re-taken after F-3; cropped to the banner only; the full screen frames are private and not stored) |
 | Tray menu item | PASS | context menu (WM_CONTEXTMENU to the tray window) shows **Update available v0.5.1** between Settings and Exit (`09`) |
 | Tray item opens the update | PASS | a real click on the item opened Settings on the **Updates** tab |
 | Visible installation progress | PASS | `Downloading 39% (3.2 of 8.3 MB)` with **Cancel**, three themes (`13`, `14`, `15`); Setup window as in N1 |
@@ -165,10 +167,10 @@ have equal width, Try again and Open release too.
 
 Screenshots: `docs/qa/f9-4d-followup/`.
 
-* **F-3 (P3, text, not changed).** The banner text says "Open Settings,
-  About" (all four languages, `update_ui.rs` `toast_body`), but the update controls are on the
-  **Updates** tab (the tray item opens it correctly). Out of scope for the owner's "change
-  nothing else"; record for F9.5/F9.8.
+* **F-3 (P3): FIXED.** The banner text pointed to "About" although the update controls are on the
+  **Updates** tab. The four texts (`update_ui.rs`, `toast_body`) now name the Updates tab:
+  uk "розділ «Оновлення»", en "Open Settings, Updates.", pl "sekcja „Aktualizacje”",
+  ru "раздел «Обновления»". Seen natively in the real banner (`08`).
 
 ### Still NOT TESTED (for F9.8 and the relevant stages)
 

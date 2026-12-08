@@ -2388,7 +2388,6 @@ export component SettingsWindow inherits Window {
                         if root.updates-ui-visible && root.update-primary-visible: update-primary-button := SettingsButton {
                             width: update-button-row.button-width;
                             text: root.update-primary-label;
-                            primary: true;
                             clicked => { root.update-now(); }
                         }
                         if root.updates-ui-visible && root.update-cancel-visible: update-cancel-button := SettingsButton {

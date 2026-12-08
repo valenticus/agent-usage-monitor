@@ -7406,14 +7406,14 @@ mod tests {
             "if root.updates-ui-visible && root.update-check-visible: update-check-button",
             "if root.updates-ui-visible && root.update-primary-visible: update-primary-button",
             "if root.updates-ui-visible && root.update-release-visible: update-release-button := SettingsButton",
-            // "Update" (and "Try again") is the one filled, primary action.
-            "primary: true;",
             "visible: root.updates-ui-visible && root.update-invitation-visible;",
             "visible: root.updates-ui-visible && !root.store-build && root.update-auto-visible;",
             "height: root.updates-ui-visible && root.update-buttons-present ? 32px : 0px;",
         ] {
             assert!(UI.contains(gated), "{gated}");
         }
+        // The update buttons use the standard AUM button style: no filled accent.
+        assert!(!UI.contains("primary: true;"));
         const MAIN: &str = include_str!("main.rs");
         assert!(MAIN.contains(
             "settings_window.set_updates_ui_visible(update_checker::APP_UPDATES_ENABLED);"
