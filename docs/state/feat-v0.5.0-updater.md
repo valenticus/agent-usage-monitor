@@ -167,6 +167,13 @@ Plan only, no code. Audit of `AgentUsageMonitor.iss` found: silent mode never wa
 - Plan: spikes S1-S5 (F9.5a), package + positive channel (F9.5b), strict ZIP reader and safe extraction (F9.5c), engine seam + rename-swap ops (F9.5d), adapter/helper/recovery (F9.5e), native QA (F9.5f); owner decisions DP-1..DP-8 (recommended: marker-based positive channel, in-tree strict reader instead of zip, helper target sidecar, rename-based backup in a hidden .aum-update, launch-flag carry).
 - Next: owner decisions on DP-1..DP-8, then F9.5a. Nothing else started.
 
+## F9.5a spikes S1-S5 done (docs/f9-5a-spike-results.md; awaiting owner approval of the results; F9.5b not started)
+- Owner decisions: DP-1, DP-3, DP-4, DP-7 approved; DP-2 after S3; DP-5 after S2; zip 7.3.0 not used; MSRV stays 1.85. Plan and DP list: docs/f9-5-portable-plan.md.
+- S1 PASS: a RUNNING EXE and bridge can be renamed handle-relatively, the new files renamed into place, rollback by renames works; replace-in-place and deleting a running image are denied; a file held without delete sharing fails before any change. S2 PARTIAL: plain, Cyrillic/space, long, OneDrive, subst supported; junction and UNC refused; removable, exFAT, network, symlink NOT TESTED (no administrator). S3: in-tree strict reader vs zip 9.9.0 compared on 34 fixtures and a 400k-mutant fuzz (recommendation C with five gates; fallback zip 9.9.0 plus a pre-validator, needs MSRV 1.89). S4: Compress-Archive output is plain and accepted by the strict reader unchanged. S5 PARTIAL: injected StorageFull cleans up; real disk-full NOT TESTED.
+- New findings: OneDrive online-only hashing took 174 s (time budget and retry needed); `plain_name` rejects a leading dot, so `_aum-update` (DP-7 refinement); `PinnedDir` needs `rename_to` and `remove_tree`; the `ChannelOps` seam touches eight Inno sites in `engine.rs`.
+- DP-6 (leftovers without a journal) and DP-8 (launch-flag carry) described with options; recommendations A and A.
+- Invariants unchanged: APP_UPDATES_ENABLED=false, installer adapter inactive, empty anchors, 0.4.1. PR #33 Draft.
+
 ## Decisions taken in F9.2 (for review)
 - `factory_defaults()` now sets the update choice on Windows as well; the old test "non-macOS factory defaults == default" became "differ only in the update choice". Other defaults are unchanged.
 - Notice-only channels (Homebrew, Unmanaged) with an unset choice get `Disabled` (no invitation, no network); only self-updating channels get `NeedsInvitation`. Closing the invitation without an answer will be stored as `Some(false)` (F9.7).
