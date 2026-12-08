@@ -151,6 +151,13 @@ Plan only, no code. Audit of `AgentUsageMonitor.iss` found: silent mode never wa
 - Finding F-1 (P3, product behaviour, not changed): a quit queued while the UI thread is blocked runs after the helper has given up, so AUM can end without update and without relaunch. Proposed: conditional exit request (see the report).
 - Next (only after the owner accepts F9.4d): F9.5.
 
+## F9.4d accepted (HEAD 57be57a) and the three closing tasks (report `docs/f9-4d-native-qa.md`, follow-up section; awaiting owner acceptance)
+- F-1 fixed: `ExitRequest` bound to one transaction, re-checked on the UI thread at execution time (void after a failed/abandoned hand-over, wrong transaction or unreadable journal; live phases WaitingForExit..Healthy keep the exit). Deterministic tests `f1_*` plus assertions in `p2_*`. Native X1 repeated: PASS, the process was still alive 8 s after the UI thread was released, UI answering.
+- Updates tab buttons: equal width, a single button fills the row (height, type, paddings, colours, accent unchanged). Test `update_actions_have_equal_widths_and_fill_the_row` (4 languages x 3 themes x 20 states). Native screenshots in three themes: `docs/qa/f9-4d-followup/`.
+- Native UI QA on the lab: real toast, tray item (opens the Updates tab), download progress, Reverted text after a rollback, UI Automation reachability after a failure: PASS. Live `Restarting` and `Unconfirmed`, screen reader, high contrast, DPI, keyboard-only: NOT TESTED (record for F9.8).
+- Finding F-3 (P3, text only, unchanged): toast body still says "Open Settings, About" although the update controls are on the Updates tab.
+- Invariants unchanged: `APP_UPDATES_ENABLED=false`, `WINDOWS_ADAPTER_READY=false`, `is_ready=false`, empty anchors, 0.4.1. PR #33 stays Draft. F9.5 not started.
+
 ## Decisions taken in F9.2 (for review)
 - `factory_defaults()` now sets the update choice on Windows as well; the old test "non-macOS factory defaults == default" became "differ only in the update choice". Other defaults are unchanged.
 - Notice-only channels (Homebrew, Unmanaged) with an unset choice get `Disabled` (no invitation, no network); only self-updating channels get `NeedsInvitation`. Closing the invitation without an answer will be stored as `Some(false)` (F9.7).

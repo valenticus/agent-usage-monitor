@@ -66,9 +66,7 @@ pub fn with_windows_staging(engine: CoreEngine) -> CoreEngine {
 /// to exit through `exit_app` once the helper has taken over. Not ready in
 /// this build (`adapter::WINDOWS_ADAPTER_READY`), and unavailable when this
 /// installation cannot be located.
-pub fn windows_installer_adapter(
-    exit_app: Box<dyn Fn() + Send + Sync>,
-) -> Arc<dyn InstallerAdapter> {
+pub fn windows_installer_adapter(exit_app: adapter::ExitApp) -> Arc<dyn InstallerAdapter> {
     match adapter::production_env(exit_app) {
         Some(env) => Arc::new(adapter::WindowsInstallerAdapter::production(env)),
         None => Arc::new(UnavailableInstaller),
@@ -89,7 +87,7 @@ pub fn recover_at_start(qa_isolated: bool, needs_recovery: bool) -> bool {
     if !startup::journal_present(&area) {
         return false;
     }
-    let Some(env) = adapter::production_env(Box::new(|| {})) else {
+    let Some(env) = adapter::production_env(Box::new(|_| {})) else {
         return false;
     };
     startup::recover_at_start(&env, needs_recovery, env!("CARGO_PKG_VERSION"))

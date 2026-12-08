@@ -99,7 +99,7 @@ design); the MSIX build; macOS. `is_ready` stays false until the owner decides.
 
 ## Findings
 
-* **F-1 (P3, not a blocker, product behaviour, not changed here).** In X1 the application
+* **F-1 (P3): FIXED in the follow-up below, native X1 repeated.** Original text: in X1 the application
   asks to exit through `slint::quit_event_loop` while its UI thread cannot process it.
   When the thread is released after the helper has already given up, the queued quit is
   executed (seen in the first X1 run: no lab process was left) and nothing relaunches the
@@ -112,6 +112,71 @@ design); the MSIX build; macOS. `is_ready` stays false until the owner decides.
 * **F-2 (harness).** In-process UI Automation crashes Windows PowerShell when the target exits
   during the call; solved by child processes. `GetClassNameW` needs `CharSet.Unicode`.
   Not product defects.
+
+## Follow-up after acceptance (F-1, button geometry, native UI QA)
+
+Same lab, rebuilt from the tree that contains the fixes (0.5.0 and 0.5.1). Scripts:
+`Run-NativeQa.ps1 -Scenarios x1` and the new `Run-UiQa.ps1 -Scenarios themes,toast,reverted`.
+
+### F-1 fix (P3): a late quit cannot close AUM after the helper gave up
+
+The exit request is now an `ExitRequest` bound to one transaction (`adapter.rs`). The adapter
+hands it out at the hand-over and cancels it itself when the wait fails. The closure that the
+UI queues onto the event loop re-checks `still_wanted()` **on the UI thread at execution
+time**: it is void when it was cancelled, when the journal is unreadable, belongs to another
+transaction or is in `Failed`/`RolledBack`/any phase before `WaitingForExit`. Only
+`WaitingForExit`, `Installing`, `Installed`, `RollingBack` and `Healthy` still want the exit
+(the race protection of F9.4c is unchanged: a healthy hand-over still ends the process).
+After `Healthy` the request is unconditional. Tests (deterministic, no timing):
+`f1_an_exit_request_is_void_for_every_outcome_that_is_not_a_success`,
+`f1_an_exit_request_belongs_to_one_transaction_and_to_the_live_phases`, plus assertions in the
+three `p2_*` tests (exit not honoured, helper died mid Setup, normal exit still wanted).
+
+**Native X1 repeated: PASS.** UI thread frozen right after the click (the process cannot exit),
+helper waited 61 s, journal `waitingforexit` -> `failed(prepare)`, whole install folder
+byte-identical, verdict recorded. After the UI thread was released (78.9 s) the same process
+(14020) was **still alive 8 s later**, exactly one application process, version 0.5.0, UI
+answering and showing "The update could not be installed. The previous version was restored
+and is unchanged." with **Try again** and **Open release**. The late quit was void.
+
+### Updates tab buttons
+
+The row is a `HorizontalLayout` whose width is divided equally among the visible buttons
+(`update-button-row.button-width`); a single button takes the whole row. Height 32, text,
+paddings, colours and the accent on **Update** are unchanged. Test
+`update_actions_have_equal_widths_and_fill_the_row`: 4 languages x 3 themes x all 20 preview
+states, button height 32, equal widths, row filled (sum plus gaps = width of the row).
+Natively checked in the lab in the three themes (screenshots 10 to 16): Update and Open release
+have equal width, Try again and Open release too.
+
+### Native UI QA
+
+| Item | Result | Evidence |
+| --- | --- | --- |
+| Real notification about an available update | PASS | a real system banner "AUM update available / New version v0.5.1. Open Settings, About." appeared above the tray after the automatic check (`08`, cropped to the banner only; the full screen frames are private and not stored) |
+| Tray menu item | PASS | context menu (WM_CONTEXTMENU to the tray window) shows **Update available v0.5.1** between Settings and Exit (`09`) |
+| Tray item opens the update | PASS | a real click on the item opened Settings on the **Updates** tab |
+| Visible installation progress | PASS | `Downloading 39% (3.2 of 8.3 MB)` with **Cancel**, three themes (`13`, `14`, `15`); Setup window as in N1 |
+| Reverted (interface text after a rollback) | PASS | lab lock scenario: after `rolled_back` the old version restarts and shows "The update could not be installed. The previous version was restored and is unchanged." with Try again / Open release (`16`) |
+| Accessibility after a failed update | PASS (UI Automation only) | the window and its buttons/texts are reachable through UI Automation after a failure (X1 and the rollback above); the buttons stay named and enabled. A real screen reader was **not** used |
+| Updates tab after the button fix, three themes | PASS | `10`, `11`, `12` (available), `13` to `15` (downloading) |
+| `Restarting` as live text | NOT TESTED | shown for a fraction of a second before the process exits; covered by the QA preview states and tests |
+| `Unconfirmed` as live text | NOT TESTED natively | needs a rollback that cannot be verified; covered by the `p2_*` integration tests and the preview states |
+
+Screenshots: `docs/qa/f9-4d-followup/`.
+
+* **F-3 (P3, text, not changed).** The banner text says "Open Settings,
+  About" (all four languages, `update_ui.rs` `toast_body`), but the update controls are on the
+  **Updates** tab (the tray item opens it correctly). Out of scope for the owner's "change
+  nothing else"; record for F9.5/F9.8.
+
+### Still NOT TESTED (for F9.8 and the relevant stages)
+
+Screen reader and high contrast; 125/150/200 % scaling; keyboard-only operation of the Updates
+tab; live `Restarting` and `Unconfirmed`; Defender/SmartScreen; OneDrive and non-ASCII
+profiles; power loss; Setup in other languages; real GitHub transport (TLS, redirect, proxy);
+real signing keys; MSIX; macOS. The toast depends on the user's Focus assist/notification
+settings and was observed on one machine.
 
 ## Regression test hardened (item 1)
 

@@ -22,7 +22,7 @@ use agent_usage_monitor_core::update::{
 };
 
 use super::adapter::{
-    AdapterEnv, RealClock, WINDOWS_ADAPTER_READY, WaitClock, WindowsInstallerAdapter,
+    AdapterEnv, ExitRequest, RealClock, WINDOWS_ADAPTER_READY, WaitClock, WindowsInstallerAdapter,
 };
 use super::authorizer::{ProductionAuthorizer, TrustCheck, bundle_names};
 use super::backup::{Faults, Layout};
@@ -266,6 +266,7 @@ struct Lab {
     switches: Arc<Switches>,
     spawned: Arc<Mutex<Vec<TxId>>>,
     install_returned: AtomicBool,
+    exit_requests: Arc<Mutex<Vec<ExitRequest>>>,
     exits: Arc<AtomicU32>,
     launches: Arc<AtomicU32>,
     staging: WindowsStaging,
@@ -331,6 +332,7 @@ impl Lab {
             switches: Arc::new(Switches::default()),
             spawned: Arc::new(Mutex::new(Vec::new())),
             install_returned: AtomicBool::new(false),
+            exit_requests: Arc::new(Mutex::new(Vec::new())),
             exits: Arc::new(AtomicU32::new(0)),
             launches: Arc::new(AtomicU32::new(0)),
         }
@@ -368,6 +370,7 @@ impl Lab {
         let update = self.update_dir().to_path_buf();
         let spawned = self.spawned.clone();
         let exits = self.exits.clone();
+        let exit_requests = self.exit_requests.clone();
         let running_for_exit = self.running.clone();
         let cannot_exit = self.switches.clone();
         let host_switches = self.switches.clone();
@@ -395,7 +398,8 @@ impl Lab {
                     Ok(())
                 })
             },
-            exit_app: Box::new(move || {
+            exit_app: Box::new(move |request| {
+                exit_requests.lock().unwrap().push(request);
                 exits.fetch_add(1, Ordering::SeqCst);
                 // The application exits: its single-instance mutex goes away.
                 if !cannot_exit.app_cannot_exit.load(Ordering::SeqCst) {
@@ -419,6 +423,15 @@ impl Lab {
 
     fn journal(&self) -> Journal {
         Journal::read(&self.area.journal_path()).unwrap().unwrap()
+    }
+
+    /// Forces the journal phase (a test stand-in for what a helper would have written).
+    fn set_phase_for_test(&self, phase: JournalPhase) {
+        let path = self.area.journal_path();
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        value["phase"] = serde_json::to_value(phase).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
     }
 
     fn phase(&self) -> JournalPhase {
@@ -1073,6 +1086,14 @@ fn p2_a_normal_exit_ends_in_the_helpers_confirmed_success() {
     assert_eq!(events.last(), Some(&InstallEvent::Restarting));
     assert_eq!(lab.phase(), JournalPhase::Healthy);
     assert!(lab.exits.load(Ordering::SeqCst) >= 2);
+    // F-1: a successful update keeps its exit requests alive (the old process must go).
+    assert!(
+        lab.exit_requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| r.still_wanted())
+    );
     lab.assert_new();
     assert!(took < Duration::from_secs(30), "{took:?}");
 }
@@ -1105,6 +1126,83 @@ fn p2_an_application_that_does_not_exit_ends_in_a_confirmed_reverted() {
         lab.staging.begin(&offer(), OLD).unwrap_err(),
         Failure::Blocked
     );
+    // F-1: the exit that was queued for the application that could not leave is
+    // void now. When its (blocked) UI thread finally runs it, nothing happens.
+    let requests = lab.exit_requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].tx_id(), &tx);
+    assert!(
+        !requests[0].still_wanted(),
+        "a late exit would close an application whose update was abandoned"
+    );
+}
+
+#[test]
+fn f1_an_exit_request_is_void_for_every_outcome_that_is_not_a_success() {
+    // Helper never ran (abandoned), restore declared broken (the helper that died mid-way is\n    // covered in its own test).
+    for case in ["never-ran", "broken"] {
+        let lab = Lab::new();
+        let tx = lab.stage();
+        let (result, _, _) = match case {
+            "never-ran" => lab.install_with_helper(quick(), |_| {}),
+            _ => lab.install_with_helper(quick(), |lab| {
+                std::fs::write(
+                    lab.update_dir()
+                        .join(format!("recovery-{}.json", tx.as_str())),
+                    serde_json::to_vec(&serde_json::json!({
+                        "tx_id": tx.as_str(),
+                        "restore_runs": 3,
+                        "installer_retry_used": true,
+                        "broken": true
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            }),
+        };
+        assert!(result.is_err(), "{case}: {result:?}");
+        let requests = lab.exit_requests.lock().unwrap();
+        assert!(
+            requests.iter().all(|request| !request.still_wanted()),
+            "{case}: a queued exit would still run"
+        );
+    }
+}
+
+#[test]
+fn f1_an_exit_request_belongs_to_one_transaction_and_to_the_live_phases() {
+    let lab = Lab::new();
+    let tx = lab.stage();
+    let path = lab.area.journal_path();
+    // A request for another transaction is never wanted, whatever the journal says.
+    let other = TxId::new("ffffffffffffffffffffffffffffffff").unwrap();
+    assert!(!ExitRequest::new(&other, path.clone()).still_wanted());
+    // For this transaction it is wanted only while the update is really under way.
+    let request = ExitRequest::new(&tx, path.clone());
+    assert!(!request.still_wanted(), "Verified: not handed over yet");
+    lab.set_phase_for_test(JournalPhase::WaitingForExit);
+    assert!(request.still_wanted());
+    // The helper gave up: the same journal call the real code uses.
+    let mut journal = Journal::read(&path).unwrap().unwrap();
+    journal
+        .fail(FailureKind::Prepare, super::host::unix_now())
+        .unwrap();
+    journal.write_atomic(&path).unwrap();
+    assert_eq!(lab.phase(), JournalPhase::Failed);
+    assert!(!request.still_wanted(), "the helper gave up");
+    // Cancelled by the adapter: void even while the journal still looks active.
+    let fresh = Lab::new();
+    let tx2 = fresh.stage();
+    fresh.set_phase_for_test(JournalPhase::WaitingForExit);
+    let live = ExitRequest::new(&tx2, fresh.area.journal_path());
+    assert!(live.still_wanted());
+    live.cancel();
+    assert!(!live.still_wanted());
+    // A missing journal never keeps a conditional request alive.
+    std::fs::remove_file(&path).unwrap();
+    assert!(!ExitRequest::new(&tx, path).still_wanted());
+    // After the new version is healthy the old process must go whatever the journal says.
+    assert!(ExitRequest::unconditional(&tx).still_wanted());
 }
 
 #[test]
@@ -1143,6 +1241,14 @@ fn p2_a_helper_that_dies_mid_setup_is_unconfirmed_and_blocks_a_second_update() {
     // The transaction is still active: no second update can begin ...
     assert_eq!(lab.phase(), JournalPhase::Installing);
     assert_eq!(lab.staging.begin(&offer(), OLD).unwrap_err(), Failure::Busy);
+    // F-1: the exit asked for in this attempt is void, a late UI thread does not run it.
+    assert!(
+        lab.exit_requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| !r.still_wanted())
+    );
     // ... until the next start recovers it and the files are exactly the old ones.
     assert_eq!(lab.restart_application(NEW), Startup::HandedOver);
     let (outcome, _) = lab.run_helper(vec![], Health::Immediately, Faults::none());

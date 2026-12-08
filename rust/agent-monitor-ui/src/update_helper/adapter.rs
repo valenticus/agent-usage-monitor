@@ -18,6 +18,7 @@
 //! in this build ([`WINDOWS_ADAPTER_READY`]), so the interface never offers it.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -44,6 +45,75 @@ pub type AuthorizerFactory =
     Box<dyn Fn(&Journal, Arc<Mutex<HeldInstaller>>) -> Box<dyn Authorizer> + Send + Sync>;
 pub type HelperSpawner = Box<dyn Fn(&TxId) -> Result<(), String> + Send + Sync>;
 
+/// The request to end the application, bound to ONE transaction (F-1).
+///
+/// The application executes it later, on its own UI thread, and that can be
+/// much later than the request (a blocked UI thread). By then the helper may
+/// have given up. [`ExitRequest::still_wanted`] is asked at that moment: the
+/// request is void once the adapter has ended the wait without success, once the
+/// journal no longer shows **this** transaction, and once it shows it ended
+/// (`Failed`, `RolledBack`). A late exit can therefore never close an
+/// application whose update was abandoned.
+#[derive(Clone)]
+pub struct ExitRequest {
+    tx_id: TxId,
+    wanted: Arc<AtomicBool>,
+    /// `None`: the new version is already healthy, the old process must go
+    /// whatever the journal says (it may be cleaned up).
+    journal: Option<PathBuf>,
+}
+
+impl ExitRequest {
+    pub fn new(tx_id: &TxId, journal: PathBuf) -> Self {
+        ExitRequest {
+            tx_id: tx_id.clone(),
+            wanted: Arc::new(AtomicBool::new(true)),
+            journal: Some(journal),
+        }
+    }
+
+    /// Asked again after the helper reported the new version healthy.
+    pub fn unconditional(tx_id: &TxId) -> Self {
+        ExitRequest {
+            tx_id: tx_id.clone(),
+            wanted: Arc::new(AtomicBool::new(true)),
+            journal: None,
+        }
+    }
+
+    pub fn tx_id(&self) -> &TxId {
+        &self.tx_id
+    }
+
+    /// The adapter calls this before it returns anything but success.
+    pub fn cancel(&self) {
+        self.wanted.store(false, Ordering::SeqCst);
+    }
+
+    /// True only while this request still belongs to a live transaction.
+    pub fn still_wanted(&self) -> bool {
+        if !self.wanted.load(Ordering::SeqCst) {
+            return false;
+        }
+        let Some(path) = &self.journal else {
+            return true;
+        };
+        match Journal::read(path) {
+            Ok(Some(journal)) if journal.tx_id == self.tx_id => matches!(
+                journal.phase,
+                JournalPhase::WaitingForExit
+                    | JournalPhase::Installing
+                    | JournalPhase::Installed
+                    | JournalPhase::RollingBack
+                    | JournalPhase::Healthy
+            ),
+            _ => false,
+        }
+    }
+}
+
+pub type ExitApp = Box<dyn Fn(ExitRequest) + Send + Sync>;
+
 /// Everything the application side needs from its environment, so the same
 /// code runs against the real machine and against an isolated test tree.
 pub struct AdapterEnv {
@@ -56,7 +126,7 @@ pub struct AdapterEnv {
     /// Starts the helper process for a transaction (detached from this process).
     pub spawn_helper: HelperSpawner,
     /// Asks the application to exit cleanly.
-    pub exit_app: Box<dyn Fn() + Send + Sync>,
+    pub exit_app: ExitApp,
     /// Failure injection for tests; the production value injects nothing.
     pub faults: Box<dyn Fn() -> Faults + Send + Sync>,
     /// How long `install` waits for the helper's verdict after asking the
@@ -155,11 +225,18 @@ impl InstallerAdapter for WindowsInstallerAdapter {
             return Err(InstallError::Reverted);
         }
         events(InstallEvent::Restarting);
-        (self.env.exit_app)();
-        match &self.env.wait {
+        let exit = ExitRequest::new(&tx, self.env.area.journal_path());
+        (self.env.exit_app)(exit.clone());
+        let result = match &self.env.wait {
             Some(policy) => self.await_result(&tx, policy),
             None => Ok(()),
+        };
+        if result.is_err() {
+            // The update did not happen: a queued exit must not close the
+            // application any more (F-1).
+            exit.cancel();
         }
+        result
     }
 }
 
@@ -244,7 +321,7 @@ impl WindowsInstallerAdapter {
             match journal {
                 Some(journal) if journal.tx_id == *tx => match journal.phase {
                     JournalPhase::Healthy => {
-                        (self.env.exit_app)();
+                        (self.env.exit_app)(ExitRequest::unconditional(tx));
                         return Ok(());
                     }
                     JournalPhase::RolledBack | JournalPhase::Failed => {
@@ -326,7 +403,7 @@ impl WindowsInstallerAdapter {
 
 /// The real environment, or `None` when this installation cannot be located
 /// (no `InstallLocation`): the adapter is then simply not offered.
-pub fn production_env(exit_app: Box<dyn Fn() + Send + Sync>) -> Option<AdapterEnv> {
+pub fn production_env(exit_app: ExitApp) -> Option<AdapterEnv> {
     let root = crate::settings::settings_directory()?;
     let update_dir = root.join(super::lock::UPDATE_DIR);
     let registry = super::registry::CurrentUserRegistry;

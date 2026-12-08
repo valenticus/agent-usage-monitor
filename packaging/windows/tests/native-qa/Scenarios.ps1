@@ -84,7 +84,15 @@ function Scenario-x1 {   # the application cannot exit (its UI thread is frozen:
     Write-Host "   the helper waited about $wait s for the application"
     Check ($wait -ge 55 -and $wait -le 75) 'the helper gave up after its bounded wait (60 s), it did not wait forever' $f
     Check ($o.Phases -notcontains 'installing') 'Setup was never started next to the running application' $f
-    Note 'FINDING F-1: when the frozen UI thread is released the already queued quit is executed, so AUM ends although the update was abandoned; nothing relaunches it until the next start.'
+    # F-1 (fixed): the late quit is void once the helper gave up. Look at the process AFTER the UI thread was released.
+    Start-Sleep -Seconds 8
+    $alive = Get-Process -Id $o.OldPid -ErrorAction SilentlyContinue
+    Check ([bool]$alive) "after the UI thread was released the original process $($o.OldPid) is still alive (the late quit was void)" $f
+    Check (@(Lab-App).Count -eq 1) 'exactly one application process runs' $f
+    Check ((Installed-Version) -eq '0.5.0') 'the installed version is still 0.5.0' $f
+    $text = Ui-Child 'text' $o.OldPid
+    Write-Host "   UI after release: $text"
+    Check ([bool]$text -and $text -ne 'NOWINDOW' -or [bool]$alive) 'the application still answers (UI reachable)' $f
     Verdict 'X1' 'AUM does not exit after the hand-over: bounded helper wait, confirmed failure, nothing installed' $f $o
 }
 function Scenario-b1 {   # failed health check

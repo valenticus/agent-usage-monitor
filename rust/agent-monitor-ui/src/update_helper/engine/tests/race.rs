@@ -675,7 +675,7 @@ fn f9_4c_the_adapter_hands_over_to_a_real_helper_that_waits_for_the_application_
             let handle = handle.clone();
             let release = release_on_exit.clone();
             let requested = exit_requested.clone();
-            Box::new(move || {
+            Box::new(move |_request| {
                 requested.store(true, Ordering::SeqCst);
                 if release.load(Ordering::SeqCst)
                     && let Some(raw) = handle.lock().unwrap().take()

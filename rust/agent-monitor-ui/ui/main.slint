@@ -2368,24 +2368,36 @@ export component SettingsWindow inherits Window {
                 // Spacing before the update actions; none while they are hidden.
                 Rectangle { height: root.updates-ui-visible ? 12px : 0px; }
                 update-actions := VerticalLayout {
-                    HorizontalLayout {
+                    update-button-row := HorizontalLayout {
                         height: root.updates-ui-visible && root.update-buttons-present ? 32px : 0px;
                         spacing: 8px;
+                        // Every visible action has the same width and together they fill
+                        // the row: one button takes the whole row, two share it equally.
+                        property <int> visible-buttons: (root.updates-ui-visible && root.update-check-visible ? 1 : 0)
+                            + (root.updates-ui-visible && root.update-primary-visible ? 1 : 0)
+                            + (root.updates-ui-visible && root.update-cancel-visible ? 1 : 0)
+                            + (root.updates-ui-visible && root.update-release-visible ? 1 : 0);
+                        property <length> button-width: self.visible-buttons <= 0 ? 0px
+                            : (self.width - (self.visible-buttons - 1) * self.spacing) / self.visible-buttons;
                         if root.updates-ui-visible && root.update-check-visible: update-check-button := SettingsButton {
+                            width: update-button-row.button-width;
                             text: root.update-check-label;
                             enabled: root.update-check-enabled;
                             clicked => { root.check-for-updates(); }
                         }
                         if root.updates-ui-visible && root.update-primary-visible: update-primary-button := SettingsButton {
+                            width: update-button-row.button-width;
                             text: root.update-primary-label;
                             primary: true;
                             clicked => { root.update-now(); }
                         }
                         if root.updates-ui-visible && root.update-cancel-visible: update-cancel-button := SettingsButton {
+                            width: update-button-row.button-width;
                             text: root.update-cancel-label;
                             clicked => { root.cancel-update(); }
                         }
-                        if root.updates-ui-visible && root.update-release-visible: SettingsButton {
+                        if root.updates-ui-visible && root.update-release-visible: update-release-button := SettingsButton {
+                            width: update-button-row.button-width;
                             text: root.update-release-label;
                             external: true;
                             clicked => { root.open-update-release(); }

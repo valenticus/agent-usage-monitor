@@ -5755,8 +5755,14 @@ fn start_update_service(wiring: UpdateWiring, window: &SettingsWindow) -> Option
             if channel == agent_usage_monitor_core::update::Channel::WindowsInstaller {
                 (
                     update_helper::with_windows_staging(engine),
-                    update_helper::windows_installer_adapter(Box::new(|| {
-                        let _ = slint::quit_event_loop();
+                    // The exit is executed on the UI thread, which may be late: it is
+                    // asked again there whether this transaction still wants it (F-1).
+                    update_helper::windows_installer_adapter(Box::new(|request| {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if request.still_wanted() {
+                                let _ = slint::quit_event_loop();
+                            }
+                        });
                     })),
                 )
             } else {
@@ -7399,7 +7405,7 @@ mod tests {
         for gated in [
             "if root.updates-ui-visible && root.update-check-visible: update-check-button",
             "if root.updates-ui-visible && root.update-primary-visible: update-primary-button",
-            "if root.updates-ui-visible && root.update-release-visible: SettingsButton",
+            "if root.updates-ui-visible && root.update-release-visible: update-release-button := SettingsButton",
             // "Update" (and "Try again") is the one filled, primary action.
             "primary: true;",
             "visible: root.updates-ui-visible && root.update-invitation-visible;",
@@ -9015,6 +9021,89 @@ mod tests {
             .count();
     }
 
+    /// The actions of the Updates tab share one geometry: the visible buttons have
+    /// the same width and together fill the row (one button takes the whole row),
+    /// keep the approved height, and "Update" stays the accent button. Every state,
+    /// 4 languages, 3 themes.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn update_actions_have_equal_widths_and_fill_the_row() {
+        use i_slint_backend_testing::ElementHandle;
+        i_slint_backend_testing::init_no_event_loop();
+        const IDS: [&str; 4] = [
+            "SettingsWindow::update-check-button",
+            "SettingsWindow::update-primary-button",
+            "SettingsWindow::update-cancel-button",
+            "SettingsWindow::update-release-button",
+        ];
+        let mut two_button_states = 0;
+        for locale in [Locale::Uk, Locale::En, Locale::Pl, Locale::Ru] {
+            for theme_kind in 0..=2 {
+                let window = SettingsWindow::new().unwrap();
+                window
+                    .window()
+                    .set_size(slint::LogicalSize::new(window.get_default_width(), 748.0));
+                update_settings_window(
+                    &window,
+                    &AppSettings::default(),
+                    locale,
+                    false,
+                    &adapter::UiSnapshot::unavailable(),
+                    now_unix(),
+                );
+                window.set_theme_kind(theme_kind);
+                window.invoke_apply_theme_palette();
+                for status in AboutPreviewStatus::ALL {
+                    apply_preview(&window, locale, Distribution::GitHubInstaller, status);
+                    fit_window_to_content(&window);
+                    window.invoke_select_settings_tab(3);
+                    settle_layout(&window);
+                    let context = format!("{locale:?}/theme {theme_kind}/{}", status.name());
+                    let row = ElementHandle::find_by_element_id(
+                        &window,
+                        "SettingsWindow::update-distribution-label",
+                    )
+                    .next()
+                    .map(|label| label.size().width)
+                    .unwrap_or(0.0);
+                    let mut widths = Vec::new();
+                    for id in IDS {
+                        for button in ElementHandle::find_by_element_id(&window, id) {
+                            if button.computed_opacity() <= 0.0 || button.size().width <= 0.0 {
+                                continue;
+                            }
+                            assert!(
+                                (button.size().height - 32.0).abs() < 0.5,
+                                "{context}: {id} height {} is not the approved 32",
+                                button.size().height
+                            );
+                            widths.push(button.size().width);
+                        }
+                    }
+                    if widths.is_empty() {
+                        continue;
+                    }
+                    let first = widths[0];
+                    assert!(
+                        widths.iter().all(|w| (w - first).abs() < 0.75),
+                        "{context}: unequal button widths {widths:?}"
+                    );
+                    let filled = widths.iter().sum::<f32>() + 8.0 * (widths.len() as f32 - 1.0);
+                    assert!(
+                        (filled - row).abs() < 1.0,
+                        "{context}: buttons {widths:?} do not fill the row {row}"
+                    );
+                    if widths.len() >= 2 {
+                        two_button_states += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            two_button_states > 0,
+            "no state showed two buttons, the test would prove nothing"
+        );
+    }
     /// The mandatory no-scroll gate: every update state, on every tab, in
     /// every language and channel, fits the window that Settings sizes from
     /// its own content, with no vertical scroll extent and no clipped status.
