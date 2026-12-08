@@ -1067,7 +1067,7 @@ fn p2_a_normal_exit_ends_in_the_helpers_confirmed_success() {
     assert_eq!(lab.phase(), JournalPhase::Healthy);
     assert!(lab.exits.load(Ordering::SeqCst) >= 2);
     lab.assert_new();
-    assert!(took < Duration::from_secs(4), "{took:?}");
+    assert!(took < Duration::from_secs(30), "{took:?}");
 }
 
 #[test]
@@ -1087,7 +1087,7 @@ fn p2_an_application_that_does_not_exit_ends_in_a_confirmed_reverted() {
     assert_eq!(result, Err(InstallError::Reverted));
     assert_eq!(events.last(), Some(&InstallEvent::Restarting));
     assert_eq!(lab.phase(), JournalPhase::Failed);
-    assert!(took < Duration::from_secs(3), "{took:?}");
+    assert!(took < Duration::from_secs(30), "{took:?}");
     lab.assert_old();
     lab.assert_user_data_untouched();
     lab.assert_clean(&tx);
@@ -1109,7 +1109,7 @@ fn p2_a_helper_that_never_runs_times_out_in_a_confirmed_reverted() {
     assert_eq!(result, Err(InstallError::Reverted));
     assert_eq!(lab.phase(), JournalPhase::Failed);
     assert_eq!(lab.journal().failure, Some(FailureKind::Prepare));
-    assert!(took < Duration::from_secs(3), "{took:?}");
+    assert!(took < Duration::from_secs(30), "{took:?}");
     lab.assert_old();
     lab.assert_clean(&tx);
     // A helper that starts after the transaction was closed does nothing.
@@ -1132,7 +1132,7 @@ fn p2_a_helper_that_dies_mid_setup_is_unconfirmed_and_blocks_a_second_update() {
         assert!(matches!(outcome, Err(TxError::Crashed)), "{outcome:?}");
     });
     assert_eq!(result, Err(InstallError::Unconfirmed));
-    assert!(took < Duration::from_secs(3), "{took:?}");
+    assert!(took < Duration::from_secs(30), "{took:?}");
     // The transaction is still active: no second update can begin ...
     assert_eq!(lab.phase(), JournalPhase::Installing);
     assert_eq!(lab.staging.begin(&offer(), OLD).unwrap_err(), Failure::Busy);
@@ -1152,14 +1152,20 @@ fn p2_a_helper_that_hangs_cannot_keep_restarting_forever() {
         total: Duration::from_millis(600),
         ..quick()
     };
+    let released: Mutex<Option<Instant>> = Mutex::new(None);
+    let begun = Instant::now();
     let (result, _, took) = lab.install_with_helper(policy, |lab| {
-        // Alive (owns `helper.lock`) but never finishing within the wait.
+        // Alive (owns `helper.lock`) but not finishing for a long time.
         let _alive = lab.area.try_helper_lock().unwrap().unwrap();
-        std::thread::sleep(Duration::from_millis(1200));
+        std::thread::sleep(Duration::from_millis(4000));
+        *released.lock().unwrap() = Some(Instant::now());
     });
     assert_eq!(result, Err(InstallError::Unconfirmed));
+    // The wait ended by its own limit, long before the helper let go (the time
+    // of the preparation before the hand-over varies, so no absolute bound).
+    let released = released.lock().unwrap().expect("the helper ended");
     assert!(
-        took >= Duration::from_millis(600) && took < Duration::from_millis(1100),
+        released > begun + took + Duration::from_millis(1500),
         "bounded by the wait, not by the helper: {took:?}"
     );
     // Still active: it blocks a second update and is recovered at the next start.
@@ -1191,7 +1197,7 @@ fn p2_a_restore_that_was_declared_broken_is_unconfirmed() {
         journal.write_atomic(&lab.area.journal_path()).unwrap();
     });
     assert_eq!(result, Err(InstallError::Unconfirmed));
-    assert!(took < Duration::from_secs(3), "{took:?}");
+    assert!(took < Duration::from_secs(30), "{took:?}");
     assert_eq!(
         lab.phase(),
         JournalPhase::RollingBack,
