@@ -160,6 +160,28 @@ fn recovery_file(tx_id: &TxId) -> String {
     format!("recovery-{}.json", tx_id.as_str())
 }
 
+/// True when this transaction was declared broken by an earlier recovery
+/// (nothing more is touched automatically). Unreadable state counts as broken.
+pub fn recovery_marked_broken(area: &UpdateArea, tx_id: &TxId) -> bool {
+    let Ok(dir) = PinnedDir::open(area.root()) else {
+        return false;
+    };
+    let name = recovery_file(tx_id);
+    if !dir.exists(&name).unwrap_or(false) {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    let read = dir.open_read(&name).ok().map(|file| {
+        std::io::Read::read_to_end(&mut std::io::Read::take(file, 16 * 1024), &mut bytes)
+    });
+    match read {
+        Some(Ok(_)) => serde_json::from_slice::<RecoveryState>(&bytes)
+            .map(|state| state.broken)
+            .unwrap_or(true),
+        _ => true,
+    }
+}
+
 pub struct Engine<'a> {
     pub area: &'a UpdateArea,
     pub layout: &'a Layout,
@@ -207,6 +229,17 @@ pub fn report_health_in(area: &UpdateArea, running_version: &str) -> Result<bool
     let bytes = serde_json::to_vec(&report).map_err(|_| TxError::Broken)?;
     dir.write_atomic(&health_file(&journal.tx_id), &bytes)
         .map_err(BackupError::from)?;
+    // A live helper ends the transaction. When it died (killed, crashed), the
+    // application that is verifiably up does it, so the update is not left
+    // "installed" forever.
+    if matches!(area.helper_alive(), Ok(false)) {
+        let mut journal = journal;
+        journal.advance(JournalPhase::Healthy, super::host::unix_now())?;
+        journal.write_atomic(&area.journal_path())?;
+        drop(lock);
+        super::staging::cleanup_transaction(area.root(), &journal);
+        return Ok(true);
+    }
     drop(lock);
     Ok(true)
 }
@@ -366,7 +399,33 @@ impl Engine<'_> {
         match journal.phase {
             JournalPhase::WaitingForExit => {}
             JournalPhase::Installing | JournalPhase::Installed | JournalPhase::RollingBack => {
-                return self.recover_journal(journal);
+                // A previous helper died. The application that noticed it
+                // (and handed the recovery over) has to be gone first: the
+                // files cannot be restored under a running executable.
+                self.wait_for_exit()?;
+                let outcome = self.recover_journal(journal)?;
+                match outcome {
+                    // The application was closed for this: the old version comes back.
+                    Outcome::RolledBack => {
+                        let _ = self.launcher.launch();
+                    }
+                    // Installed and still inside its health window, but nobody is
+                    // waiting for the report any more: start it and wait.
+                    Outcome::AwaitHealth => {
+                        if let Some(mut fresh) = self.load()? {
+                            // The install finished before it could be recorded.
+                            if fresh.phase == JournalPhase::Installing {
+                                fresh.advance(JournalPhase::Installed, self.host.now_unix())?;
+                                self.save(&fresh)?;
+                            }
+                            if fresh.phase == JournalPhase::Installed {
+                                return self.after_install(fresh);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                return Ok(outcome);
             }
             phase => return Err(TxError::WrongPhase(phase)),
         }
@@ -408,6 +467,18 @@ impl Engine<'_> {
         // A non-zero exit, a killed installer or a wrong version: the state may
         // be mixed, so the files are restored from the backup.
         self.rollback(journal, FailureKind::Install)
+    }
+
+    /// Waits (bounded) until the application's single-instance mutex is gone.
+    fn wait_for_exit(&mut self) -> Result<(), TxError> {
+        let started = std::time::Instant::now();
+        while self.host.aum_running() {
+            if started.elapsed() >= EXIT_WAIT {
+                return Err(TxError::AumStillRunning);
+            }
+            self.host.sleep(EXIT_POLL);
+        }
+        Ok(())
     }
 
     /// The new version is installed: start it and wait (bounded) for its health
@@ -662,6 +733,15 @@ impl Engine<'_> {
     fn recover_journal(&mut self, journal: Journal) -> Result<Outcome, TxError> {
         if journal.phase.is_terminal() && journal.phase != JournalPhase::Healthy {
             return Ok(Outcome::Nothing);
+        }
+        // Before the backup exists nothing of the installation has been touched
+        // by this transaction (the staging folder is the only thing it wrote):
+        // there is nothing to compare with or to restore.
+        if matches!(
+            journal.phase,
+            JournalPhase::Downloading | JournalPhase::Verified
+        ) {
+            return self.discard(journal);
         }
         let name = Self::names(&journal).ok();
         let snapshot = name
@@ -1827,12 +1907,42 @@ mod tests {
             !report_health_in(&area, "0.4.9").unwrap(),
             "another version"
         );
+        // A live helper owns `helper.lock`: it, not the application, ends the transaction.
+        let helper = area.try_helper_lock().unwrap().unwrap();
         assert!(report_health_in(&area, NEW).unwrap());
         assert!(
             fx.layout
                 .update_dir
                 .join(health_file(&journal.tx_id))
                 .is_file()
+        );
+        assert_eq!(fx.phase(), JournalPhase::Installed);
+        drop(helper);
+    }
+
+    #[test]
+    fn f9_4c_without_a_live_helper_the_healthy_application_ends_the_transaction() {
+        let mut fx = Fx::new(vec![Act::Install]);
+        fx.ready();
+        let area = fx.area.clone();
+        let mut journal = Journal::read(&area.journal_path()).unwrap().unwrap();
+        journal.advance(JournalPhase::Installing, NOW).unwrap();
+        journal.advance(JournalPhase::Installed, NOW).unwrap();
+        journal.write_atomic(&area.journal_path()).unwrap();
+        // The helper died after Setup: nobody owns `helper.lock`.
+        assert!(report_health_in(&area, NEW).unwrap());
+        assert_eq!(fx.phase(), JournalPhase::Healthy);
+        assert!(
+            !fx.layout
+                .update_dir
+                .join(health_file(&journal.tx_id))
+                .exists(),
+            "the marker is cleaned up"
+        );
+        let backup = Engine::names(&journal).unwrap();
+        assert!(
+            !fx.layout.update_dir.join(backup.as_str()).exists(),
+            "the backup is removed"
         );
     }
 

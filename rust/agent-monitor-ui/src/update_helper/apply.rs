@@ -68,6 +68,79 @@ fn start_menu_programs() -> Option<PathBuf> {
     )
 }
 
+/// The layout of the installation named by the Inno uninstall key
+/// (`InstallLocation`) and the path of its application executable.
+pub fn installed_layout(registry: &dyn Registry, update_dir: &Path) -> Option<(Layout, PathBuf)> {
+    let location = registry
+        .read_value(UNINSTALL_KEY, "InstallLocation")
+        .ok()??
+        .as_text()?;
+    let app_dir = PathBuf::from(location.trim_end_matches('\\'));
+    let installed_exe = app_dir.join(APP_EXE);
+    let layout = production_layout(app_dir, update_dir.to_path_buf(), start_menu_programs()?);
+    Some((layout, installed_exe))
+}
+
+/// The fresh-authorization gate of one transaction, built from what is on disk.
+pub fn production_authorizer(
+    journal: &Journal,
+    update_dir: &Path,
+    installed_exe: &Path,
+    held: Arc<Mutex<HeldInstaller>>,
+) -> Option<ProductionAuthorizer> {
+    let staged = expected_staged_name(journal.channel, &journal.to_version, &journal.tx_id).ok()?;
+    let staging = PinnedDir::open(&update_dir.join(super::staging::STAGING_DIR)).ok()?;
+    Some(ProductionAuthorizer {
+        expected_channel: journal.channel,
+        installed_exe: installed_exe.to_path_buf(),
+        detect: Box::new(crate::update_channel::detect_installed),
+        installer: held,
+        trust: Box::new(CoreTrust {
+            anchors: TrustAnchors::production(),
+            trust_dir: update_dir.join("trust"),
+            staging,
+            staged_name: staged.as_str().to_string(),
+            installed_version: journal.from_version.clone(),
+            target_version: journal.to_version.clone(),
+            clock: Box::new(SystemClock::new()),
+        }),
+    })
+}
+
+/// Starts the helper for `tx` from a verified copy of this executable in the
+/// update folder, detached from this process (it survives this process's exit
+/// and is not part of any job this process runs in).
+pub fn spawn_helper(update_dir: &Path, tx_id: &TxId) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    let copy = prepare_helper_copy(update_dir, tx_id)?;
+    let mut command = std::process::Command::new(&copy);
+    command
+        .arg("--apply-update")
+        .arg("--tx")
+        .arg(tx_id.as_str())
+        .current_dir(update_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // Breaking away is only allowed when the job permits it; try without it
+    // when it does not (the helper then simply stays in the parent's job).
+    let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+    match command
+        .creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB)
+        .spawn()
+    {
+        Ok(_) => Ok(()),
+        Err(_) => command
+            .creation_flags(flags)
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| error.to_string()),
+    }
+}
+
 pub fn parse_transaction(args: &[String]) -> Option<TxId> {
     let position = args.iter().position(|arg| arg == "--tx")?;
     TxId::new(args.get(position + 1)?).ok()
@@ -183,34 +256,14 @@ fn run_transaction(tx_id: &TxId) -> Option<i32> {
         return None;
     }
     let mut registry = CurrentUserRegistry;
-    let location = registry
-        .read_value(UNINSTALL_KEY, "InstallLocation")
-        .ok()??
-        .as_text()?;
-    let app_dir = PathBuf::from(location.trim_end_matches('\\'));
-    let layout = production_layout(app_dir.clone(), update_dir.clone(), start_menu_programs()?);
-    let installed_exe = app_dir.join(APP_EXE);
+    let (layout, installed_exe) = installed_layout(&registry, &update_dir)?;
 
     let staged = expected_staged_name(journal.channel, &journal.to_version, tx_id).ok()?;
-    let staging = PinnedDir::open(&update_dir.join("staging")).ok()?;
+    let staging = PinnedDir::open(&update_dir.join(super::staging::STAGING_DIR)).ok()?;
     let held = Arc::new(Mutex::new(
         HeldInstaller::open(&staging, staged.as_str()).ok()?,
     ));
-    let mut auth = ProductionAuthorizer {
-        expected_channel: journal.channel,
-        installed_exe: installed_exe.clone(),
-        detect: Box::new(crate::update_channel::detect_installed),
-        installer: held.clone(),
-        trust: Box::new(CoreTrust {
-            anchors: TrustAnchors::production(),
-            trust_dir: update_dir.join("trust"),
-            staging: staging.try_clone().ok()?,
-            staged_name: staged.as_str().to_string(),
-            installed_version: journal.from_version.clone(),
-            target_version: journal.to_version.clone(),
-            clock: Box::new(SystemClock::new()),
-        }),
-    };
+    let mut auth = production_authorizer(&journal, &update_dir, &installed_exe, held.clone())?;
     let mut setup = InnoSetupRunner::new(
         held,
         update_dir.join(format!("setup-{}.log", tx_id.as_str())),

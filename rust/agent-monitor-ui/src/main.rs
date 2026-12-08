@@ -1656,6 +1656,8 @@ fn main() -> Result<(), slint::PlatformError> {
         return Ok(());
     }
     #[cfg(windows)]
+    let update_needs_recovery = update_gate.needs_recovery();
+    #[cfg(windows)]
     let _instance_guard = match SingleInstance::acquire(qa_isolated) {
         Ok(Some(guard)) => {
             update_gate.release();
@@ -1667,6 +1669,13 @@ fn main() -> Result<(), slint::PlatformError> {
             return Ok(());
         }
     };
+    // An update transaction an earlier run left unfinished: close it, or hand
+    // it to a helper and exit (files cannot be restored under a running exe).
+    // Without a journal this does nothing.
+    #[cfg(windows)]
+    if update_helper::recover_at_start(qa_isolated, update_needs_recovery) {
+        return Ok(());
+    }
     // App identity for toasts (sender name + static AUM icon); per-user only.
     #[cfg(windows)]
     if !qa_isolated && let Err(error) = notifications::register_identity() {
@@ -5738,9 +5747,26 @@ fn start_update_service(wiring: UpdateWiring, window: &SettingsWindow) -> Option
             env!("CARGO_PKG_VERSION"),
         )
         .ok()?;
+        // The Windows installer channel stages the package under the
+        // transaction journal and installs through the helper (F9.4c); every
+        // other channel keeps `UnavailableInstaller`. Not ready in this build.
+        #[cfg(windows)]
+        let (engine, installer): (CoreEngine, Arc<dyn update_service::InstallerAdapter>) =
+            if channel == agent_usage_monitor_core::update::Channel::WindowsInstaller {
+                (
+                    update_helper::with_windows_staging(engine),
+                    update_helper::windows_installer_adapter(Box::new(|| {
+                        let _ = slint::quit_event_loop();
+                    })),
+                )
+            } else {
+                (engine, Arc::new(UnavailableInstaller))
+            };
+        #[cfg(not(windows))]
+        let installer: Arc<dyn update_service::InstallerAdapter> = Arc::new(UnavailableInstaller);
         let controller = Arc::new(update_service::Controller::new(
             Arc::new(engine),
-            Arc::new(UnavailableInstaller),
+            installer,
             NotifiedStore::open(&dir),
         ));
         if let Ok(mut ui) = UPDATE_UI.lock() {
@@ -5753,6 +5779,22 @@ fn start_update_service(wiring: UpdateWiring, window: &SettingsWindow) -> Option
             controller,
             notifier: wiring.notifier.clone(),
         };
+        // How the last update ended, when it ended badly and the user has not
+        // been told: the previous version is confirmed (`Reverted`) or not
+        // (`Unconfirmed`).
+        #[cfg(windows)]
+        if let Some(failure) = update_helper::take_unreported_outcome() {
+            let context = context.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                apply_update_event(
+                    update_service::Event::Phase(update_service::Phase::Failed {
+                        stage: update_service::Stage::Install,
+                        failure,
+                    }),
+                    &context,
+                )
+            });
+        }
         window.on_check_for_updates({
             let context = context.clone();
             move || {

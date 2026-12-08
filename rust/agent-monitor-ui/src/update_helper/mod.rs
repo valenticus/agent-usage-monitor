@@ -6,6 +6,7 @@
 //! changes. The real Setup runner, health report and relaunch are F9.4b.
 #![allow(dead_code)]
 
+pub mod adapter;
 pub mod apply;
 pub mod authorizer;
 pub mod backup;
@@ -15,6 +16,15 @@ pub mod host;
 pub mod lock;
 pub mod registry;
 pub mod setup_runner;
+pub mod staging;
+pub mod startup;
+
+#[cfg(test)]
+mod integration;
+
+use std::sync::Arc;
+
+use crate::update_service::{CoreEngine, Failure, InstallerAdapter, UnavailableInstaller};
 
 /// True for symlinks and junctions (reparse points).
 pub(crate) fn is_link(metadata: &std::fs::Metadata) -> bool {
@@ -40,15 +50,78 @@ pub fn report_health_if_pending(qa_isolated: bool) {
     let _ = engine::report_health_in(&area, env!("CARGO_PKG_VERSION"));
 }
 
+/// Wires the Windows installer channel into the update engine: the package is
+/// staged under the transaction journal's name together with its signed
+/// documents. `None` outside the confirmed Windows installer channel.
+pub fn with_windows_staging(engine: CoreEngine) -> CoreEngine {
+    match crate::settings::settings_directory() {
+        Some(root) => engine.with_staging(Arc::new(staging::WindowsStaging::new(
+            lock::UpdateArea::new(root.join(lock::UPDATE_DIR)),
+        ))),
+        None => engine,
+    }
+}
+
+/// The installer adapter of the running application. It asks the application
+/// to exit through `exit_app` once the helper has taken over. Not ready in
+/// this build (`adapter::WINDOWS_ADAPTER_READY`), and unavailable when this
+/// installation cannot be located.
+pub fn windows_installer_adapter(
+    exit_app: Box<dyn Fn() + Send + Sync>,
+) -> Arc<dyn InstallerAdapter> {
+    match adapter::production_env(exit_app) {
+        Some(env) => Arc::new(adapter::WindowsInstallerAdapter::production(env)),
+        None => Arc::new(UnavailableInstaller),
+    }
+}
+
+/// Start-up recovery of an unfinished transaction. Returns true when a helper
+/// has taken over and the application must exit now. Does nothing (and
+/// creates nothing) without a journal.
+pub fn recover_at_start(qa_isolated: bool, needs_recovery: bool) -> bool {
+    if qa_isolated || !crate::packaged::is_confirmed_unpackaged() {
+        return false;
+    }
+    let Some(root) = crate::settings::settings_directory() else {
+        return false;
+    };
+    let area = lock::UpdateArea::new(root.join(lock::UPDATE_DIR));
+    if !startup::journal_present(&area) {
+        return false;
+    }
+    let Some(env) = adapter::production_env(Box::new(|| {})) else {
+        return false;
+    };
+    startup::recover_at_start(&env, needs_recovery, env!("CARGO_PKG_VERSION"))
+        == startup::Startup::HandedOver
+}
+
+/// How the last transaction ended, when it ended badly and the user has not
+/// been told yet (then it is marked as told).
+pub fn take_unreported_outcome() -> Option<Failure> {
+    let root = crate::settings::settings_directory()?;
+    let area = lock::UpdateArea::new(root.join(lock::UPDATE_DIR));
+    let (tx, failure) = startup::unreported_outcome(&area)?;
+    startup::mark_reported(&area, &tx);
+    Some(failure)
+}
+
 /// The result of the application's start gate (see [`lock`]).
 pub struct StartGate {
     refused: bool,
+    needs_recovery: bool,
     guard: Option<lock::UpdateLock>,
 }
 
 impl StartGate {
     pub fn refused(&self) -> bool {
         self.refused
+    }
+
+    /// A transaction is past the point where the application may run and no
+    /// helper is alive or starting: the caller runs [`recover_at_start`].
+    pub fn needs_recovery(&self) -> bool {
+        self.needs_recovery
     }
 
     /// Releases `update.lock`; call it right after the single-instance mutex
@@ -61,10 +134,11 @@ impl StartGate {
 /// Decides whether this process may start. Only a confirmed-unpackaged,
 /// non-QA process takes part; every other start proceeds untouched. A start
 /// that needs recovery proceeds too (the single-instance mutex still refuses
-/// it while a Setup is running); recovery itself is wired in F9.4c.
+/// it while a Setup is running); the caller then runs [`recover_at_start`].
 pub fn start_gate(qa_isolated: bool) -> StartGate {
     let open = StartGate {
         refused: false,
+        needs_recovery: false,
         guard: None,
     };
     if qa_isolated || !crate::packaged::is_confirmed_unpackaged() {
@@ -79,12 +153,19 @@ pub fn start_gate(qa_isolated: bool) -> StartGate {
         .unwrap_or(0);
     let area = lock::UpdateArea::new(root.join(lock::UPDATE_DIR));
     match lock::enter(&area, now) {
-        lock::Entry::Proceed(guard) | lock::Entry::NeedsRecovery(guard) => StartGate {
+        lock::Entry::Proceed(guard) => StartGate {
             refused: false,
+            needs_recovery: false,
+            guard,
+        },
+        lock::Entry::NeedsRecovery(guard) => StartGate {
+            refused: false,
+            needs_recovery: true,
             guard,
         },
         lock::Entry::Refuse => StartGate {
             refused: true,
+            needs_recovery: false,
             guard: None,
         },
     }

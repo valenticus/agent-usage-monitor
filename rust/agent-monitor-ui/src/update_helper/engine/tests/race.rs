@@ -594,3 +594,157 @@ fn application_and_helper_never_overlap_across_processes() {
         "cross-process race: application first {started_first}, hand-over first {refused_first}"
     );
 }
+
+// ------------------------------------------------- F9.4c: adapter -> real helper
+
+struct AlwaysAuthorized;
+
+impl Authorizer for AlwaysAuthorized {
+    fn recheck(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// The application side of the hand-over (`WindowsInstallerAdapter` in this
+/// process, holding the single-instance mutex) against the helper in a real
+/// child process: the helper must wait while the application owns the mutex and
+/// install once it is gone (here: its handle is closed, as when the process ends).
+#[test]
+fn f9_4c_the_adapter_hands_over_to_a_real_helper_that_waits_for_the_application_to_go() {
+    use crate::update_helper::adapter::{AdapterEnv, WindowsInstallerAdapter};
+    use crate::update_helper::integration::Shared;
+    use crate::update_helper::staging::{STAGING_DIR, WindowsStaging};
+    use crate::update_service::{
+        InstallEvent, InstallerAdapter, OfferInfo, SignedBundle, StagingPolicy,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let fx = Fx::new(vec![Act::Install]);
+    let layout = Fx::layout_for(&fx.root);
+    std::fs::create_dir_all(layout.update_dir.join(STAGING_DIR)).unwrap();
+    let mutex = unique_mutex("adapter");
+
+    // This process is "the application": it owns the single-instance mutex.
+    let wide: Vec<u16> = mutex.encode_utf16().chain(std::iter::once(0)).collect();
+    let handle = unsafe {
+        windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 0, wide.as_ptr())
+    };
+    assert!(!handle.is_null());
+    let handle = Arc::new(Mutex::new(Some(handle as usize)));
+    let release_on_exit = Arc::new(AtomicBool::new(false));
+    let exit_requested = Arc::new(AtomicBool::new(false));
+
+    let reg = Shared::default();
+    {
+        let mut writer = reg.clone();
+        writer
+            .set_value(UNINSTALL, "DisplayVersion", &sz(OLD))
+            .unwrap();
+        writer
+            .set_value(UNINSTALL, "InstallLocation", &sz("old-location"))
+            .unwrap();
+        writer
+            .set_value("Software\\Run", "AgentUsageMonitor", &sz("old-run"))
+            .unwrap();
+    }
+    let helper: Arc<Mutex<Option<Proc>>> = Arc::new(Mutex::new(None));
+    let area = UpdateArea::new(layout.update_dir.clone());
+    let env = AdapterEnv {
+        area: area.clone(),
+        layout: layout.clone(),
+        registry: {
+            let reg = reg.clone();
+            Box::new(move || Box::new(reg.clone()))
+        },
+        host: {
+            let mutex = mutex.clone();
+            Box::new(move || Box::new(SystemHost::new(&mutex, Box::new(|| Fact::Yes))))
+        },
+        authorizer: Box::new(|_, _| Box::new(AlwaysAuthorized)),
+        spawn_helper: {
+            let helper = helper.clone();
+            let root = fx.root.clone();
+            let mutex = mutex.clone();
+            Box::new(move |_tx| {
+                *helper.lock().unwrap() = Some(Proc::spawn("helper", &root, &mutex, &[]));
+                Ok(())
+            })
+        },
+        exit_app: {
+            let handle = handle.clone();
+            let release = release_on_exit.clone();
+            let requested = exit_requested.clone();
+            Box::new(move || {
+                requested.store(true, Ordering::SeqCst);
+                if release.load(Ordering::SeqCst)
+                    && let Some(raw) = handle.lock().unwrap().take()
+                {
+                    unsafe {
+                        windows_sys::Win32::Foundation::CloseHandle(raw as _);
+                    }
+                }
+            })
+        },
+        faults: Box::new(Faults::none),
+    };
+
+    // The download's result: the transaction at `Verified`, package and documents staged.
+    let staging = WindowsStaging::new(area.clone());
+    let offer = OfferInfo {
+        version: NEW.to_string(),
+        current_revoked: false,
+    };
+    let name = staging.begin(&offer, OLD).unwrap();
+    std::fs::write(
+        layout.update_dir.join(STAGING_DIR).join(name.as_str()),
+        b"installer bytes",
+    )
+    .unwrap();
+    staging
+        .verified(&SignedBundle {
+            manifest: b"m".to_vec(),
+            manifest_sig: b"ms".to_vec(),
+            status: b"s".to_vec(),
+            status_sig: b"ss".to_vec(),
+        })
+        .unwrap();
+
+    let adapter = WindowsInstallerAdapter::with_ready(env, true);
+    let mut events = Vec::new();
+    assert_eq!(adapter.install(&offer, &mut |e| events.push(e)), Ok(()));
+    assert_eq!(
+        events,
+        vec![
+            InstallEvent::Preparing,
+            InstallEvent::Installing,
+            InstallEvent::Restarting
+        ]
+    );
+    assert!(exit_requested.load(Ordering::SeqCst));
+    assert_eq!(fx.phase(), JournalPhase::WaitingForExit);
+
+    // The application has not really gone yet (its mutex exists): the helper waits.
+    let helper = helper
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the helper was started");
+    assert!(helper.result(Duration::from_millis(1500)).is_none());
+    assert_eq!(fx.phase(), JournalPhase::WaitingForExit);
+    assert_eq!(fx.app_files(), fx.files_before);
+
+    // The application is gone (abruptly: nothing but its handle closes).
+    let raw = handle.lock().unwrap().take().unwrap();
+    unsafe {
+        windows_sys::Win32::Foundation::CloseHandle(raw as _);
+    }
+    assert_eq!(
+        helper
+            .result(Duration::from_secs(60))
+            .expect("the helper finished"),
+        "Ok(Healthy)"
+    );
+    assert_installed_files(&fx);
+    fx.assert_user_data_untouched();
+}
