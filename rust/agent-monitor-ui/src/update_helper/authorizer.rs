@@ -151,7 +151,12 @@ pub struct ProductionAuthorizer {
 impl Authorizer for ProductionAuthorizer {
     fn recheck(&mut self) -> Result<(), String> {
         let channel = (self.detect)(&self.installed_exe);
-        if channel != self.expected_channel || channel != Channel::WindowsInstaller {
+        if channel != self.expected_channel
+            || !matches!(
+                channel,
+                Channel::WindowsInstaller | Channel::WindowsPortable
+            )
+        {
             return Err(format!(
                 "the distribution channel is {channel:?} now, not {:?}",
                 self.expected_channel
@@ -228,6 +233,29 @@ mod tests {
             let mut auth = authorizer(installer, channel, Ok(()));
             let error = auth.recheck().unwrap_err();
             assert!(error.contains("channel"), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_portable_channel_is_authorized_only_for_a_portable_transaction() {
+        let portable = |expected: Channel, now: Channel| {
+            let (_dir, installer) = held();
+            let mut auth = authorizer(installer, now, Ok(()));
+            auth.expected_channel = expected;
+            auth.recheck()
+        };
+        assert!(portable(Channel::WindowsPortable, Channel::WindowsPortable).is_ok());
+        // A transaction for one channel is never authorized by the other one.
+        assert!(portable(Channel::WindowsPortable, Channel::WindowsInstaller).is_err());
+        assert!(portable(Channel::WindowsInstaller, Channel::WindowsPortable).is_err());
+        // Channels that never self-update are refused even when both sides agree.
+        for channel in [
+            Channel::Msix,
+            Channel::Homebrew,
+            Channel::Unmanaged,
+            Channel::Unknown,
+        ] {
+            assert!(portable(channel, channel).is_err(), "{channel:?}");
         }
     }
 

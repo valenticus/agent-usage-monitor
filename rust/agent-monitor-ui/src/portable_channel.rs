@@ -274,6 +274,18 @@ pub fn evaluate(
     Ok(Channel::WindowsPortable)
 }
 
+/// The gate as a `Result`: the marker of a positively Portable folder, or the refusal.
+/// Used by the updater's preflight, which needs the marker as well as the verdict.
+#[cfg(windows)]
+pub fn check_folder(exe: &Path, expected_version: Option<&str>) -> Result<PortableMarker, Refusal> {
+    let evidence = native::gather(exe);
+    evaluate(Channel::WindowsPortable, &evidence, expected_version)?;
+    match evidence.marker {
+        MarkerState::Valid(marker) => Ok(marker),
+        _ => Err(Refusal::NoMarker),
+    }
+}
+
 /// Applies the gate to core's verdict for the executable at `exe` (the path the
 /// process was started as, not a canonicalized one, so a junction in the chain
 /// is seen). Fail closed: anything that is not positively Portable becomes

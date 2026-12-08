@@ -14,7 +14,7 @@ try {
     if ($Mode -eq 'dump') { $items | ForEach-Object { "  $($_.Cls) | $($_.Name) | $($_.Enabled)" }; exit 0 }
     $radio = $items | Where-Object { $_.Cls -eq 'TNewRadioButton' -and $_.Name -match 'accept|приймаю|akceptuję|принимаю' -and $_.Name -notmatch 'not|не ' } | Select-Object -First 1
     if ($radio) { [void](Ui-Click $radio.El); Start-Sleep -Milliseconds 300 }
-    $btn = $items | Where-Object { $_.Cls -in @('TNewButton','Button') -and $_.Enabled -and $_.Name -match '^(OK|&?Next|&?Далі|&?Встановити|&?Install|&?Готово|&?Finish|&?Так|&?Yes|&?Закрити|&?Close).*$' } | Select-Object -First 1
+    $btn = $items | Where-Object { $_.Cls -in @('TNewButton','Button') -and $_.Enabled -and $_.Name -match '^(OK|&?Accept|&?Прийняти|&?Akceptuj|&?Принять|&?Next|&?Далі|&?Встановити|&?Install|&?Готово|&?Finish|&?Так|&?Yes|&?Закрити|&?Close).*$' } | Select-Object -First 1
     if ($texts -match 'збережені дані|saved data|zapisane dane|сохранённые данные') { $btn = $items | Where-Object { $_.Cls -eq 'TNewButton' -and $_.Name -match '^(Ні|No|Nie|Нет)$' } | Select-Object -First 1 }
     if ($btn) { 'CLICK ' + $btn.Name; [void](Ui-Click $btn.El) } else { 'NOBUTTON' }
 } catch { 'ERR ' + $_.Exception.Message }

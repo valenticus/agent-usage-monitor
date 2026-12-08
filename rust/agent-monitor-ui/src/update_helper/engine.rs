@@ -90,6 +90,7 @@ pub trait SetupRunner {
 
 #[derive(Debug, Clone)]
 pub struct SetupRequest {
+    pub from_version: String,
     pub to_version: String,
     pub tx_id: TxId,
 }
@@ -209,7 +210,7 @@ pub trait ChannelOps {
     /// The installed state compared with the backup, for recovery decisions.
     fn installed_matches_old(&self, journal: &Journal) -> Fact;
     /// Performs the installation (Setup for Inno). `Err(SetupKilled)` when it died.
-    fn run_install(&mut self, request: &SetupRequest) -> Result<i32, TxError>;
+    fn run_install(&mut self, request: &SetupRequest, faults: &mut Faults) -> Result<i32, TxError>;
     /// Whether the verified installer may be run once more after a failed restore (O7).
     fn install_retry_allowed(&self) -> bool {
         true
@@ -295,7 +296,11 @@ impl ChannelOps for InnoOps<'_> {
         }
     }
 
-    fn run_install(&mut self, request: &SetupRequest) -> Result<i32, TxError> {
+    fn run_install(
+        &mut self,
+        request: &SetupRequest,
+        _faults: &mut Faults,
+    ) -> Result<i32, TxError> {
         self.setup.run(request)
     }
 }
@@ -550,10 +555,11 @@ impl Engine<'_> {
         }
         self.faults.point()?;
         let request = SetupRequest {
+            from_version: journal.from_version.clone(),
             to_version: journal.to_version.clone(),
             tx_id: journal.tx_id.clone(),
         };
-        let exit = match self.ops.run_install(&request) {
+        let exit = match self.ops.run_install(&request, self.faults) {
             Ok(code) => Some(code),
             Err(TxError::SetupKilled) => None,
             Err(other) => return Err(other),
@@ -756,10 +762,11 @@ impl Engine<'_> {
         state.installer_retry_used = true;
         self.save_recovery_state(&state)?;
         let request = SetupRequest {
+            from_version: journal.from_version.clone(),
             to_version: journal.to_version.clone(),
             tx_id: journal.tx_id.clone(),
         };
-        let exit = match self.ops.run_install(&request) {
+        let exit = match self.ops.run_install(&request, self.faults) {
             Ok(code) => Some(code),
             Err(TxError::SetupKilled) => None,
             Err(other) => return Err(other),

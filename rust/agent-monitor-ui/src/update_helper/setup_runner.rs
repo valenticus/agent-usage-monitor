@@ -299,6 +299,7 @@ mod tests {
 
     fn request() -> SetupRequest {
         SetupRequest {
+            from_version: "0.4.1".to_string(),
             to_version: "0.5.0".to_string(),
             tx_id: agent_usage_monitor_core::update::TxId::new("0123456789abcdef0123456789abcdef")
                 .unwrap(),
@@ -440,6 +441,7 @@ mod real_installer {
         let started = Instant::now();
         let code = runner
             .run(&SetupRequest {
+                from_version: "0.0.0".to_string(),
                 to_version: "0.0.0".to_string(),
                 tx_id: agent_usage_monitor_core::update::TxId::new(
                     "0123456789abcdef0123456789abcdef",

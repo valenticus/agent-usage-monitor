@@ -14,6 +14,7 @@ pub mod engine;
 pub mod fsx;
 pub mod host;
 pub mod lock;
+pub mod portable_ops;
 pub mod registry;
 pub mod setup_runner;
 pub mod staging;

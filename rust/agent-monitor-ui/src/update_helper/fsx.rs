@@ -142,6 +142,19 @@ mod nt {
         disposition: u32,
         options: u32,
     ) -> std::io::Result<std::fs::File> {
+        open_relative_attr(root, name, access, share, disposition, options, 0)
+    }
+
+    /// As [`open_relative`], giving the attributes of a file or folder that is created.
+    pub fn open_relative_attr(
+        root: &std::fs::File,
+        name: &str,
+        access: u32,
+        share: u32,
+        disposition: u32,
+        options: u32,
+        attributes_on_create: u32,
+    ) -> std::io::Result<std::fs::File> {
         let wide: Vec<u16> = name.encode_utf16().collect();
         let bytes = (wide.len() * 2) as u16;
         let mut unicode = UNICODE_STRING {
@@ -166,7 +179,7 @@ mod nt {
                 &attributes,
                 &mut status_block,
                 std::ptr::null(),
-                0,
+                attributes_on_create,
                 share,
                 disposition,
                 options,
@@ -187,11 +200,22 @@ mod nt {
         dir: &std::fs::File,
         new_name: &str,
     ) -> std::io::Result<()> {
+        rename_into_flags(file, dir, new_name, true)
+    }
+
+    /// As [`rename_into`]; with `replace == false` an existing target is an error
+    /// (nothing is ever overwritten).
+    pub fn rename_into_flags(
+        file: &std::fs::File,
+        dir: &std::fs::File,
+        new_name: &str,
+        replace: bool,
+    ) -> std::io::Result<()> {
         let wide: Vec<u16> = new_name.encode_utf16().collect();
         // FILE_RENAME_INFORMATION: Flags (4, padded to 8), RootDirectory (8),
         // FileNameLength (4), FileName.
         let mut buffer = vec![0u8; 20 + wide.len() * 2 + 2];
-        buffer[0] = 1; // ReplaceIfExists
+        buffer[0] = u8::from(replace); // ReplaceIfExists
         buffer[8..16].copy_from_slice(&(dir.as_raw_handle() as usize as u64).to_le_bytes());
         buffer[16..20].copy_from_slice(&((wide.len() * 2) as u32).to_le_bytes());
         for (index, unit) in wide.iter().enumerate() {
@@ -288,6 +312,10 @@ fn is_reparse(file: &File) -> std::io::Result<bool> {
     use std::os::windows::fs::MetadataExt;
     Ok(file.metadata()?.file_attributes() & 0x400 != 0)
 }
+
+/// A stream callback: writes the whole content, calling the hook between steps.
+pub type StreamFill<'a> = dyn FnMut(&mut dyn Write, &mut dyn FnMut(Step) -> std::io::Result<()>) -> Result<(), FsxError>
+    + 'a;
 
 /// A directory held open so that it (and its ancestors) cannot be replaced.
 /// Every operation is relative to its handle.
@@ -479,6 +507,22 @@ impl PinnedDir {
         self.adopt(child, name)
     }
 
+    /// Creates a new **hidden** sub-directory (the portable update folder,
+    /// DP-7); fails with `AlreadyExists` when the name is taken.
+    pub fn create_hidden_subdir(&self, name: &str) -> Result<PinnedDir, FsxError> {
+        plain_name(name)?;
+        let child = nt::open_relative_attr(
+            self.dir(),
+            name,
+            nt::ACCESS_LIST_DIR,
+            nt::SHARE_READ | nt::SHARE_WRITE,
+            nt::FILE_CREATE,
+            nt::AS_DIR,
+            0x2, // FILE_ATTRIBUTE_HIDDEN
+        )?;
+        self.adopt(child, name)
+    }
+
     /// Creates a new sub-directory; fails with `AlreadyExists` when the name is taken.
     pub fn create_subdir(&self, name: &str) -> Result<PinnedDir, FsxError> {
         plain_name(name)?;
@@ -535,6 +579,98 @@ impl PinnedDir {
             Err(error) => return Err(error.into()),
         }
         Ok(())
+    }
+
+    /// Renames the regular file `from` of this directory to `to` inside `to_dir`
+    /// (same volume), **never replacing** an existing target. Handle-relative on
+    /// both sides; a link or folder in place of `from` is refused. A running
+    /// image may be renamed this way (it cannot be deleted or overwritten).
+    pub fn rename_file_to(&self, from: &str, to_dir: &PinnedDir, to: &str) -> Result<(), FsxError> {
+        plain_name(from)?;
+        plain_name(to)?;
+        let file = self.open_file_with(
+            from,
+            nt::ACCESS_DELETE | nt::ACCESS_ATTRIBUTES,
+            nt::SHARE_READ | nt::SHARE_WRITE | nt::SHARE_DELETE,
+            nt::FILE_OPEN,
+        )?;
+        nt::rename_into_flags(&file, to_dir.dir(), to, false)?;
+        Ok(())
+    }
+
+    /// What `name` is, without following a link.
+    fn entry_kind(&self, name: &str) -> Result<EntryKind, FsxError> {
+        plain_name(name)?;
+        let entry = nt::open_relative(
+            self.dir(),
+            name,
+            nt::ACCESS_ATTRIBUTES,
+            nt::SHARE_READ | nt::SHARE_WRITE | nt::SHARE_DELETE,
+            nt::FILE_OPEN,
+            nt::AS_ANY,
+        )?;
+        if is_reparse(&entry)? {
+            return Ok(EntryKind::Link);
+        }
+        Ok(if entry.metadata()?.is_dir() {
+            EntryKind::Dir
+        } else {
+            EntryKind::File
+        })
+    }
+
+    /// Names of every entry (files, folders, links) directly below the directory.
+    pub fn list_entries(&self) -> Result<Vec<String>, FsxError> {
+        let mut names = nt::list_names(self.dir())?;
+        names.sort();
+        Ok(names)
+    }
+
+    /// Removes `name` and everything below it, at most `max_depth` folder levels
+    /// deep. A link is removed as a link and never followed; a folder deeper than
+    /// the bound is an error (nothing below it is touched).
+    pub fn remove_tree(&self, name: &str, max_depth: u32) -> Result<(), FsxError> {
+        plain_name(name)?;
+        match self.entry_kind(name) {
+            Err(error) if error.is_not_found() => return Ok(()),
+            Err(error) => return Err(error),
+            Ok(EntryKind::File | EntryKind::Link) => return self.remove(name),
+            Ok(EntryKind::Dir) => {}
+        }
+        if max_depth == 0 {
+            return Err(FsxError::Escaped);
+        }
+        let child = self.open_subdir(name)?;
+        for entry in child.list_entries()? {
+            child.remove_tree(&entry, max_depth - 1)?;
+        }
+        drop(child);
+        match nt::open_relative(
+            self.dir(),
+            name,
+            nt::ACCESS_DELETE | nt::ACCESS_ATTRIBUTES,
+            nt::SHARE_READ | nt::SHARE_WRITE | nt::SHARE_DELETE,
+            nt::FILE_OPEN,
+            nt::AS_ANY,
+        ) {
+            Ok(entry) => nt::mark_delete(&entry)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
+
+    /// Writes a new file `name` from a stream callback: a sibling temporary file,
+    /// flushed, then renamed to the (not yet existing or replaced) target. The
+    /// callback must write everything or fail; nothing partial ever carries `name`.
+    pub fn write_stream(
+        &self,
+        name: &str,
+        hooks: &mut dyn FnMut(Step) -> std::io::Result<()>,
+        fill: &mut StreamFill<'_>,
+    ) -> Result<(), FsxError> {
+        let temp_name = format!("{}.aum-tmp", plain_name(name)?);
+        self.write_via_temp(&temp_name, name, hooks, |file, hooks| fill(file, hooks))
     }
 
     /// Writes `bytes` as `name`: a sibling temporary file, flushed, then renamed over the target.
@@ -640,6 +776,13 @@ impl PinnedDir {
             Err(error) => Err(error.into()),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryKind {
+    File,
+    Dir,
+    Link,
 }
 
 /// Points inside a copy at which a test may inject a failure or a crash.
