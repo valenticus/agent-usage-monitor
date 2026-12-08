@@ -1299,7 +1299,14 @@ fn p2_a_helper_that_hangs_cannot_keep_restarting_forever() {
     let (result, _, _) = lab.install_with_helper(policy, |lab| {
         // Alive (owns `helper.lock`) and never finishing: it holds the lock
         // until the application side has given up.
-        let _alive = lab.area.try_helper_lock().unwrap().unwrap();
+        // The application side probes the same lock now and then, so a try can
+        // meet that probe: retry until it is ours.
+        let _alive = loop {
+            if let Some(lock) = lab.area.try_helper_lock().unwrap() {
+                break lock;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
         let until = Instant::now() + Duration::from_secs(60);
         while !lab.install_returned.load(Ordering::SeqCst) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(1));
