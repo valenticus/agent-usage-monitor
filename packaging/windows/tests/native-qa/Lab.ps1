@@ -45,6 +45,11 @@ $script:Lab = @{
     Guid     = '7B3D5E10-51AA-4C2E-9F10-0A51000000D4'
 }
 $script:Lab.Feed = Join-Path $Lab.Root 'feed'
+# F9.5f: the folder of the application under test. The installer lab uses the Inno folder; the
+# Portable lab points it at a portable folder (any path), and `Mode` selects what "installed" means.
+$script:Lab.AppDir = $Lab.Programs
+$script:Lab.Mode = 'installer'
+$script:Lab.Extra = New-Object System.Collections.Generic.List[string]
 $script:Lab.Shots = Join-Path $Lab.Root 'shots'
 $script:Lab.UninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{$($Lab.Guid)}_is1"
 $script:Results = New-Object System.Collections.Generic.List[object]
@@ -64,13 +69,14 @@ function Check([bool]$ok, [string]$what, [System.Collections.Generic.List[string
 function Lab-Processes {
     # Only processes whose IMAGE lies in the lab install folder or the lab update folder.
     Get-CimInstance Win32_Process -Filter "Name = 'agent-usage-monitor.exe' OR Name LIKE 'helper-%' OR Name LIKE '_unins%' OR Name LIKE 'unins0%' OR Name LIKE 'AUMLab-%' OR Name LIKE 'is-%.tmp' OR Name = 'agent-usage-monitor-claude-bridge.exe'" |
-        Where-Object { $_.ExecutablePath -and ($_.ExecutablePath -like "$($Lab.Programs)\*" -or $_.ExecutablePath -like "$($Lab.Data)\*" -or $_.ExecutablePath -like "$($Lab.Root)\*" -or $_.ExecutablePath -like "$env:TEMP\is-*" -or $_.ExecutablePath -like "$env:TEMP\*uninstall.tmp\*") }
+        Where-Object { $_.ExecutablePath -and ($_.ExecutablePath -like "$($Lab.Programs)\*" -or $_.ExecutablePath -like "$($Lab.Data)\*" -or $_.ExecutablePath -like "$($Lab.Root)\*" -or $_.ExecutablePath -like "$env:TEMP\is-*" -or $_.ExecutablePath -like "$env:TEMP\*uninstall.tmp\*" -or (Test-ExtraPath $_.ExecutablePath)) }
 }
+function Test-ExtraPath([string]$path) { foreach ($prefix in $Lab.Extra) { if ($path -like ($prefix + '\*')) { return $true } }; $false }
 function Stop-Lab {
     foreach ($p in Lab-Processes) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
     Start-Sleep -Milliseconds 600
 }
-function Lab-App { Lab-Processes | Where-Object { $_.Name -eq 'agent-usage-monitor.exe' -and $_.ExecutablePath -like "$($Lab.Programs)\*" -and $_.CommandLine -notlike '*--apply-update*' } }
+function Lab-App { Lab-Processes | Where-Object { $_.Name -eq 'agent-usage-monitor.exe' -and $_.ExecutablePath -like "$($Lab.AppDir)\*" -and $_.CommandLine -notlike '*--apply-update*' } }
 function Lab-Helper { Lab-Processes | Where-Object { $_.CommandLine -like '*--apply-update*' } }
 function Wait-Until([scriptblock]$condition, [int]$seconds, [int]$pollMs = 100) {
     $until = [DateTime]::UtcNow.AddSeconds($seconds)
@@ -82,7 +88,15 @@ function Resume-Pid([int]$id) { $h = (Get-Process -Id $id).Handle; [void][LabNat
 
 # ---------------------------------------------------------------- installation
 
-function Installed-Version { $k = Get-ItemProperty -Path $Lab.UninstallKey -ErrorAction SilentlyContinue; if ($k) { $k.DisplayVersion } else { $null } }
+function Installed-Version {
+    if ($Lab.Mode -eq 'portable') {
+        # The portable "installed version" is what the marker says (it is swapped last).
+        $m = Join-Path $Lab.AppDir 'aum-portable.json'
+        if (Test-Path -LiteralPath $m) { try { return [string]((Get-Content -LiteralPath $m -Raw | ConvertFrom-Json).version) } catch { return '?' } }
+        return $null
+    }
+    $k = Get-ItemProperty -Path $Lab.UninstallKey -ErrorAction SilentlyContinue; if ($k) { $k.DisplayVersion } else { $null }
+}
 function Run-Setup([string]$version, [string[]]$extra = @('/SILENT'), [int]$timeout = 180) {
     $setup = Join-Path $Lab.Root "out\AUMLab-$version-setup.exe"
     $args = $extra + @('/SUPPRESSMSGBOXES', '/NORESTART', '/NOCANCEL', '/SP-', "/LOG=$($Lab.Root)\setup-$version.log")
@@ -104,6 +118,28 @@ function Reset-Lab {
     Remove-Item -LiteralPath (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\AUMLab.lnk') -Force -ErrorAction SilentlyContinue
     Get-ChildItem $env:TEMP -Filter 'is-*.tmp' -Directory -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
 }
+# ---- Portable lab (F9.5f) ------------------------------------------------------------------
+function Set-Mode([string]$mode, [string]$appDir = $null) {
+    $script:Lab.Mode = $mode
+    $script:Lab.AppDir = if ($appDir) { $appDir } else { $Lab.Programs }
+    if ($appDir -and -not $script:Lab.Extra.Contains($appDir)) { $script:Lab.Extra.Add($appDir) }
+}
+# Unpacks the lab ZIP like a user would (a folder of loose files; the application is not running).
+function Install-Portable([string]$version, [string]$dir) {
+    $zip = Join-Path $Lab.Root "out\AUMLab-$version-portable.zip"
+    if (-not (Test-Path $zip)) { throw "missing $zip" }
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::ExtractToDirectory($zip, $dir)
+}
+# Stops what runs from `dir` and removes it. Only ever the lab folder it was given.
+function Remove-Portable([string]$dir) {
+    Stop-Lab
+    if ($dir -and (Test-Path -LiteralPath $dir)) {
+        & cmd.exe /c "attrib -r -h -s `"$dir\*`" /s /d" 2>&1 | Out-Null
+        Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
 function Plant-Settings {
     New-Item -ItemType Directory -Force -Path $Lab.Data | Out-Null
     # An explicit opt-in, English UI (stable control names) and a visible choice that must survive.
@@ -114,7 +150,7 @@ function Tree-Hash([string]$path) {
     (Get-ChildItem -LiteralPath $path -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike 'unins*' -and $_.Name -notlike 'is-*' } | Sort-Object Name |
         ForEach-Object { "$($_.Name)=$((Get-FileHash $_.FullName -Algorithm SHA256).Hash)" }) -join ';'
 }
-function Exe-Hash { (Get-FileHash (Join-Path $Lab.Programs 'agent-usage-monitor.exe') -Algorithm SHA256).Hash }
+function Exe-Hash { (Get-FileHash -LiteralPath (Join-Path $Lab.AppDir 'agent-usage-monitor.exe') -Algorithm SHA256).Hash }
 
 # ---------------------------------------------------------------- signed feed
 
@@ -128,7 +164,8 @@ function Write-Bytes([string]$path, [string]$text) { [IO.File]::WriteAllText($pa
 function Json($o) { $o | ConvertTo-Json -Depth 8 -Compress }
 
 # Publishes `version` as the newest release: signed key status, signed manifest and the installer.
-function Publish-Feed([string]$version, [int]$sequence = 10, [int]$statement = 5) {
+function Publish-Feed([string]$version, [int]$sequence = 10, [int]$statement = 5, [string]$distribution = '') {
+    if (-not $distribution) { $distribution = if ($Lab.Mode -eq 'portable') { 'portable' } else { 'installer' } }
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     $status = [ordered]@{
         schema = 1; channel = 'test'; statement_id = $statement
@@ -136,14 +173,14 @@ function Publish-Feed([string]$version, [int]$sequence = 10, [int]$statement = 5
         release_keys = @([ordered]@{ key_id = $Pub.relid; public_key = $Pub.relpub; not_before = $now - 365 * 86400 })
         revoked_key_ids = @(); version_ceiling = '9.0.0'; sequence_floor = 0; sequence_ceiling = 1000
     }
-    $name = "AUMLab-$version-setup.exe"
+    $name = if ($distribution -eq 'portable') { "AUMLab-$version-portable.zip" } else { "AUMLab-$version-setup.exe" }
     $file = Join-Path $Lab.Root "out\$name"
     $sha = (Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant()
     $manifest = [ordered]@{
         schema = 1; channel = 'test'; key_id = $Pub.relid; key_status_id = $statement
         version = $version; sequence = $sequence; published_at = $now - 3600
         artifacts = @([ordered]@{
-            platform = 'windows'; arch = 'x86_64'; distribution = 'installer'; name = $name
+            platform = 'windows'; arch = 'x86_64'; distribution = $distribution; name = $name
             url = "https://github.com/valenticus/agent-usage-monitor/releases/download/v$version/$name"
             size = (Get-Item $file).Length; sha256 = $sha })
         revoked_versions = @()
@@ -157,11 +194,10 @@ function Publish-Feed([string]$version, [int]$sequence = 10, [int]$statement = 5
 
 # ---------------------------------------------------------------- the application
 
-function Start-Lab([string]$extra = '') {
+function Start-Lab([string[]]$extra = @()) {
     $env:AUM_LAB_DIR = $Lab.Feed
-    $exe = Join-Path $Lab.Programs 'agent-usage-monitor.exe'
-    $p = Start-Process $exe -PassThru -WorkingDirectory $Lab.Programs
-    $p
+    $exe = Join-Path $Lab.AppDir 'agent-usage-monitor.exe'
+    if ($extra.Count) { Start-Process -FilePath $exe -ArgumentList $extra -PassThru -WorkingDirectory $Lab.AppDir } else { Start-Process -FilePath $exe -PassThru -WorkingDirectory $Lab.AppDir }
 }
 function Update-Journal {
     $path = Join-Path $Lab.Data 'update\update-journal.json'
@@ -181,7 +217,7 @@ function Lab-Windows([int[]]$pids) {
                 $t = New-Object System.Text.StringBuilder 256; $c = New-Object System.Text.StringBuilder 256
                 [void][LabNative]::GetWindowTextW($h, $t, 256); [void][LabNative]::GetClassNameW($h, $c, 256)
                 $r = New-Object LabNative+RECT; [void][LabNative]::GetWindowRect($h, [ref]$r)
-                [void]$list.Add([pscustomobject]@{ Handle = $h; Pid = $pid2; Title = $t.ToString(); Class = $c.ToString(); W = $r.Right - $r.Left; H = $r.Bottom - $r.Top })
+                [void]$list.Add([pscustomobject]@{ Handle = $h; Pid = $pid2; Title = $t.ToString(); Class = $c.ToString(); X = $r.Left; Y = $r.Top; W = $r.Right - $r.Left; H = $r.Bottom - $r.Top })
             }
         }
         $true

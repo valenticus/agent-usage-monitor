@@ -19,14 +19,51 @@
 param([string[]]$Scenarios = @('n1'))
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Lab.ps1')
-Add-Type -MemberDefinition '[DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowW(string c, string t); [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);' -Name Win -Namespace Qa
+Add-Type -MemberDefinition '[DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);' -Name Win -Namespace Qa
 
 function Trace([string]$m) { Add-Content (Join-Path $Lab.Root 'trace.log') ("{0} {1}" -f [DateTime]::Now.ToString('HH:mm:ss.fff'), $m) }
 
 # The settings window of the lab application on the Updates tab. All UI
 # Automation goes through Ui-Child (see Lab-Ui.ps1).
 function Open-Settings-Updates([int]$appPid) {
-    $h = [Qa.Win]::FindWindowW('AgentUsageMonitor.TrayWindow', $null)
+    # Never address a window by class alone: the production MSIX and the isolated
+    # lab build share this class name. First prove the PID is the lab executable,
+    # then wait (bounded) for that process's own tray window to exist.
+    $process = Get-CimInstance Win32_Process -Filter "ProcessId = $appPid" -ErrorAction SilentlyContinue
+    $exePath = if ($process) { [string]$process.ExecutablePath } else { '' }
+    $isLabPath = $exePath.StartsWith(($Lab.Root + '\'), [StringComparison]::OrdinalIgnoreCase) -or
+        $exePath.StartsWith(($Lab.Programs + '\'), [StringComparison]::OrdinalIgnoreCase) -or
+        (Test-ExtraPath $exePath)
+    if (-not $process -or $process.Name -ne 'agent-usage-monitor.exe' -or -not $exePath -or -not $isLabPath) {
+        Write-Host "   refusing UI automation: PID $appPid is not an AUMLab executable"
+        return $null
+    }
+    $script:QaFindPid = [uint32]$appPid
+    $script:QaFoundWindow = [IntPtr]::Zero
+    $findTray = [LabNative+EnumProc] {
+        param($hwnd, $lparam)
+        $ownerPid = [uint32]0
+        [void][LabNative]::GetWindowThreadProcessId($hwnd, [ref]$ownerPid)
+        if ($ownerPid -eq $script:QaFindPid) {
+            $className = New-Object System.Text.StringBuilder 256
+            [void][LabNative]::GetClassNameW($hwnd, $className, 256)
+            if ($className.ToString() -eq 'AgentUsageMonitor.TrayWindow') {
+                $script:QaFoundWindow = $hwnd
+                return $false
+            }
+        }
+        return $true
+    }
+    $h = Wait-Until {
+        $script:QaFoundWindow = [IntPtr]::Zero
+        [void][LabNative]::EnumWindows($findTray, [IntPtr]::Zero)
+        if ($script:QaFoundWindow -ne [IntPtr]::Zero) { $script:QaFoundWindow }
+    } 15 100
+    if (-not $h) {
+        Write-Host "   tray window for AUMLab PID $appPid did not become ready within 15 s"
+        return $null
+    }
+    Write-Host "   using tray HWND $h owned by AUMLab PID $appPid"
     [void][Qa.Win]::PostMessageW($h, 0x8042, [IntPtr]1, [IntPtr]0x203)   # tray double click: the panel
     $panel = Wait-Until { Lab-Windows @($appPid) | Where-Object { $_.W -gt 100 } | Select-Object -First 1 } 10
     if (-not $panel) { return $null }
@@ -48,16 +85,30 @@ function Phase-Now {
 function Wizard-Window { [LabNative]::FindVisibleByClass('TWizardForm') }
 
 # One update cycle on a fresh lab. Returns the observation record.
-function Invoke-Cycle([string]$tag, [string]$fault = 'none', [int]$timeout = 150, [int]$holdSeconds = 0) {
+# `$opt` (F9.5f): Portable lab and hooks. PortableDir (use the Portable lab in that folder), Args (start
+# arguments of the first start), Env (environment of the first start), Prepare (run after the
+# baseline is installed and the feed published), BeforeClick (after the Update button appeared),
+# OnPhase (hashtable: journal phase -> scriptblock run once when the phase is first seen).
+function Invoke-Cycle([string]$tag, [string]$fault = 'none', [int]$timeout = 150, [int]$holdSeconds = 0, [hashtable]$opt = @{}) {
     $o = [ordered]@{ Tag = $tag; Fault = $fault; Timeline = (New-Object System.Collections.Generic.List[string]); Shots = @(); Uac = 0; Wizards = 0; Phases = @(); States = @() }
     Reset-Lab; Plant-Settings; Feed-Reset
-    if ((Run-Setup '0.5.0') -ne 0) { throw 'baseline install failed' }
+    if ($opt.PortableDir) {
+        Remove-Portable $opt.PortableDir
+        Set-Mode 'portable' $opt.PortableDir
+        Install-Portable '0.5.0' $opt.PortableDir
+    } else {
+        Set-Mode 'installer'
+        if ((Run-Setup '0.5.0') -ne 0) { throw 'baseline install failed' }
+    }
     Publish-Feed '0.5.1'
+    if ($opt.Prepare) { & $opt.Prepare }
     $o.OldHash = Exe-Hash
-    $o.OldTree = Tree-Hash $Lab.Programs
+    $o.OldTree = Tree-Hash $Lab.AppDir
     $o.NewHash = (Get-FileHash (Join-Path $Lab.Root 'out\stage-0.5.1\agent-usage-monitor.exe') -Algorithm SHA256).Hash
     $env:AUM_LAB_KBPS = '900'   # an 8 MB package takes about 9 s: every state is visible
-    $app = Start-Lab
+    if ($opt.Env) { foreach ($k in $opt.Env.Keys) { Set-Item -Path "Env:$k" -Value $opt.Env[$k] } }
+    $app = if ($opt.Args) { Start-Lab $opt.Args } else { Start-Lab }
+    if ($opt.Env) { foreach ($k in $opt.Env.Keys) { Remove-Item -Path "Env:$k" -ErrorAction SilentlyContinue } }
     [void](Wait-Until { Lab-App } 15)
     $o.OldPid = $app.Id
     $win = Open-Settings-Updates $app.Id
@@ -69,8 +120,9 @@ function Invoke-Cycle([string]$tag, [string]$fault = 'none', [int]$timeout = 150
     $o.AvailableText = Updates-Text $app.Id
     $held = $null
     if ($fault -eq 'lock') {
-        $held = [IO.File]::Open((Join-Path $Lab.Programs 'agent-usage-monitor-claude-bridge.exe'), 'Open', 'Read', 'Read')
+        $held = [IO.File]::Open((Join-Path $Lab.AppDir 'agent-usage-monitor-claude-bridge.exe'), 'Open', 'Read', 'Read')
     }
+    if ($opt.BeforeClick) { & $opt.BeforeClick $o $app }
     $clock = [Diagnostics.Stopwatch]::StartNew()
     function Mark([string]$text) { $line = ('{0,7:N2}s {1}' -f $clock.Elapsed.TotalSeconds, $text); $o.Timeline.Add($line); Trace $line }
     Mark 'click Update'
@@ -85,16 +137,30 @@ function Invoke-Cycle([string]$tag, [string]$fault = 'none', [int]$timeout = 150
     }    $uiAlive = $true; $lastBeat = -1
     while ($clock.Elapsed.TotalSeconds -lt $timeout) {
         $phase = Phase-Now
-        if ($phase -ne $lastPhase) { Mark "journal phase: $phase"; $o.Phases += "$phase"; $lastPhase = $phase }
+        if ($phase -ne $lastPhase) {
+            Mark "journal phase: $phase"; $o.Phases += "$phase"; $lastPhase = $phase
+            if ($opt.OnPhase -and $opt.OnPhase.ContainsKey("$phase")) { & $opt.OnPhase["$phase"] $o $app }
+        }
         if (@(Get-Process consent -ErrorAction SilentlyContinue).Count) { $o.Uac++ }
         $wiz = Wizard-Window
         if ($wiz -ne [IntPtr]::Zero) {
             $o.Wizards++
             if (-not $wizShot) { $wizShot = $true; Mark 'Inno Setup window visible'; $o.Shots += (Shot "$tag-wizard" $wiz) }
             if ($fault -eq 'kill-setup' -and -not $killedSetup) {
-                Start-Sleep -Milliseconds 100; $killedSetup = $true
-                foreach ($p in (Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'AUMLab-*setup*' -or $_.Name -like 'is-*.tmp' -or $_.ExecutablePath -like "$env:TEMP\is-*" })) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
-                Mark 'Setup process tree killed'
+                $killedSetup = $true
+                # Synchronise with the REAL Setup stage, not with a delay: the Inno log (/LOG, flushed per
+                # line) shows "Dest filename:" once the first file of the installation is being written.
+                # Setup is then frozen first and killed afterwards, so it cannot finish in between.
+                $log = Wait-Until { Get-ChildItem (Join-Path $Lab.Data 'update') -Filter 'setup-*.log' -ErrorAction SilentlyContinue | Select-Object -First 1 } 15 10
+                $stage = $null
+                if ($log) {
+                    $stage = Wait-Until { try { $fs = [IO.File]::Open($log.FullName, 'Open', 'Read', 'ReadWrite'); $sr = New-Object IO.StreamReader $fs; $t = $sr.ReadToEnd(); $sr.Close(); if ($t -match 'Dest filename:') { 'files' } } catch { $null } } 30 5
+                }
+                $targets = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'AUMLab-*setup*' -or $_.Name -like 'is-*.tmp' -or $_.ExecutablePath -like "$env:TEMP\is-*" })
+                foreach ($t in $targets) { try { Suspend-Pid $t.ProcessId } catch { } }
+                foreach ($t in $targets) { Stop-Process -Id $t.ProcessId -Force -ErrorAction SilentlyContinue }
+                $o.SetupStage = $stage
+                Mark $(if ($stage) { 'Setup reached the file installation stage (log); process tree frozen and killed' } else { 'Setup stage NOT observed; process tree killed anyway' })
             }
         }
         $helper = Lab-Helper | Select-Object -First 1
@@ -132,6 +198,7 @@ function Invoke-Cycle([string]$tag, [string]$fault = 'none', [int]$timeout = 150
 }
 
 . (Join-Path $PSScriptRoot 'Scenarios.ps1')
+. (Join-Path $PSScriptRoot 'ScenariosPortable.ps1')
 foreach ($s in ($Scenarios | ForEach-Object { $_ -split ',' })) { & "Scenario-$s" }
 Write-Host "`n==== RESULTS ===="
 $Results | ForEach-Object { "{0,-10} {1,-10} {2}" -f $_.Verdict, $_.Id, $_.Title }

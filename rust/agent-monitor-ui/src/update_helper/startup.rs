@@ -82,7 +82,9 @@ pub fn recover_at_start(env: &AdapterEnv, needs_recovery: bool, running_version:
             Startup::Continue
         }
         JournalPhase::WaitingForExit | JournalPhase::Installing | JournalPhase::RollingBack => {
-            if needs_recovery {
+            // A transaction declared broken has nothing left to recover: no helper (it would do
+            // nothing and the application would exit, locking the user out); start and report it.
+            if needs_recovery && !recovery_marked_broken(area, &journal.tx_id) {
                 hand_over(env, &journal.tx_id)
             } else {
                 Startup::Continue

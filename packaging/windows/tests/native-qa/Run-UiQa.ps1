@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   F9.4d follow-up: native UI QA of the updater on the ISOLATED lab identity.
 
@@ -9,12 +9,12 @@
   as interface text. Windows PowerShell 5.1, interactive desktop, C:\aumlab.
   Usage: powershell.exe -File Run-UiQa.ps1 [-Scenarios themes,toast,failed,reverted]
 #>
-param([string[]]$Scenarios = @('themes'))
+param([string[]]$Scenarios = @('themes'), [switch]$Portable)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Lab.ps1')
 Add-Type -MemberDefinition '[DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowW(string c, string t); [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);' -Name Win -Namespace Qa
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
-$Out = Join-Path $Lab.Root 'ui-qa'; New-Item -ItemType Directory -Force -Path $Out | Out-Null
+$Out = Join-Path $Lab.Root $(if ($Portable) { 'ui-qa-portable' } else { 'ui-qa' }); New-Item -ItemType Directory -Force -Path $Out | Out-Null
 
 function Prepare([string]$theme, [string]$lang = 'english') {
     Reset-Lab
@@ -22,7 +22,10 @@ function Prepare([string]$theme, [string]$lang = 'english') {
     $json = '{"language":"' + $lang + '","theme_mode":"' + $theme + '","warning_threshold":37,"update_checks_choice":true}'
     [IO.File]::WriteAllText((Join-Path $Lab.Data 'settings.json'), $json, (New-Object Text.UTF8Encoding($false)))
     Feed-Reset
-    if ((Run-Setup '0.5.0') -ne 0) { throw 'baseline install failed' }
+    if ($Portable) {
+        $pd = Join-Path $Lab.Root 'portable-ui\AUM Portable'
+        Set-Mode 'portable' $pd; Remove-Portable $pd; Install-Portable '0.5.0' $pd
+    } elseif ((Run-Setup '0.5.0') -ne 0) { throw 'baseline install failed' }
     Publish-Feed '0.5.1'
 }
 function Open-Updates([int]$appPid) {
@@ -57,7 +60,7 @@ function Screen-Shot([string]$name) {
 function Verdict-Line([string]$id, [string]$verdict, [string]$text) { $line = "[$verdict] $id $text"; Write-Host $line; Add-Content (Join-Path $Out 'results.txt') $line }
 
 function Scenario-themes {
-    foreach ($theme in 'graphite', 'bluish_dark', 'light') {
+    foreach ($theme in $(if ($env:UIQA_THEMES) { $env:UIQA_THEMES -split ',' } else { 'graphite', 'bluish_dark', 'light' })) {
         Prepare $theme
         $env:AUM_LAB_KBPS = '700'
         $app = Start-Lab; [void](Wait-Until { Lab-App } 15)
@@ -112,7 +115,7 @@ function Scenario-reverted {
     $win = Open-Updates $app.Id
     [void](Ui-Child 'click' $app.Id 'Check for updates')
     [void](Wait-Until { (Ui-Child 'button' $app.Id 'Update') -eq 'YES' } 25 500)
-    $held = [IO.File]::Open((Join-Path $Lab.Programs 'agent-usage-monitor-claude-bridge.exe'), 'Open', 'Read', 'Read')
+    $held = [IO.File]::Open((Join-Path $Lab.AppDir 'agent-usage-monitor-claude-bridge.exe'), 'Open', 'Read', 'Read')
     [void](Ui-Child 'click' $app.Id 'Update')
     $done = Wait-Until { ((Journal-Phase) -replace '_','') -eq 'rolledback' } 120 300
     $held.Close()
@@ -127,6 +130,39 @@ function Scenario-reverted {
     $t2 = Ui-Child 'text' $np
     if ($win2) { [void](Crop-Shot 'reverted-about-tab' $win2.Handle) }
     Verdict-Line 'reverted' 'OBSERVED' "version=$(Installed-Version); Updates tab: $t || About tab: $t2"
+    Stop-Lab
+}
+# The tray item "Update available vX" really clicked: Settings must open on the Updates tab.
+function Scenario-tray {
+    Prepare 'graphite'
+    $env:AUM_LAB_KBPS = '700'
+    $app = Start-Lab; [void](Wait-Until { Lab-App } 15)
+    $win = Open-Updates $app.Id
+    [void](Ui-Child 'click' $app.Id 'Check for updates')
+    $found = Wait-Until { (Ui-Child 'button' $app.Id 'Update') -eq 'YES' } 25 500
+    # close Settings, so that the click has to open it again
+    [void][Qa.Win]::PostMessageW($win.Handle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+    Start-Sleep 14   # the banner of the new version must be gone, it would cover the menu item
+    $open = @(Lab-Windows @($app.Id) | Where-Object { $_.W -gt 500 }).Count
+    $h = [Qa.Win]::FindWindowW('AgentUsageMonitor.TrayWindow', $null)
+    $b = [System.Windows.Forms.SystemInformation]::PrimaryMonitorSize
+    $packed = [IntPtr]([int]($b.Width - 200) -bor ([int]($b.Height - 60) -shl 16))
+    [void][Qa.Win]::PostMessageW($h, 0x8042, $packed, [IntPtr]0x7B)
+    Start-Sleep -Milliseconds 900
+    $menu = Lab-Windows @($app.Id) | Where-Object { $_.Title -like '*menu*' } | Select-Object -First 1
+    if (-not $menu) { Verdict-Line 'tray' 'FAIL' 'the tray menu did not open'; return }
+    # the update item is the 4th of 5 rows of the menu (Open, Refresh, Settings, Update available, Exit)
+    $x = [int]($menu.X + $menu.W / 2); $y = [int]($menu.Y + $menu.H * 0.66)
+    [void](Screen-Shot 'tray-click-before')
+    [void][LabNative]::SetCursorPos($x - 6, $y); Start-Sleep -Milliseconds 250
+    [void][LabNative]::SetCursorPos($x, $y); Start-Sleep -Milliseconds 450   # hover first, the popup highlights the row
+    [LabNative]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 80; [LabNative]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+    Write-Host ("   clicked at {0},{1}; menu {2},{3} {4}x{5}" -f $x, $y, $menu.X, $menu.Y, $menu.W, $menu.H)
+    $win2 = Wait-Until { Lab-Windows @($app.Id) | Where-Object { $_.W -gt 500 } | Select-Object -First 1 } 10
+    Start-Sleep 1
+    $t = if ($win2) { Ui-Child 'text' $app.Id } else { '' }
+    if ($win2) { [void](Crop-Shot 'tray-click-updates-tab' $win2.Handle) }
+    Verdict-Line 'tray' $(if ($win2 -and $t -match 'Distribution|new version') { 'PASS' } else { 'FAIL' }) "settings closed (open windows before click: $open); after the click: $([bool]$win2); text: $t"
     Stop-Lab
 }
 foreach ($s in ($Scenarios | ForEach-Object { $_ -split ',' })) { & "Scenario-$s" }

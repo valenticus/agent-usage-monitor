@@ -92,6 +92,20 @@ Patch "$core\Cargo.toml" 'version = "0.4.1"' "version = `"$Version`"" 1
 # the two production switches
 Patch "$ui\update_checker.rs" 'pub const APP_UPDATES_ENABLED: bool = false;' 'pub const APP_UPDATES_ENABLED: bool = true;' 1
 Patch "$ui\update_helper\adapter.rs" 'pub const WINDOWS_ADAPTER_READY: bool = false;' 'pub const WINDOWS_ADAPTER_READY: bool = true;' 1
+Patch "$ui\update_helper\portable_adapter.rs" 'pub const PORTABLE_ADAPTER_READY: bool = false;' 'pub const PORTABLE_ADAPTER_READY: bool = true;' 1
+# F9.5f lab-only fault hooks (never in the committed source): a pause at every numbered point of the
+# transaction steps, so that the QA harness can interrupt a phase from outside; and a measured
+# free-space override, so that the free-space refusal is exercised on the real application.
+Patch "$ui\update_helper\backup.rs" '        self.counter += 1;
+        if self.crash_at == Some(self.counter) {' '        self.counter += 1;
+        if let Some(ms) = std::env::var("AUM_LAB_POINT_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+        if self.crash_at == Some(self.counter) {' 1
+Patch "$ui\portable_channel.rs" '        (ok != 0).then_some(available)' '        if let Some(v) = std::env::var("AUM_LAB_FREE_BYTES").ok().and_then(|v| v.parse::<u64>().ok()) {
+            return Some(v);
+        }
+        (ok != 0).then_some(available)' 1
 # trust: one throw-away root, `test` channel
 $bytes = (0..31 | ForEach-Object { '0x' + $RootPublicKeyHex.Substring($_ * 2, 2) }) -join ', '
 Patch "$core\src\update\trust.rs" 'const PRODUCTION_ROOT_KEYS: &[[u8; 32]] = &[];' "const PRODUCTION_ROOT_KEYS: &[[u8; 32]] = &[[$bytes]];" 1
@@ -130,6 +144,12 @@ Copy-Item (Join-Path $src 'LICENSE'), (Join-Path $src 'README.md') $stage
 $icon = Get-ChildItem (Join-Path $release 'build') -Recurse -Filter 'aum-app.ico' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 Copy-Item $icon.FullName (Join-Path $stage 'aum.ico')
 Copy-Item (Join-Path $release 'lab_tool.exe') (Join-Path $out 'lab_tool.exe') -Force
+
+# 4b. The REAL Portable package of the lab (F9.5f): the deterministic packager of F9.5b.
+$zip = Join-Path $out "AUMLab-$Version-portable.zip"
+Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $src 'packaging\windows\New-PortableZip.ps1') -StageDirectory $stage -Version $Version -OutputZip $zip | Out-Null
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path $zip)) { throw "New-PortableZip failed ($LASTEXITCODE)" }
 
 # 5. The REAL installer script with the identities renamed (same technique as silent-update).
 $iss = [IO.File]::ReadAllText((Join-Path $src 'packaging\windows\AgentUsageMonitor.iss'), [Text.Encoding]::UTF8)

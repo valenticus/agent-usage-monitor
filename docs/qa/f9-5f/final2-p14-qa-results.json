@@ -1,0 +1,6 @@
+{
+    "Id":  "P14",
+    "Title":  "Portable gate: read-only, no marker, wrong marker, modified EXE and a junction in the path are not offered an update",
+    "Verdict":  "PASS",
+    "Detail":  ""
+}

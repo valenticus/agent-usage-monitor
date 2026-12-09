@@ -1002,6 +1002,24 @@ fn f9_4c_a_broken_recovery_is_reported_as_unconfirmed() {
     // The broken transaction is never cleaned up behind the user's back.
     startup::recover_at_start(&lab.env(), false, OLD);
     assert_eq!(lab.phase(), JournalPhase::RollingBack);
+
+    // F9.5f (native finding): the start gate says "recovery needed" on every start of a
+    // blocking phase whose helper is gone. For a transaction declared broken there is nothing
+    // left to recover: the application must start (and report Unconfirmed), not hand over to a
+    // helper that does nothing and exit again, which would lock the user out for good.
+    let spawned_before = lab.spawned.lock().unwrap().len();
+    for _ in 0..3 {
+        assert_eq!(
+            startup::recover_at_start(&lab.env(), true, OLD),
+            Startup::Continue
+        );
+    }
+    assert_eq!(
+        lab.spawned.lock().unwrap().len(),
+        spawned_before,
+        "no helper for a broken transaction"
+    );
+    assert_eq!(lab.phase(), JournalPhase::RollingBack);
 }
 
 #[test]

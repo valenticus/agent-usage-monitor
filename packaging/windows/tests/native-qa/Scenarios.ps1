@@ -37,6 +37,7 @@ function Scenario-l1 {   # a locked file
 function Scenario-k1 {   # Setup killed
     $o = Invoke-Cycle 'k1' 'kill-setup' 150; Show-Timeline $o
     $f = New-Object System.Collections.Generic.List[string]
+    Check ($o.SetupStage -eq 'files') 'Setup was interrupted at the file installation stage (synchronised on the real stage, not on a delay)' $f
     Old-Restored $o $f
     Check ([bool](Wait-Until { Lab-App } 40)) 'the old version was started again after the rollback' $f
     Verdict 'K1' 'Setup interrupted (process tree killed): rolled back to the old version' $f $o
