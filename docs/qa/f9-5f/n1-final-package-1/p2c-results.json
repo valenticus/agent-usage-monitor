@@ -1,0 +1,6 @@
+{
+    "Id":  "P2-installed",
+    "Title":  "Portable: helper killed at phase \u0027installed\u0027, then start-up recovery",
+    "Verdict":  "PASS",
+    "Detail":  " | before restart: installed | final marker 0.5.1 | phase healthy"
+}

@@ -1,0 +1,28 @@
+{
+  "scenario": "P1",
+  "verdict": "PASS",
+  "marker_version": "0.5.1",
+  "journal_phase": "healthy",
+  "portable_files": [
+    {
+      "name": "agent-usage-monitor.exe",
+      "expected_sha256": "044e5fdcb54f8a7ee9d918e6a135bbc4fd1a2c0ada04fa65424f511c41e9b33e",
+      "actual_sha256": "044e5fdcb54f8a7ee9d918e6a135bbc4fd1a2c0ada04fa65424f511c41e9b33e",
+      "expected_size": 16836096,
+      "actual_size": 16836096
+    },
+    {
+      "name": "agent-usage-monitor-claude-bridge.exe",
+      "expected_sha256": "8d053d706062c9e5f3e8c2651fa5705ff561a0c2763e99f865bdae951712e7fc",
+      "actual_sha256": "8d053d706062c9e5f3e8c2651fa5705ff561a0c2763e99f865bdae951712e7fc",
+      "expected_size": 378880,
+      "actual_size": 378880
+    }
+  ],
+  "command_line": "\"\\\\?\\C:\\aumlab\\portable\\AUM Portable\\agent-usage-monitor.exe\" --enable-claude-bridge",
+  "bridge_flag_present": true,
+  "hidden_update_dir_present": false,
+  "target_sidecar_count": 0,
+  "zip_sha256": "dfba48da106c88ef64fda90ed78e627aad645db5bd4c3b12a0eb6d97bdab63df",
+  "old_version_zip_sha256": "ec635236075cac64f2c2c7f0a0f6a2358cf48ab933d15f77dcf57128f5ae120d"
+}

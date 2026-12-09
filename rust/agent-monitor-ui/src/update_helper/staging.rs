@@ -31,6 +31,15 @@ use crate::update_service::{Failure, OfferInfo, SignedBundle, StagingPolicy};
 /// Folder of the staged packages below the update folder (see `CoreEngine`).
 pub const STAGING_DIR: &str = "staging";
 
+fn portable_download_space_available(available: Option<u64>) -> bool {
+    available.is_some_and(|available| {
+        available
+            >= crate::portable_channel::required_free_bytes(
+                crate::portable_zip::MAX_ARCHIVE_BYTES as u64,
+            )
+    })
+}
+
 pub fn helper_copy_name(tx: &TxId) -> String {
     format!("helper-{}.exe", tx.as_str())
 }
@@ -160,6 +169,14 @@ impl WindowsStaging {
 impl StagingPolicy for WindowsStaging {
     fn begin(&self, offer: &OfferInfo, installed: &str) -> Result<TxName, Failure> {
         let _lock = self.area.lock_gate(GATE_WAIT).map_err(|_| Failure::Busy)?;
+        // The Portable ZIP is capped by the strict reader. Reserve that maximum and headroom on
+        // the update-area volume before download creates the staged archive there.
+        if self.channel == Channel::WindowsPortable {
+            let available = crate::portable_channel::free_bytes_available(self.area.root());
+            if !portable_download_space_available(available) {
+                return Err(Failure::Storage);
+            }
+        }
         let previous = Journal::read(&self.area.journal_path()).map_err(|_| Failure::Storage)?;
         let journal = Journal::begin(
             previous.as_ref(),
@@ -266,6 +283,16 @@ mod tests {
     use super::*;
 
     const OLD: &str = "0.4.1";
+
+    #[test]
+    fn portable_download_requires_archive_limit_and_headroom_before_begin() {
+        let required = crate::portable_channel::required_free_bytes(
+            crate::portable_zip::MAX_ARCHIVE_BYTES as u64,
+        );
+        assert!(!portable_download_space_available(None));
+        assert!(!portable_download_space_available(Some(required - 1)));
+        assert!(portable_download_space_available(Some(required)));
+    }
 
     struct Lab {
         dir: tempfile::TempDir,

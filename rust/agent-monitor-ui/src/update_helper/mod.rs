@@ -107,9 +107,19 @@ pub fn recover_at_start(qa_isolated: bool, needs_recovery: bool) -> bool {
     if !startup::journal_present(&area) {
         return false;
     }
-    let env = match startup::journal_channel(&area) {
-        Some(agent_usage_monitor_core::update::Channel::WindowsPortable) => startup::journal(&area)
-            .and_then(|journal| portable_adapter::recovery_env(&area, &journal)),
+    let Some(journal) = startup::journal(&area) else {
+        return false;
+    };
+    let env = match journal.channel {
+        agent_usage_monitor_core::update::Channel::WindowsPortable => {
+            match portable_adapter::recovery_env(&area, &journal) {
+                Some(env) => Some(env),
+                None => {
+                    startup::refuse_unbound_portable_recovery(&area, &journal, needs_recovery);
+                    None
+                }
+            }
+        }
         _ => adapter::production_env(Box::new(|_| {})),
     };
     let Some(env) = env else {

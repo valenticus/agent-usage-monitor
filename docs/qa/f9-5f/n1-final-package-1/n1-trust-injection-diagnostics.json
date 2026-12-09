@@ -1,0 +1,6 @@
+[
+  {"attempt":"extension-filter failure","result":"Harness threw before injection: staged Portable package is extensionless; corrected to use journal.staged."},
+  {"attempt":"contradictory revoke status","result":"Helper rejected status with InvalidField(revoked_key_ids): revoked key still appeared in release_keys; corrected with key rotation."},
+  {"attempt":"empty active key set","result":"Helper rejected status with InvalidField(release_keys): no active release key remained; corrected by rotating to an ephemeral key."},
+  {"attempt":"final WaitingForExit","result":"PASS; helper PID refused with KeyRevoked and recovery survived two starts."}
+]

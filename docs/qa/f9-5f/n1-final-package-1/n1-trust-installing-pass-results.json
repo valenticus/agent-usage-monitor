@@ -1,0 +1,6 @@
+{
+    "Id":  "N1-trust-installing",
+    "Title":  "N1: revoked release trust during Installing does not block verified rollback",
+    "Verdict":  "PASS",
+    "Detail":  ""
+}

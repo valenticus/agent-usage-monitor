@@ -136,6 +136,7 @@ impl TrustCheck for CoreTrust {
             // A newer generation was accepted meanwhile; `ensure_current` above
             // decides whether that still permits this package.
         }
+        installer.set_verified_package(&package);
         Ok(())
     }
 }
@@ -166,11 +167,13 @@ impl Authorizer for ProductionAuthorizer {
             .installer
             .lock()
             .map_err(|_| "the installer handle is unavailable".to_string())?;
+        installer.clear_verified_package();
         let (len, sha256) = (installer.len, installer.sha256.clone());
         self.trust.check(&mut installer, channel)?;
         // The held installer must still be exactly what was verified at hand-over.
         let (now_len, now_sha) = installer.rehash().map_err(|error| error.to_string())?;
         if (now_len, now_sha) != (len, sha256) {
+            installer.clear_verified_package();
             return Err("the installer changed while it was held".to_string());
         }
         Ok(())

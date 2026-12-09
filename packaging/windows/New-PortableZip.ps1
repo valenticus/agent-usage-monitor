@@ -41,6 +41,16 @@ $dosDate = [uint16]0x0021
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "Version must be MAJOR.MINOR.PATCH: $Version" }
 if (Test-Path -LiteralPath $OutputZip) { throw "Refusing to overwrite: $OutputZip" }
 $stageFull = [IO.Path]::GetFullPath($StageDirectory)
+$maxExeBytes = 32MB # Keep in sync with portable_zip::MAX_EXE_BYTES.
+
+foreach ($name in @($appName, $bridgeName)) {
+    $path = Join-Path $stageFull $name
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing staged file: $path" }
+    $length = (Get-Item -LiteralPath $path).Length
+    if ($length -gt $maxExeBytes) {
+        throw "Staged executable exceeds the Portable ZIP reader limit ($maxExeBytes bytes): $name ($length bytes)"
+    }
+}
 
 Add-Type -TypeDefinition @'
 using System;

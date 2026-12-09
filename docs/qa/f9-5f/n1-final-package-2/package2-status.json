@@ -1,0 +1,58 @@
+{
+  "date": "2026-12-09",
+  "build": "Existing AUMLab current-tree Portable builds 0.5.0 and 0.5.1; no rebuild performed.",
+  "harness": {
+    "windowScope": "Lab executable path is validated by PID; visible top-level windows and UIA actions are restricted to that PID and selected HWND.",
+    "activation": "UIA InvokePattern/SelectionItemPattern is used when available. Slint exposes neither on these controls, so the fallback activates the verified PID HWND, confirms foreground ownership, and clicks only the UIA element bounds.",
+    "compatibilityFixes": ["ASCII Settings title selector for Windows PowerShell 5.1", "bounded first-render wait and verified Updates/Distribution content", "UTF-8 sidecar JSON decoding", "2000 ms lab helper point pause to observe WaitingForExit deterministically"],
+    "verification": "Windows PowerShell 5.1 opener and UTF-8 canonicalization probes passed; script parser checks passed."
+  },
+  "P1": "PASS — owner accepted earlier; not rerun.",
+  "P5": "PASS — owner accepted earlier; not rerun.",
+  "P7": {
+    "result": "PASS",
+    "phases": "downloading>failed",
+    "unconfirmedUI": true,
+    "marker": "0.5.0",
+    "foreignFilesUnchangedBeforeAfterAndRestart": true,
+    "foreignFilesEvidence": "p7-foreign-files-sha256.json",
+    "rawLog": "p7-pass-ps51.log"
+  },
+  "P13a": {
+    "result": "PASS",
+    "phases": "downloading>verified>waitingforexit>installing>installed>healthy",
+    "canonicalSidecarPath": "PASS",
+    "marker": "0.5.1",
+    "payloadAndExtras": "PASS",
+    "stagedCleanup": "PASS",
+    "rawLog": "p13a-pass-ps51.log"
+  },
+  "P13b": {
+    "result": "PASS",
+    "phases": "downloading>verified>waitingforexit>installing>installed>healthy",
+    "canonicalSidecarPath": "PASS",
+    "executablePathLength": 244,
+    "transactionExecutablePathLength": 293,
+    "markerAndPayload": "PASS",
+    "extrasAndCleanup": "PASS",
+    "rawLog": "p13b-pass-ps51.log"
+  },
+  "P13c": {
+    "result": "FAIL",
+    "phases": "downloading>verified>waitingforexit>installing>installed>healthy",
+    "canonicalSidecarPath": "PASS",
+    "markerPayloadAndExtras": "PASS",
+    "cleanup": "FAIL — transaction _aum-update remained after 30 seconds",
+    "transactionId": "0fadac6be860f92215f769481a6f54b4",
+    "leftoversEvidence": "p13c-leftovers-sha256.json",
+    "rawLog": "p13c-final-fail-ps51.log",
+    "OneDriveQaRootRemovedByScenarioFinally": true
+  },
+  "firstPackageP1P5Repeated": false,
+  "P2aP2bP2cP3Repeated": false,
+  "installerRegressionRun": false,
+  "workspaceTestsRun": false,
+  "productionBuildChanged": false,
+  "f96Started": false,
+  "packageAccepted": false
+}

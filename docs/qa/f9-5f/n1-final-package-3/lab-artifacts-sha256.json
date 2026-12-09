@@ -1,0 +1,37 @@
+[
+  {
+    "Path": "C:\\aumlab\\out\\AUMLab-0.5.0-setup.exe",
+    "Length": 8777678,
+    "Sha256": "80650d085e370014342bc103de54f8a6b22c81dc32d0d10fd8bb83a0c9c26461"
+  },
+  {
+    "Path": "C:\\aumlab\\out\\AUMLab-0.5.1-setup.exe",
+    "Length": 8776907,
+    "Sha256": "b6c60961c7986f05dbf873e97059ad33d6cabdb1b1134fc51b7a180ee1d08561"
+  },
+  {
+    "Path": "C:\\aumlab\\out\\stage-0.5.0\\agent-usage-monitor.exe",
+    "Length": 16836096,
+    "Sha256": "61273eecb45ff5072e95b295f0911563962b0087ed29c9f1805f23505a395645"
+  },
+  {
+    "Path": "C:\\aumlab\\out\\stage-0.5.1\\agent-usage-monitor.exe",
+    "Length": 16836096,
+    "Sha256": "d8034ea5a52e618bde814c907892f80eb25d8d66e2934c5cc1f9adc20f83e0dc"
+  },
+  {
+    "Path": "C:\\aumlab\\out\\stage-0.5.0\\agent-usage-monitor-claude-bridge.exe",
+    "Length": 378880,
+    "Sha256": "84547bf9d42ea4d61ff22eeb70538f6b1efab429f7a9b1ce321f9c8fb5706820"
+  },
+  {
+    "Path": "C:\\aumlab\\out\\stage-0.5.1\\agent-usage-monitor-claude-bridge.exe",
+    "Length": 378880,
+    "Sha256": "5c30feb4c23b35708707c28a8301953b415e1adc968aff5c80ab789e28dad1cd"
+  },
+  {
+    "Path": "C:\\aumlab\\out\\lab_tool.exe",
+    "Length": 220160,
+    "Sha256": "d572f1cdac9a54337163e9138227d42048e8828a3a64d17b690b7e03c5e2b8a1"
+  }
+]

@@ -29,11 +29,13 @@ use serde::{Deserialize, Serialize};
 use super::adapter::{AdapterEnv, ExitApp, PortableTarget, Target, WaitPolicy};
 use super::apply::{self, ProcessLauncher};
 use super::backup::Faults;
-use super::engine::{ChannelOps, Engine, Outcome};
+use super::engine::{Authorizer, ChannelOps, Engine, NotReady, Outcome, TxError};
 use super::fsx::{PinnedDir, sha256_hex};
 use super::host::{APP_MUTEX_NAME, SystemHost};
 use super::lock::{GATE_WAIT, UpdateArea};
-use super::portable_ops::{PackageSource, PortableLayout, PortableOps, SystemChecks};
+use super::portable_ops::{
+    PackageAuthorization, PackageSource, PortableLayout, PortableOps, SystemChecks, TargetIdentity,
+};
 use super::setup_runner::HeldInstaller;
 use super::staging::cleanup_transaction;
 use crate::portable_zip::MAX_ARCHIVE_BYTES;
@@ -58,6 +60,10 @@ impl PackageSource for NoPackage {
     fn read(&self) -> Result<Vec<u8>, String> {
         Err("no package is held in this context".to_string())
     }
+
+    fn authorization(&self) -> Result<PackageAuthorization, String> {
+        Err("no cryptographically verified package is held in this context".to_string())
+    }
 }
 
 /// The staged ZIP, read **through the handle that stays open** and compared with the size and
@@ -80,10 +86,41 @@ impl PackageSource for HeldPackage {
             .take(MAX_ARCHIVE_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(|error| error.to_string())?;
-        if bytes.len() as u64 != len || sha256_hex(&bytes) != sha256 {
+        let verified = held
+            .verified_artifact()
+            .ok_or_else(|| "the package has no cryptographic authorization".to_string())?;
+        if bytes.len() as u64 != len
+            || sha256_hex(&bytes) != sha256
+            || bytes.len() as u64 != verified.size
+            || sha256_hex(&bytes) != verified.sha256
+            || verified.channel != Channel::WindowsPortable
+        {
             return Err("the package changed while it was held".to_string());
         }
         Ok(bytes)
+    }
+
+    fn authorization(&self) -> Result<PackageAuthorization, String> {
+        let held = self
+            .0
+            .lock()
+            .map_err(|_| "the package handle is unavailable".to_string())?;
+        let verified = held
+            .verified_artifact()
+            .ok_or_else(|| "the package has no cryptographic authorization".to_string())?;
+        if verified.channel != Channel::WindowsPortable
+            || verified.size != held.len
+            || verified.version.is_empty()
+            || verified.sha256 != held.sha256
+        {
+            return Err("the verified artifact does not match the held package".to_string());
+        }
+        Ok(PackageAuthorization {
+            channel: verified.channel,
+            version: verified.version.clone(),
+            size: verified.size,
+            sha256: verified.sha256.clone(),
+        })
     }
 }
 
@@ -98,6 +135,8 @@ pub struct TargetFile {
     pub to_version: String,
     /// The portable folder (the folder of `agent-usage-monitor.exe`).
     pub dir: String,
+    /// Captured volume, directory and original EXE identities plus the original marker digest.
+    pub identity: TargetIdentity,
     /// The application was started with an explicit `--enable-claude-bridge`.
     pub enable_claude_bridge: bool,
 }
@@ -117,6 +156,7 @@ pub fn write_target(env: &AdapterEnv, journal: &Journal) -> Result<(), String> {
         from_version: journal.from_version.clone(),
         to_version: journal.to_version.clone(),
         dir: portable.layout.dir.to_string_lossy().into_owned(),
+        identity: portable.layout.identity.clone(),
         enable_claude_bridge: portable.carry_bridge,
     };
     let bytes = serde_json::to_vec(&file).map_err(|error| error.to_string())?;
@@ -146,13 +186,42 @@ pub fn read_target(area: &UpdateArea, journal: &Journal) -> Option<TargetFile> {
         && target.from_version == journal.from_version
         && target.to_version == journal.to_version
         && Path::new(&target.dir).is_absolute();
-    bound.then_some(target)
+    if !bound {
+        return None;
+    }
+    let layout = PortableLayout::bind(PathBuf::from(&target.dir), target.identity.clone()).ok()?;
+    // Before the helper begins an install, the sidecar must still describe the live old EXE and
+    // marker exactly. Later phases may legitimately have the new EXE/marker live, so their
+    // original identities are checked against the live/old transaction locations by PortableOps.
+    if journal.phase == agent_usage_monitor_core::update::JournalPhase::WaitingForExit {
+        let root = PinnedDir::open(&layout.dir).ok()?;
+        if root.file_identity(crate::portable_channel::APP_EXE).ok()? != layout.identity.exe
+            || root.hash(crate::portable_channel::MARKER_FILE).ok()?.1
+                != layout.identity.marker_sha256
+        {
+            return None;
+        }
+    }
+    Some(target)
 }
 
 pub fn remove_target(area: &UpdateArea, tx: &TxId) {
     if let Ok(root) = PinnedDir::open(area.root()) {
         let _ = root.remove(&target_name(tx));
     }
+}
+
+/// Checks DP-6 leftovers before an update starts. A failed inspection is treated like an
+/// unconfirmed state: callers must not proceed or remove anything under the Portable folder.
+pub fn has_foreign_leftovers(env: &AdapterEnv, journal: &Journal) -> Result<bool, ()> {
+    let Target::Portable(portable) = &env.target else {
+        return Ok(false);
+    };
+    let checks = (portable.checks)();
+    PortableOps::new(&portable.layout, &NoPackage, &*checks)
+        .foreign_leftovers(journal)
+        .map(|entries| !entries.is_empty())
+        .map_err(|_| ())
 }
 
 // ------------------------------------------------------------------------- cleanup
@@ -171,11 +240,7 @@ pub fn cleanup(env: &AdapterEnv, journal: &Journal) {
         return;
     };
     let checks = (portable.checks)();
-    let ops = PortableOps {
-        layout: &portable.layout,
-        package: &NoPackage,
-        checks: &*checks,
-    };
+    let ops = PortableOps::new(&portable.layout, &NoPackage, &*checks);
     ops.remove_backup(journal);
     if !ops.cleanup_pending(journal) {
         remove_target(&env.area, &journal.tx_id);
@@ -211,9 +276,9 @@ fn system_checks() -> Box<dyn super::portable_ops::PortableChecks> {
     })
 }
 
-fn portable_target(dir: PathBuf, carry_bridge: bool) -> PortableTarget {
+fn portable_target(layout: PortableLayout, carry_bridge: bool) -> PortableTarget {
     PortableTarget {
-        layout: PortableLayout { dir },
+        layout,
         checks: Box::new(system_checks),
         carry_bridge,
     }
@@ -226,9 +291,10 @@ pub fn production_env(exit_app: ExitApp, carry_bridge: bool) -> Option<AdapterEn
     let dir = exe.parent()?.to_path_buf();
     let root = crate::settings::settings_directory()?;
     let area = UpdateArea::new(root.join(super::lock::UPDATE_DIR));
+    let layout = PortableLayout::capture(dir).ok()?;
     Some(adapter_env(
         area,
-        portable_target(dir, carry_bridge),
+        portable_target(layout, carry_bridge),
         exit_app,
     ))
 }
@@ -241,7 +307,10 @@ pub fn recovery_env(area: &UpdateArea, journal: &Journal) -> Option<AdapterEnv> 
     let update = UpdateArea::new(area.root().to_path_buf());
     Some(adapter_env(
         update,
-        portable_target(PathBuf::from(target.dir), target.enable_claude_bridge),
+        portable_target(
+            PortableLayout::bind(PathBuf::from(target.dir), target.identity).ok()?,
+            target.enable_claude_bridge,
+        ),
         Box::new(|_| {}),
     ))
 }
@@ -263,36 +332,77 @@ pub fn run_helper(
     area: &UpdateArea,
     update_dir: &Path,
     journal: &Journal,
-) -> Option<Result<Outcome, super::engine::TxError>> {
-    let target = read_target(area, journal)?;
+) -> Option<Result<Outcome, TxError>> {
+    let Some(target) = read_target(area, journal) else {
+        super::startup::refuse_unbound_portable_recovery(area, journal, true);
+        return Some(Ok(Outcome::Broken));
+    };
     let dir = PathBuf::from(&target.dir);
     let installed_exe = dir.join(apply::APP_EXE);
-    let staged = expected_staged_name(journal.channel, &journal.to_version, &journal.tx_id).ok()?;
-    let staging = PinnedDir::open(&update_dir.join(super::staging::STAGING_DIR)).ok()?;
-    let held = Arc::new(Mutex::new(
-        HeldInstaller::open(&staging, staged.as_str()).ok()?,
-    ));
-    let mut auth = apply::production_authorizer(journal, update_dir, &installed_exe, held.clone())?;
-    let host = SystemHost::new(APP_MUTEX_NAME, Box::new(|| Fact::Yes));
+    let layout = match PortableLayout::bind(dir, target.identity.clone()) {
+        Ok(layout) => layout,
+        Err(_) => {
+            super::startup::refuse_unbound_portable_recovery(area, journal, true);
+            return Some(Ok(Outcome::Broken));
+        }
+    };
+    // The package is required for a new install, but not for recovery of the original files.
+    // Missing package/auth setup therefore becomes a failing authorizer at WaitingForExit and
+    // does not prevent the engine from restoring an interrupted Installing transaction.
+    let held = expected_staged_name(journal.channel, &journal.to_version, &journal.tx_id)
+        .ok()
+        .and_then(|staged| {
+            let staging = PinnedDir::open(&update_dir.join(super::staging::STAGING_DIR)).ok()?;
+            HeldInstaller::open(&staging, staged.as_str())
+                .ok()
+                .map(|held| Arc::new(Mutex::new(held)))
+        });
+    let package: Box<dyn PackageSource> = match &held {
+        Some(held) => Box::new(HeldPackage(held.clone())),
+        None => Box::new(NoPackage),
+    };
+    let mut auth: Box<dyn Authorizer> = held
+        .as_ref()
+        .and_then(|held| {
+            apply::production_authorizer(journal, update_dir, &installed_exe, held.clone())
+        })
+        .map(|auth| Box::new(auth) as Box<dyn Authorizer>)
+        .unwrap_or_else(|| Box::new(NotReady));
+    let staged_intact = held.is_some();
+    let host = SystemHost::new(
+        APP_MUTEX_NAME,
+        Box::new(move || if staged_intact { Fact::Yes } else { Fact::No }),
+    );
     let mut launcher = ProcessLauncher::with_args(installed_exe, relaunch_arguments(&target));
     let mut faults = Faults::none();
     let checks = system_checks();
-    let layout = PortableLayout { dir };
-    let package = HeldPackage(held);
     let result = {
         let mut engine = Engine {
             area,
-            ops: Box::new(PortableOps {
-                layout: &layout,
-                package: &package,
-                checks: &*checks,
-            }),
-            auth: &mut auth,
+            ops: Box::new(
+                PortableOps::new(&layout, &*package, &*checks).with_update_dir(update_dir),
+            ),
+            auth: &mut *auth,
             host: &host,
             launcher: &mut launcher,
             faults: &mut faults,
         };
         engine.run_helper()
+    };
+    let result = match result {
+        error @ Err(TxError::Crashed | TxError::HelperBusy) => error,
+        Err(error) => {
+            // A returned helper error must not leave a live recovery hand-off loop. The
+            // transaction-scoped broken marker reports Unconfirmed and prevents another
+            // automatic helper when the phase may already include replacement operations.
+            super::startup::refuse_unbound_portable_recovery(area, journal, true);
+            if super::engine::recovery_marked_broken(area, &journal.tx_id) {
+                Ok(Outcome::Broken)
+            } else {
+                Err(error)
+            }
+        }
+        Ok(outcome) => Ok(outcome),
     };
     settle(area, &layout, &*checks, &journal.tx_id);
     Some(result)
@@ -313,11 +423,9 @@ pub fn settle(
     if after.tx_id != *tx || !after.phase.is_terminal() {
         return;
     }
-    let ops = PortableOps {
-        layout,
-        package: &NoPackage,
-        checks,
-    };
+    let ops = PortableOps::new(layout, &NoPackage, checks);
+    cleanup_transaction(area.root(), &after);
+    ops.remove_backup(&after);
     if !ops.cleanup_pending(&after) {
         remove_target(area, tx);
     }

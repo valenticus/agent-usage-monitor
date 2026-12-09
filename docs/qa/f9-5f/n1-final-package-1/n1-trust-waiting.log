@@ -1,0 +1,29 @@
+   using tray HWND 7277500 owned by AUMLab PID 36164
+      0,00s click Update
+      0,77s clicked (mouse)
+      0,79s application 36164: UI thread frozen (the process cannot exit)
+      0,81s journal phase: downloading
+      8,79s journal phase: verified
+      9,90s while held: helpers=0 phase=verified
+     11,52s journal phase: waitingforexit
+     11,57s release key revoked while journal was WaitingForExit and AUM was held open
+     19,89s while held: helpers=1 phase=waitingforexit
+     29,92s while held: helpers=1 phase=waitingforexit
+     31,24s application UI thread resumed
+     31,59s journal phase: installing
+     34,23s journal phase: installed
+     40,04s journal phase: healthy
+     40,49s finished (healthy/closed)
+    ok   trust was revoked at WaitingForExit
+    FAIL authorization refusal closed the transaction as Failed (healthy)
+    FAIL no installation file changed before the authorization refusal
+    ok   AUM is running after the early refusal
+    ok   the failed transaction has no helper left
+    ok   AUM starts on the second consecutive restart
+    FAIL the journal stays at the same terminal/unconfirmed phase (failed)
+    ok   the second restart does not change installation files
+    ok   no helper recovery loop starts on the second restart
+[FAIL] N1-trust-waiting N1: revoked release trust at WaitingForExit closes safely and survives two starts - authorization refusal closed the transaction as Failed (healthy); no installation file changed before the authorization refusal; the journal stays at the same terminal/unconfirmed phase (failed)
+
+==== RESULTS ====
+FAIL       N1-trust-waiting N1: revoked release trust at WaitingForExit closes safely and survives two starts

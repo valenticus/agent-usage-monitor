@@ -186,16 +186,14 @@ pub(super) fn with_ops<R>(
         Target::Portable(portable) => {
             let checks = (portable.checks)();
             match held {
-                Some(held) => f(Box::new(PortableOps {
-                    layout: &portable.layout,
-                    package: &HeldPackage(held),
-                    checks: &*checks,
-                })),
-                None => f(Box::new(PortableOps {
-                    layout: &portable.layout,
-                    package: &NoPackage,
-                    checks: &*checks,
-                })),
+                Some(held) => f(Box::new(
+                    PortableOps::new(&portable.layout, &HeldPackage(held), &*checks)
+                        .with_update_dir(env.area.root()),
+                )),
+                None => f(Box::new(
+                    PortableOps::new(&portable.layout, &NoPackage, &*checks)
+                        .with_update_dir(env.area.root()),
+                )),
             }
         }
     }
@@ -290,6 +288,15 @@ impl InstallerAdapter for WindowsInstallerAdapter {
         // start leaves the previous version intact: `Reverted`.
         let journal = self.verified_journal(offer).ok_or(InstallError::Reverted)?;
         let tx = journal.tx_id.clone();
+        // DP-6: without the authoritative journal for an existing Portable leftover, no file
+        // under the installation may be adopted, restored or removed automatically.
+        match portable_adapter::has_foreign_leftovers(&self.env, &journal) {
+            Ok(false) => {}
+            Ok(true) | Err(()) => {
+                self.abandon(&tx);
+                return Err(InstallError::Unconfirmed);
+            }
+        }
         // Portable: where the folder is, bound to this transaction, before the hand-over.
         if portable_adapter::write_target(&self.env, &journal).is_err() {
             self.abandon(&tx);
@@ -297,8 +304,16 @@ impl InstallerAdapter for WindowsInstallerAdapter {
         }
         let prepared = self.prepare_and_hand_over(&journal);
         if prepared.is_err() {
+            let foreign_state = matches!(
+                portable_adapter::has_foreign_leftovers(&self.env, &journal),
+                Ok(true) | Err(())
+            );
             self.abandon(&tx);
-            return Err(InstallError::Reverted);
+            return Err(if foreign_state {
+                InstallError::Unconfirmed
+            } else {
+                InstallError::Reverted
+            });
         }
         events(InstallEvent::Installing);
         if (self.env.spawn_helper)(&tx).is_err() {

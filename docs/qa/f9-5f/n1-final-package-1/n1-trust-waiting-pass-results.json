@@ -1,0 +1,6 @@
+{
+    "Id":  "N1-trust-waiting",
+    "Title":  "N1: revoked release trust at WaitingForExit closes safely and survives two starts",
+    "Verdict":  "PASS",
+    "Detail":  ""
+}

@@ -1,0 +1,13 @@
+{
+  "scenario": "P5",
+  "verdict": "PASS",
+  "injected_file": "new/agent-usage-monitor.exe",
+  "injected_size": 4096,
+  "injected_sha256": "6896d9ea3f73a4434f5832bc65714e7d066f177373f36f34dc8a6f735daa41b1",
+  "installed_marker_version": "0.5.0",
+  "installed_exe_sha256": "a31882c99a49667a185aa6240242d5cb75d0300d71b1328ce492188c26c6800b",
+  "installed_bridge_sha256": "c8477d8fc18030702afe5826f2101141fdc20572b153413c9b38b96f3e2508b6",
+  "stage_050_exe_sha256": "a31882c99a49667a185aa6240242d5cb75d0300d71b1328ce492188c26c6800b",
+  "stage_050_bridge_sha256": "c8477d8fc18030702afe5826f2101141fdc20572b153413c9b38b96f3e2508b6",
+  "injected_sha_matches_installed": false
+}

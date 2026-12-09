@@ -4,3 +4,7 @@
 *.jpeg binary
 *.ico binary
 *.pdf binary
+
+# Preserve native QA captures verbatim; they may contain tool-generated trailing spaces.
+docs/qa/f9-5f/n1-final-package-*/*.log whitespace=-blank-at-eol,-blank-at-eof
+docs/qa/f9-5f/n1-final-package-*/*.txt whitespace=-blank-at-eol,-blank-at-eof

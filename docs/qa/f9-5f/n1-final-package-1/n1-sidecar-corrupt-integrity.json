@@ -1,0 +1,29 @@
+{
+  "scenario": "N1-sidecar-corrupt",
+  "verdict": "PASS",
+  "phase": "installing",
+  "staged_name": "staged-windows_portable-0.5.1-5f44853b01d4122d864d75a4b7513839",
+  "sidecar_sha256": "7ddb311b3f07f748f591a4b51b373b44df9c9944c6dcd51468d803b2bf7c30f0",
+  "recovery_marker_count": 1,
+  "portable_marker_version": "0.5.0",
+  "portable_files": [
+    {
+      "name": "agent-usage-monitor.exe",
+      "expected_sha256": "a31882c99a49667a185aa6240242d5cb75d0300d71b1328ce492188c26c6800b",
+      "present": true,
+      "actual_sha256": "a31882c99a49667a185aa6240242d5cb75d0300d71b1328ce492188c26c6800b",
+      "expected_size": 16836096,
+      "actual_size": 16836096
+    },
+    {
+      "name": "agent-usage-monitor-claude-bridge.exe",
+      "expected_sha256": "c8477d8fc18030702afe5826f2101141fdc20572b153413c9b38b96f3e2508b6",
+      "present": false,
+      "actual_sha256": null,
+      "expected_size": 378880,
+      "actual_size": null
+    }
+  ],
+  "backup_bridge_present": true,
+  "backup_bridge_sha256": "c8477d8fc18030702afe5826f2101141fdc20572b153413c9b38b96f3e2508b6"
+}

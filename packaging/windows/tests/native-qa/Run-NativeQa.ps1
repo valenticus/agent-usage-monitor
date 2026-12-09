@@ -65,17 +65,47 @@ function Open-Settings-Updates([int]$appPid) {
     }
     Write-Host "   using tray HWND $h owned by AUMLab PID $appPid"
     [void][Qa.Win]::PostMessageW($h, 0x8042, [IntPtr]1, [IntPtr]0x203)   # tray double click: the panel
-    $panel = Wait-Until { Lab-Windows @($appPid) | Where-Object { $_.W -gt 100 } | Select-Object -First 1 } 10
+    # Settings may already be open from a prior diagnostic or native QA run.
+    # Select the actual compact panel by title so we never try to find the
+    # Settings button inside the Settings window itself.
+    $panel = Wait-Until {
+        Lab-Windows @($appPid) | Where-Object { $_.Title -eq 'AgentUsageMonitor' -and $_.W -gt 100 }
+    } 10
     if (-not $panel) { return $null }
-    [void](Ui-Child 'click' $appPid 'Settings')
-    $win = Wait-Until { Lab-Windows @($appPid) | Sort-Object W -Descending | Where-Object { $_.W -gt 500 } | Select-Object -First 1 } 10
+    $win = Lab-Windows @($appPid) | Where-Object { $_.Title -like '*Settings*' -and $_.W -gt 500 } | Select-Object -First 1
+    if (-not $win) {
+        $settingsClick = Ui-Child 'click' $appPid 'Settings' $panel.Handle
+        if ($settingsClick -notin @('invoke', 'mouse')) {
+            Write-Host "   PID-scoped Settings activation failed: $settingsClick"
+            return $null
+        }
+        $win = Wait-Until {
+            Lab-Windows @($appPid) | Where-Object { $_.Title -like '*Settings*' -and $_.W -gt 500 } | Select-Object -First 1
+        } 20 100
+    }
     if (-not $win) { return $null }
-    Start-Sleep -Milliseconds 400
-    [void](Ui-Child 'tab' $appPid 'Updates')
-    Start-Sleep -Milliseconds 500
+    $settingsReady = Wait-Until {
+        (Ui-Child 'text' $appPid '_' $win.Handle) -match 'APPEARANCE|Distribution:'
+    } 15 150
+    if (-not $settingsReady) { Write-Host "   Settings UIA tree did not become ready for lab PID $appPid"; return $null }
+    # The window title and initial General tab become visible before Slint has
+    # finished its first layout. Let that first render settle before selecting a tab.
+    Start-Sleep -Seconds 2
+    $updatesReady = $false
+    for ($attempt = 1; $attempt -le 2 -and -not $updatesReady; $attempt++) {
+        $tabSelect = Ui-Child 'tab' $appPid 'Updates' $win.Handle
+        if ($tabSelect -notin @('select', 'mouse')) { Write-Host "   PID-scoped Updates tab activation failed: $tabSelect"; return $null }
+        $updatesReady = Wait-Until { (Ui-Child 'text' $appPid '_' $win.Handle) -match 'Distribution:' } 3 150
+        if (-not $updatesReady -and $attempt -lt 2) { Start-Sleep -Milliseconds 600 }
+    }
+    if (-not $updatesReady) { Write-Host "   Updates tab content was not exposed by lab PID $appPid after two UIA-scoped selections"; return $null }
+    Start-Sleep -Milliseconds 200
     $win
 }
-function Updates-Text([int]$appPid) { Ui-Child 'text' $appPid }
+function Updates-Text([int]$appPid) {
+    $settings = Lab-Windows @($appPid) | Where-Object { $_.Title -like '*Settings*' -and $_.W -gt 500 } | Select-Object -First 1
+    if ($settings) { Ui-Child 'text' $appPid '_' $settings.Handle } else { Ui-Child 'text' $appPid }
+}
 function Journal-File { Get-ChildItem (Join-Path $Lab.Data 'update') -Filter '*journal*.json' -ErrorAction SilentlyContinue | Select-Object -First 1 }
 function Phase-Now {
     $f = Journal-File
@@ -156,11 +186,21 @@ function Invoke-Cycle([string]$tag, [string]$fault = 'none', [int]$timeout = 150
                 if ($log) {
                     $stage = Wait-Until { try { $fs = [IO.File]::Open($log.FullName, 'Open', 'Read', 'ReadWrite'); $sr = New-Object IO.StreamReader $fs; $t = $sr.ReadToEnd(); $sr.Close(); if ($t -match 'Dest filename:') { 'files' } } catch { $null } } 30 5
                 }
+                if (-not $stage) {
+                    $o.InjectionError = 'Setup file-write marker was not observed in the setup log; K1 was not injected'
+                    Mark $o.InjectionError
+                    throw $o.InjectionError
+                }
                 $targets = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'AUMLab-*setup*' -or $_.Name -like 'is-*.tmp' -or $_.ExecutablePath -like "$env:TEMP\is-*" })
+                if (-not $targets.Count) {
+                    $o.InjectionError = 'Setup reached the file-write marker, but no isolated Setup process was found to terminate'
+                    Mark $o.InjectionError
+                    throw $o.InjectionError
+                }
                 foreach ($t in $targets) { try { Suspend-Pid $t.ProcessId } catch { } }
                 foreach ($t in $targets) { Stop-Process -Id $t.ProcessId -Force -ErrorAction SilentlyContinue }
                 $o.SetupStage = $stage
-                Mark $(if ($stage) { 'Setup reached the file installation stage (log); process tree frozen and killed' } else { 'Setup stage NOT observed; process tree killed anyway' })
+                Mark 'Setup reached the file installation stage (log); process tree frozen and killed'
             }
         }
         $helper = Lab-Helper | Select-Object -First 1

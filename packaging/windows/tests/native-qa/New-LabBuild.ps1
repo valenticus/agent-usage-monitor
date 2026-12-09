@@ -32,17 +32,23 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Version,
+    # Use the rootpub value from the isolated lab's pub.txt (never relpub).
     [Parameter(Mandatory)][string]$RootPublicKeyHex,
     [Parameter(Mandatory)][string]$Iscc,
     # Disposable work folder shared by the builds of one lab (the Cargo target is shared).
     [Parameter(Mandatory)][string]$WorkDirectory,
+    # Optional existing Cargo target to reuse when only lab-only instrumentation changes.
+    [string]$TargetDirectory,
     # Folder that receives AUMLab-<version>-setup.exe and the stage folder.
-    [Parameter(Mandatory)][string]$OutputDirectory
+    [Parameter(Mandatory)][string]$OutputDirectory,
+    # Build only the EXEs and Portable ZIP for Portable recovery QA.
+    [switch]$PortableOnly
 )
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')).Path
 $work = [IO.Path]::GetFullPath($WorkDirectory)
 $out = [IO.Path]::GetFullPath($OutputDirectory)
+$target = if ($TargetDirectory) { [IO.Path]::GetFullPath($TargetDirectory) } else { Join-Path $work 'target' }
 $src = Join-Path $work "src-$Version"
 $labGuid = '7B3D5E10-51AA-4C2E-9F10-0A51000000D4'
 if ($RootPublicKeyHex -notmatch '^[0-9a-f]{64}$') { throw 'The root public key is 64 lowercase hex digits.' }
@@ -106,6 +112,23 @@ Patch "$ui\portable_channel.rs" '        (ok != 0).then_some(available)' '      
             return Some(v);
         }
         (ok != 0).then_some(available)' 1
+# Optional lab-only authorization trace proves the helper's actual trust result.
+$authTracePatch = @'
+        let trust_result = self.trust.check(&mut installer, channel);
+        if let Some(trace) = std::env::var_os("AUM_LAB_AUTH_TRACE") {
+            let result = match &trust_result {
+                Ok(()) => "authorized".to_string(),
+                Err(error) => format!("refused: {error}"),
+            };
+            let line = format!("pid={} channel={channel:?} {result}\\n", std::process::id());
+            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(trace) {
+                use std::io::Write as _;
+                let _ = file.write_all(line.as_bytes());
+            }
+        }
+        trust_result?;
+'@
+Patch "$ui\update_helper\authorizer.rs" '        self.trust.check(&mut installer, channel)?;' $authTracePatch 1
 # trust: one throw-away root, `test` channel
 $bytes = (0..31 | ForEach-Object { '0x' + $RootPublicKeyHex.Substring($_ * 2, 2) }) -join ', '
 Patch "$core\src\update\trust.rs" 'const PRODUCTION_ROOT_KEYS: &[[u8; 32]] = &[];' "const PRODUCTION_ROOT_KEYS: &[[u8; 32]] = &[[$bytes]];" 1
@@ -130,11 +153,11 @@ Add-Content (Join-Path $src "$core\Cargo.toml") "`n[[bin]]`nname = `"lab_tool`"`
 Push-Location (Join-Path $src 'rust')
 $previous = $env:CARGO_TARGET_DIR
 try {
-    $env:CARGO_TARGET_DIR = Join-Path $work 'target'
+    $env:CARGO_TARGET_DIR = $target
     cargo build --release --offline --target x86_64-pc-windows-msvc -p agent-usage-monitor-ui -p agent-usage-monitor-core --bins
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
 } finally { $env:CARGO_TARGET_DIR = $previous; Pop-Location }
-$release = Join-Path $work 'target\x86_64-pc-windows-msvc\release'
+$release = Join-Path $target 'x86_64-pc-windows-msvc\release'
 
 # 4. Stage, like build-installer.ps1.
 $stage = Join-Path $out "stage-$Version"
@@ -152,6 +175,7 @@ Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $zip)) { throw "New-PortableZip failed ($LASTEXITCODE)" }
 
 # 5. The REAL installer script with the identities renamed (same technique as silent-update).
+if (-not $PortableOnly) {
 $iss = [IO.File]::ReadAllText((Join-Path $src 'packaging\windows\AgentUsageMonitor.iss'), [Text.Encoding]::UTF8)
 function Sub([string]$from, [string]$to) {
     if (-not $script:iss.Contains($from)) { throw "The installer script no longer contains: $from" }
@@ -174,3 +198,6 @@ $issPath = Join-Path $work "lab-$Version.iss"
 & $Iscc "/DAppVersion=$Version" "/DStageDir=$stage" "/DOutputDir=$out" $issPath | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
 Write-Host "Lab $Version built: $(Join-Path $out "AUMLab-$Version-setup.exe")"
+} else {
+    Write-Host "Portable-only AUMLab $Version built: $zip"
+}

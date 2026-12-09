@@ -18,7 +18,7 @@ use super::super::backup::Faults;
 use super::super::engine::{
     Authorizer, Engine, Host, Outcome, Relauncher, TxError, report_health_in,
 };
-use super::super::fsx::{PinnedDir, Step, make_junction};
+use super::super::fsx::{FsxError, PinnedDir, Step, make_junction};
 use super::super::lock::UpdateArea;
 use super::*;
 
@@ -123,6 +123,16 @@ struct FakePackage(RefCell<Result<Vec<u8>, String>>);
 impl PackageSource for FakePackage {
     fn read(&self) -> Result<Vec<u8>, String> {
         self.0.borrow().clone()
+    }
+
+    fn authorization(&self) -> Result<PackageAuthorization, String> {
+        let bytes = self.0.borrow().clone()?;
+        Ok(PackageAuthorization {
+            channel: Channel::WindowsPortable,
+            version: NEW.to_string(),
+            size: bytes.len() as u64,
+            sha256: super::super::fsx::sha256_hex(&bytes),
+        })
     }
 }
 
@@ -297,9 +307,7 @@ impl Fx {
         Fx {
             _dir: dir,
             root,
-            layout: PortableLayout {
-                dir: portable.clone(),
-            },
+            layout: PortableLayout::capture(portable.clone()).unwrap(),
             portable,
             package: FakePackage(RefCell::new(Ok(zip_of(&new)))),
             checks: FakeChecks {
@@ -327,11 +335,10 @@ impl Fx {
     fn engine(&mut self) -> Engine<'_> {
         Engine {
             area: &self.area,
-            ops: Box::new(PortableOps {
-                layout: &self.layout,
-                package: &self.package,
-                checks: &self.checks,
-            }),
+            ops: Box::new(
+                PortableOps::new(&self.layout, &self.package, &self.checks)
+                    .with_update_dir(self.area.root()),
+            ),
             auth: &mut self.auth,
             host: &self.host,
             launcher: &mut self.launcher,
@@ -340,12 +347,7 @@ impl Fx {
     }
 
     fn ops_cleanup(&self, journal: &Journal) {
-        PortableOps {
-            layout: &self.layout,
-            package: &self.package,
-            checks: &self.checks,
-        }
-        .remove_backup(journal);
+        PortableOps::new(&self.layout, &self.package, &self.checks).remove_backup(journal);
     }
 
     fn journal(&self) -> Option<Journal> {
@@ -400,6 +402,57 @@ impl Fx {
     }
 }
 
+struct UpdateSpaceChecks<'a> {
+    base: &'a FakeChecks,
+    update_dir: PathBuf,
+    update_free: Option<u64>,
+}
+
+impl PortableChecks for UpdateSpaceChecks<'_> {
+    fn folder(&self, exe: &Path, expected_version: &str) -> Result<PortableMarker, String> {
+        self.base.folder(exe, expected_version)
+    }
+
+    fn live_hashes(&self, dir: &Path, marker: &PortableMarker) -> HashCheck {
+        self.base.live_hashes(dir, marker)
+    }
+
+    fn free_bytes(&self, dir: &Path) -> Option<u64> {
+        if dir == self.update_dir {
+            self.update_free
+        } else {
+            self.base.free_bytes(dir)
+        }
+    }
+
+    fn same_volume(&self, _first: &Path, _second: &Path) -> Option<bool> {
+        Some(false)
+    }
+}
+
+struct TimedOutHashChecks<'a>(&'a FakeChecks);
+
+impl PortableChecks for TimedOutHashChecks<'_> {
+    fn folder(&self, exe: &Path, expected_version: &str) -> Result<PortableMarker, String> {
+        self.0.folder(exe, expected_version)
+    }
+
+    fn live_hashes(&self, dir: &Path, marker: &PortableMarker) -> HashCheck {
+        self.0.live_hashes(dir, marker)
+    }
+
+    fn free_bytes(&self, dir: &Path) -> Option<u64> {
+        self.0.free_bytes(dir)
+    }
+
+    fn hash_file(&self, _dir: &PinnedDir, _name: &str) -> Result<(u64, String), FsxError> {
+        Err(FsxError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "injected helper hash timeout",
+        )))
+    }
+}
+
 trait CloneArea {
     fn clone_for_test(&self) -> UpdateArea;
 }
@@ -419,6 +472,111 @@ fn hold(path: &Path) -> std::fs::File {
 }
 
 // ------------------------------------------------------------------- the full cycle
+
+#[test]
+fn manifest_and_staged_file_substitution_fail_before_the_first_swap_rename() {
+    // A locally rewritten manifest cannot authorize different package contents.
+    let mut fx = Fx::new(Health::Immediately);
+    fx.ready();
+    let manifest = fx.hidden().join(TX).join("manifest.json");
+    let original = std::fs::read_to_string(&manifest).unwrap();
+    let new_sha = sha(&fx.new[APP_EXE]);
+    let tampered = original.replace(&new_sha, &"0".repeat(64));
+    assert_ne!(tampered, original, "fixture changed the manifest digest");
+    std::fs::write(&manifest, tampered).unwrap();
+    let journal = fx.journal().unwrap();
+    let ident = PortableOps::ident(&journal);
+    let ops = PortableOps::new(&fx.layout, &fx.package, &fx.checks);
+    assert!(ops.swap(&ident, &mut Faults::none()).is_err());
+    assert!(fx.is_old(), "manifest substitution moved no live file");
+
+    // Rewriting an original non-EXE digest also fails closed before any rename.
+    let mut fx = Fx::new(Health::Immediately);
+    fx.ready();
+    let manifest = fx.hidden().join(TX).join("manifest.json");
+    let original = std::fs::read_to_string(&manifest).unwrap();
+    let old_sha = sha(&fx.old["README.md"]);
+    let tampered = original.replace(&old_sha, &"0".repeat(64));
+    assert_ne!(tampered, original, "fixture changed the original digest");
+    std::fs::write(&manifest, tampered).unwrap();
+    let journal = fx.journal().unwrap();
+    let ident = PortableOps::ident(&journal);
+    let ops = PortableOps::new(&fx.layout, &fx.package, &fx.checks);
+    assert!(ops.swap(&ident, &mut Faults::none()).is_err());
+    assert!(
+        fx.is_old(),
+        "original manifest substitution moved no live file"
+    );
+
+    // A staged EXE can be altered while the manifest is intact; it is compared with the same
+    // signed package bytes before any rename too.
+    let mut fx = Fx::new(Health::Immediately);
+    fx.ready();
+    std::fs::write(
+        fx.hidden().join(TX).join("new").join(APP_EXE),
+        b"substituted staged EXE",
+    )
+    .unwrap();
+    let journal = fx.journal().unwrap();
+    let ident = PortableOps::ident(&journal);
+    let ops = PortableOps::new(&fx.layout, &fx.package, &fx.checks);
+    assert!(ops.swap(&ident, &mut Faults::none()).is_err());
+    assert!(fx.is_old(), "staged substitution moved no live file");
+}
+
+#[test]
+fn one_pinned_target_supports_the_expected_swap_and_rollback() {
+    let mut fx = Fx::new(Health::Immediately);
+    fx.ready();
+    let journal = fx.journal().unwrap();
+    let ident = PortableOps::ident(&journal);
+    let ops = PortableOps::new(&fx.layout, &fx.package, &fx.checks);
+    assert!(ops.swap(&ident, &mut Faults::none()).unwrap());
+    assert!(fx.is_new());
+    // The original executable identity is now in `old\\`; rollback recognizes that legitimate
+    // post-swap state and restores it through the same held root.
+    assert_eq!(
+        PinnedDir::open(&fx.hidden().join(TX).join("old"))
+            .unwrap()
+            .file_identity(APP_EXE)
+            .unwrap(),
+        fx.layout.identity.exe
+    );
+    ops.restore(&ident, &mut Faults::none()).unwrap();
+    assert!(fx.is_old());
+    assert_eq!(
+        PinnedDir::open(&fx.portable)
+            .unwrap()
+            .file_identity(APP_EXE)
+            .unwrap(),
+        fx.layout.identity.exe
+    );
+}
+
+#[test]
+fn rollback_refuses_substituted_exe_or_claude_bridge_backups() {
+    for name in [APP_EXE, BRIDGE_EXE] {
+        let mut fx = Fx::new(Health::Immediately);
+        fx.ready();
+        let journal = fx.journal().unwrap();
+        let ident = PortableOps::ident(&journal);
+        let ops = PortableOps::new(&fx.layout, &fx.package, &fx.checks);
+        assert!(ops.swap(&ident, &mut Faults::none()).unwrap());
+        assert!(fx.is_new());
+
+        let backup = fx.hidden().join(TX).join("old").join(name);
+        let substitute = b"unverified rollback substitute";
+        std::fs::write(&backup, substitute).unwrap();
+        let result = ops.restore(&ident, &mut Faults::none());
+
+        assert!(result.is_err(), "rollback accepted substituted {name}");
+        assert!(
+            fx.is_new(),
+            "rollback changed live files after {name} substitution"
+        );
+        assert_eq!(std::fs::read(&backup).unwrap(), substitute);
+    }
+}
 
 #[test]
 fn a_full_portable_transaction_swaps_every_file_and_leaves_no_trace() {
@@ -445,11 +603,7 @@ fn a_full_portable_transaction_swaps_every_file_and_leaves_no_trace() {
     fx.assert_others_untouched();
     assert_eq!(fx.launcher.launches, 1);
     // The installed version is read from the new marker.
-    let ops = PortableOps {
-        layout: &fx.layout,
-        package: &fx.package,
-        checks: &fx.checks,
-    };
+    let ops = PortableOps::new(&fx.layout, &fx.package, &fx.checks);
     assert_eq!(ops.installed_version().unwrap().as_deref(), Some(NEW));
     assert!(ops.app_present());
 }
@@ -505,6 +659,35 @@ fn every_preflight_failure_ends_as_failed_prepare_and_changes_nothing() {
 }
 
 #[test]
+fn insufficient_update_area_space_refuses_prepare_before_writing_the_target() {
+    let mut fx = Fx::new(Health::Immediately);
+    fx.seed();
+    let journal = fx.journal().unwrap();
+    let checks = UpdateSpaceChecks {
+        base: &fx.checks,
+        update_dir: fx.area.root().to_path_buf(),
+        update_free: Some(0),
+    };
+    let ops = PortableOps::new(&fx.layout, &fx.package, &checks).with_update_dir(fx.area.root());
+    assert!(ops.prepare(&journal, &mut Faults::none()).is_err());
+    assert!(fx.is_old());
+    assert!(!fx.hidden().exists(), "target volume was not written");
+}
+
+#[test]
+fn helper_hash_timeout_aborts_before_any_swap_rename() {
+    let mut fx = Fx::new(Health::Immediately);
+    fx.ready();
+    let journal = fx.journal().unwrap();
+    let before = tree(&fx.portable);
+    let ident = PortableOps::ident(&journal);
+    let checks = TimedOutHashChecks(&fx.checks);
+    let ops = PortableOps::new(&fx.layout, &fx.package, &checks);
+    assert!(ops.swap(&ident, &mut Faults::none()).is_err());
+    assert_eq!(tree(&fx.portable), before, "timeout caused no rename");
+}
+
+#[test]
 fn leftovers_without_a_journal_block_the_transaction_and_are_never_touched() {
     let mut fx = Fx::new(Health::Immediately);
     // A USB stick that was used on another PC: a hidden folder of a transaction nobody knows.
@@ -527,13 +710,9 @@ fn leftovers_without_a_journal_block_the_transaction_and_are_never_touched() {
         "the leftover is neither restored nor deleted"
     );
     let journal = fx.journal().unwrap();
-    let ops = PortableOps {
-        layout: &fx.layout,
-        package: &fx.package,
-        checks: &fx.checks,
-    };
+    let ops = PortableOps::new(&fx.layout, &fx.package, &fx.checks);
     assert_eq!(
-        ops.foreign_leftovers(&journal),
+        ops.foreign_leftovers(&journal).unwrap(),
         vec!["ffffffffffffffffffffffffffffffff".to_string()]
     );
     // The failed transaction's own cleanup must not remove it either.
@@ -851,11 +1030,7 @@ fn a_still_running_old_bridge_blocks_only_the_cleanup_not_the_update() {
     drop(held_old_bridge);
     // A leftover that cannot be removed is reported by cleanup_pending and retried later.
     let journal = fx.journal().unwrap();
-    let ops = PortableOps {
-        layout: &fx.layout,
-        package: &fx.package,
-        checks: &fx.checks,
-    };
+    let ops = PortableOps::new(&fx.layout, &fx.package, &fx.checks);
     assert!(ops.cleanup_pending(&journal) || !fx.hidden().exists());
     fx.ops_cleanup(&journal);
     assert!(!fx.hidden().exists(), "removed once nothing holds it");
@@ -870,11 +1045,7 @@ fn removal_retries_and_reports_a_file_that_cannot_be_deleted() {
     std::fs::write(&stuck, "x").unwrap();
     let held = hold(&stuck);
     fx.ops_cleanup(&journal);
-    let ops = PortableOps {
-        layout: &fx.layout,
-        package: &fx.package,
-        checks: &fx.checks,
-    };
+    let ops = PortableOps::new(&fx.layout, &fx.package, &fx.checks);
     assert!(
         ops.cleanup_pending(&journal),
         "a held file keeps the folder: reported, not forced"
@@ -905,9 +1076,7 @@ fn two_helpers_at_once_run_exactly_one_transaction() {
     let new = fx.new.clone();
     let run = move |health: Health| {
         let area = UpdateArea::new(update.clone());
-        let layout = PortableLayout {
-            dir: portable.clone(),
-        };
+        let layout = PortableLayout::capture(portable.clone()).unwrap();
         let package = FakePackage(RefCell::new(Ok(zip_of(&new))));
         let checks = FakeChecks {
             folder_error: RefCell::new(None),
@@ -927,11 +1096,7 @@ fn two_helpers_at_once_run_exactly_one_transaction() {
         let mut faults = Faults::none();
         let mut engine = Engine {
             area: &area,
-            ops: Box::new(PortableOps {
-                layout: &layout,
-                package: &package,
-                checks: &checks,
-            }),
+            ops: Box::new(PortableOps::new(&layout, &package, &checks)),
             auth: &mut auth,
             host: &host,
             launcher: &mut launcher,
@@ -972,11 +1137,7 @@ fn a_second_transaction_cannot_prepare_over_an_unfinished_one() {
 #[test]
 fn installed_version_follows_the_marker_and_is_none_without_it() {
     let fx = Fx::new(Health::Immediately);
-    let ops = PortableOps {
-        layout: &fx.layout,
-        package: &fx.package,
-        checks: &fx.checks,
-    };
+    let ops = PortableOps::new(&fx.layout, &fx.package, &fx.checks);
     assert_eq!(ops.installed_version().unwrap().as_deref(), Some(OLD));
     std::fs::write(fx.portable.join(MARKER_FILE), "garbage").unwrap();
     assert_eq!(ops.installed_version().unwrap(), None);

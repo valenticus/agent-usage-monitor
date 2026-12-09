@@ -30,6 +30,7 @@ use windows_sys::Win32::System::JobObjects::{
 
 use super::engine::{SetupRequest, SetupRunner, TxError};
 use super::fsx::{FsxError, PinnedDir, hash_reader};
+use agent_usage_monitor_core::update::{Channel, VerifiedPackage};
 
 /// The agreed Inno switches (the log file is appended per run).
 pub const INNO_SWITCHES: [&str; 5] = [
@@ -56,7 +57,16 @@ pub struct HeldInstaller {
     path: PathBuf,
     pub len: u64,
     pub sha256: String,
+    verified: Option<VerifiedArtifact>,
     _dir: PinnedDir,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VerifiedArtifact {
+    pub channel: Channel,
+    pub version: String,
+    pub size: u64,
+    pub sha256: String,
 }
 
 impl HeldInstaller {
@@ -70,6 +80,7 @@ impl HeldInstaller {
             path: dir.path().join(name),
             len,
             sha256,
+            verified: None,
             _dir: dir.try_clone()?,
         })
     }
@@ -89,6 +100,38 @@ impl HeldInstaller {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn set_verified_package(&mut self, verified: &VerifiedPackage) {
+        let artifact = verified.artifact();
+        self.verified = Some(VerifiedArtifact {
+            channel: verified.channel(),
+            version: verified.target().to_string(),
+            size: artifact.size,
+            sha256: artifact
+                .sha256
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        });
+    }
+
+    pub fn verified_artifact(&self) -> Option<&VerifiedArtifact> {
+        self.verified.as_ref()
+    }
+
+    pub fn clear_verified_package(&mut self) {
+        self.verified = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_verified_artifact(&mut self, channel: Channel, version: String) {
+        self.verified = Some(VerifiedArtifact {
+            channel,
+            version,
+            size: self.len,
+            sha256: self.sha256.clone(),
+        });
     }
 }
 

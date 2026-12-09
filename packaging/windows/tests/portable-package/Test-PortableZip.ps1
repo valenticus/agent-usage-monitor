@@ -108,6 +108,11 @@ function Read-StrictZip([byte[]]$b) {
 }
 
 function Test-Package([string]$Path) {
+    $maxExeBytes = 32MB # Keep in sync with portable_zip::MAX_EXE_BYTES and the packager.
+    foreach ($name in $expected[0..1]) {
+        $size = (Get-Item -LiteralPath (Join-Path $StageDirectory $name)).Length
+        if ($size -gt $maxExeBytes) { throw "staged executable exceeds reader limit: $name ($size bytes)" }
+    }
     $entries = Read-StrictZip ([IO.File]::ReadAllBytes($Path))
     foreach ($name in $expected[0..3]) {
         $disk = [IO.File]::ReadAllBytes((Join-Path $StageDirectory $name))
@@ -143,6 +148,23 @@ try {
     if ($a -ne $b) { throw "the packager is not deterministic: $a vs $b" }
     if ($a -ne (Get-Sha256Hex ([IO.File]::ReadAllBytes($Zip))) -and $false) { }
     Write-Host "Determinism: two builds are byte-identical ($a)"
+
+    # A release EXE beyond the Rust reader's per-entry cap must be stopped before the
+    # packager reads it or produces an archive. A sparse file exercises the boundary cheaply.
+    $oversizeStage = Join-Path $work 'oversize-stage'
+    New-Item -ItemType Directory -Path $oversizeStage | Out-Null
+    Copy-Item (Join-Path $StageDirectory 'agent-usage-monitor-claude-bridge.exe') $oversizeStage
+    Copy-Item (Join-Path $StageDirectory 'LICENSE'), (Join-Path $StageDirectory 'README.md') $oversizeStage
+    $oversizeExe = [IO.File]::Create((Join-Path $oversizeStage 'agent-usage-monitor.exe'))
+    try { $oversizeExe.SetLength(32MB + 1) } finally { $oversizeExe.Dispose() }
+    $oversizeZip = Join-Path $work 'oversize.zip'
+    $rejectedOversizeExe = $false
+    try { & $builder -StageDirectory $oversizeStage -Version $Version -OutputZip $oversizeZip | Out-Null }
+    catch { $rejectedOversizeExe = $true }
+    if (-not $rejectedOversizeExe -or (Test-Path -LiteralPath $oversizeZip)) {
+        throw 'the packager accepted or emitted an archive with an oversized executable'
+    }
+    Write-Host 'Reader EXE limit: a 32 MiB + 1 staged EXE was rejected before archive output'
 
     # (2) Hostile mutations of a valid archive must all be rejected.
     $good = [IO.File]::ReadAllBytes($Zip)

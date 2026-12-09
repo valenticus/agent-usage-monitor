@@ -18,6 +18,10 @@ public static class LabNative {
     [DllImport("kernel32.dll")] public static extern uint SuspendThread(IntPtr h);
     [DllImport("kernel32.dll")] public static extern uint ResumeThread(IntPtr h);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint a, uint b, bool attach);
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc p, IntPtr l);
@@ -196,6 +200,7 @@ function Publish-Feed([string]$version, [int]$sequence = 10, [int]$statement = 5
 
 function Start-Lab([string[]]$extra = @()) {
     $env:AUM_LAB_DIR = $Lab.Feed
+    $env:AUM_LAB_AUTH_TRACE = Join-Path (Update-Dir) 'qa-auth-recheck.log'
     $exe = Join-Path $Lab.AppDir 'agent-usage-monitor.exe'
     if ($extra.Count) { Start-Process -FilePath $exe -ArgumentList $extra -PassThru -WorkingDirectory $Lab.AppDir } else { Start-Process -FilePath $exe -PassThru -WorkingDirectory $Lab.AppDir }
 }
@@ -253,19 +258,40 @@ function Ui-Dump([System.Windows.Automation.AutomationElement]$root) {
     $all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
     foreach ($e in $all) { "{0} | {1} | {2}" -f $e.Current.ControlType.ProgrammaticName, $e.Current.Name, $e.Current.AutomationId }
 }
-function Ui-Click([System.Windows.Automation.AutomationElement]$e) {
+function Ui-Click([System.Windows.Automation.AutomationElement]$e, [IntPtr]$windowHandle) {
     $inv = $null
     if ($e.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$inv)) { $inv.Invoke(); return 'invoke' }
-    # A real mouse click in the middle of the element.
+    # Slint currently exposes no InvokePattern for its custom buttons. Use its
+    # UIA bounds only after activating the exact owning HWND; never click against
+    # a different foreground process/window.
     $r = $e.Current.BoundingRectangle
+    if ($windowHandle -eq [IntPtr]::Zero) { throw 'UIA fallback requires the PID-scoped top-level HWND' }
+    $target = $windowHandle
+    $ownerPid = [uint32]0; [void][LabNative]::GetWindowThreadProcessId($target, [ref]$ownerPid)
+    if ($ownerPid -ne $e.Current.ProcessId) { throw 'PID-scoped top-level HWND does not match the UIA element process' }
+    $front = [LabNative]::GetForegroundWindow(); $frontPid = [uint32]0
+    $frontTid = [LabNative]::GetWindowThreadProcessId($front, [ref]$frontPid)
+    $thread = [LabNative]::GetCurrentThreadId(); $attached = $false
+    if ($frontTid -and $frontTid -ne $thread) { $attached = [LabNative]::AttachThreadInput($thread, $frontTid, $true) }
+    try {
+        [void][LabNative]::ShowWindow($target, 9)
+        [void][LabNative]::BringWindowToTop($target)
+        [void][LabNative]::SetForegroundWindow($target)
+    } finally {
+        if ($attached) { [void][LabNative]::AttachThreadInput($thread, $frontTid, $false) }
+    }
+    Start-Sleep -Milliseconds 100
+    $active = [LabNative]::GetForegroundWindow(); $activePid = [uint32]0
+    [void][LabNative]::GetWindowThreadProcessId($active, [ref]$activePid)
+    if ($active -ne $target -or $activePid -ne $ownerPid) { throw "could not activate PID $ownerPid HWND $hwnd for UIA fallback" }
     [void][LabNative]::SetCursorPos([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2))
     [LabNative]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 60; [LabNative]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
     'mouse'
 }
 
-function Ui-Child([string]$op, [int]$appPid, [string]$arg = '_') {
+function Ui-Child([string]$op, [int]$appPid, [string]$arg = '_', [IntPtr]$windowHandle = [IntPtr]::Zero) {
     $ea = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-    $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'Lab-Ui.ps1') -Op $op -ProcessId $appPid -Arg $arg 2>&1
+    $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'Lab-Ui.ps1') -Op $op -ProcessId $appPid -Arg $arg -WindowHandle $windowHandle.ToInt64() 2>&1
     $ErrorActionPreference = $ea
     ($out | Out-String).Trim()
 }

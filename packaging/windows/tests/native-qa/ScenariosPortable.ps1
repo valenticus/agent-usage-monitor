@@ -10,10 +10,25 @@ $script:PDir = Join-Path $PBase 'AUM Portable'
 $script:BridgeName = 'agent-usage-monitor-claude-bridge.exe'
 
 function Sha([string]$path) { (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() }
+function Canonical-PathKey([string]$path) {
+    $plain = $path -replace '^\\\\\?\\', ''
+    ([IO.Path]::GetFullPath($plain).TrimEnd('\')).ToUpperInvariant()
+}
 function Update-Dir { Join-Path $Lab.Data 'update' }
 function Hidden-Dir([string]$dir) { Join-Path $dir '_aum-update' }
 function Tx-Folders([string]$dir) { @(Get-ChildItem -LiteralPath (Hidden-Dir $dir) -Directory -Force -ErrorAction SilentlyContinue) }
 function Sidecars { @(Get-ChildItem -LiteralPath (Update-Dir) -Filter 'target-*.json' -ErrorAction SilentlyContinue) }
+function Journal-StagedPackage {
+    $journal = Update-Journal
+    if (-not $journal -or -not $journal.staged) { throw 'the transaction journal has no staged package name' }
+    $name = [string]$journal.staged
+    if ([IO.Path]::GetFileName($name) -cne $name -or $name -notmatch '^staged-windows_portable-[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{32}$') {
+        throw "the transaction journal has an invalid Portable staged name: $name"
+    }
+    $path = Join-Path (Join-Path (Update-Dir) 'staging') $name
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "the journal-owned staged package is missing: $name" }
+    [pscustomobject]@{ Name = $name; FullName = $path }
+}
 function Plant-Extras([string]$dir) {
     [IO.File]::WriteAllText((Join-Path $dir 'my-notes.txt'), 'mine')
     New-Item -ItemType Directory -Force -Path (Join-Path $dir 'profiles') | Out-Null
@@ -160,6 +175,7 @@ function Scenario-p2 {
         Prepare = { Plant-Extras $PDir }
         OnPhase = $hooks
     }
+    if ($o.Error) { Write-Host "   update-cycle precondition: $($o.Error)" }
     Show-Timeline $o
     $f = New-Object System.Collections.Generic.List[string]
     if ($where -eq 'installing') { Check ([bool]$o.MixedKill) "the helper was killed with a mixed pair on disk ($($o.MixedState))" $f }
@@ -276,27 +292,38 @@ function Scenario-p6 {
 function Scenario-p7 {
     Set-Mode 'portable' $PDir
     $foreign = '00000000000000000000000000000abc'
+    $script:p7ForeignBefore = @{}
     $o = Invoke-Cycle 'p7' 'none' 60 0 @{
         PortableDir = $PDir
         Prepare = {
             Plant-Extras $PDir
             $h = Join-Path $PDir "_aum-update\$foreign\old"
             New-Item -ItemType Directory -Force -Path $h | Out-Null
-            [IO.File]::WriteAllText((Join-Path $h 'agent-usage-monitor.exe'), 'foreign old image')
-            [IO.File]::WriteAllText((Join-Path $PDir '_aum-update\stray.bin'), 'stray')
+            $foreignExe = Join-Path $h 'agent-usage-monitor.exe'
+            $stray = Join-Path $PDir '_aum-update\stray.bin'
+            [IO.File]::WriteAllText($foreignExe, 'foreign old image')
+            [IO.File]::WriteAllText($stray, 'stray')
+            $script:p7ForeignBefore = @{ exe = Sha $foreignExe; stray = Sha $stray }
             & attrib +h (Join-Path $PDir '_aum-update') | Out-Null
         }
     }
     Show-Timeline $o
     $f = New-Object System.Collections.Generic.List[string]
     Check ((Phase-Now) -in @('failed', 'rolledback')) "the update was refused ($(Phase-Now))" $f
+    $text = Updates-Text $o.OldPid
+    Check ($text -match 'could not be confirmed|cannot be confirmed|Unconfirmed') "the update is reported as Unconfirmed ($text)" $f
     Check ((Installed-Version) -eq '0.5.0' -and (Exe-Hash) -eq $o.OldHash) 'the old version is untouched' $f
-    $kept = (Test-Path -LiteralPath (Join-Path $PDir "_aum-update\$foreign\old\agent-usage-monitor.exe")) -and (Test-Path -LiteralPath (Join-Path $PDir '_aum-update\stray.bin'))
-    Check $kept 'foreign leftovers were neither deleted nor restored' $f
+    $foreignExe = Join-Path $PDir "_aum-update\$foreign\old\agent-usage-monitor.exe"
+    $stray = Join-Path $PDir '_aum-update\stray.bin'
+    $kept = (Test-Path -LiteralPath $foreignExe) -and (Test-Path -LiteralPath $stray) -and
+        (Sha $foreignExe) -eq $script:p7ForeignBefore.exe -and (Sha $stray) -eq $script:p7ForeignBefore.stray
+    Check $kept 'foreign leftovers retain their original SHA-256; none was deleted, restored or overwritten' $f
     # a restart changes nothing either
-    Stop-Lab; Start-Sleep 2; [void](Start-Lab); Start-Sleep 8
-    $kept2 = (Test-Path -LiteralPath (Join-Path $PDir "_aum-update\$foreign\old\agent-usage-monitor.exe")) -and (Test-Path -LiteralPath (Join-Path $PDir '_aum-update\stray.bin'))
-    Check $kept2 'still untouched after a restart' $f
+    Stop-Lab; Start-Sleep 2; [void](Start-Lab); $p7restart = Wait-Until { Lab-App } 20
+    Check ([bool]$p7restart) 'the application starts after foreign leftovers are reported' $f
+    $kept2 = (Test-Path -LiteralPath $foreignExe) -and (Test-Path -LiteralPath $stray) -and
+        (Sha $foreignExe) -eq $script:p7ForeignBefore.exe -and (Sha $stray) -eq $script:p7ForeignBefore.stray
+    Check $kept2 'foreign leftovers retain the same SHA-256 after restart' $f
     Check ((Installed-Version) -eq '0.5.0' -and (Exe-Hash) -eq $o.OldHash) 'and the live files are still the old ones' $f
     Record 'P7' 'Portable DP-6: foreign leftovers without a journal are not deleted, restored or overwritten' $(if ($f.Count) { 'FAIL' } else { 'PASS' }) (($f -join '; ') + " | phases: $($o.Phases -join '>')")
 }
@@ -447,18 +474,81 @@ function Scenario-p12 {
 function Scenario-pathcase {
     param([string]$id, [string]$dir, [string]$label)
     Set-Mode 'portable' $dir
-    $o = Invoke-Cycle "p13-$id" 'none' 150 0 @{ PortableDir = $dir; Prepare = { Plant-Extras $dir } }
+    $o = Invoke-Cycle "p13-$id" 'none' 150 0 @{
+        PortableDir = $dir; Env = @{ AUM_LAB_POINT_MS = '2000' }; Prepare = { Plant-Extras $dir }
+        OnPhase = @{ waitingforexit = {
+            param($o, $app)
+            $sidecar = Sidecars | Select-Object -First 1
+            if ($sidecar) {
+                try {
+                    $targetJson = [IO.File]::ReadAllText($sidecar.FullName, [Text.Encoding]::UTF8)
+                    $target = $targetJson | ConvertFrom-Json
+                    # Read the explicit active target from the lab context rather than
+                    # relying on dynamic scope for Scenario-pathcase's local parameter.
+                    $expected = (Resolve-Path -LiteralPath $Lab.AppDir).ProviderPath
+                    $o.CanonicalSidecarPath = [string]$target.dir
+                    $targetKey = Canonical-PathKey $target.dir
+                    $expectedKey = Canonical-PathKey $expected
+                    $o.CanonicalPathDiagnostics = [ordered]@{
+                        Rooted = [IO.Path]::IsPathRooted($target.dir)
+                        Expected = $expected
+                        TargetKey = $targetKey
+                        ExpectedKey = $expectedKey
+                    }
+                    $o.CanonicalPathCheck = [IO.Path]::IsPathRooted($target.dir) -and $targetKey -ceq $expectedKey
+                    if ($id -eq 'long') {
+                        $o.ExecutablePathLength = (Join-Path $dir 'agent-usage-monitor.exe').Length
+                        $o.DeepTransactionPathLength = (Join-Path $dir "_aum-update\$($target.tx)\new\agent-usage-monitor.exe").Length
+                    }
+                } catch { $o.CanonicalPathCheck = $false; $o.CanonicalPathError = $_.Exception.Message }
+            } else { $o.CanonicalPathCheck = $false; $o.CanonicalPathError = 'target sidecar was not present at WaitingForExit' }
+        } }
+    }
     Show-Timeline $o
+    if ($o.CanonicalPathDiagnostics) { Write-Host ('   canonical path diagnostics: ' + ($o.CanonicalPathDiagnostics | ConvertTo-Json -Compress)) }
     $f = New-Object System.Collections.Generic.List[string]
+    Check ([bool]$o.CanonicalPathCheck) "the sidecar target is the canonicalized existing folder ($($o.CanonicalSidecarPath))" $f
+    if ($id -eq 'long') {
+        Check ($o.ExecutablePathLength -lt 260 -and $o.DeepTransactionPathLength -ge 260) "the executable path stays below MAX_PATH while transaction files exceed it (exe=$($o.ExecutablePathLength), transaction=$($o.DeepTransactionPathLength))" $f
+    }
     Check ($o.AvailableText -match '0\.5\.1') "the update is offered ($($o.AvailableText))" $f
     Check ($o.Final.Version -eq '0.5.1') "completed: the marker says 0.5.1 (got $($o.Final.Version))" $f
     if ($o.Final.Version -eq '0.5.1') { Test-PortableConsistent $dir '0.5.1' $f $label }
+    $o.PayloadEvidence = @('aum-portable.json', 'agent-usage-monitor.exe', $BridgeName, 'LICENSE', 'README.md') | ForEach-Object {
+        $path = Join-Path $dir $_
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            $item = Get-Item -LiteralPath $path
+            [pscustomobject]@{ Name = $_; Length = $item.Length; Sha256 = Sha $path }
+        }
+    }
+    Write-Host ('   installed payload SHA-256: ' + ($o.PayloadEvidence | ConvertTo-Json -Compress))
     Check (Extras-Intact $dir) 'files of the user were not touched' $f
-    Start-Sleep 3
-    Check (-not (Test-Path -LiteralPath (Hidden-Dir $dir))) 'the hidden folder was cleaned up' $f
+    $hidden = Hidden-Dir $dir
+    $cleaned = Wait-Until { -not (Test-Path -LiteralPath $hidden) } 30 500
+    if (-not $cleaned -and (Test-Path -LiteralPath $hidden)) {
+        $o.HiddenLeftovers = @(Get-ChildItem -LiteralPath $hidden -Force -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+            [pscustomobject]@{
+                RelativePath = $_.FullName.Substring($hidden.Length).TrimStart('\')
+                Length = if ($_.PSIsContainer) { $null } else { $_.Length }
+                Sha256 = if ($_.PSIsContainer) { $null } else { Sha $_.FullName }
+            }
+        })
+        Write-Host ('   staged cleanup leftovers: ' + ($o.HiddenLeftovers | ConvertTo-Json -Compress))
+    }
+    Check ([bool]$cleaned) 'the hidden folder was cleaned up within 30 seconds' $f
     Record "P13-$id" "Portable path: $label ($($dir.Length) chars)" $(if ($f.Count) { 'FAIL' } else { 'PASS' }) (($f -join '; ') + " | phases: $($o.Phases -join '>') | $($o.Elapsed)s")
 }
-function Scenario-p13a { Scenario-pathcase 'cyrillic' (Join-Path $PBase 'Портативна AUM (тест) 1') 'Cyrillic name with spaces and parentheses' }
+function Scenario-p13a {
+    # Windows PowerShell 5.1 decodes UTF-8 scripts without a BOM as the ANSI
+    # code page. Build the actual Unicode test path explicitly so the native
+    # harness never silently substitutes mojibake folder names.
+    $name = -join @(
+        [char]0x041F, [char]0x043E, [char]0x0440, [char]0x0442, [char]0x0430,
+        [char]0x0442, [char]0x0438, [char]0x0432, [char]0x043D, [char]0x0430,
+        ' AUM (', [char]0x0442, [char]0x0435, [char]0x0441, [char]0x0442, ') 1'
+    )
+    Scenario-pathcase 'cyrillic' (Join-Path $PBase $name) 'Cyrillic name with spaces and parentheses'
+}
 function Scenario-p13b {
     $long = $PBase; $i = 0
     while ($long.Length -lt 190) { $i++; $long = Join-Path $long ('segment-number-{0:D2}-of-a-long-path' -f $i) }
@@ -466,8 +556,21 @@ function Scenario-p13b {
 }
 function Scenario-p13c {
     if (-not (Test-Path $env:OneDrive)) { Record 'P13-onedrive' 'OneDrive folder' 'NOT TESTED' 'no OneDrive folder'; return }
-    $dir = Join-Path $env:OneDrive 'AUMLab-QA-temp\AUM Portable'
-    try { Scenario-pathcase 'onedrive' $dir 'a folder inside OneDrive (files-on-demand client)' } finally { Remove-Portable $dir; Remove-Item -LiteralPath (Split-Path $dir) -Recurse -Force -ErrorAction SilentlyContinue }
+    $root = Join-Path $env:OneDrive 'AUMLab-QA-temp'
+    if (Test-Path -LiteralPath $root) { throw "refusing to use pre-existing OneDrive QA path: $root" }
+    $dir = Join-Path $root 'AUM Portable'
+    try { Scenario-pathcase 'onedrive' $dir 'a folder inside OneDrive (files-on-demand client)' }
+    finally {
+        $result = @($Results | Where-Object { $_.Id -eq 'P13-onedrive' } | Select-Object -Last 1)
+        if ($result.Count -and $result[0].Verdict -ne 'PASS') {
+            # Retain a failed OneDrive tree for lock/cleanup-retry diagnostics.
+            # It is removed only after the owner has captured the pending state.
+            Write-Host "   preserved failed OneDrive QA target for diagnostics: $dir"
+        } else {
+            Remove-Portable $dir
+            Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 # --------------------------------------------------- P14: DP-5 / gate: folders that must NOT self-update
@@ -510,3 +613,208 @@ function Scenario-p14 {
 function Scenario-p2a { Scenario-p2 'waitingforexit' }
 function Scenario-p2b { Scenario-p2 'installing' }
 function Scenario-p2c { Scenario-p2 'installed' }
+
+# ---------------------------------------------------------- N1 failure/restart probes
+function Revoke-LabReleaseKey {
+    $statusPath = Join-Path $Lab.Feed 'key-status.json'
+    $manifestPath = Join-Path $Lab.Feed 'release-manifest.json'
+    $status = Get-Content -LiteralPath $statusPath -Raw | ConvertFrom-Json
+    $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+    $nextStatement = [int]$status.statement_id + 1
+    $status.statement_id = $nextStatement
+    $status.revoked_key_ids = @($status.revoked_key_ids) + [string]$Pub.relid
+    $random = [Security.Cryptography.RandomNumberGenerator]::Create()
+    $seedBytes = New-Object byte[] 32
+    try { $random.GetBytes($seedBytes) } finally { $random.Dispose() }
+    $newSeed = [BitConverter]::ToString($seedBytes).Replace('-', '').ToLowerInvariant()
+    $newKey = @(Tool pub $newSeed)
+    if ($LASTEXITCODE -ne 0 -or $newKey.Count -ne 2 -or $newKey[0] -notmatch '^[0-9a-f]{64}$' -or $newKey[1] -notmatch '^[0-9a-f]{16}$') {
+        throw 'cannot create the ephemeral rotated lab release key'
+    }
+    $status.release_keys = @(@{ key_id = $newKey[1]; public_key = $newKey[0]; not_before = [int64]$status.issued_at })
+    $manifest.key_status_id = $nextStatement
+    Write-Bytes $statusPath (Json $status)
+    Write-Bytes $manifestPath (Json $manifest)
+    Tool sign status $Seeds.root $statusPath (Join-Path $Lab.Feed 'key-status.json.sig')
+    Tool sign manifest $Seeds.release $manifestPath (Join-Path $Lab.Feed 'release-manifest.json.sig')
+
+    # The helper rechecks the signed bundle saved beside this transaction's ZIP,
+    # not the live feed. Replace those exact staged documents with the newly
+    # signed revocation statement and matching manifest.
+    $staged = Journal-StagedPackage
+    Copy-Item -LiteralPath $statusPath -Destination ($staged.FullName + '.status') -Force
+    Copy-Item -LiteralPath (Join-Path $Lab.Feed 'key-status.json.sig') -Destination ($staged.FullName + '.status.sig') -Force
+    Copy-Item -LiteralPath $manifestPath -Destination ($staged.FullName + '.manifest') -Force
+    Copy-Item -LiteralPath (Join-Path $Lab.Feed 'release-manifest.json.sig') -Destination ($staged.FullName + '.manifest.sig') -Force
+}
+
+function Wait-For-MixedPortablePair([string]$dir) {
+    Wait-Until {
+        $tx = Get-ChildItem -LiteralPath (Hidden-Dir $dir) -Directory -Force -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($tx) {
+            (Test-Path -LiteralPath (Join-Path $tx.FullName "old\$BridgeName")) -and
+                -not (Test-Path -LiteralPath (Join-Path $dir $BridgeName))
+        }
+    } 30 15
+}
+
+function Start-Second-N1Restart($f, [string]$treeHash, [string]$expectedPhase) {
+    Stop-Lab; Start-Sleep 2; [void](Start-Lab)
+    $app = Wait-Until { Lab-App | Select-Object -First 1 } 20 200
+    Start-Sleep 3
+    Check ([bool]$app) 'AUM starts on the second consecutive restart' $f
+    Check ((Phase-Now) -eq $expectedPhase) "the journal stays at the same terminal/unconfirmed phase ($expectedPhase)" $f
+    Check ((Tree-Hash $Lab.AppDir) -eq $treeHash) 'the second restart does not change installation files' $f
+    Check (@(Lab-Helper).Count -eq 0) 'no helper recovery loop starts on the second restart' $f
+}
+
+function Scenario-n1trustwaiting {
+    Set-Mode 'portable' $PDir
+    $script:N1WaitingRevoked = $false
+    $o = Invoke-Cycle 'n1-trust-waiting' 'hold-app' 100 30 @{
+        PortableDir = $PDir; Env = @{ AUM_LAB_POINT_MS = '250' }
+        Prepare = { Plant-Extras $PDir }
+        OnPhase = @{ waitingforexit = {
+            param($o, $app)
+            Revoke-LabReleaseKey
+            $script:N1WaitingRevoked = $true
+            Mark 'release key revoked while journal was WaitingForExit and AUM was held open'
+        } }
+    }
+    Show-Timeline $o
+    $f = New-Object System.Collections.Generic.List[string]
+    Check ($script:N1WaitingRevoked -and $o.Phases -contains 'waitingforexit') 'trust was revoked at WaitingForExit' $f
+    $authTrace = Join-Path (Update-Dir) 'qa-auth-recheck.log'
+    $authResult = if (Test-Path -LiteralPath $authTrace) { Get-Content -LiteralPath $authTrace -Raw } else { '' }
+    Check ($authResult -match 'pid=\d+ channel=WindowsPortable refused:.*KeyRevoked') 'the helper process actually refused authorization for the revoked release key' $f
+    Check ((Phase-Now) -eq 'failed') "authorization refusal closed the transaction as Failed ($(Phase-Now))" $f
+    Check ((Installed-Version) -eq '0.5.0' -and (Exe-Hash) -eq $o.OldHash -and (Tree-Hash $PDir) -eq $o.OldTree) 'no installation file changed before the authorization refusal' $f
+    [void](Start-Lab)
+    Check ([bool](Wait-Until { Lab-App } 30)) 'AUM starts on the first restart after the early refusal' $f
+    Check (@(Lab-Helper).Count -eq 0) 'the failed transaction has no helper left' $f
+    $tree = Tree-Hash $PDir
+    Start-Second-N1Restart $f $tree 'failed'
+    Record 'N1-trust-waiting' 'N1: revoked release trust at WaitingForExit closes safely and survives two starts' $(if ($f.Count) { 'FAIL' } else { 'PASS' }) ($f -join '; ')
+}
+
+function Scenario-n1trustinstalling {
+    Set-Mode 'portable' $PDir
+    $script:N1InstallingRevoked = $false
+    $hooks = @{ installing = {
+        param($o, $app)
+        $mixed = Wait-For-MixedPortablePair $Lab.AppDir
+        $helper = Lab-Helper | Select-Object -First 1
+        if ($mixed -and $helper) {
+            Revoke-LabReleaseKey
+            $script:N1InstallingRevoked = $true
+            Stop-Process -Id $helper.ProcessId -Force -ErrorAction SilentlyContinue
+            Mark 'release key revoked in Installing; helper killed after a live/backup pair was split'
+        }
+    } }
+    $o = Invoke-Cycle 'n1-trust-installing' 'none' 35 0 @{
+        PortableDir = $PDir; Env = @{ AUM_LAB_POINT_MS = '500' }
+        Prepare = { Plant-Extras $PDir }; OnPhase = $hooks
+    }
+    Show-Timeline $o
+    $f = New-Object System.Collections.Generic.List[string]
+    Check ([bool]$script:N1InstallingRevoked) 'trust was revoked while the journal was Installing and files were mixed' $f
+    $authTrace = Join-Path (Update-Dir) 'qa-auth-recheck.log'
+    $authResult = if (Test-Path -LiteralPath $authTrace) { Get-Content -LiteralPath $authTrace -Raw } else { '' }
+    Check ($authResult -match 'pid=\d+ channel=WindowsPortable authorized') 'the helper had authorized the package before recovery testing revoked it' $f
+    $before = Phase-Now
+    $settled = Restart-And-Settle 150
+    Check ([bool]$settled) "startup recovery reached a terminal phase (started at $before)" $f
+    Check ((Phase-Now) -eq 'rolledback') "revoked package recovery rolled back safely ($(Phase-Now))" $f
+    Portable-Old-Restored $o $f 'after revoked trust recovery'
+    Check ([bool](Wait-Until { Lab-App } 40)) 'AUM runs after the rollback' $f
+    Check (@(Lab-Helper).Count -eq 0) 'the recovery helper exited' $f
+    $tree = Tree-Hash $PDir
+    Start-Second-N1Restart $f $tree 'rolledback'
+    Record 'N1-trust-installing' 'N1: revoked release trust during Installing does not block verified rollback' $(if ($f.Count) { 'FAIL' } else { 'PASS' }) ($f -join '; ')
+}
+
+function Scenario-n1stagedmissing {
+    Set-Mode 'portable' $PDir
+    $script:N1MissingZipKilled = $false
+    $hooks = @{ installing = {
+        param($o, $app)
+        $mixed = Wait-For-MixedPortablePair $Lab.AppDir
+        $helper = Lab-Helper | Select-Object -First 1
+        if ($mixed -and $helper) {
+            Stop-Process -Id $helper.ProcessId -Force -ErrorAction SilentlyContinue
+            $script:N1MissingZipKilled = $true
+            Mark 'helper killed in Installing after a split live/backup pair'
+        }
+    } }
+    $o = Invoke-Cycle 'n1-staged-missing' 'none' 35 0 @{
+        PortableDir = $PDir; Env = @{ AUM_LAB_POINT_MS = '500' }
+        Prepare = { Plant-Extras $PDir }; OnPhase = $hooks
+    }
+    Show-Timeline $o
+    $f = New-Object System.Collections.Generic.List[string]
+    Check ([bool]$script:N1MissingZipKilled) 'helper interruption left an unfinished Installing transaction' $f
+    $staged = $null
+    try { $staged = Journal-StagedPackage } catch { Check $false "journal-owned staged package resolves before removal: $($_.Exception.Message)" $f }
+    if ($staged) { [IO.File]::Delete($staged.FullName) }
+    Check ($staged -and -not (Test-Path -LiteralPath $staged.FullName -PathType Leaf)) 'the exact journal-owned staged package is absent before recovery' $f
+    $settled = Restart-And-Settle 150
+    Check ([bool]$settled -and (Phase-Now) -eq 'rolledback') "missing-package recovery closed as RolledBack ($(Phase-Now))" $f
+    Portable-Old-Restored $o $f 'after recovery without staged ZIP'
+    Check ([bool](Wait-Until { Lab-App } 40)) 'AUM runs after recovery without the ZIP' $f
+    Check (@(Lab-Helper).Count -eq 0) 'the missing-ZIP recovery helper exited' $f
+    $tree = Tree-Hash $PDir
+    Start-Second-N1Restart $f $tree 'rolledback'
+    Record 'N1-staged-missing' 'N1: missing staged ZIP during Installing permits safe rollback and stable restart' $(if ($f.Count) { 'FAIL' } else { 'PASS' }) ($f -join '; ')
+}
+
+function Scenario-n1sidecar([string]$mode) {
+    Set-Mode 'portable' $PDir
+    $script:N1SidecarKilled = $false
+    $hooks = @{ installing = {
+        param($o, $app)
+        $mixed = Wait-For-MixedPortablePair $Lab.AppDir
+        $helper = Lab-Helper | Select-Object -First 1
+        if ($mixed -and $helper) {
+            Stop-Process -Id $helper.ProcessId -Force -ErrorAction SilentlyContinue
+            $script:N1SidecarKilled = $true
+            Mark "helper killed at Installing before the $mode sidecar case"
+        }
+    } }
+    $o = Invoke-Cycle "n1-sidecar-$mode" 'none' 35 0 @{
+        PortableDir = $PDir; Env = @{ AUM_LAB_POINT_MS = '500' }
+        Prepare = { Plant-Extras $PDir }; OnPhase = $hooks
+    }
+    Show-Timeline $o
+    $f = New-Object System.Collections.Generic.List[string]
+    Check ([bool]$script:N1SidecarKilled) 'an unfinished Installing transaction exists' $f
+    $sidecar = Sidecars | Select-Object -First 1
+    Check ([bool]$sidecar) 'the transaction sidecar exists before mutation' $f
+    if ($sidecar) {
+        if ($mode -eq 'missing') { [IO.File]::Delete($sidecar.FullName) }
+        else { [IO.File]::WriteAllBytes($sidecar.FullName, [Text.Encoding]::UTF8.GetBytes('{"schema":999,"tampered":true}')) }
+    }
+    $treeBefore = Tree-Hash $PDir
+    if ((Phase-Now) -in @('waitingforexit', 'installing', 'rollingback')) { Start-Sleep 22 }
+    [void](Start-Lab)
+    $first = Wait-Until { Lab-App | Select-Object -First 1 } 25 200
+    Start-Sleep 5
+    Check ([bool]$first) 'AUM launches after a sidecar refusal' $f
+    Check ((Phase-Now) -eq 'installing') "authoritative unfinished journal is preserved ($(Phase-Now))" $f
+    Check ((Tree-Hash $PDir) -eq $treeBefore) 'sidecar refusal leaves all mixed installation files untouched' $f
+    Check (@(Lab-Helper).Count -eq 0) 'no recovery helper is handed off for an unbound transaction' $f
+    Check ((Get-ChildItem -LiteralPath (Update-Dir) -Filter 'recovery-*.json' -File -ErrorAction SilentlyContinue).Count -ge 1) 'a Broken/Unconfirmed recovery marker is recorded' $f
+    if ($mode -eq 'missing') { Check ((Sidecars).Count -eq 0) 'the missing sidecar remains absent' $f }
+    else { Check ((Get-Content $sidecar.FullName -Raw) -eq '{"schema":999,"tampered":true}') 'the corrupt sidecar remains untouched' $f }
+    $appPid = (Lab-App | Select-Object -First 1).ProcessId
+    $win = if ($appPid) { Open-Settings-Updates $appPid } else { $null }
+    $text = if ($win) { Updates-Text $appPid } else { '' }
+    Check ($text -match 'could not be confirmed|Unconfirmed|not confirmed|cannot confirm|verify') "the UI reports Unconfirmed ($text)" $f
+    $updateButton = if ($appPid) { Ui-Child 'button' $appPid 'Update' } else { 'NOAPP' }
+    Check ($updateButton -ne 'YES') 'a new update is not offered while the transaction is unconfirmed' $f
+    Start-Second-N1Restart $f $treeBefore 'installing'
+    Check ((Tree-Hash $PDir) -eq $treeBefore) 'a second restart still leaves the files untouched' $f
+    Record "N1-sidecar-$mode" "N1: $mode sidecar fails closed, reports Unconfirmed, and does not loop" $(if ($f.Count) { 'FAIL' } else { 'PASS' }) ($f -join '; ')
+}
+
+function Scenario-n1sidecarmissing { Scenario-n1sidecar 'missing' }
+function Scenario-n1sidecarcorrupt { Scenario-n1sidecar 'corrupt' }

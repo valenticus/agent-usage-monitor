@@ -1,0 +1,17 @@
+[
+  {
+    "path": "AUMLab/portable/AUM Portable/agent-usage-monitor.exe",
+    "size": 16837120,
+    "sha256": "971e5f6aa53e3a810291b55b784d112ddda7c64bd4e33aadb929fdbc07c95b48"
+  },
+  {
+    "path": "AUMLab/portable/AUM Portable/agent-usage-monitor-claude-bridge.exe",
+    "size": 378880,
+    "sha256": "80fd42033d3d34a5f621af6581706b4633d138b9cd2796f1f6b012bb8a328381"
+  },
+  {
+    "path": "AUMLab/portable/AUM Portable/aum-portable.json",
+    "size": 336,
+    "sha256": "09c19561317b79e9949b9c24a6dfee743a18490d878114168a9f3e8129b4a6ba"
+  }
+]

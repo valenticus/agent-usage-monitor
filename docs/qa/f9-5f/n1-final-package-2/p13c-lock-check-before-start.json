@@ -1,0 +1,54 @@
+{
+    "CapturedAt":  "2026-12-09T20:59:59.6120487+01:00",
+    "Journal":  {
+                    "Tx":  "2538312350dddc1f9fcc2250022d79e6",
+                    "Phase":  "healthy",
+                    "From":  "0.5.0",
+                    "To":  "0.5.1",
+                    "Staged":  "staged-windows_portable-0.5.1-2538312350dddc1f9fcc2250022d79e6"
+                },
+    "Sidecar":  {
+                    "Path":  "C:\\Users\\fetis\\AppData\\Roaming\\AUM-Lab\\update\\target-2538312350dddc1f9fcc2250022d79e6.json",
+                    "Sha256":  "82c8be6616100aa015eecadf73997794cc52dfc8734a822092183a5ac0172a54",
+                    "Target":  "\\\\?\\C:\\Users\\fetis\\OneDrive\\AUMLab-QA-temp\\AUM Portable"
+                },
+    "OneDriveProcess":  [
+                            {
+                                "Id":  28828,
+                                "ProcessName":  "OneDrive",
+                                "Path":  "C:\\Program Files\\Microsoft OneDrive\\OneDrive.exe"
+                            }
+                        ],
+    "RestartManagerLockOwners":  [
+
+                                 ],
+    "Files":  [
+                  {
+                      "Path":  "C:\\Users\\fetis\\OneDrive\\AUMLab-QA-temp\\AUM Portable\\_aum-update\\2538312350dddc1f9fcc2250022d79e6\\old\\agent-usage-monitor-claude-bridge.exe",
+                      "Length":  378880,
+                      "Attributes":  "Archive, ReparsePoint",
+                      "AttributeBits":  1056,
+                      "ExclusiveReadProbe":  "opened-exclusive",
+                      "Error":  null,
+                      "Sha256":  "c8477d8fc18030702afe5826f2101141fdc20572b153413c9b38b96f3e2508b6"
+                  },
+                  {
+                      "Path":  "C:\\Users\\fetis\\OneDrive\\AUMLab-QA-temp\\AUM Portable\\_aum-update\\2538312350dddc1f9fcc2250022d79e6\\old\\agent-usage-monitor.exe",
+                      "Length":  16836096,
+                      "Attributes":  "Archive, ReparsePoint",
+                      "AttributeBits":  1056,
+                      "ExclusiveReadProbe":  "opened-exclusive",
+                      "Error":  null,
+                      "Sha256":  "a31882c99a49667a185aa6240242d5cb75d0300d71b1328ce492188c26c6800b"
+                  },
+                  {
+                      "Path":  "C:\\Users\\fetis\\OneDrive\\AUMLab-QA-temp\\AUM Portable\\_aum-update\\2538312350dddc1f9fcc2250022d79e6\\old\\aum-portable.json",
+                      "Length":  336,
+                      "Attributes":  "Archive, ReparsePoint",
+                      "AttributeBits":  1056,
+                      "ExclusiveReadProbe":  "opened-exclusive",
+                      "Error":  null,
+                      "Sha256":  "4f444d5a1eddccd551305e5feaeefa7b7ddde6e115499efe7c9c56e5ada93887"
+                  }
+              ]
+}

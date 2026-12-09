@@ -1,0 +1,6 @@
+{
+    "Id":  "P3",
+    "Title":  "Portable: the new version never reports health: rolled back (pair and marker of the old version)",
+    "Verdict":  "PASS",
+    "Detail":  " | phases: downloading\u003einstalling\u003einstalled\u003erolledback"
+}

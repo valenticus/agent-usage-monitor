@@ -1,0 +1,36 @@
+   using tray HWND 10813476 owned by AUMLab PID 21400
+      0,00s click Update
+      0,95s clicked (mouse)
+      0,98s journal phase: downloading
+      1,90s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 8% (0.7 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      3,47s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 25% (2.1 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      4,97s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 41% (3.4 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      6,58s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 57% (4.8 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      8,12s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 73% (6.1 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      9,72s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 90% (7.6 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+     10,98s UI: Updates | Distribution: GitHub Installer | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+     11,36s journal phase: waitingforexit
+     11,92s journal phase: installing
+     12,56s Inno Setup window visible
+     13,84s journal phase: installed
+     19,45s journal phase: healthy
+     19,93s finished (healthy/closed)
+   available: Updates | Distribution: GitHub Installer | Update | Open release | A new version is available: v0.5.0 → v0.5.1 | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Installer | Cancel | Downloading 8% (0.7 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Installer | Cancel | Downloading 25% (2.1 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Installer | Cancel | Downloading 41% (3.4 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Installer | Cancel | Downloading 57% (4.8 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Installer | Cancel | Downloading 73% (6.1 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Installer | Cancel | Downloading 90% (7.6 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Installer | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+    ok   the new version is detected from the signed documents
+    ok   the Inno Setup progress window was visible
+    ok   no UAC/consent prompt appeared
+    ok   DisplayVersion is 0.5.1 (got 0.5.1)
+    FAIL the installed executable is the 0.5.1 one
+    ok   the new version was started automatically (old process gone)
+    ok   settings survived the update
+[FAIL] N1 full cycle: detect, one click, download, backup, exit, Setup window, relaunch, health, settings - the installed executable is the 0.5.1 one | phases: downloading>waitingforexit>installing>installed>healthy
+
+==== RESULTS ====
+FAIL       N1         full cycle: detect, one click, download, backup, exit, Setup window, relaunch, health, settings

@@ -35,9 +35,9 @@ use serde::{Deserialize, Serialize};
 
 use super::backup::{BackupError, Faults};
 use super::engine::{ChannelOps, SetupRequest, TxError};
-use super::fsx::{FsxError, PinnedDir, Step};
+use super::fsx::{FileIdentity, FsxError, PinnedDir, Step};
 use crate::portable_channel::{
-    APP_EXE, BRIDGE_EXE, HashCheck, MARKER_FILE, PortableMarker, parse_marker, required_free_bytes,
+    APP_EXE, BRIDGE_EXE, HashCheck, MARKER_FILE, PortableMarker, parse_marker,
 };
 use crate::portable_zip::{PortablePackage, read_package};
 
@@ -52,15 +52,62 @@ const WRITE_CHUNK: usize = 256 * 1024;
 pub const SWAP_ORDER: [&str; 5] = [BRIDGE_EXE, APP_EXE, "LICENSE", "README.md", MARKER_FILE];
 
 /// Where the portable install is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetIdentity {
+    pub directory: FileIdentity,
+    pub exe: FileIdentity,
+    pub marker_sha256: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct PortableLayout {
     /// The portable folder (the folder of `agent-usage-monitor.exe`).
     pub dir: PathBuf,
+    /// Identity captured from the canonical directory at the start of the transaction.
+    pub identity: TargetIdentity,
+}
+
+impl PortableLayout {
+    /// Opens and records a canonical target. Used by the running app before writing the sidecar.
+    pub fn capture(path: PathBuf) -> Result<Self, FsxError> {
+        let dir = std::fs::canonicalize(&path)?;
+        let root = PinnedDir::open(&dir)?;
+        let identity = TargetIdentity {
+            directory: root.identity()?,
+            exe: root.file_identity(APP_EXE)?,
+            marker_sha256: root.hash(MARKER_FILE)?.1,
+        };
+        Ok(PortableLayout { dir, identity })
+    }
+
+    /// Re-pins a sidecar target and refuses a different canonical directory identity.
+    pub fn bind(path: PathBuf, identity: TargetIdentity) -> Result<Self, FsxError> {
+        let dir = std::fs::canonicalize(&path)?;
+        if dir != path {
+            return Err(FsxError::Escaped);
+        }
+        let root = PinnedDir::open(&dir)?;
+        if root.identity()? != identity.directory {
+            return Err(FsxError::Escaped);
+        }
+        Ok(PortableLayout { dir, identity })
+    }
 }
 
 /// The verified package bytes (the helper holds the staged ZIP open; tests inject bytes).
 pub trait PackageSource {
     fn read(&self) -> Result<Vec<u8>, String>;
+    /// The signed artifact binding retained by the authorization chain that verified this source.
+    fn authorization(&self) -> Result<PackageAuthorization, String>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageAuthorization {
+    pub channel: agent_usage_monitor_core::update::Channel,
+    pub version: String,
+    pub size: u64,
+    pub sha256: String,
 }
 
 /// The measurements of the environment; injectable so every refusal is testable.
@@ -72,6 +119,43 @@ pub trait PortableChecks {
     fn live_hashes(&self, dir: &Path, marker: &PortableMarker) -> HashCheck;
     /// Free bytes on the volume of `dir`.
     fn free_bytes(&self, dir: &Path) -> Option<u64>;
+    /// Determines whether the supplied paths share a volume. Unknown is fail-closed.
+    fn same_volume(&self, first: &Path, second: &Path) -> Option<bool> {
+        let first = PinnedDir::open(first).ok()?.identity().ok()?;
+        let second = PinnedDir::open(second).ok()?.identity().ok()?;
+        Some(first.volume_serial == second.volume_serial)
+    }
+    /// Checks both future write volumes, aggregating the demand if they are the same volume.
+    fn has_update_space(
+        &self,
+        target_dir: &Path,
+        update_dir: &Path,
+        new_files_total: u64,
+        helper_copy_size: u64,
+    ) -> bool {
+        let (Some(target_free), Some(update_free), Some(same_volume)) = (
+            self.free_bytes(target_dir),
+            self.free_bytes(update_dir),
+            self.same_volume(target_dir, update_dir),
+        ) else {
+            return false;
+        };
+        crate::portable_channel::has_required_update_space(
+            target_free,
+            update_free,
+            same_volume,
+            new_files_total,
+            helper_copy_size,
+        )
+    }
+    /// Hash budget used by helper validation as well as the application preflight.
+    fn hash_budget(&self) -> Duration {
+        Duration::from_secs(90)
+    }
+    /// Handle-relative, time-bounded hash. Test adapters can inject a timeout deterministically.
+    fn hash_file(&self, dir: &PinnedDir, name: &str) -> Result<(u64, String), FsxError> {
+        dir.hash_bounded(name, self.hash_budget())
+    }
     /// Called for every written chunk and before every rename (disk-full injection).
     fn on_write(&self, _step: Step) -> std::io::Result<()> {
         Ok(())
@@ -97,6 +181,9 @@ impl PortableChecks for SystemChecks {
     }
     fn free_bytes(&self, dir: &Path) -> Option<u64> {
         crate::portable_channel::free_bytes_available(dir)
+    }
+    fn hash_budget(&self) -> Duration {
+        self.hash_budget
     }
 }
 
@@ -167,15 +254,55 @@ pub struct PortableOps<'a> {
     pub layout: &'a PortableLayout,
     pub package: &'a dyn PackageSource,
     pub checks: &'a dyn PortableChecks,
+    /// The one held root for this operations object. Every descendant is opened from this handle.
+    root: Option<PinnedDir>,
+    /// The update area holds the downloaded package and the future helper copy.
+    update_dir: Option<PathBuf>,
+}
+
+impl<'a> PortableOps<'a> {
+    pub fn new(
+        layout: &'a PortableLayout,
+        package: &'a dyn PackageSource,
+        checks: &'a dyn PortableChecks,
+    ) -> PortableOps<'a> {
+        let root = PinnedDir::open(&layout.dir).ok().filter(|root| {
+            root.identity()
+                .is_ok_and(|id| id == layout.identity.directory)
+        });
+        PortableOps {
+            layout,
+            package,
+            checks,
+            root,
+            update_dir: None,
+        }
+    }
+
+    pub fn with_update_dir(mut self, update_dir: &Path) -> PortableOps<'a> {
+        self.update_dir = Some(update_dir.to_path_buf());
+        self
+    }
+
+    fn root(&self) -> Res<&PinnedDir> {
+        self.root.as_ref().ok_or(BackupError::Corrupt(
+            "the target directory identity changed",
+        ))
+    }
+
+    fn hash_file(&self, dir: &PinnedDir, name: &str) -> Res<(u64, String)> {
+        self.checks.hash_file(dir, name).map_err(BackupError::from)
+    }
+
+    fn open_tx_from(root: &PinnedDir, ident: &Ident<'_>) -> Res<PinnedDir> {
+        let hidden = root.open_subdir(HIDDEN_DIR)?;
+        Ok(hidden.open_subdir(ident.tx)?)
+    }
 }
 
 impl PortableOps<'_> {
     fn exe_path(&self) -> PathBuf {
         self.layout.dir.join(APP_EXE)
-    }
-
-    fn open_dir(&self) -> Res<PinnedDir> {
-        Ok(PinnedDir::open(&self.layout.dir)?)
     }
 
     fn tx_name(journal: &Journal) -> &str {
@@ -192,8 +319,7 @@ impl PortableOps<'_> {
 
     /// `P\_aum-update\<tx>` (pinned), when it exists.
     fn open_tx(&self, ident: &Ident<'_>) -> Res<PinnedDir> {
-        let hidden = self.open_dir()?.open_subdir(HIDDEN_DIR)?;
-        Ok(hidden.open_subdir(ident.tx)?)
+        Self::open_tx_from(self.root()?, ident)
     }
 
     fn read_manifest(&self, tx: &PinnedDir, ident: &Ident<'_>) -> Res<Manifest> {
@@ -226,7 +352,7 @@ impl PortableOps<'_> {
         if !dir.exists(&entry.name)? {
             return Ok(Live::Absent);
         }
-        let (size, sha256) = dir.hash(&entry.name)?;
+        let (size, sha256) = self.hash_file(dir, &entry.name)?;
         let live = Digest { size, sha256 };
         if entry.old.as_ref() == Some(&live) {
             return Ok(Live::Old);
@@ -237,12 +363,183 @@ impl PortableOps<'_> {
         Ok(Live::Other)
     }
 
+    fn package_for(&self, ident: &Ident<'_>) -> Res<PortablePackage> {
+        let proof = self
+            .package
+            .authorization()
+            .map_err(|_| BackupError::Corrupt("the package has no verified artifact binding"))?;
+        if proof.channel != agent_usage_monitor_core::update::Channel::WindowsPortable
+            || proof.version != ident.to
+        {
+            return Err(BackupError::Corrupt(
+                "the verified package is for another channel or version",
+            ));
+        }
+        let bytes = self
+            .package
+            .read()
+            .map_err(|_| BackupError::Corrupt("the verified package cannot be read"))?;
+        if bytes.len() as u64 != proof.size || super::fsx::sha256_hex(&bytes) != proof.sha256 {
+            return Err(BackupError::Corrupt(
+                "the held package differs from its verified artifact",
+            ));
+        }
+        read_package(&bytes, ident.to)
+            .map_err(|_| BackupError::Corrupt("the verified package is not a valid Portable ZIP"))
+    }
+
+    /// The old EXE and marker may be live or have been moved into this transaction's `old\\`
+    /// directory after an interrupted swap. Their original identities remain invariant.
+    fn validate_original_identity(
+        &self,
+        root: &PinnedDir,
+        old: &PinnedDir,
+        ident: &Ident<'_>,
+        manifest: &Manifest,
+    ) -> Res<()> {
+        let app = manifest
+            .file(APP_EXE)
+            .expect("manifest names were validated");
+        let bridge = manifest
+            .file(BRIDGE_EXE)
+            .expect("manifest names were validated");
+        let marker_entry = manifest
+            .file(MARKER_FILE)
+            .expect("manifest names were validated");
+        if marker_entry
+            .old
+            .as_ref()
+            .is_none_or(|digest| digest.sha256 != self.layout.identity.marker_sha256)
+        {
+            return Err(BackupError::Corrupt(
+                "the manifest does not match the bound original marker",
+            ));
+        }
+        let old_exe_is_present = [root, old]
+            .into_iter()
+            .any(|dir| dir.file_identity(APP_EXE).ok() == Some(self.layout.identity.exe));
+        if !old_exe_is_present {
+            return Err(BackupError::Corrupt(
+                "the original executable identity is missing",
+            ));
+        }
+        let marker_bytes = {
+            let mut found = None;
+            for dir in [root, old] {
+                let bytes = match dir.read_bounded(MARKER_FILE, 4096, self.checks.hash_budget()) {
+                    Ok(bytes) => bytes,
+                    Err(error) if error.is_not_found() => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                let digest = super::fsx::sha256_hex(&bytes);
+                if digest == self.layout.identity.marker_sha256
+                    && marker_entry
+                        .old
+                        .as_ref()
+                        .is_some_and(|old| old.size == bytes.len() as u64)
+                {
+                    found = Some(bytes);
+                    break;
+                }
+            }
+            found.ok_or(BackupError::Corrupt(
+                "the original marker identity is missing",
+            ))?
+        };
+        let marker = parse_marker(&marker_bytes)
+            .map_err(|_| BackupError::Corrupt("the original marker is damaged"))?;
+        let expected_old = |entry: &ManifestFile, size: u64, sha256: &str| {
+            entry
+                .old
+                .as_ref()
+                .is_some_and(|old| old.size == size && old.sha256.eq_ignore_ascii_case(sha256))
+        };
+        if marker.version != ident.from
+            || !expected_old(app, marker.app.size, &marker.app.sha256)
+            || !expected_old(bridge, marker.bridge.size, &marker.bridge.sha256)
+        {
+            return Err(BackupError::Corrupt(
+                "the manifest does not match the bound original executable pair",
+            ));
+        }
+        // Every recorded original must still be present either live or in this transaction's
+        // backup directory. This makes recovery independent of mutable manifest claims for
+        // non-EXE files as well as the marker-bound executable pair.
+        for entry in &manifest.files {
+            match &entry.old {
+                Some(expected) => {
+                    let mut found = false;
+                    for dir in [root, old] {
+                        match self.hash_file(dir, &entry.name) {
+                            Ok((size, sha256))
+                                if size == expected.size
+                                    && sha256.eq_ignore_ascii_case(&expected.sha256) =>
+                            {
+                                found = true;
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(BackupError::Fs(error)) if error.is_not_found() => {}
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    if !found {
+                        return Err(BackupError::Corrupt(
+                            "an original file does not match the transaction manifest",
+                        ));
+                    }
+                }
+                None if old.exists(&entry.name)? => {
+                    return Err(BackupError::Corrupt(
+                        "an unexpected original file is present in the transaction backup",
+                    ));
+                }
+                None => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Cross-checks the local manifest and every staged file against the held, signed artifact.
+    fn validate_new_package(
+        &self,
+        root: &PinnedDir,
+        new: &PinnedDir,
+        ident: &Ident<'_>,
+        manifest: &Manifest,
+    ) -> Res<()> {
+        let package = self.package_for(ident)?;
+        let files = package_files(&package);
+        for entry in &manifest.files {
+            let expected = digest_of(data_of(&files, &entry.name));
+            if entry.new != expected {
+                return Err(BackupError::Corrupt(
+                    "the manifest differs from the verified package",
+                ));
+            }
+            let staged_matches = match self.hash_file(new, &entry.name) {
+                Ok(digest) => digest == (expected.size, expected.sha256.clone()),
+                Err(BackupError::Fs(error)) if error.is_not_found() => false,
+                Err(error) => return Err(error),
+            };
+            let live_matches = matches!(self.classify(root, entry)?, Live::New)
+                || (entry.old.as_ref() == Some(&expected)
+                    && matches!(self.classify(root, entry)?, Live::Old));
+            if !staged_matches && !live_matches {
+                return Err(BackupError::Corrupt(
+                    "the staged or installed file differs from the verified package",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn matches_old(&self, ident: &Ident<'_>) -> Res<bool> {
         let tx = self.open_tx(ident)?;
         let manifest = self.read_manifest(&tx, ident)?;
-        let dir = self.open_dir()?;
+        let dir = self.root()?;
         for entry in &manifest.files {
-            let live = self.classify(&dir, entry)?;
+            let live = self.classify(dir, entry)?;
             let ok = matches!((live, &entry.old), (Live::Old, _) | (Live::Absent, None));
             if !ok {
                 return Ok(false);
@@ -263,6 +560,11 @@ impl PortableOps<'_> {
         if marker.version != journal.from_version {
             return Err(refuse("the marker does not describe the running version"));
         }
+        if self.root()?.file_identity(APP_EXE)? != self.layout.identity.exe
+            || self.hash_file(self.root()?, MARKER_FILE)?.1 != self.layout.identity.marker_sha256
+        {
+            return Err(refuse("the target EXE or marker identity changed"));
+        }
         // Both live executables are what the marker says.
         match self.checks.live_hashes(&self.layout.dir, &marker) {
             HashCheck::Match => {}
@@ -273,26 +575,31 @@ impl PortableOps<'_> {
                 return Err(refuse("a live executable could not be read in time"));
             }
         }
-        // The package: the strict reader verifies every byte before anything is written.
-        let bytes = self
-            .package
-            .read()
-            .map_err(|_| refuse("the staged package cannot be read"))?;
-        let package = read_package(&bytes, &journal.to_version)
-            .map_err(|_| refuse("the staged package is not a valid Portable package"))?;
-        drop(bytes);
+        // The package bytes and artifact digest come from the cryptographically verified held ZIP,
+        // never from the mutable local swap manifest.
+        let package = self
+            .package_for(&Self::ident(journal))
+            .map_err(|_| refuse("the staged package is not cryptographically verified"))?;
         let files = package_files(&package);
         // Space for the new files (the old ones are renamed, not copied).
         let needed: u64 = files.iter().map(|(_, data)| data.len() as u64).sum();
-        match self.checks.free_bytes(&self.layout.dir) {
-            Some(free) if free >= required_free_bytes(needed) => {}
-            _ => return Err(refuse("not enough free space on the portable volume")),
+        let update_dir = self
+            .update_dir
+            .as_deref()
+            .ok_or(refuse("the update area is unavailable for a space check"))?;
+        if !self
+            .checks
+            .has_update_space(&self.layout.dir, update_dir, needed, marker.app.size)
+        {
+            return Err(refuse(
+                "not enough free space on every volume used by the update",
+            ));
         }
         faults.point()?;
 
         // The hidden folder. Anything in it that is not this transaction's own folder is a
         // leftover without an authoritative journal: reported, never touched (DP-6).
-        let dir = self.open_dir()?;
+        let dir = self.root()?;
         let hidden = match dir.open_subdir(HIDDEN_DIR) {
             Ok(hidden) => hidden,
             Err(error) if error.is_not_found() => dir.create_hidden_subdir(HIDDEN_DIR)?,
@@ -329,7 +636,7 @@ impl PortableOps<'_> {
                     sha256: marker.bridge.sha256.clone(),
                 })
             } else {
-                let (size, sha256) = dir.hash(name)?;
+                let (size, sha256) = self.hash_file(dir, name)?;
                 Some(Digest { size, sha256 })
             };
             manifest_files.push(ManifestFile {
@@ -354,7 +661,7 @@ impl PortableOps<'_> {
                 .iter()
                 .find(|f| f.name == name)
                 .expect("built above");
-            let (size, sha256) = new.hash(name)?;
+            let (size, sha256) = self.hash_file(&new, name)?;
             if (Digest { size, sha256 }) != entry.new {
                 return Err(BackupError::Corrupt(
                     "a written file does not match the package",
@@ -382,15 +689,15 @@ impl PortableOps<'_> {
         let manifest = self.read_manifest(&tx, ident)?;
         let new = tx.open_subdir(NEW_DIR)?;
         let old = tx.open_subdir(OLD_DIR)?;
-        let dir = self.open_dir()?;
+        let dir = self.root()?;
+        self.validate_original_identity(dir, &old, ident, &manifest)?;
+        self.validate_new_package(dir, &new, ident, &manifest)?;
         // Nothing moves unless the live files are still the old ones and the new ones intact.
         for entry in &manifest.files {
-            if new.hash(&entry.name).map_err(BackupError::from)?
-                != (entry.new.size, entry.new.sha256.clone())
-            {
+            if self.hash_file(&new, &entry.name)? != (entry.new.size, entry.new.sha256.clone()) {
                 return Err(BackupError::Corrupt("a prepared file changed"));
             }
-            match self.classify(&dir, entry)? {
+            match self.classify(dir, entry)? {
                 Live::Old | Live::Absent => {}
                 _ => return Err(BackupError::Corrupt("a live file changed since the backup")),
             }
@@ -404,7 +711,7 @@ impl PortableOps<'_> {
                 dir.rename_file_to(&entry.name, &old, &entry.name)?;
             }
             faults.point()?;
-            new.rename_file_to(&entry.name, &dir, &entry.name)?;
+            new.rename_file_to(&entry.name, dir, &entry.name)?;
         }
         Ok(true)
     }
@@ -416,23 +723,28 @@ impl PortableOps<'_> {
         let manifest = self.read_manifest(&tx, ident)?;
         let new = tx.open_subdir(NEW_DIR)?;
         let old = tx.open_subdir(OLD_DIR)?;
-        let dir = self.open_dir()?;
+        let dir = self.root()?;
+        self.validate_original_identity(dir, &old, ident, &manifest)?;
+        // Installation authorization is deliberately not a rollback prerequisite. The old
+        // files are independently bound to the original marker/EXE identity and verified
+        // against the transaction backup below. New files are only classified so they can be
+        // moved out of the live names; they are never restored or executed here.
         for name in SWAP_ORDER.iter().rev() {
             let entry = manifest.file(name).expect("validated names");
             faults.point()?;
-            match self.classify(&dir, entry)? {
+            match self.classify(dir, entry)? {
                 Live::New if entry.old.as_ref() != Some(&entry.new) => {
                     // The new file back to `new\`, then the old one back in place.
                     dir.rename_file_to(name, &new, name)?;
                     faults.point()?;
                     if entry.old.is_some() {
-                        old.rename_file_to(name, &dir, name)?;
+                        old.rename_file_to(name, dir, name)?;
                     }
                 }
                 Live::Old => {}
                 Live::Absent => match entry.old {
                     None => {}
-                    Some(_) => old.rename_file_to(name, &dir, name)?,
+                    Some(_) => old.rename_file_to(name, dir, name)?,
                 },
                 // Identical old and new content is classified `Old` above; this is the
                 // unreachable remainder and, for a file that matches neither, a refusal:
@@ -450,7 +762,7 @@ impl PortableOps<'_> {
     /// Removes the transaction folder (and the hidden folder when it is then empty).
     /// Best effort and bounded: an old image that is still running cannot be deleted.
     fn remove_tx(&self, journal: &Journal) -> Res<()> {
-        let dir = self.open_dir()?;
+        let dir = self.root()?;
         let hidden = match dir.open_subdir(HIDDEN_DIR) {
             Ok(hidden) => hidden,
             Err(error) if error.is_not_found() => return Ok(()),
@@ -481,19 +793,18 @@ impl PortableOps<'_> {
 
     /// Entries of the hidden folder that do not belong to `journal`: leftovers without an
     /// authoritative journal. They are reported (`Unconfirmed`), never restored or deleted.
-    pub fn foreign_leftovers(&self, journal: &Journal) -> Vec<String> {
-        let Ok(dir) = self.open_dir() else {
-            return Vec::new();
+    pub fn foreign_leftovers(&self, journal: &Journal) -> Res<Vec<String>> {
+        let dir = self.root()?;
+        let hidden = match dir.open_subdir(HIDDEN_DIR) {
+            Ok(hidden) => hidden,
+            Err(error) if error.is_not_found() => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
         };
-        let Ok(hidden) = dir.open_subdir(HIDDEN_DIR) else {
-            return Vec::new();
-        };
-        hidden
-            .list_entries()
-            .unwrap_or_default()
+        Ok(hidden
+            .list_entries()?
             .into_iter()
             .filter(|name| name != Self::tx_name(journal))
-            .collect()
+            .collect())
     }
 }
 
@@ -517,15 +828,15 @@ fn data_of<'a>(files: &[(&'static str, &'a [u8])], name: &str) -> &'a [u8] {
 
 impl ChannelOps for PortableOps<'_> {
     fn app_present(&self) -> bool {
-        PinnedDir::open(&self.layout.dir)
-            .and_then(|dir| dir.exists(APP_EXE))
+        self.root()
+            .and_then(|dir| dir.exists(APP_EXE).map_err(BackupError::from))
             .unwrap_or(false)
     }
 
     /// The version in the live marker; `None` when there is no readable marker.
     fn installed_version(&self) -> Result<Option<String>, TxError> {
         use std::io::Read;
-        let Ok(dir) = PinnedDir::open(&self.layout.dir) else {
+        let Ok(dir) = self.root() else {
             return Ok(None);
         };
         let Ok(file) = dir.open_read(MARKER_FILE) else {

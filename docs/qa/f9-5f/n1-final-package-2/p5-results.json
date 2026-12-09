@@ -1,0 +1,6 @@
+{
+    "Id":  "P5",
+    "Title":  "Portable: a staged file substituted after prepare is never installed",
+    "Verdict":  "PASS",
+    "Detail":  " | phases: downloading\u003everified\u003ewaitingforexit\u003einstalling\u003erolledback"
+}

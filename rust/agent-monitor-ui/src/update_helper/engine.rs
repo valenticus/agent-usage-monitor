@@ -181,10 +181,41 @@ pub fn recovery_marked_broken(area: &UpdateArea, tx_id: &TxId) -> bool {
     });
     match read {
         Some(Ok(_)) => serde_json::from_slice::<RecoveryState>(&bytes)
-            .map(|state| state.broken)
+            .map(|state| state.tx_id != tx_id.as_str() || state.broken)
             .unwrap_or(true),
         _ => true,
     }
+}
+
+/// Records that an unfinished Portable transaction cannot be recovered because its target
+/// binding is absent or invalid. The journal remains authoritative and untouched; this
+/// transaction-scoped marker reports `Unconfirmed` and prevents automatic recovery loops.
+pub fn mark_recovery_broken_for_journal(area: &UpdateArea, journal: &Journal) -> bool {
+    let Ok(_lock) = area.lock_gate(GATE_WAIT) else {
+        return false;
+    };
+    let Ok(Some(current)) = Journal::read(&area.journal_path()) else {
+        return false;
+    };
+    if current.channel != agent_usage_monitor_core::update::Channel::WindowsPortable
+        || current.channel != journal.channel
+        || current.tx_id != journal.tx_id
+        || current.phase.is_terminal()
+    {
+        return false;
+    }
+    let Ok(root) = PinnedDir::open(area.root()) else {
+        return false;
+    };
+    let state = RecoveryState {
+        tx_id: journal.tx_id.as_str().to_string(),
+        broken: true,
+        ..RecoveryState::default()
+    };
+    serde_json::to_vec(&state).ok().is_some_and(|bytes| {
+        root.write_atomic(&recovery_file(&journal.tx_id), &bytes)
+            .is_ok()
+    })
 }
 
 /// Everything the engine needs that is specific to one channel: what is installed,

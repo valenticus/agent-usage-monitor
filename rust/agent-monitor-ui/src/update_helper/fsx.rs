@@ -26,6 +26,7 @@
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf, Prefix};
+use std::time::Duration;
 
 use agent_usage_monitor_core::update::TxName;
 use sha2::{Digest, Sha256};
@@ -41,6 +42,30 @@ pub enum FsxError {
     NotAFile,
     /// The content does not match the expected hash or length.
     HashMismatch,
+}
+
+/// Stable Windows identity of a file or directory on a volume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FileIdentity {
+    pub volume_serial: u32,
+    pub file_index: u64,
+}
+
+fn file_identity(file: &File) -> Result<FileIdentity, FsxError> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` owns a live Windows handle, and `info` points to writable storage of the
+    // exact structure required by GetFileInformationByHandle.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 {
+        return Err(FsxError::Io(std::io::Error::last_os_error()));
+    }
+    Ok(FileIdentity {
+        volume_serial: info.dwVolumeSerialNumber,
+        file_index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    })
 }
 
 impl From<std::io::Error> for FsxError {
@@ -409,6 +434,16 @@ impl PinnedDir {
         &self.display
     }
 
+    /// Stable identity of this held directory handle.
+    pub fn identity(&self) -> Result<FileIdentity, FsxError> {
+        file_identity(self.dir())
+    }
+
+    /// Stable identity of a regular file opened relative to this directory.
+    pub fn file_identity(&self, name: &str) -> Result<FileIdentity, FsxError> {
+        file_identity(&self.open_read(name)?)
+    }
+
     fn open_file_with(
         &self,
         name: &str,
@@ -451,6 +486,81 @@ impl PinnedDir {
     pub fn hash(&self, name: &str) -> Result<(u64, String), FsxError> {
         let mut file = self.open_read(name)?;
         hash_reader(&mut file)
+    }
+
+    /// Hashes a child on a worker and stops waiting at the deadline. On timeout the
+    /// read-only worker may finish in the background, but its result is discarded and
+    /// callers must abort before any following rename or replacement.
+    pub fn hash_bounded(&self, name: &str, budget: Duration) -> Result<(u64, String), FsxError> {
+        if budget.is_zero() {
+            return Err(FsxError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "hash budget expired",
+            )));
+        }
+        let worker_dir = self.try_clone()?;
+        let name = name.to_owned();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("aum-bounded-hash".to_string())
+            .spawn(move || {
+                let _ = sender.send(worker_dir.hash(&name));
+            })?;
+        match receiver.recv_timeout(budget) {
+            Ok(result) => result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(FsxError::Io(
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "hash budget expired"),
+            )),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err(FsxError::Io(std::io::Error::other("hash worker stopped")))
+            }
+        }
+    }
+
+    /// Reads a small child on a worker and stops waiting at the deadline.
+    pub fn read_bounded(
+        &self,
+        name: &str,
+        max_bytes: usize,
+        budget: Duration,
+    ) -> Result<Vec<u8>, FsxError> {
+        if budget.is_zero() {
+            return Err(FsxError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "read budget expired",
+            )));
+        }
+        let worker_dir = self.try_clone()?;
+        let name = name.to_owned();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("aum-bounded-read".to_string())
+            .spawn(move || {
+                let result = (|| {
+                    let mut file = worker_dir.open_read(&name)?;
+                    let mut bytes = Vec::new();
+                    Read::by_ref(&mut file)
+                        .take(max_bytes as u64 + 1)
+                        .read_to_end(&mut bytes)?;
+                    if bytes.len() > max_bytes {
+                        return Err(FsxError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "file exceeds bounded read size",
+                        )));
+                    }
+                    Ok(bytes)
+                })();
+                let _ = sender.send(result);
+            })?;
+        match receiver.recv_timeout(budget) {
+            Ok(result) => result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(FsxError::Io(
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "read budget expired"),
+            )),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err(FsxError::Io(std::io::Error::other("read worker stopped")))
+            }
+        }
     }
 
     pub fn exists(&self, name: &str) -> Result<bool, FsxError> {
@@ -845,6 +955,19 @@ mod tests {
         let (length, hash) = pinned.hash("a.txt").unwrap();
         assert_eq!(length, 3);
         assert_eq!(hash, sha256_hex(b"two"));
+    }
+
+    #[test]
+    fn a_zero_hash_budget_fails_closed_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let pinned = PinnedDir::open(dir.path()).unwrap();
+        pinned.write_atomic("a.txt", b"data").unwrap();
+        let error = pinned.hash_bounded("a.txt", Duration::ZERO).unwrap_err();
+        assert!(matches!(
+            error,
+            FsxError::Io(ref error) if error.kind() == std::io::ErrorKind::TimedOut
+        ));
+        assert_eq!(std::fs::read(dir.path().join("a.txt")).unwrap(), b"data");
     }
 
     #[test]

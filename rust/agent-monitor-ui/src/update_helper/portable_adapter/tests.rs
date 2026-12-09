@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_usage_monitor_core::update::{
-    Channel, Fact, Journal, JournalPhase, TxId, expected_staged_name,
+    Channel, Fact, FailureKind, Journal, JournalPhase, TxId, expected_staged_name,
 };
 
 use super::super::adapter::{
@@ -23,18 +23,22 @@ use super::super::adapter::{
 };
 use super::super::backup::Faults;
 use super::super::engine::{
-    Authorizer, Engine, Host, NotReady, Outcome, Relauncher, TxError, report_health_in,
+    Authorizer, Engine, Host, NotReady, Outcome, Relauncher, TxError, recovery_marked_broken,
+    report_health_in,
 };
 use super::super::fsx::PinnedDir;
 use super::super::lock::UpdateArea;
 use super::super::portable_ops::tests::{version_files, zip_of};
-use super::super::portable_ops::{HIDDEN_DIR, PortableChecks, PortableLayout, PortableOps};
+use super::super::portable_ops::{
+    HIDDEN_DIR, PackageAuthorization, PackageSource, PortableChecks, PortableLayout, PortableOps,
+};
 use super::super::setup_runner::HeldInstaller;
 use super::super::staging::{STAGING_DIR, WindowsStaging};
 use super::super::startup::{self, Startup};
 use super::*;
+use crate::portable_channel::APP_EXE;
 use crate::update_service::{
-    InstallError, InstallEvent, InstallerAdapter, OfferInfo, SignedBundle, StagingPolicy,
+    Failure, InstallError, InstallEvent, InstallerAdapter, OfferInfo, SignedBundle, StagingPolicy,
 };
 
 const OLD: &str = "0.4.1";
@@ -72,6 +76,23 @@ struct Lost;
 impl Authorizer for Lost {
     fn recheck(&mut self) -> Result<(), String> {
         Err("the signed offer is no longer valid".to_string())
+    }
+}
+
+struct TestPackage(Vec<u8>);
+
+impl PackageSource for TestPackage {
+    fn read(&self) -> Result<Vec<u8>, String> {
+        Ok(self.0.clone())
+    }
+
+    fn authorization(&self) -> Result<PackageAuthorization, String> {
+        Ok(PackageAuthorization {
+            channel: Channel::WindowsPortable,
+            version: NEW.to_string(),
+            size: self.0.len() as u64,
+            sha256: super::super::fsx::sha256_hex(&self.0),
+        })
     }
 }
 
@@ -271,10 +292,15 @@ impl Lab {
     }
 
     fn target(&self) -> PortableTarget {
+        let layout = self
+            .journal_opt()
+            .and_then(|journal| read_target(&self.area, &journal))
+            .and_then(|target| {
+                PortableLayout::bind(PathBuf::from(target.dir), target.identity).ok()
+            })
+            .unwrap_or_else(|| PortableLayout::capture(self.portable.clone()).unwrap());
         PortableTarget {
-            layout: PortableLayout {
-                dir: self.portable.clone(),
-            },
+            layout,
             checks: Box::new(|| Box::new(RealChecks)),
             carry_bridge: self.carry_bridge,
         }
@@ -295,8 +321,11 @@ impl Lab {
                     running: running.clone(),
                 })
             }),
-            authorizer: Box::new(move |_, _| {
+            authorizer: Box::new(move |journal, held| {
                 if authorized {
+                    held.lock()
+                        .unwrap()
+                        .set_test_verified_artifact(journal.channel, journal.to_version.clone());
                     Box::new(Allow)
                 } else {
                     Box::new(Lost)
@@ -363,11 +392,22 @@ impl Lab {
     /// The helper process: reads its target from the sidecar, waits for the application to be
     /// gone, then works (the same `Engine::run_helper`; only the authorization is a stand-in).
     fn run_helper(&self, health: Health, faults: Faults) -> (Result<Outcome, TxError>, u32) {
+        let package = TestPackage(zip_of(&self.new));
+        let mut auth = Allow;
+        self.run_helper_with(health, faults, &package, &mut auth)
+    }
+
+    fn run_helper_with(
+        &self,
+        health: Health,
+        mut faults: Faults,
+        package: &dyn PackageSource,
+        auth: &mut dyn Authorizer,
+    ) -> (Result<Outcome, TxError>, u32) {
         let journal = self.journal();
         let target = read_target(&self.area, &journal).expect("a bound sidecar");
-        let layout = PortableLayout {
-            dir: PathBuf::from(&target.dir),
-        };
+        let layout =
+            PortableLayout::bind(PathBuf::from(&target.dir), target.identity.clone()).unwrap();
         let mut launcher = LabLauncher {
             mode: health,
             area: self.area.clone(),
@@ -377,17 +417,11 @@ impl Lab {
         let host = TestHost {
             running: self.running.clone(),
         };
-        let mut auth = Allow;
-        let mut faults = faults;
         let checks = RealChecks;
         let outcome = Engine {
             area: &self.area,
-            ops: Box::new(PortableOps {
-                layout: &layout,
-                package: &NoPackage,
-                checks: &checks,
-            }),
-            auth: &mut auth,
+            ops: Box::new(PortableOps::new(&layout, package, &checks)),
+            auth,
             host: &host,
             launcher: &mut launcher,
             faults: &mut faults,
@@ -397,13 +431,52 @@ impl Lab {
         (outcome, faults.points_seen())
     }
 
+    fn interrupt_after_executables_swapped(&self) -> Journal {
+        let mut journal = self.journal();
+        journal.advance(JournalPhase::Installing, NOW).unwrap();
+        journal.write_atomic(&self.area.journal_path()).unwrap();
+        let target = read_target(&self.area, &journal).expect("a bound sidecar");
+        let layout = PortableLayout::bind(PathBuf::from(target.dir), target.identity).unwrap();
+        let root = PinnedDir::open(&layout.dir).unwrap();
+        let tx = root
+            .open_subdir(HIDDEN_DIR)
+            .unwrap()
+            .open_subdir(journal.tx_id.as_str())
+            .unwrap();
+        let new = tx.open_subdir("new").unwrap();
+        let old = tx.open_subdir("old").unwrap();
+        // Match the production swap prefix: leave the old marker live so recovery sees a mixed
+        // state, not a completed target release.
+        for name in [crate::portable_channel::BRIDGE_EXE, APP_EXE] {
+            root.rename_file_to(name, &old, name).unwrap();
+            new.rename_file_to(name, &root, name).unwrap();
+        }
+        journal
+    }
+
     fn assert_old_and_clean(&self) {
         assert!(self.is_old(), "the old files are back");
         assert_eq!(tree(&self.portable), self.before, "the folder is as before");
     }
 
     fn recover(&self, running_version: &str, needs_recovery: bool) -> Startup {
-        startup::recover_at_start(&self.env(true), needs_recovery, running_version)
+        let mut env = self.env(true);
+        if let Some(journal) = self.journal_opt()
+            && let Some(target) = read_target(&self.area, &journal)
+        {
+            let layout =
+                PortableLayout::bind(PathBuf::from(&target.dir), target.identity.clone()).unwrap();
+            env.target = Target::Portable(PortableTarget {
+                layout,
+                checks: Box::new(|| Box::new(RealChecks)),
+                carry_bridge: target.enable_claude_bridge,
+            });
+        }
+        startup::recover_at_start(&env, needs_recovery, running_version)
+    }
+
+    fn journal_opt(&self) -> Option<Journal> {
+        Journal::read(&self.area.journal_path()).unwrap()
     }
 }
 
@@ -705,16 +778,121 @@ fn a_cleanup_that_could_not_finish_is_retried_at_the_next_start() {
     let lock = hold(&locked);
     // A sidecar that has to survive until the folder is gone.
     write_target(&lab.env(true), &lab.journal()).unwrap();
+    let journal = lab.journal();
+    let target = lab.target();
+    let checks = RealChecks;
+    let ops = PortableOps::new(&target.layout, &NoPackage, &checks);
+    assert!(ops.foreign_leftovers(&journal).unwrap().is_empty());
     assert_eq!(lab.recover(NEW, false), Startup::Continue);
     assert!(
         tx_dir.exists(),
         "still locked: not removed, not reported as done"
     );
     assert!(lab.sidecar(&tx).exists(), "the retry is remembered");
+    assert!(read_target(&lab.area, &journal).is_some());
+    assert_eq!(startup::journal(&lab.area).unwrap().tx_id, tx);
     drop(lock);
     assert_eq!(lab.recover(NEW, false), Startup::Continue);
     assert!(!lab.hidden().exists(), "removed at the retry");
     assert!(!lab.sidecar(&tx).exists());
+}
+
+#[test]
+fn helper_authorization_refusal_in_waiting_for_exit_closes_as_failed_without_a_recovery_loop() {
+    let lab = Lab::new(false);
+    lab.stage();
+    lab.install().0.unwrap();
+    assert_eq!(lab.journal().phase, JournalPhase::WaitingForExit);
+    let package = TestPackage(zip_of(&lab.new));
+    let mut auth = Lost;
+
+    let (result, _) = lab.run_helper_with(Health::Immediately, Faults::none(), &package, &mut auth);
+
+    assert_eq!(result.unwrap(), Outcome::Failed(FailureKind::Prepare));
+    assert_eq!(lab.journal().phase, JournalPhase::Failed);
+    lab.assert_old_and_clean();
+    assert_eq!(lab.recover(OLD, true), Startup::Continue);
+    assert_eq!(lab.recover(OLD, true), Startup::Continue);
+}
+
+#[test]
+fn a_missing_authorizer_in_waiting_for_exit_closes_as_failed() {
+    let lab = Lab::new(false);
+    lab.stage();
+    lab.install().0.unwrap();
+    let mut auth = NotReady;
+
+    let (result, _) =
+        lab.run_helper_with(Health::Immediately, Faults::none(), &NoPackage, &mut auth);
+
+    assert_eq!(result.unwrap(), Outcome::Failed(FailureKind::Prepare));
+    assert_eq!(lab.journal().phase, JournalPhase::Failed);
+    lab.assert_old_and_clean();
+}
+
+#[test]
+fn a_missing_staged_zip_after_interruption_still_restores_the_verified_old_files() {
+    let lab = Lab::new(false);
+    lab.stage();
+    lab.install().0.unwrap();
+    let journal = lab.interrupt_after_executables_swapped();
+    let staged =
+        expected_staged_name(journal.channel, &journal.to_version, &journal.tx_id).unwrap();
+    std::fs::remove_file(lab.area.root().join(STAGING_DIR).join(staged.as_str())).unwrap();
+    let mut auth = NotReady;
+
+    let (result, _) =
+        lab.run_helper_with(Health::Immediately, Faults::none(), &NoPackage, &mut auth);
+
+    assert_eq!(result.unwrap(), Outcome::RolledBack);
+    assert_eq!(lab.journal().phase, JournalPhase::RolledBack);
+    assert!(lab.is_old(), "verified old files were restored");
+}
+
+#[test]
+fn rollback_after_new_package_revocation_does_not_recheck_install_authorization() {
+    let lab = Lab::new(false);
+    lab.stage();
+    lab.install().0.unwrap();
+    lab.interrupt_after_executables_swapped();
+    let mut auth = Lost;
+
+    let (result, _) =
+        lab.run_helper_with(Health::Immediately, Faults::none(), &NoPackage, &mut auth);
+
+    assert_eq!(result.unwrap(), Outcome::RolledBack);
+    assert_eq!(lab.journal().phase, JournalPhase::RolledBack);
+    assert!(lab.is_old(), "verified old files were restored");
+}
+
+#[test]
+fn a_failed_target_bind_is_unconfirmed_non_destructive_and_non_repeating_in_the_helper() {
+    let lab = Lab::new(false);
+    lab.stage();
+    lab.install().0.unwrap();
+    let journal = lab.journal();
+    let sidecar_path = lab.sidecar(&journal.tx_id);
+    let mut sidecar: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&sidecar_path).unwrap()).unwrap();
+    sidecar["identity"]["directory"]["file_index"] = serde_json::json!(u64::MAX);
+    std::fs::write(&sidecar_path, serde_json::to_vec(&sidecar).unwrap()).unwrap();
+    let before = tree(&lab.portable);
+
+    assert_eq!(
+        super::run_helper(&lab.area, lab.area.root(), &journal)
+            .unwrap()
+            .unwrap(),
+        Outcome::Broken
+    );
+    assert!(recovery_marked_broken(&lab.area, &journal.tx_id));
+    assert_eq!(lab.journal().phase, JournalPhase::WaitingForExit);
+    assert_eq!(
+        tree(&lab.portable),
+        before,
+        "failed bind touched no target files"
+    );
+    assert_eq!(lab.recover(OLD, true), Startup::Continue);
+    assert_eq!(lab.recover(OLD, true), Startup::Continue);
 }
 
 #[test]
@@ -756,14 +934,15 @@ fn recovery_needs_a_sidecar_bound_to_the_journal_or_it_touches_nothing() {
     assert!(recovery_env(&lab.area, &journal).is_none());
     // Bound to another version, unknown fields, a relative folder, an oversize file: all refused.
     let write = |text: String| std::fs::write(lab.sidecar(&tx), text).unwrap();
+    let identity = serde_json::to_string(&lab.target().layout.identity).unwrap();
     let good = |dir: &str, to: &str| {
         format!(
-            "{{\"schema\":1,\"tx\":\"{}\",\"from_version\":\"{OLD}\",\"to_version\":\"{to}\",\"dir\":{},\"enable_claude_bridge\":false}}",
+            "{{\"schema\":1,\"tx\":\"{}\",\"from_version\":\"{OLD}\",\"to_version\":\"{to}\",\"dir\":{},\"identity\":{identity},\"enable_claude_bridge\":false}}",
             tx.as_str(),
             serde_json::to_string(dir).unwrap()
         )
     };
-    let dir = lab.portable.to_string_lossy().into_owned();
+    let dir = lab.target().layout.dir.to_string_lossy().into_owned();
     write(good(&dir, "9.9.9"));
     assert!(
         recovery_env(&lab.area, &journal).is_none(),
@@ -792,6 +971,117 @@ fn recovery_needs_a_sidecar_bound_to_the_journal_or_it_touches_nothing() {
     std::fs::remove_file(lab.sidecar(&tx)).unwrap();
     assert!(read_target(&lab.area, &journal).is_none());
     assert!(lab.is_old());
+}
+
+#[test]
+fn an_unbound_unfinished_recovery_is_unconfirmed_non_destructive_and_non_repeating() {
+    for tamper in ["missing", "corrupt", "mismatched"] {
+        let lab = Lab::new(false);
+        let tx = lab.stage();
+        lab.install().0.unwrap();
+        let journal = lab.journal();
+        assert_eq!(journal.phase, JournalPhase::WaitingForExit);
+        let journal_bytes = std::fs::read(lab.area.journal_path()).unwrap();
+        let installed_before = tree(&lab.portable);
+        match tamper {
+            "missing" => std::fs::remove_file(lab.sidecar(&tx)).unwrap(),
+            "corrupt" => std::fs::write(lab.sidecar(&tx), b"{invalid").unwrap(),
+            "mismatched" => {
+                let mut value: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(lab.sidecar(&tx)).unwrap()).unwrap();
+                value["tx"] = serde_json::json!(tx_id(88).as_str());
+                std::fs::write(lab.sidecar(&tx), serde_json::to_vec(&value).unwrap()).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert!(recovery_env(&lab.area, &journal).is_none(), "{tamper}");
+        assert!(startup::refuse_unbound_portable_recovery(
+            &lab.area, &journal, true
+        ));
+        assert!(recovery_marked_broken(&lab.area, &tx), "{tamper}");
+        assert_eq!(
+            startup::unreported_outcome(&lab.area),
+            Some((tx.clone(), Failure::Unconfirmed)),
+            "{tamper} is reported as Unconfirmed"
+        );
+        assert_eq!(lab.recover(OLD, true), Startup::Continue, "{tamper}");
+        assert_eq!(
+            lab.recover(OLD, true),
+            Startup::Continue,
+            "no recovery loop"
+        );
+        assert_eq!(
+            std::fs::read(lab.area.journal_path()).unwrap(),
+            journal_bytes
+        );
+        assert_eq!(
+            tree(&lab.portable),
+            installed_before,
+            "no install file touched"
+        );
+        assert!(
+            lab.staging_for_portable().begin(&offer(), OLD).is_err(),
+            "unfinished authoritative journal blocks another update"
+        );
+    }
+}
+
+#[test]
+fn a_foreign_dp6_leftover_reports_unconfirmed_and_is_never_changed() {
+    let lab = Lab::new(false);
+    lab.stage();
+    let foreign = lab.hidden().join(tx_id(77).as_str());
+    std::fs::create_dir_all(foreign.join("old")).unwrap();
+    std::fs::write(foreign.join("old").join(APP_EXE), b"foreign old executable").unwrap();
+    std::fs::write(lab.hidden().join("stray.bin"), b"foreign stray").unwrap();
+    let before = tree(&lab.hidden());
+
+    let (result, events) = lab.install();
+    assert_eq!(result, Err(InstallError::Unconfirmed));
+    assert_eq!(events, vec![InstallEvent::Preparing]);
+    assert!(lab.spawned.lock().unwrap().is_empty());
+    assert!(lab.is_old());
+    assert_eq!(tree(&lab.hidden()), before, "foreign leftovers untouched");
+    assert_eq!(lab.journal().phase, JournalPhase::Failed);
+}
+
+#[test]
+fn a_replaced_target_directory_is_refused_by_the_sidecar_identity() {
+    let lab = Lab::new(false);
+    let tx = lab.stage();
+    lab.install().0.unwrap();
+    let journal = lab.journal();
+    let original = lab.portable.clone();
+    let moved = original.with_file_name("portable-original");
+    std::fs::rename(&original, &moved).unwrap();
+    std::fs::create_dir(&original).unwrap();
+    for (name, bytes) in &lab.old {
+        std::fs::write(original.join(name), bytes).unwrap();
+    }
+    let replacement_before = tree(&original);
+    assert!(read_target(&lab.area, &journal).is_none());
+    assert!(recovery_env(&lab.area, &journal).is_none());
+    assert_eq!(tree(&original), replacement_before, "replacement untouched");
+    assert!(
+        lab.sidecar(&tx).exists(),
+        "mismatched target is not adopted"
+    );
+}
+
+#[test]
+fn a_sidecar_with_a_different_executable_identity_is_refused() {
+    let lab = Lab::new(false);
+    let tx = lab.stage();
+    lab.install().0.unwrap();
+    let journal = lab.journal();
+    let path = lab.sidecar(&tx);
+    let mut sidecar: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    sidecar["identity"]["exe"]["file_index"] = serde_json::json!(u64::MAX);
+    std::fs::write(&path, serde_json::to_vec(&sidecar).unwrap()).unwrap();
+    assert!(read_target(&lab.area, &journal).is_none());
+    assert!(recovery_env(&lab.area, &journal).is_none());
+    assert!(lab.is_old(), "sidecar mismatch moved no live file");
 }
 
 // --------------------------------------------------------------- authorization and gates
@@ -850,6 +1140,9 @@ fn the_held_package_is_read_through_its_handle_and_checked_against_the_verified_
     let held = Arc::new(Mutex::new(
         HeldInstaller::open(&staging, staged.as_str()).unwrap(),
     ));
+    held.lock()
+        .unwrap()
+        .set_test_verified_artifact(journal.channel, journal.to_version.clone());
     let package = HeldPackage(held.clone());
     assert_eq!(package.read().unwrap(), zip_of(&lab.new));
     // A hash that no longer matches what was verified is refused.

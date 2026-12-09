@@ -319,6 +319,23 @@ pub fn required_free_bytes(new_files_total: u64) -> u64 {
         .saturating_add(SPACE_FLOOR)
 }
 
+/// Checks combined future writes on the Portable target and the application-owned update area.
+/// The already-downloaded package is accounted for by the volume's current free-space reading.
+pub fn has_required_update_space(
+    target_free: u64,
+    update_free: u64,
+    same_volume: bool,
+    new_files_total: u64,
+    helper_copy_size: u64,
+) -> bool {
+    if same_volume {
+        required_free_bytes(new_files_total.saturating_add(helper_copy_size)) <= target_free
+    } else {
+        required_free_bytes(new_files_total) <= target_free
+            && required_free_bytes(helper_copy_size) <= update_free
+    }
+}
+
 /// Outcome of the full hash check done at update start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HashCheck {
@@ -963,6 +980,42 @@ mod tests {
             12_000_000 + 64 * 1024 * 1024
         );
         assert!(required_free_bytes(u64::MAX) >= u64::MAX / 2);
+    }
+
+    #[test]
+    fn update_space_is_checked_per_volume_and_aggregated_when_shared() {
+        let new_files = 100 * 1024 * 1024;
+        let helper = 20 * 1024 * 1024;
+        let target_need = required_free_bytes(new_files);
+        let helper_need = required_free_bytes(helper);
+        assert!(has_required_update_space(
+            target_need,
+            helper_need,
+            false,
+            new_files,
+            helper
+        ));
+        assert!(!has_required_update_space(
+            target_need,
+            helper_need - 1,
+            false,
+            new_files,
+            helper
+        ));
+        assert!(!has_required_update_space(
+            required_free_bytes(new_files),
+            u64::MAX,
+            true,
+            new_files,
+            helper
+        ));
+        assert!(has_required_update_space(
+            required_free_bytes(new_files + helper),
+            0,
+            true,
+            new_files,
+            helper
+        ));
     }
 
     #[cfg(windows)]

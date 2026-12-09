@@ -21,7 +21,7 @@ use agent_usage_monitor_core::update::{Journal, JournalPhase, TxId};
 
 use super::adapter::{AdapterEnv, with_ops};
 use super::backup::Faults;
-use super::engine::{Engine, NotReady, recovery_marked_broken};
+use super::engine::{Engine, NotReady, mark_recovery_broken_for_journal, recovery_marked_broken};
 use super::fsx::PinnedDir;
 use super::lock::{GATE_WAIT, JOURNAL_FILE, UpdateArea};
 use super::portable_adapter;
@@ -60,6 +60,23 @@ pub fn journal_channel(area: &UpdateArea) -> Option<agent_usage_monitor_core::up
 /// The journal, when there is one (nothing is created).
 pub fn journal(area: &UpdateArea) -> Option<Journal> {
     read_journal(area)
+}
+
+/// A Portable journal whose target sidecar cannot be authenticated is left untouched and
+/// permanently exits automatic recovery. The auxiliary marker reports `Unconfirmed`; the
+/// unfinished authoritative journal continues to block a new transaction.
+pub fn refuse_unbound_portable_recovery(
+    area: &UpdateArea,
+    journal: &Journal,
+    needs_recovery: bool,
+) -> bool {
+    if !needs_recovery
+        || journal.channel != agent_usage_monitor_core::update::Channel::WindowsPortable
+        || journal.phase.is_terminal()
+    {
+        return false;
+    }
+    mark_recovery_broken_for_journal(area, journal)
 }
 
 /// `needs_recovery` is the start gate's verdict (a transaction past the point

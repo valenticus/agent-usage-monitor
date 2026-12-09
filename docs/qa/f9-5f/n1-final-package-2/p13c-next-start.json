@@ -1,0 +1,51 @@
+
+==== RESULTS ====
+{
+    "CapturedAt":  "2026-12-09T21:02:26.7177304+01:00",
+    "PriorAumStoppedByVerifiedPath":  true,
+    "NewAumPid":  17108,
+    "StartupCompleted":  true,
+    "JournalPhaseAfterStart":  "healthy",
+    "SameTransaction":  true,
+    "HiddenFolderExists":  true,
+    "TargetSidecarExists":  true,
+    "CleanupCompletedOnNextStart":  false,
+    "RemainingEntries":  [
+                             {
+                                 "RelativePath":  "2538312350dddc1f9fcc2250022d79e6",
+                                 "IsDirectory":  true,
+                                 "Length":  null,
+                                 "Sha256":  null
+                             },
+                             {
+                                 "RelativePath":  "2538312350dddc1f9fcc2250022d79e6\\new",
+                                 "IsDirectory":  true,
+                                 "Length":  null,
+                                 "Sha256":  null
+                             },
+                             {
+                                 "RelativePath":  "2538312350dddc1f9fcc2250022d79e6\\old",
+                                 "IsDirectory":  true,
+                                 "Length":  null,
+                                 "Sha256":  null
+                             },
+                             {
+                                 "RelativePath":  "2538312350dddc1f9fcc2250022d79e6\\old\\agent-usage-monitor-claude-bridge.exe",
+                                 "IsDirectory":  false,
+                                 "Length":  378880,
+                                 "Sha256":  "c8477d8fc18030702afe5826f2101141fdc20572b153413c9b38b96f3e2508b6"
+                             },
+                             {
+                                 "RelativePath":  "2538312350dddc1f9fcc2250022d79e6\\old\\agent-usage-monitor.exe",
+                                 "IsDirectory":  false,
+                                 "Length":  16836096,
+                                 "Sha256":  "a31882c99a49667a185aa6240242d5cb75d0300d71b1328ce492188c26c6800b"
+                             },
+                             {
+                                 "RelativePath":  "2538312350dddc1f9fcc2250022d79e6\\old\\aum-portable.json",
+                                 "IsDirectory":  false,
+                                 "Length":  336,
+                                 "Sha256":  "4f444d5a1eddccd551305e5feaeefa7b7ddde6e115499efe7c9c56e5ada93887"
+                             }
+                         ]
+}
