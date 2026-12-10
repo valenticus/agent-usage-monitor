@@ -95,28 +95,39 @@ test ! -e "$marker"
 # verify the candidate with a separate appdir. Homebrew's structured Cask hook
 # writes its per-user marker under the disposable Homebrew HOME;
 # uninstall must remove it. Homebrew state and cache remain under the test HOME.
-custom_prefix="/opt/aum"
-test ! -e "$custom_prefix"
-install_script="$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-NONINTERACTIVE=1 /bin/bash -c "$install_script" -- --path "$custom_prefix"
-custom_brew="$custom_prefix/bin/brew"
-test -x "$custom_brew"
-export PATH="$custom_prefix/bin:$custom_prefix/sbin:$PATH"
-test "$("$custom_brew" --prefix)" = "$custom_prefix"
-custom_cache="$work/custom-prefix-cache"
-mkdir -p "$custom_cache"
-export HOMEBREW_CACHE="$custom_cache"
-test -d "$HOMEBREW_CACHE" && test -w "$HOMEBREW_CACHE"
-test "$("$custom_brew" --cache)" = "$HOMEBREW_CACHE"
-custom_cache_probe="$HOMEBREW_CACHE/.aum-cache-access-check"
-printf 'cache-ok\n' > "$custom_cache_probe"
-test -r "$custom_cache_probe" && test -w "$custom_cache_probe"
-rm "$custom_cache_probe"
-"$custom_brew" tap valenticus/aum-ci "$tap_source"
-trust_test_cask "$custom_brew"
-"$custom_brew" install --cask --appdir="$work/custom-prefix-apps" valenticus/aum-ci/agent-usage-monitor
-test -d "$work/custom-prefix-apps/Agent Usage Monitor.app"
-test "$(cat "$marker")" = "channel=homebrew"
-"$custom_brew" uninstall --cask valenticus/aum-ci/agent-usage-monitor
-test ! -e "$work/custom-prefix-apps/Agent Usage Monitor.app"
-test ! -e "$marker"
+case "$(uname -m)" in
+  arm64)
+    custom_prefix="/opt/aum"
+    test ! -e "$custom_prefix"
+    install_script="$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+    NONINTERACTIVE=1 /bin/bash -c "$install_script" -- --path "$custom_prefix"
+    custom_brew="$custom_prefix/bin/brew"
+    test -x "$custom_brew"
+    export PATH="$custom_prefix/bin:$custom_prefix/sbin:$PATH"
+    test "$("$custom_brew" --prefix)" = "$custom_prefix"
+    custom_cache="$work/custom-prefix-cache"
+    mkdir -p "$custom_cache"
+    export HOMEBREW_CACHE="$custom_cache"
+    test -d "$HOMEBREW_CACHE" && test -w "$HOMEBREW_CACHE"
+    test "$("$custom_brew" --cache)" = "$HOMEBREW_CACHE"
+    custom_cache_probe="$HOMEBREW_CACHE/.aum-cache-access-check"
+    printf 'cache-ok\n' > "$custom_cache_probe"
+    test -r "$custom_cache_probe" && test -w "$custom_cache_probe"
+    rm "$custom_cache_probe"
+    "$custom_brew" tap valenticus/aum-ci "$tap_source"
+    trust_test_cask "$custom_brew"
+    "$custom_brew" install --cask --appdir="$work/custom-prefix-apps" valenticus/aum-ci/agent-usage-monitor
+    test -d "$work/custom-prefix-apps/Agent Usage Monitor.app"
+    test "$(cat "$marker")" = "channel=homebrew"
+    "$custom_brew" uninstall --cask valenticus/aum-ci/agent-usage-monitor
+    test ! -e "$work/custom-prefix-apps/Agent Usage Monitor.app"
+    test ! -e "$marker"
+    ;;
+  x86_64)
+    echo "NOT SUPPORTED: separate custom-prefix Homebrew installation on Intel; the official macOS installer only supports Apple Silicon. Custom --appdir remains tested above with the installed Intel Homebrew."
+    ;;
+  *)
+    echo "Unexpected architecture for Homebrew custom-prefix validation: $(uname -m)" >&2
+    exit 1
+    ;;
+esac
