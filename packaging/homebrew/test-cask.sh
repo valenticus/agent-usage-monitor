@@ -32,7 +32,10 @@ trust_test_cask() {
   fi
 }
 
-mkdir -p "$isolated_home" "$isolated_cache" "$tap_source/Casks"
+# A normal macOS account already has ~/Library. Seed only that standard parent
+# in the disposable HOME so Homebrew's sandbox can grant the hook's narrower
+# Application Support write path without allowing creation above it.
+mkdir -p "$isolated_home/Library" "$isolated_cache" "$tap_source/Casks"
 export HOME="$isolated_home"
 export HOMEBREW_CACHE="$isolated_cache"
 export HOMEBREW_NO_AUTO_UPDATE=1
