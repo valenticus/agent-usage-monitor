@@ -95,7 +95,7 @@ test ! -e "$marker"
 # verify the candidate with a separate appdir. Homebrew's structured Cask hook
 # writes its per-user marker under the disposable Homebrew HOME;
 # uninstall must remove it. Homebrew state and cache remain under the test HOME.
-custom_prefix="/tmp/aum"
+custom_prefix="/opt/aum"
 test ! -e "$custom_prefix"
 install_script="$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
 NONINTERACTIVE=1 /bin/bash -c "$install_script" -- --path "$custom_prefix"
