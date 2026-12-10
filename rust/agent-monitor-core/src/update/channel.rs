@@ -104,11 +104,10 @@ pub struct MacFacts {
     pub bundle_id_matches: Fact,
     /// Homebrew evidence (Caskroom directory or a Homebrew install marker).
     pub homebrew_evidence: Fact,
-    /// **Positive** evidence that this copy was installed directly from the
-    /// DMG (a provenance marker written by AUM's own updater and bound to this
-    /// bundle path). The absence of Homebrew records proves nothing: a custom
-    /// prefix or `--appdir` leaves no trace in the default Caskroom folders.
-    /// Without this fact a macOS bundle is never classified as a DMG install.
+    /// **Positive, independently verified** evidence that this copy came from
+    /// the controlled Direct Download flow. A writable marker, consent record,
+    /// or missing Homebrew record is insufficient. Custom Homebrew prefixes
+    /// and `--appdir` are signaled by the cask's Homebrew marker instead.
     pub direct_install_evidence: Fact,
     /// Path is inside App Translocation.
     pub translocated: Fact,
@@ -134,12 +133,12 @@ pub struct ChannelEvidence {
     pub platform: Platform,
 }
 
-/// Native macOS self-update classification is **forbidden until F9.6**.
+/// Native macOS self-update stays disabled until separate production
+/// activation after the F9.6 security and QA gates.
 ///
-/// No DMG marker (nothing writes one yet, and a file can be forged, stale or
-/// copied) may by itself allow self-replacement. F9.6 must first implement a
-/// reliable provenance check, verify channel changes (DMG to Homebrew and back)
-/// and integrate the Homebrew postflight, without relying on a marker alone.
+/// A DMG marker (which can be forged, stale or copied) cannot by itself allow
+/// self-replacement. The independent Direct Download provenance mechanism is
+/// still unresolved, so production classification remains fail-closed.
 pub const NATIVE_MACOS_SELF_UPDATE: bool = false;
 
 /// The only public entry point for channel classification. It always applies
@@ -200,7 +199,7 @@ fn classify_macos(m: &MacFacts, native_self_update: bool) -> Channel {
         return Channel::Homebrew;
     }
     // Positive Homebrew evidence is handled above; every other macOS state is
-    // notice-only until F9.6 enables native self-update.
+    // notice-only until a separate reviewed production activation.
     if !native_self_update {
         return Channel::Unmanaged;
     }
@@ -338,7 +337,7 @@ mod tests {
     }
 
     #[test]
-    fn production_policy_forbids_native_macos_self_update_until_f9_6() {
+    fn production_policy_keeps_native_macos_self_update_disabled_until_activation() {
         const { assert!(!NATIVE_MACOS_SELF_UPDATE) };
         for arch in [MacArch::Intel, MacArch::Arm64] {
             // Perfect DMG evidence still never self-updates in production.

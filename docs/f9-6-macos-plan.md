@@ -1,6 +1,6 @@
 # F9.6 macOS native updater — audited plan
 
-**Plan status (2026-12-10):** F9.6-A and F9.6-B are owner-accepted. F9.6-B accepted at `f70404d3b83e95a4f4e7521a0ddb91f017806139`; owner independently confirmed GitHub CI 8/8 PASS, including native Intel and Apple Silicon Clippy. F9.6-C implementation is present; its native packaging CI gate is pending. D–G remain not started. P1–P15 remain the controlling accepted decisions. No production key ceremony or production anchor activation is authorized.
+**Plan status (2026-12-10):** F9.6-A and F9.6-B are owner-accepted. F9.6-B accepted at `f70404d3b83e95a4f4e7521a0ddb91f017806139`; owner independently confirmed GitHub CI 8/8 PASS, including native Intel and Apple Silicon Clippy. F9.6-C accepted at `7b78816678a32d4429321d9da6a63d93a5b671ba`; owner independently confirmed GitHub CI 11/11 PASS. F9.6-D implementation is in progress; E–G remain not started. P1–P15 remain the controlling accepted decisions. No production key ceremony or production anchor activation is authorized.
 
 ## Decisions incorporated (P1–P15)
 
@@ -87,6 +87,18 @@ Injectable positive channel probes, consent persistence/identity, channel change
 
 **Gate:** channel matrix and consent identity tests pass; Homebrew app never reaches AUM updater; tap hooks and uninstall cleanup are reviewed.
 
+**D implementation note:** production macOS channel detection treats a local `channel=dmg` marker as insufficient provenance; without an independent controlled Direct Download source it returns `Unknown` for that fact and classification stays `Unmanaged`. The separate update-management consent record stores a generated UUID v4, exact bundle ID, canonical bundle path, Apple designated requirement and Team ID, and grants only for an exact current identity. It is distinct from automatic update-check consent. The record is persisted in macOS settings, but no UI or update path consumes it yet; a current code-signature/provenance probe is still required before consent can authorize anything. Production macOS self-update remains disabled pending its separate activation gate. The Homebrew cask hook writes only a `channel=homebrew` signal to the stable per-user Application Support path, independent of Homebrew prefix and `--appdir`, and removes only that marker after uninstall; the hook never changes bundle metadata, quarantine, or Gatekeeper. The Homebrew step syntax and `write_file`/guard behavior are reviewed against the structured Cask Cookbook; actual `brew audit`, install/uninstall, custom-prefix and custom-`--appdir` runtime validation remains required on macOS.
+
+**F9.6-D boundary and activation blockers:** D covers the Homebrew lifecycle boundary and the per-install consent data model. It does not implement or activate a Direct Download updater. In any future update flow, consent and the current bundle identity must be freshly revalidated at every trust/ownership boundary: offer eligibility, download authorization, handoff to the installer, transaction/swap, post-restart health acceptance, and recovery/rollback. The persisted record is not a substitute for those checks. Native semantic validation of the designated code requirement must use macOS Security Framework APIs (`SecRequirementCreateWithString` and code-signing validation); the current portable shape checks only reject malformed fields and do not establish signature truth. Positive Direct Download provenance, semantic requirement verification, and a production signing identity/provenance policy remain mandatory blockers before updater activation.
+
+**Consent corruption rule:** unknown consent schema, unknown nested fields, type errors, or invalid identity/schema are treated as absent consent; they must not make unrelated settings unreadable. The consent record's strict nested validation remains in force. Invalid JSON syntax for the entire settings document remains a settings-file parse error because no field boundary can safely recover it.
+
+**Orphaned Homebrew marker:** the normal Cask uninstall hook removes only `~/Library/Application Support/Agent Usage Monitor/install-channel`. If Homebrew is forcibly removed, the app or profile is manually deleted, or uninstall cleanup is interrupted, the marker can outlive the Cask. It is deliberately fail-safe: while present, it classifies the app as Homebrew-managed and blocks AUM self-update; it never grants consent or provenance. Reinstall/upgrade refreshes it, and normal uninstall removes it. Users can remove the exact stale marker after confirming Homebrew no longer manages the app; do not automatically clear it from AUM based on missing Caskroom evidence.
+
+**Homebrew native CI prepared:** `.github/workflows/homebrew-cask-macos.yml` runs only on native Intel (`macos-15-intel`) and Apple Silicon (`macos-15`) runners. It exercises `brew style`, `brew audit --cask --strict --online`, default-prefix/default-appdir install and uninstall, 0.4.0→0.4.1 upgrade using a temporary local tap, and a separate disposable custom Homebrew prefix plus custom `--appdir`. The runner uses an isolated HOME and does not publish or modify the main tap. These are configured checks, not PASS until the jobs execute successfully. The AUM repo keeps a candidate Cask snapshot and a 0.4.0 test fixture solely for this CI.
+
+**Release checksum verification:** the Intel and Apple Silicon 0.4.1 DMG SHA-256 values in the candidate Cask were compared byte-for-byte by filename with the published GitHub Release `SHA256SUMS.txt`; both match. No DMG was republished.
+
 ### F9.6-E — macOS filesystem adapter and bundle transaction
 Native pinned/no-follow filesystem operations, private same-volume staging, runtime swap-capability query, `renameatx_np(RENAME_SWAP)`, journal phases and rollback; no elevation.
 
@@ -109,7 +121,7 @@ Security review and runtime evidence review before any separate request to activ
 | Contracts, channel table, trust docs, schemas, pure logic review | Yes | Optional | No |
 | Shared helper-engine refactor and platform-neutral fault tests | Yes | Required | No |
 | Compile native APIs, build/inspect app and DMGs, run adapter tests | Source/static review only | Required on both architectures | Runtime confirmation later |
-| Homebrew hook DSL/tap validation | Static review | Native runner can test supported steps | Required for custom prefix and `--appdir` real install/uninstall flow |
+| Homebrew Cask style/audit/install/uninstall/upgrade | Static review and workflow preparation | Native Intel + ARM64 workflow is configured; pending run | Physical QA still required for manual custom-prefix/`--appdir` workflows |
 | App Translocation, quarantine, Gatekeeper, real GUI/process/login behavior | No | Partial only | Required |
 | Assisted and One-click end-to-end runtime QA | No | Partial isolated runtime | Required on both architectures |
 
@@ -117,7 +129,7 @@ Security review and runtime evidence review before any separate request to activ
 
 1. Exact independent provenance mechanism for a drag-and-drop DMG install that remains durable without treating consent or a user-writable marker as proof.
 2. Supported code-signing identity model for future production updates and rollback while Developer ID purchase is deferred; ad-hoc CI is not production trust.
-3. Homebrew tap ownership/change approval and the precise marker cleanup semantics for `uninstall_postflight_steps`.
+3. Execute the prepared native Homebrew Intel/ARM64 CI and review its logs. The Windows workstation has no Homebrew runtime; no Cask is published to the main tap as part of this work.
 4. Whether production will require notarization and which owner-managed signing route is used; no secrets or identities in repository/CI.
 5. Exact recovery and retention policy for the verified DMG and signed documents after terminal journal cleanup.
 
@@ -126,4 +138,4 @@ Security review and runtime evidence review before any separate request to activ
 - Reduce Settings window height within approved accessibility/readability constraints.
 - Diagnose the exact native/system deletion error and timing behind delayed OneDrive Portable cleanup (P13c). Accepted limits remain: update Healthy, initial 30-second cleanup assertion unmet, deferred cleanup after restart confirmed, exact cause unknown.
 
-**Next action:** complete the F9.6-C implementation and native packaging CI gate; do not start F9.6-D.
+**Next action:** independent review of D plus native Homebrew CI and physical custom-prefix/`--appdir` install/uninstall QA. Keep F9.6-E not started until D is accepted.

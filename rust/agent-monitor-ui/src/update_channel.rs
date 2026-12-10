@@ -12,8 +12,8 @@
 use std::path::{Component, Path, PathBuf};
 
 use agent_usage_monitor_core::update::{
-    Channel, ChannelEvidence, Fact, MacArch, MacFacts, PackageIdentity, Platform, StorageHealth,
-    UpdateConsent, WindowsFacts, classify, update_consent,
+    AUM_MACOS_BUNDLE_ID, Channel, ChannelEvidence, Fact, MacArch, MacFacts, PackageIdentity,
+    Platform, StorageHealth, UpdateConsent, WindowsFacts, classify, update_consent,
 };
 
 use crate::settings::AppSettings;
@@ -22,12 +22,11 @@ use crate::settings::AppSettings;
 const INNO_APP_ID: &str = "{11666F0A-E4E2-413E-B875-2472A4EFDB84}";
 const INNO_UNINSTALL_KEY_PREFIX: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
 const WINDOWS_EXE_NAME: &str = "agent-usage-monitor.exe";
-const MACOS_BUNDLE_ID: &str = "com.valenticus.agent-usage-monitor";
+const MACOS_BUNDLE_ID: &str = AUM_MACOS_BUNDLE_ID;
 const HOMEBREW_CASK_TOKEN: &str = "agent-usage-monitor";
-/// Provenance marker in the settings folder: `channel=dmg|homebrew` and
-/// `bundle=<canonical bundle path>`. Written only by AUM's own updater after it
-/// replaced the bundle (F9.6) or by the Homebrew cask (optional, F9.6); nothing
-/// in F9.2 writes it, so no macOS install can currently prove a direct install.
+/// Marker in the settings folder: channel=dmg|homebrew and optional
+/// bundle=<canonical bundle path>. The Homebrew hook writes only
+/// channel=homebrew; a user-writable dmg record is not provenance.
 pub const INSTALL_MARKER_FILE: &str = "install-channel";
 const MAX_MARKER_BYTES: u64 = 4096;
 const DEFAULT_CASKROOM_ROOTS: [&str; 2] = ["/opt/homebrew/Caskroom", "/usr/local/Caskroom"];
@@ -35,6 +34,39 @@ const DEFAULT_CASKROOM_ROOTS: [&str; 2] = ["/opt/homebrew/Caskroom", "/usr/local
 /// The consent decision for the saved settings and the detected channel.
 pub fn consent_for(settings: &AppSettings, channel: Channel, demo_or_qa: bool) -> UpdateConsent {
     update_consent(settings.update_checks_choice, channel, demo_or_qa)
+}
+
+/// Persist the separate per-install management choice. Callers must obtain the
+/// identity from current native bundle and signature probes after an explicit
+/// user action; the automatic-check preference is intentionally untouched.
+#[cfg(target_os = "macos")]
+pub fn record_management_consent(
+    settings: &mut AppSettings,
+    identity: agent_usage_monitor_core::update::MacInstallIdentity,
+    granted: bool,
+) {
+    settings.macos_update_management_consent = Some(
+        agent_usage_monitor_core::update::MacUpdateManagementConsent::record(identity, granted),
+    );
+}
+
+/// Missing, revoked, malformed, or stale consent never applies.
+#[cfg(target_os = "macos")]
+pub fn management_consent_applies(
+    settings: &AppSettings,
+    current: &agent_usage_monitor_core::update::MacInstallIdentity,
+) -> bool {
+    settings
+        .macos_update_management_consent
+        .as_ref()
+        .is_some_and(|consent| consent.grants_for(current))
+}
+
+/// Generate the per-install identifier from macOS's system random source.
+#[cfg(target_os = "macos")]
+pub fn new_management_install_id() -> std::io::Result<String> {
+    let random = std::fs::File::open("/dev/urandom")?;
+    agent_usage_monitor_core::update::generate_install_id(random)
 }
 
 /// Detects the channel of the running process.
@@ -286,7 +318,9 @@ pub fn mac_facts(
         bundle_is_app,
         bundle_id_matches,
         homebrew_evidence: homebrew_evidence(caskroom_roots, &marker),
-        direct_install_evidence: direct_install_evidence(&marker, bundle.as_deref()),
+        // The current direct-download provenance mechanism is unresolved and
+        // a local marker is forgeable. Never promote it to positive evidence.
+        direct_install_evidence: Fact::Unknown,
         translocated: Fact::from_bool(path_text.contains("/AppTranslocation/")),
         on_mounted_volume: Fact::from_bool(path_text.starts_with("/Volumes/")),
         parent_writable,
@@ -382,24 +416,6 @@ pub fn read_install_marker(dir: Option<&Path>) -> InstallMarker {
     match std::fs::read_to_string(&path) {
         Ok(text) => parse_install_marker(&text),
         Err(_) => InstallMarker::Unreadable,
-    }
-}
-
-/// Positive evidence of a direct (DMG) install: a marker naming this exact
-/// bundle. A marker for another path (the app was moved or copied), a Homebrew
-/// marker, a damaged marker, or no marker never count.
-pub fn direct_install_evidence(marker: &InstallMarker, bundle: Option<&Path>) -> Fact {
-    match (marker, bundle) {
-        (InstallMarker::Dmg { bundle: recorded }, Some(bundle)) => {
-            if same_directory(Path::new(recorded), bundle) {
-                Fact::Yes
-            } else {
-                // Contradiction: the record belongs to a different location.
-                Fact::No
-            }
-        }
-        (InstallMarker::Homebrew, _) => Fact::No,
-        _ => Fact::Unknown,
     }
 }
 
@@ -788,7 +804,7 @@ mod tests {
             Some(data.path()),
             MacArch::Arm64,
         );
-        assert_eq!(facts.direct_install_evidence, Fact::Yes);
+        assert_eq!(facts.direct_install_evidence, Fact::Unknown);
         assert_eq!(facts.homebrew_evidence, Fact::Yes);
         assert_eq!(classify_mac_facts(facts), Channel::Homebrew);
         assert_eq!(classify(&mac_evidence(facts)), Channel::Homebrew);
@@ -819,7 +835,7 @@ mod tests {
         );
         let empty = [probe_dir().path().to_path_buf()];
         let facts = mac_facts(&exe, &empty, Some(data.path()), MacArch::Arm64);
-        assert_eq!(facts.direct_install_evidence, Fact::No);
+        assert_eq!(facts.direct_install_evidence, Fact::Unknown);
         assert_eq!(classify_mac_facts(facts), Channel::Unmanaged);
     }
 
@@ -850,7 +866,7 @@ mod tests {
     }
 
     #[test]
-    fn production_classification_never_self_updates_on_macos_before_f9_6() {
+    fn production_classification_keeps_macos_self_update_disabled_until_activation() {
         let root = probe_dir();
         let exe = make_bundle(root.path(), &plist(MACOS_BUNDLE_ID));
         let bundle = macos_bundle_root(&exe).unwrap();
@@ -859,8 +875,8 @@ mod tests {
         let empty = [probe_dir().path().to_path_buf()];
         for arch in [MacArch::Intel, MacArch::Arm64] {
             let facts = mac_facts(&exe, &empty, Some(data.path()), arch);
-            // Perfect DMG evidence is gathered; the policy still says no.
-            assert_eq!(facts.direct_install_evidence, Fact::Yes);
+            // A user-writable marker cannot establish DMG provenance.
+            assert_eq!(facts.direct_install_evidence, Fact::Unknown);
             let production = classify(&mac_evidence(facts));
             assert_eq!(production, Channel::Unmanaged);
             assert!(!production.may_replace_files());
@@ -868,7 +884,7 @@ mod tests {
     }
 
     #[test]
-    fn macos_dmg_needs_a_marker_naming_this_bundle() {
+    fn macos_dmg_marker_is_not_independent_install_provenance() {
         let root = probe_dir();
         let exe = make_bundle(root.path(), &plist(MACOS_BUNDLE_ID));
         let bundle = macos_bundle_root(&exe).unwrap();
@@ -885,10 +901,10 @@ mod tests {
         let facts = mac_facts(&exe, &caskroom, Some(data.path()), MacArch::Arm64);
         assert_eq!(facts.bundle_is_app, Fact::Yes);
         assert_eq!(facts.bundle_id_matches, Fact::Yes);
-        assert_eq!(facts.direct_install_evidence, Fact::Yes);
+        assert_eq!(facts.direct_install_evidence, Fact::Unknown);
         assert_eq!(facts.parent_writable, Fact::Yes);
-        // Complete proof of a DMG install is gathered, yet production never
-        // self-updates on macOS before F9.6 (the rules themselves are tested in core).
+        // Matching bundle path only proves the marker was copied with this
+        // bundle; it does not prove how the bundle was installed.
         assert_eq!(facts.homebrew_evidence, Fact::No);
         assert_eq!(classify_mac_facts(facts), Channel::Unmanaged);
         let facts = mac_facts(&exe, &caskroom, Some(data.path()), MacArch::Intel);
@@ -975,7 +991,7 @@ mod tests {
         write_marker(data.path(), &marker_text(&bundle));
         let facts = mac_facts(&exe, &roots, Some(data.path()), MacArch::Arm64);
         assert_eq!(facts.homebrew_evidence, Fact::Yes);
-        assert_eq!(facts.direct_install_evidence, Fact::Yes);
+        assert_eq!(facts.direct_install_evidence, Fact::Unknown);
         assert_eq!(classify_mac_facts(facts), Channel::Homebrew);
     }
 
@@ -1007,16 +1023,12 @@ mod tests {
 
     #[test]
     fn marker_without_a_folder_is_absent() {
-        assert_eq!(read_install_marker(None), InstallMarker::Absent);
         let data = probe_dir();
         assert_eq!(
             read_install_marker(Some(data.path())),
             InstallMarker::Absent
         );
-        assert_eq!(
-            direct_install_evidence(&InstallMarker::Absent, None),
-            Fact::Unknown
-        );
+        assert_eq!(read_install_marker(None), InstallMarker::Absent);
     }
 
     #[test]

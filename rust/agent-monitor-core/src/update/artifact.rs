@@ -8,7 +8,7 @@
 //! Selection is crate-private: the public route to an artifact is
 //! `AuthorizedOffer::authorize_artifact` (see `authorization.rs`).
 //!
-//! The production classifier never yields a macOS DMG channel before F9.6, and
+//! Production activation keeps the macOS self-update mapping disabled, and
 //! this module repeats the rule (`NATIVE_MACOS_SELF_UPDATE`) so a hand-built
 //! `Channel` value cannot be used to bypass it.
 
@@ -19,7 +19,7 @@ use super::manifest::{Arch, Artifact, ArtifactKey, Distribution, Platform};
 pub enum SelectError {
     /// The channel never replaces its own files.
     NotSelfUpdating,
-    /// Native macOS self-update is forbidden until F9.6.
+    /// Native macOS self-update remains disabled by production policy.
     NativeMacosDisabled,
     /// The verified manifest has no artifact for the channel.
     NoArtifact,

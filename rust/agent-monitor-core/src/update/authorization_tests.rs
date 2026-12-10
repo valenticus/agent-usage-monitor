@@ -348,6 +348,24 @@ fn the_authorization_is_bound_to_the_distribution_channel() {
     assert_eq!(artifact.artifact().name.as_str(), "AUM-Portable-0.5.1.zip");
 }
 
+#[test]
+fn transition_to_homebrew_invalidates_an_existing_offer_and_package_capability() {
+    let r = release(5);
+    let artifact = r.offer.authorize_artifact(&ctx(&r.state)).unwrap();
+    let now_homebrew = at(&r.state, NOW, Channel::Homebrew);
+
+    assert_eq!(
+        r.offer.ensure_current(&now_homebrew),
+        Err(AuthorizationError::ChannelChanged)
+    );
+    assert_eq!(
+        artifact.ensure_current(&now_homebrew),
+        Err(AuthorizationError::ChannelChanged)
+    );
+    assert_eq!(super::artifact::artifact_key_for(Channel::Homebrew), None);
+    assert!(!Channel::Homebrew.may_replace_files());
+}
+
 // ----------------------------------------------------- no way around the chain
 
 #[test]

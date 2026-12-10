@@ -82,6 +82,17 @@ pub struct AppSettings {
     /// Independent macOS status-line listener opt-in.
     #[cfg(target_os = "macos")]
     pub macos_claude_bridge_enabled: bool,
+    /// Separate, per-install update-management choice. It is not inferred from
+    /// automatic update-check consent and is only honored for a fresh matching
+    /// bundle/signature identity.
+    #[cfg(target_os = "macos")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_macos_update_management_consent"
+    )]
+    pub macos_update_management_consent:
+        Option<agent_usage_monitor_core::update::MacUpdateManagementConsent>,
     pub language: Language,
     pub codex_enabled: bool,
     pub claude_enabled: bool,
@@ -113,6 +124,26 @@ pub struct AppSettings {
     pub popup_duration_seconds: u16,
 }
 
+/// Keep a corrupt or future-version consent record from invalidating unrelated
+/// settings. The consent type itself remains strict (`deny_unknown_fields`);
+/// any parse or semantic validation failure becomes absence of consent.
+#[cfg(any(target_os = "macos", test))]
+fn deserialize_macos_update_management_consent<'de, D>(
+    deserializer: D,
+) -> Result<Option<agent_usage_monitor_core::update::MacUpdateManagementConsent>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| {
+        serde_json::from_value(value).ok().filter(
+            |consent: &agent_usage_monitor_core::update::MacUpdateManagementConsent| {
+                consent.is_valid()
+            },
+        )
+    }))
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -125,6 +156,8 @@ impl Default for AppSettings {
             macos_claude_executable_override: None,
             #[cfg(target_os = "macos")]
             macos_claude_bridge_enabled: false,
+            #[cfg(target_os = "macos")]
+            macos_update_management_consent: None,
             language: Language::Ukrainian,
             codex_enabled: true,
             claude_enabled: true,
@@ -496,6 +529,8 @@ pub fn sanitize_import(source: &AppSettings) -> AppSettings {
         macos_claude_executable_override: None,
         #[cfg(target_os = "macos")]
         macos_claude_bridge_enabled: false,
+        #[cfg(target_os = "macos")]
+        macos_update_management_consent: None,
         language: source.language,
         codex_enabled: source.codex_enabled,
         claude_enabled: source.claude_enabled,
@@ -737,6 +772,84 @@ fn read_bounded(path: &Path, maximum_bytes: u64) -> Result<Vec<u8>, SettingsErro
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn invalid_macos_consent_is_discarded_without_losing_other_settings() {
+        #[derive(serde::Deserialize)]
+        struct SettingsSubset {
+            language: String,
+            claude_enabled: bool,
+            #[serde(
+                default,
+                deserialize_with = "super::deserialize_macos_update_management_consent"
+            )]
+            consent: Option<agent_usage_monitor_core::update::MacUpdateManagementConsent>,
+        }
+
+        for invalid_consent in [
+            serde_json::json!({"schema": 2, "granted": true, "identity": {}}),
+            serde_json::json!({"schema": 1, "granted": true, "identity": {}, "future": true}),
+            serde_json::json!("not-an-object"),
+            serde_json::json!({"schema": 1, "granted": "yes", "identity": {}}),
+        ] {
+            let input = serde_json::json!({
+                "language": "polish",
+                "claude_enabled": false,
+                "consent": invalid_consent,
+            });
+            let settings: SettingsSubset = serde_json::from_value(input).unwrap();
+            assert_eq!(settings.language, "polish");
+            assert!(!settings.claude_enabled);
+            assert!(settings.consent.is_none());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_management_consent_persists_separately_from_update_check_choice() {
+        use super::*;
+        use agent_usage_monitor_core::update::{
+            AUM_MACOS_BUNDLE_ID, MacInstallIdentity, MacUpdateManagementConsent,
+        };
+
+        let identity = MacInstallIdentity::new(
+            "8de2a9b4-2118-4c25-9a63-123456789abc".into(),
+            AUM_MACOS_BUNDLE_ID.into(),
+            "/Applications/Agent Usage Monitor.app".into(),
+            "identifier \"com.valenticus.agent-usage-monitor\" and anchor apple generic and certificate leaf[subject.OU] = \"TESTTEAM42\"".into(),
+            "TESTTEAM42".into(),
+        )
+        .unwrap();
+        let settings = AppSettings {
+            macos_update_management_consent: Some(MacUpdateManagementConsent::record(
+                identity, true,
+            )),
+            ..AppSettings::default()
+        };
+
+        let encoded = serde_json::to_vec(&settings).unwrap();
+        let restored: AppSettings = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(
+            restored.macos_update_management_consent,
+            settings.macos_update_management_consent
+        );
+        assert_eq!(restored.update_checks_choice, None);
+
+        let old: AppSettings = serde_json::from_slice(b"{\"schema_version\":1}").unwrap();
+        assert_eq!(old.macos_update_management_consent, None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn invalid_macos_consent_does_not_reject_other_settings() {
+        let settings: AppSettings = serde_json::from_str(
+            r#"{"language":"polish","claude_enabled":false,"macos_update_management_consent":{"schema":99,"granted":true,"identity":{}}}"#,
+        )
+        .unwrap();
+        assert_eq!(settings.language, Language::Polish);
+        assert!(!settings.claude_enabled);
+        assert_eq!(settings.macos_update_management_consent, None);
+    }
+
     #[test]
     fn preferred_language_picks_first_supported_else_english() {
         assert_eq!(
