@@ -41,4 +41,6 @@ jobs:
           esac
 
       - name: Validate and exercise candidate Cask in isolated Homebrew state
+        env:
+          HOMEBREW_GITHUB_API_TOKEN: ${{ github.token }}
         run: bash packaging/homebrew/test-cask.sh
