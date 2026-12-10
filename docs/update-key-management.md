@@ -69,3 +69,25 @@ Once per year, and before the first production release: restore `P` and `B` from
 ## 10. Implemented formats (F9.2 verifier)
 
 The verifier in `rust/agent-monitor-core/src/update/trust.rs` fixes the formats this procedure signs: the signed message is `CONTEXT ":" channel "\n" document` (exact file bytes), the detached `.sig` is `<key_id>:<128 hex>`, and `key-status.json` carries each authorised release key as `{key_id, public_key, not_before}` together with `revoked_key_ids`, `version_ceiling`, `sequence_floor`, `sequence_ceiling`, `statement_id`, `issued_at`, `valid_until`. The production application embeds only the public root key `B`; `P` reaches clients through the `B`-signed statement (architecture section 18.2). The ceremony tool must use `signing_input()` from that module. `PRODUCTION_ROOT_KEYS` is empty until the ceremony; the `B` public key is added there in a reviewed commit.
+
+## 11. macOS release asset verification (F9.6-C)
+
+After the offline signing ceremony supplies the production status/manifest documents and detached signatures, validate those exact files together with the built DMGs before attaching anything to a release:
+
+```sh
+cd rust
+cargo run --locked -p agent-usage-monitor-core --bin verify_macos_release -- \
+  /path/to/key-status.json /path/to/key-status.json.sig \
+  /path/to/release-manifest.json /path/to/release-manifest.json.sig \
+  0.4.1 /path/to/Agent-Usage-Monitor-0.4.1-macOS-Intel.dmg \
+  /path/to/Agent-Usage-Monitor-0.4.1-macOS-Apple-Silicon.dmg
+```
+
+The production entrypoint has no anchor argument and uses only `TrustAnchors::production()`. It verifies status and manifest signatures, exact status-to-manifest statement binding and production channel, then compares both architecture/version-specific DMG filenames, sizes and streaming SHA-256 digests to the authenticated manifest. The test-only anchor injection is compiled only under `cfg(test)` inside Core; no CLI, environment or config route can supply roots. The current repository intentionally has no production root key, so the production entrypoint fails closed and a successful production release check remains unavailable until the separately approved key ceremony and reviewed anchor commit. CI's ad-hoc bundle signatures and test-only signed fixtures are packaging/contract tests, not publisher trust.
+
+### Checker limits and publication procedure
+
+- On macOS, the checker uses `O_NOFOLLOW` for the final file component it opens. It does not pin or reject symlinks in all parent components. On non-macOS hosts it cannot apply this macOS-specific no-follow flag. An open descriptor protects against path replacement after open, but does not prevent another process from modifying the same underlying file while it is being read.
+- The checker prints the authenticated expected size and SHA-256 for each DMG. Run it against the exact files in a private release staging directory immediately before publication. At the upload boundary, compute SHA-256 again and compare it with the checker output; upload those same staged files. Re-download the published assets and compare hashes. Any mismatch means stop publication/use and rerun verification. This narrows but cannot eliminate same-user mutation between checking and upload; the checker is not an atomic publisher.
+- Offline verification starts with an empty `TrustState`: it validates signatures, freshness and the exact status/manifest binding, but cannot detect replay against earlier releases it has not been given. Before signing/publishing, compare `statement_id`, manifest `sequence`, `version_ceiling`, and version with the last published signed pair per the release ceremony. Client-side anti-rollback remains enforced by the updater's persistent F9.2 trust store.
+- CI coverage: `.github/workflows/rust.yml` runs the normal Rust suite and ad-hoc app validation on native Intel and Apple Silicon. `.github/workflows/macos-dmg.yml` separately builds both native bundle variants and assembles/verifies both DMGs; its focused DMG-binding fixture test runs on the final macOS packaging job. CI checks app structure, helper, architecture slices, bundle signature validity (ad-hoc), DMG layout and checksum. Since production anchors are empty and CI has no signing credentials, CI does not validate a production-signed status/manifest pair or production publisher signatures. Physical Gatekeeper, quarantine, user interaction, and release publication remain outside CI.

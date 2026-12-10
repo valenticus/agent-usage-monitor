@@ -104,17 +104,33 @@ fn platform_facts() -> Platform {
 #[cfg(target_os = "macos")]
 fn platform_facts() -> Platform {
     match std::env::current_exe().and_then(|exe| exe.canonicalize()) {
-        Ok(exe) => Platform::MacOs(mac_facts(
-            &exe,
-            &DEFAULT_CASKROOM_ROOTS.map(PathBuf::from),
-            crate::settings::settings_directory().as_deref(),
-            if cfg!(target_arch = "aarch64") {
-                MacArch::Arm64
-            } else {
-                MacArch::Intel
-            },
-        )),
+        Ok(exe) => match running_macos_architecture(&exe) {
+            Some(arch) => Platform::MacOs(mac_facts(
+                &exe,
+                &DEFAULT_CASKROOM_ROOTS.map(PathBuf::from),
+                crate::settings::settings_directory().as_deref(),
+                arch,
+            )),
+            None => Platform::Other,
+        },
         Err(_) => Platform::Other,
+    }
+}
+
+/// Determine the architecture of this running executable, not the host CPU.
+/// The native app bundles are thin, but validating the executable's Mach-O
+/// slices also makes a mismatched or unreadable binary fail closed. For an
+/// x86_64 process running under Rosetta, the x86_64 build target remains the
+/// selected process architecture even on Apple Silicon hardware.
+#[cfg(target_os = "macos")]
+fn running_macos_architecture(exe: &Path) -> Option<MacArch> {
+    let slices = crate::macos_discovery::macho_architectures(exe).ok()?;
+    if cfg!(target_arch = "x86_64") && slices.contains(&"x86_64") {
+        Some(MacArch::Intel)
+    } else if cfg!(target_arch = "aarch64") && slices.contains(&"arm64") {
+        Some(MacArch::Arm64)
+    } else {
+        None
     }
 }
 
@@ -536,6 +552,32 @@ mod tests {
     #[test]
     fn bundle_identifier_matches_the_macos_template() {
         assert!(INFO_PLIST_TEMPLATE.contains(MACOS_BUNDLE_ID));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_update_architecture_is_bound_to_the_running_macho_slice() {
+        let executable = std::env::current_exe().unwrap();
+        let slices = crate::macos_discovery::macho_architectures(&executable).unwrap();
+        let expected = if cfg!(target_arch = "x86_64") {
+            "x86_64"
+        } else {
+            "arm64"
+        };
+        assert!(slices.contains(&expected));
+        assert_eq!(
+            running_macos_architecture(&executable),
+            Some(if expected == "x86_64" {
+                MacArch::Intel
+            } else {
+                MacArch::Arm64
+            })
+        );
+
+        let invalid = probe_dir();
+        let invalid_executable = invalid.path().join("not-a-macho");
+        std::fs::write(&invalid_executable, b"not a Mach-O executable").unwrap();
+        assert_eq!(running_macos_architecture(&invalid_executable), None);
     }
 
     #[test]

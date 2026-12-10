@@ -17,6 +17,7 @@ pub mod consent;
 pub mod download;
 pub mod journal;
 pub mod lockfile;
+pub mod macos_release;
 pub mod manifest;
 pub mod package;
 pub mod paths;
@@ -59,11 +60,17 @@ pub use download::{
 pub use journal::{
     BackupRecord, Journal, JournalError, JournalPhase, MAX_JOURNAL_BYTES, can_begin_transaction,
 };
+pub use macos_release::{
+    MacReleaseError, MacReleasePaths, MacReleaseSummary, VerifiedDmgSummary,
+    expected_macos_dmg_name, verify_production_macos_release,
+};
 pub use manifest::{
     Arch, Artifact, ArtifactKey, Distribution, MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES, Manifest,
     ManifestError, Platform as ArtifactPlatform, RELEASE_URL_PREFIX, parse_release_version,
 };
-pub use package::{PackageError, PackageVerifier, verify_reader};
+pub use package::{
+    DmgArtifactError, PackageError, PackageVerifier, verify_macos_dmg_asset, verify_reader,
+};
 pub use paths::{
     PathError, PathSnapshot, TransactionRoot, TxId, TxName, expected_backup_name,
     expected_staged_name, is_link_or_reparse,

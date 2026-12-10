@@ -1,6 +1,6 @@
 # F9.6 macOS native updater — audited plan
 
-**Plan status:** independent audit **PASS WITH CONDITIONS**. F9.6-A contracts, channel table, and trust model are documented below and await owner acceptance. B–G are not started. No production code, UI, architecture, version, production flag, or trust anchor changed. Baseline: F9.5 accepted at `c033d3f13ccf6cb23467f1286a93fc9181d3ed6d6`; GitHub CI 8/8 PASS (owner-reported).
+**Plan status (2026-12-10):** F9.6-A and F9.6-B are owner-accepted. F9.6-B accepted at `f70404d3b83e95a4f4e7521a0ddb91f017806139`; owner independently confirmed GitHub CI 8/8 PASS, including native Intel and Apple Silicon Clippy. F9.6-C implementation is present; its native packaging CI gate is pending. D–G remain not started. P1–P15 remain the controlling accepted decisions. No production key ceremony or production anchor activation is authorized.
 
 ## Decisions incorporated (P1–P15)
 
@@ -18,7 +18,7 @@
 12. Add the official Homebrew tap update and review to the release checklist; include install/uninstall hook behavior and custom prefix/`--appdir` validation.
 13. CI must include Windows plus native macOS Intel and Apple Silicon jobs. Physical Intel and Apple Silicon QA is a later mandatory gate for platform behavior that CI cannot establish.
 
-## F9.6-A — contracts, channel table, and trust model (awaiting acceptance)
+## F9.6-A — contracts, channel table, and trust model (accepted)
 
 ### Contracts
 
@@ -49,14 +49,16 @@
 4. **Atomicity and recovery:** filesystem swap capability, transaction journal, pinned identities, exclusive locks, terminal cleanup, and rollback must retain F9.2–F9.5 fail-closed semantics. No update proceeds when swap support or recovery ownership is uncertain.
 5. **Gatekeeper:** preserve quarantine and normal Gatekeeper evaluation; do not strip flags, re-sign ad hoc for production, or automate bypass UI.
 
-**F9.6-A acceptance gate:** owner accepts the contracts, channel table, and trust/TOCTOU limits above. Until then B–G remain not started and no implementation work begins.
+**F9.6-A acceptance:** owner accepted the contracts, channel table, and trust/TOCTOU limits above.
 
-## Subsequent stages — proposed; not started
+## Subsequent stages
 
-### F9.6-B — Behavior-preserving shared helper-engine refactor
+### F9.6-B — Behavior-preserving shared helper-engine refactor (accepted)
 Extract/refactor shared helper behavior without changing externally observable behavior or weakening F9.2–F9.5 guarantees. Keep macOS-specific filesystem calls out of shared code.
 
 **Gate:** focused equivalence/fault tests and Windows CI pass; independent diff review confirms no policy, state-machine, cryptographic, journal, rollback, UI, or version change.
+
+**Acceptance:** owner accepted F9.6-B at `f70404d3b83e95a4f4e7521a0ddb91f017806139`; GitHub CI independently confirmed 8/8 PASS, including native macOS Intel and ARM64 Clippy.
 
 ### F9.6-B audit follow-up (M1, L2, L3, M2)
 
@@ -71,6 +73,12 @@ Extract/refactor shared helper behavior without changing externally observable b
 
 ### F9.6-C — Packaging and signed artifact contract
 Native builds for Intel and Apple Silicon, distinct DMGs, signed manifest/status binding, architecture-from-running-binary behavior, ad-hoc CI only. No Developer ID purchase now.
+
+Implementation retains `build-app.sh`, `validate-app.sh`, and `build-dmgs.sh` as the native packaging path. The shared Core verifier exposes a DMG asset check that accepts only a `VerifiedManifest` (authenticated and status-bound by F9.2), then requires exact architecture, filename, declared byte count and SHA-256. The production release checker has no trust-root input: its public entrypoint creates `TrustAnchors::production()` itself. A test-only injected-anchor path is compiled only under `cfg(test)` for signed end-to-end fixtures; the CLI cannot override roots. The checker does not generate or sign documents. Rust CI runs unit tests on native Intel and Apple Silicon; the DMG workflow assembles both native app bundles, runs the focused binding tests on its macOS runner, and validates the two DMG layouts/checksums. CI uses ad-hoc app signatures and test-only signing fixtures; it does not verify production publisher signatures while production roots are empty. Production flags remain off.
+
+**Offline checker limits:** on macOS it applies `O_NOFOLLOW` to the final file component it opens, not to every parent directory. Other host OS builds do not provide that leaf no-follow behavior. Open file descriptors do not prevent another same-user process from modifying the same inode during hashing; path-based publication also creates a gap after verification. Re-run the checker on the exact files in the private release staging directory immediately before upload, compare its reported SHA-256 values at the upload boundary, and re-hash the published downloads. This reduces, but cannot eliminate, same-user mutation between check and publication. The offline checker starts with an empty `TrustState`; signatures, validity, and exact status-to-manifest binding are checked, but it has no prior publication history to enforce release sequence anti-rollback. Release review must compare `statement_id`, sequence and version ceiling to the last published signed pair. Client anti-rollback remains enforced by the F9.2 persistent trust store.
+
+**F9.6-C audit remediation (M1/L1):** the CLI is argument-only and calls `verify_production_macos_release`, whose only root source is `TrustAnchors::production()`. The injectable core function and test anchors exist only in `cfg(test)` builds. End-to-end test fixtures exercise test-signed status → status-bound manifest → both architecture-specific DMG byte streams, plus empty anchors, wrong version, tampered bytes, swapped architecture paths, extra/missing manifest assets, missing DMG, wrong names and CLI argument order. The empty-anchor regression constructs an empty test anchor set directly and does not depend on production-root contents.
 
 **Gate:** native macOS CI validates both app/DMG variants, signatures, slices, helper contents, layout, and hostile package fixtures.
 
@@ -118,4 +126,4 @@ Security review and runtime evidence review before any separate request to activ
 - Reduce Settings window height within approved accessibility/readability constraints.
 - Diagnose the exact native/system deletion error and timing behind delayed OneDrive Portable cleanup (P13c). Accepted limits remain: update Healthy, initial 30-second cleanup assertion unmet, deferred cleanup after restart confirmed, exact cause unknown.
 
-**Next action:** await owner acceptance of F9.6-A. Do not start B–G until accepted.
+**Next action:** complete the F9.6-C implementation and native packaging CI gate; do not start F9.6-D.

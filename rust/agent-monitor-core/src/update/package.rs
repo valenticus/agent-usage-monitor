@@ -16,6 +16,8 @@ use sha2::{Digest, Sha256};
 use super::authorization::{
     AuthorizationError, AuthorizedArtifact, Current, PackageBinding, VerifiedPackage,
 };
+use super::manifest::{Arch, Artifact, ArtifactKey, Distribution, Platform};
+use super::trust::VerifiedManifest;
 
 const CHUNK: usize = 64 * 1024;
 
@@ -29,6 +31,84 @@ pub enum PackageError {
     Io(std::io::ErrorKind),
     /// The authorization was no longer current when it was used.
     Authorization(AuthorizationError),
+}
+
+/// Failure while checking a packaged macOS DMG against an authenticated
+/// release manifest. This validates package bytes only; it does not authorize
+/// installation or bypass the normal update authorization chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DmgArtifactError {
+    NoArtifactForArchitecture,
+    NameMismatch,
+    TooLong,
+    TooShort,
+    HashMismatch,
+    SizeOverflow,
+    Io(std::io::ErrorKind),
+}
+
+impl std::fmt::Display for DmgArtifactError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "macOS DMG verification failed: {self:?}")
+    }
+}
+
+impl std::error::Error for DmgArtifactError {}
+
+/// Verifies a DMG against an already authenticated status/manifest chain.
+///
+/// `VerifiedManifest` can only be constructed by the shared F9.2 verifier,
+/// which binds the manifest to its exact signed key-status statement. The
+/// returned artifact is a descriptor only, never an installation capability.
+/// The reader is limited to the declared size plus one byte.
+pub fn verify_macos_dmg_asset<'a, R: Read>(
+    manifest: &'a VerifiedManifest,
+    arch: Arch,
+    file_name: &str,
+    mut reader: R,
+) -> Result<&'a Artifact, DmgArtifactError> {
+    let key = ArtifactKey {
+        platform: Platform::Macos,
+        arch,
+        distribution: Distribution::Dmg,
+    };
+    let artifact = manifest
+        .manifest()
+        .artifacts
+        .iter()
+        .find(|artifact| artifact.key == key)
+        .ok_or(DmgArtifactError::NoArtifactForArchitecture)?;
+    if artifact.name.as_str() != file_name {
+        return Err(DmgArtifactError::NameMismatch);
+    }
+    let limit = artifact
+        .size
+        .checked_add(1)
+        .ok_or(DmgArtifactError::SizeOverflow)?;
+    let mut reader = reader.by_ref().take(limit);
+    let mut digest = Sha256::new();
+    let mut seen = 0u64;
+    let mut buffer = [0u8; CHUNK];
+    loop {
+        let read = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(DmgArtifactError::Io(error.kind())),
+        };
+        seen += read as u64;
+        if seen > artifact.size {
+            return Err(DmgArtifactError::TooLong);
+        }
+        digest.update(&buffer[..read]);
+    }
+    if seen < artifact.size {
+        return Err(DmgArtifactError::TooShort);
+    }
+    if digest.finalize().as_slice() != artifact.sha256 {
+        return Err(DmgArtifactError::HashMismatch);
+    }
+    Ok(artifact)
 }
 
 impl std::fmt::Display for PackageError {
@@ -145,4 +225,133 @@ pub fn verify_reader<R: Read>(
         verifier.update(&buffer[..read])?;
     }
     verifier.finish(current)
+}
+
+#[cfg(test)]
+mod dmg_asset_tests {
+    use super::*;
+    use crate::update::rollback::TrustState;
+    use crate::update::testkit::{
+        NOW, PACKAGE, anchors, manifest_value, signed_manifest, signed_status, status_value,
+    };
+    use crate::update::trust::{verify_key_status, verify_manifest};
+
+    fn verified_manifest() -> VerifiedManifest {
+        let (status_document, status_signature) = signed_status(&status_value());
+        let status = verify_key_status(
+            &status_document,
+            &status_signature,
+            &anchors(),
+            NOW,
+            &TrustState::default(),
+        )
+        .unwrap();
+        let (document, signature) = signed_manifest(&manifest_value());
+        verify_manifest(&document, &signature, &status, &anchors(), NOW).unwrap()
+    }
+
+    #[test]
+    fn authenticated_manifest_binds_intel_and_arm64_dmg_names_sizes_and_hashes() {
+        let manifest = verified_manifest();
+        for (arch, name) in [
+            (Arch::X86_64, "AUM-Intel-0.5.1.dmg"),
+            (Arch::Arm64, "AUM-ARM64-0.5.1.dmg"),
+        ] {
+            let artifact = verify_macos_dmg_asset(&manifest, arch, name, PACKAGE).unwrap();
+            assert_eq!(artifact.name.as_str(), name);
+            assert_eq!(artifact.key.distribution, Distribution::Dmg);
+        }
+    }
+
+    #[test]
+    fn dmg_verification_rejects_wrong_architecture_name_and_missing_asset() {
+        let manifest = verified_manifest();
+        assert_eq!(
+            verify_macos_dmg_asset(&manifest, Arch::Arm64, "AUM-Intel-0.5.1.dmg", PACKAGE),
+            Err(DmgArtifactError::NameMismatch)
+        );
+
+        let mut value = manifest_value();
+        value["artifacts"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|asset| asset["arch"] != "arm64" || asset["platform"] != "macos");
+        let (document, signature) = signed_manifest(&value);
+        let (status_document, status_signature) = signed_status(&status_value());
+        let status = verify_key_status(
+            &status_document,
+            &status_signature,
+            &anchors(),
+            NOW,
+            &TrustState::default(),
+        )
+        .unwrap();
+        let manifest = verify_manifest(&document, &signature, &status, &anchors(), NOW).unwrap();
+        assert_eq!(
+            verify_macos_dmg_asset(&manifest, Arch::Arm64, "AUM-ARM64-0.5.1.dmg", PACKAGE),
+            Err(DmgArtifactError::NoArtifactForArchitecture)
+        );
+    }
+
+    #[test]
+    fn dmg_verification_rejects_short_long_and_modified_bytes() {
+        let manifest = verified_manifest();
+        let name = "AUM-Intel-0.5.1.dmg";
+        assert_eq!(
+            verify_macos_dmg_asset(&manifest, Arch::X86_64, name, &PACKAGE[..PACKAGE.len() - 1]),
+            Err(DmgArtifactError::TooShort)
+        );
+        let mut long = PACKAGE.to_vec();
+        long.push(0);
+        assert_eq!(
+            verify_macos_dmg_asset(&manifest, Arch::X86_64, name, long.as_slice()),
+            Err(DmgArtifactError::TooLong)
+        );
+        let mut changed = PACKAGE.to_vec();
+        changed[0] ^= 1;
+        assert_eq!(
+            verify_macos_dmg_asset(&manifest, Arch::X86_64, name, changed.as_slice()),
+            Err(DmgArtifactError::HashMismatch)
+        );
+    }
+
+    #[test]
+    fn dmg_verification_fails_closed_on_reader_errors() {
+        struct BrokenReader;
+        impl Read for BrokenReader {
+            fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+        }
+
+        assert_eq!(
+            verify_macos_dmg_asset(
+                &verified_manifest(),
+                Arch::X86_64,
+                "AUM-Intel-0.5.1.dmg",
+                BrokenReader
+            ),
+            Err(DmgArtifactError::Io(std::io::ErrorKind::PermissionDenied))
+        );
+    }
+
+    #[test]
+    fn manifest_signature_must_bind_to_the_exact_status_statement() {
+        let (status_document, status_signature) = signed_status(&status_value());
+        let status = verify_key_status(
+            &status_document,
+            &status_signature,
+            &anchors(),
+            NOW,
+            &TrustState::default(),
+        )
+        .unwrap();
+        let mut value = manifest_value();
+        value["key_status_id"] = serde_json::json!(6);
+        let (document, signature) = signed_manifest(&value);
+        assert_eq!(
+            verify_manifest(&document, &signature, &status, &anchors(), NOW),
+            Err(crate::update::trust::TrustError::StatusIdMismatch)
+        );
+    }
 }
