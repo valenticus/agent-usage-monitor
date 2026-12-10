@@ -429,3 +429,8 @@ Working tree has uncommitted changes (not committed on purpose, the user did not
 - Published checksum source: [v0.4.1 GitHub Release](https://github.com/valenticus/agent-usage-monitor/releases/tag/v0.4.1), asset `SHA256SUMS.txt`.
 - Local Windows verification after M4: targeted settings 19/19, consent 5/5, channel 13/13, authorization 12/12, and UI update-channel 26/26 (75 passed). Windows workspace Clippy and both Apple Intel/ARM64 cross-target workspace Clippy passed with `-D warnings`; `cargo fmt --all -- --check` and `git diff --check` passed. The macOS-only AppSettings regression compiles under Apple target Clippy but cannot run on this Windows host. These Apple Clippy results are cross-target checks, not native macOS runs.
 - The Cask test script was not executed locally because this Windows host has no Bash or Homebrew. The configured native Intel/ARM64 Homebrew CI must run before its scenarios can be reported PASS. No scenario is marked passed based only on configuration.
+
+### Homebrew CI script invocation fix (2026-12-10)
+
+- GitHub reported `Permission denied` because the CI-only `packaging/homebrew/test-cask.sh` is tracked as mode `100644`. The native workflow now invokes it explicitly with `bash packaging/homebrew/test-cask.sh`; no Cask DSL, test assertion, acceptance criterion, or production code changed.
+- `bash -n` passed for all 7 tracked shell scripts. The new Cask script has LF line endings; the other existing macOS shell scripts remain executable (`100755`). `git diff --check` passed. No workspace tests were rerun. Native Homebrew CI results remain pending after this fix.

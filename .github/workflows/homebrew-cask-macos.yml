@@ -41,4 +41,4 @@ jobs:
           esac
 
       - name: Validate and exercise candidate Cask in isolated Homebrew state
-        run: packaging/homebrew/test-cask.sh
+        run: bash packaging/homebrew/test-cask.sh
