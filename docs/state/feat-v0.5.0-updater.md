@@ -434,3 +434,9 @@ Working tree has uncommitted changes (not committed on purpose, the user did not
 
 - GitHub reported `Permission denied` because the CI-only `packaging/homebrew/test-cask.sh` is tracked as mode `100644`. The native workflow now invokes it explicitly with `bash packaging/homebrew/test-cask.sh`; no Cask DSL, test assertion, acceptance criterion, or production code changed.
 - `bash -n` passed for all 7 tracked shell scripts. The new Cask script has LF line endings; the other existing macOS shell scripts remain executable (`100755`). `git diff --check` passed. No workspace tests were rerun. Native Homebrew CI results remain pending after this fix.
+
+### Homebrew Cask audit/cache correction (2026-12-10)
+
+- The CI script now creates and taps the candidate Cask into the disposable local `valenticus/aum-ci` tap before audit, then runs `brew audit --cask --strict --online valenticus/aum-ci/agent-usage-monitor` by full name. The old 0.4.0 fixture is installed from that tap for the 0.4.0→0.4.1 upgrade check. No production tap is changed.
+- Default-prefix and custom-prefix runs each create an isolated `HOMEBREW_CACHE`, assert that Homebrew resolves the configured cache directory, and test read/write access. Current Homebrew documentation was checked for the named audit form and install/uninstall/upgrade option compatibility. Runtime execution still requires the native Intel/ARM64 workflow.
+- `bash -n packaging/homebrew/test-cask.sh` and `git diff --check` passed locally. No workspace tests were run, by request.
