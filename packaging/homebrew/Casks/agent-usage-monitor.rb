@@ -22,16 +22,17 @@ cask "agent-usage-monitor" do
   # This ownership marker is independent of appdir and HOMEBREW_PREFIX. It is
   # only a notice/channel signal; AUM never treats it as update permission.
   postflight_steps do
-    mkdir_p "~/Library/Application Support/Agent Usage Monitor"
-    write_file "~/Library/Application Support/Agent Usage Monitor/install-channel",
-               "channel=homebrew\n"
+    mkdir_p "Library/Application Support/Agent Usage Monitor", base: :home
+    write_file "Library/Application Support/Agent Usage Monitor/install-channel",
+               "channel=homebrew\n",
+               base: :home
   end
 
   # Remove only this exact marker. Settings and user data remain intact unless
   # the user explicitly requests --zap.
   uninstall_postflight_steps do
-    if_path_exists "~/Library/Application Support/Agent Usage Monitor/install-channel" do
-      remove "~/Library/Application Support/Agent Usage Monitor/install-channel"
+    if_path_exists "Library/Application Support/Agent Usage Monitor/install-channel", base: :home do
+      remove "Library/Application Support/Agent Usage Monitor/install-channel", base: :home
     end
   end
 

@@ -11,8 +11,8 @@ isolated_cache="$work/cache"
 tap_source="$work/tap-source"
 tap_clone="$(brew --repository)/Library/Taps/valenticus/homebrew-aum-ci"
 cask_name="valenticus/aum-ci/agent-usage-monitor"
-marker="$runner_home/Library/Application Support/Agent Usage Monitor/install-channel"
-isolated_marker="$isolated_home/Library/Application Support/Agent Usage Monitor/install-channel"
+runner_marker="$runner_home/Library/Application Support/Agent Usage Monitor/install-channel"
+marker="$isolated_home/Library/Application Support/Agent Usage Monitor/install-channel"
 
 trust_test_cask() {
   local brew_bin="$1"
@@ -62,17 +62,13 @@ brew audit --cask --strict --online "$cask_name"
 # disposable hosted runner. This only installs the app; it never launches it.
 brew install --cask valenticus/aum-ci/agent-usage-monitor
 test -d "/Applications/Agent Usage Monitor.app"
-printf 'Cask marker expected in runner account HOME: %s\n' "$marker"
-if [[ -f "$marker" ]]; then
-  echo "Structured postflight created marker at runner account HOME"
-elif [[ -f "$isolated_marker" ]]; then
-  echo "Structured postflight created marker at isolated HOME: $isolated_marker" >&2
-else
-  echo "No marker found in runner account HOME or isolated HOME" >&2
+printf 'Cask marker expected in Homebrew context HOME: %s\n' "$marker"
+if [[ ! -f "$marker" ]]; then
+  echo "Structured postflight did not create marker in isolated Homebrew HOME" >&2
   exit 1
 fi
 test -f "$marker"
-test ! -e "$isolated_marker"
+test ! -e "$runner_marker"
 test "$(cat "$marker")" = "channel=homebrew"
 brew uninstall --cask valenticus/aum-ci/agent-usage-monitor
 test ! -e "/Applications/Agent Usage Monitor.app"
@@ -94,7 +90,7 @@ test ! -e "$marker"
 
 # Isolate a second Homebrew installation at a user-writable custom prefix and
 # verify the candidate with a separate appdir. Homebrew's structured Cask hook
-# writes its per-user marker under the disposable hosted runner account HOME;
+# writes its per-user marker under the disposable Homebrew HOME;
 # uninstall must remove it. Homebrew state and cache remain under the test HOME.
 custom_prefix="$work/custom-prefix"
 install_script="$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
