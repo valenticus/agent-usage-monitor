@@ -250,18 +250,17 @@ pub fn expected_backup_name(
 /// True for symbolic links on every platform and for any reparse point
 /// (junction, mount point, cloud placeholder) on Windows.
 pub fn is_link_or_reparse(metadata: &Metadata) -> bool {
-    if metadata.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
+        metadata.file_type().is_symlink()
+            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
-    false
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
 }
 
 /// A path that passed [`TransactionRoot::resolve_checked`] **at one instant**.
@@ -786,6 +785,31 @@ mod tests {
             TransactionRoot::from_canonical(&base.join("gone")),
             Err(PathError::Io)
         );
+    }
+
+    #[test]
+    fn link_or_reparse_detection_preserves_plain_and_symlink_semantics() {
+        let temp = tempfile::tempdir().unwrap();
+        let plain = temp.path().join("plain");
+        std::fs::write(&plain, b"data").unwrap();
+        assert!(!is_link_or_reparse(
+            &std::fs::symlink_metadata(&plain).unwrap()
+        ));
+
+        let target = temp.path().join("target");
+        std::fs::write(&target, b"data").unwrap();
+        let link = temp.path().join("link");
+        #[cfg(windows)]
+        let created = std::os::windows::fs::symlink_file(&target, &link).is_ok();
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink(&target, &link).is_ok();
+        if !created {
+            eprintln!("skipped: could not create a file symlink");
+            return;
+        }
+        assert!(is_link_or_reparse(
+            &std::fs::symlink_metadata(&link).unwrap()
+        ));
     }
 
     #[cfg(windows)]
