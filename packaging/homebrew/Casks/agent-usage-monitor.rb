@@ -15,7 +15,7 @@ cask "agent-usage-monitor" do
     strategy :github_latest
   end
 
-  depends_on macos: ">= :sonoma"
+  depends_on macos: :sonoma
 
   app "Agent Usage Monitor.app"
 
@@ -27,8 +27,6 @@ cask "agent-usage-monitor" do
                "channel=homebrew\n"
   end
 
-  uninstall quit: "com.valenticus.agent-usage-monitor"
-
   # Remove only this exact marker. Settings and user data remain intact unless
   # the user explicitly requests --zap.
   uninstall_postflight_steps do
@@ -36,6 +34,8 @@ cask "agent-usage-monitor" do
       remove "~/Library/Application Support/Agent Usage Monitor/install-channel"
     end
   end
+
+  uninstall quit: "com.valenticus.agent-usage-monitor"
 
   # Only `brew uninstall --zap` removes user data; a normal uninstall keeps it.
   zap trash: [
