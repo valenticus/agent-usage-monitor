@@ -276,9 +276,11 @@ fn run_compatibility_check(
         &control.cancellation,
         control.deadline,
         COMPATIBILITY_DEADLINE,
-        &invocation.environment,
-        Some(&invocation.current_directory),
-        invocation.clear_environment,
+        crate::macos_discovery::BoundedCommandOptions {
+            environment: &invocation.environment,
+            current_directory: Some(&invocation.current_directory),
+            clear_environment: invocation.clear_environment,
+        },
     )
     .map_err(map_command_failure);
     let success = result.as_ref().is_ok_and(|status| status.success());

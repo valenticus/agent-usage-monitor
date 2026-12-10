@@ -4,10 +4,11 @@
 
 mod adapter;
 mod aum_icon;
-mod autostart;
+pub mod autostart;
 mod claude_refresher;
 mod claude_statusline;
 mod flyout;
+#[cfg(not(target_os = "macos"))]
 mod installer_migration;
 mod localization;
 #[cfg(target_os = "macos")]
@@ -33,7 +34,7 @@ mod macos_shutdown;
 #[cfg(target_os = "macos")]
 mod macos_wake;
 mod notifications;
-mod packaged;
+pub mod packaged;
 mod portable_channel;
 mod portable_zip;
 mod provider_icons;
@@ -42,14 +43,22 @@ mod theme;
 mod transport_macos;
 #[cfg(windows)]
 mod transport_winhttp;
-mod tray;
+pub mod tray;
+#[cfg(windows)]
 mod tray_menu;
 mod update_channel;
 mod update_checker;
 #[cfg(windows)]
 mod update_helper;
+// Compile the same transaction Engine on non-Windows targets so the shared
+// policy cannot silently acquire a Windows-only dependency. Platform adapters
+// remain Windows-only until their separately approved implementation stage.
+#[cfg(not(windows))]
+#[path = "update_helper/engine.rs"]
+pub mod shared_update_engine;
 mod update_service;
 mod update_ui;
+#[cfg(windows)]
 mod winrt;
 
 slint::include_modules!();
@@ -114,6 +123,7 @@ enum MacAuthorizationFeedback {
 static MACOS_NOTIFICATION_AUTH_STATUS: std::sync::Mutex<Option<MacAuthorizationFeedback>> =
     std::sync::Mutex::new(None);
 static SETTINGS_MUTATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(windows)]
 static SETTINGS_LAYOUT: std::sync::Mutex<SettingsLayoutSnapshot> =
     std::sync::Mutex::new(SettingsLayoutSnapshot::new());
 thread_local! {
@@ -258,6 +268,7 @@ fn about_display_distribution(
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg(any(windows, test))]
 struct PhysicalWorkArea {
     left: i32,
     top: i32,
@@ -266,24 +277,29 @@ struct PhysicalWorkArea {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg(any(windows, test))]
 struct SettingsScreenSignature {
     monitor: usize,
     work_area: PhysicalWorkArea,
     scale_bits: u32,
 }
 
+#[cfg(windows)]
 #[derive(Debug, Clone, Copy, Default)]
 struct SettingsLayoutSnapshot {
     #[cfg(windows)]
     screen: Option<SettingsScreenSignature>,
+    #[cfg(any(windows, test))]
     size_ownership: SettingsSizeOwnership,
 }
 
+#[cfg(windows)]
 impl SettingsLayoutSnapshot {
     const fn new() -> Self {
         Self {
             #[cfg(windows)]
             screen: None,
+            #[cfg(any(windows, test))]
             size_ownership: SettingsSizeOwnership::new(),
         }
     }
@@ -296,12 +312,14 @@ impl SettingsLayoutSnapshot {
 /// asynchronous `set_size`), DPI changes, maximize and snap never send it, so
 /// none of them turn an automatic size into a retained one.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg(any(windows, test))]
 struct SettingsSizeOwnership {
     in_size_move: bool,
     user_sizing_seen: bool,
     user_size: Option<(f32, f32)>,
 }
 
+#[cfg(any(windows, test))]
 impl SettingsSizeOwnership {
     const fn new() -> Self {
         Self {
@@ -1418,11 +1436,16 @@ static MACOS_NATIVE_LIGHT: AtomicBool = AtomicBool::new(false);
 static QA_SNAPSHOT_DIRECTORY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 #[cfg(target_os = "macos")]
+type MacosThemeWindows = (
+    slint::Weak<MainWindow>,
+    slint::Weak<MainWindow>,
+    slint::Weak<SettingsWindow>,
+);
+
+#[cfg(target_os = "macos")]
 thread_local! {
     /// Windows that receive the native palette (UI thread only).
-    static MACOS_THEME_WINDOWS: RefCell<
-        Option<(slint::Weak<MainWindow>, slint::Weak<MainWindow>, slint::Weak<SettingsWindow>)>,
-    > = const { RefCell::new(None) };
+    static MACOS_THEME_WINDOWS: RefCell<Option<MacosThemeWindows>> = const { RefCell::new(None) };
     /// The preference last applied to `NSApp` (see `macos_sync_appearance`).
     static MACOS_APPLIED_PREFERENCE: std::cell::Cell<Option<settings::MacosAppearance>> =
         const { std::cell::Cell::new(None) };
@@ -1775,10 +1798,10 @@ fn main() -> Result<(), slint::PlatformError> {
     };
     // The legacy "Agent Monitor" folder belongs to old EXE builds only. The
     // Store build never migrates automatically; it offers an explicit import.
-    if !cfg!(target_os = "macos")
-        && let Some(directory) = data_directory
-            .as_ref()
-            .filter(|_| packaged::is_confirmed_unpackaged())
+    #[cfg(not(target_os = "macos"))]
+    if let Some(directory) = data_directory
+        .as_ref()
+        .filter(|_| packaged::is_confirmed_unpackaged())
         && settings::migrate_legacy_data(&settings::legacy_settings_directory(), directory).is_err()
     {
         eprintln!("Settings migration could not complete; existing data was retained.");
@@ -6653,11 +6676,17 @@ fn settings_open_size(
     retained_size.unwrap_or((default_width, required_height))
 }
 
+#[cfg(windows)]
 fn retained_settings_window_size() -> Option<(f32, f32)> {
     SETTINGS_LAYOUT
         .lock()
         .ok()
         .and_then(|layout| layout.size_ownership.user_size())
+}
+
+#[cfg(not(windows))]
+fn retained_settings_window_size() -> Option<(f32, f32)> {
+    None
 }
 
 #[cfg(windows)]
@@ -6864,7 +6893,7 @@ fn system_light(settings: &AppSettings) -> bool {
     #[cfg(target_os = "macos")]
     {
         let _ = settings;
-        return MACOS_NATIVE_LIGHT.load(Ordering::Acquire);
+        MACOS_NATIVE_LIGHT.load(Ordering::Acquire)
     }
     #[cfg(not(target_os = "macos"))]
     match settings.theme_mode {

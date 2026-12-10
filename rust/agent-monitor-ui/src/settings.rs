@@ -1,10 +1,12 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+#[cfg(any(not(target_os = "macos"), test))]
 use agent_usage_monitor_core::AlertEngineState;
 use serde::{Deserialize, Serialize};
 
 const SETTINGS_MIGRATION_LIMIT: u64 = 64 * 1024;
+#[cfg(any(not(target_os = "macos"), test))]
 const ALERT_STATE_MIGRATION_LIMIT: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -382,6 +384,7 @@ pub fn unpackaged_settings_directory() -> PathBuf {
     data_root().join(UNPACKAGED_FOLDER)
 }
 
+#[cfg(not(target_os = "macos"))]
 pub fn legacy_settings_directory() -> PathBuf {
     data_root().join("Agent Monitor")
 }
@@ -629,6 +632,7 @@ fn copy_file_if_absent(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(any(not(target_os = "macos"), test))]
 pub enum MigrationOutcome {
     Copied,
     AlreadyPresent,
@@ -637,6 +641,7 @@ pub enum MigrationOutcome {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(any(not(target_os = "macos"), test))]
 pub struct MigrationReport {
     pub settings: MigrationOutcome,
     pub alert_state: MigrationOutcome,
@@ -644,6 +649,7 @@ pub struct MigrationReport {
 
 /// Copies only recognized, validated app-owned JSON files. Existing target files
 /// always win; source files and directories are never removed.
+#[cfg(any(not(target_os = "macos"), test))]
 pub fn migrate_legacy_data(
     old_directory: &Path,
     new_directory: &Path,
@@ -666,6 +672,7 @@ pub fn migrate_legacy_data(
     })
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn migrate_file<T: for<'de> Deserialize<'de>>(
     source: &Path,
     destination: &Path,

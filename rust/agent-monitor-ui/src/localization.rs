@@ -19,7 +19,7 @@ impl Locale {
         }
     }
 
-    pub fn claude_refresh_failure(
+    pub(crate) fn claude_refresh_failure(
         self,
         failure: ClaudeRefreshFailure,
     ) -> Option<(&'static str, &'static str)> {

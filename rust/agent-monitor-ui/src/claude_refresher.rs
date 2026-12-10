@@ -144,7 +144,7 @@ fn claude_command(resolved: Option<std::path::PathBuf>) -> Result<Command, Strin
         }
         let mut command = Command::new(executable);
         command.args(CLAUDE_ARGUMENTS);
-        return Ok(command);
+        Ok(command)
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
@@ -192,6 +192,7 @@ fn claude_command(resolved: Option<std::path::PathBuf>) -> Result<Command, Strin
 /// `& | < > ^ ( )` in it are literal. `%` is still expanded inside quotes and
 /// `"` cannot be quoted, so paths containing them (or control characters) are
 /// refused.
+#[cfg(windows)]
 fn cmd_shim_command_line(path: &std::path::Path) -> Result<String, String> {
     let text = path
         .to_str()
@@ -418,7 +419,6 @@ pub async fn run(
             },
         )
         .await;
-        return;
     }
     #[cfg(not(target_os = "macos"))]
     {

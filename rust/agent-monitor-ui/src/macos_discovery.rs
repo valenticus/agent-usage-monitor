@@ -222,10 +222,15 @@ pub(super) fn run_bounded_command(
         cancellation,
         discovery_deadline,
         command_timeout,
-        &[],
-        None,
-        false,
+        BoundedCommandOptions::default(),
     )
+}
+
+#[derive(Default)]
+pub(super) struct BoundedCommandOptions<'a> {
+    pub environment: &'a [(OsString, OsString)],
+    pub current_directory: Option<&'a Path>,
+    pub clear_environment: bool,
 }
 
 pub(super) fn run_bounded_command_with_options(
@@ -234,9 +239,7 @@ pub(super) fn run_bounded_command_with_options(
     cancellation: &CancellationToken,
     discovery_deadline: Instant,
     command_timeout: Duration,
-    environment: &[(OsString, OsString)],
-    current_directory: Option<&Path>,
-    clear_environment: bool,
+    options: BoundedCommandOptions<'_>,
 ) -> Result<ExitStatus, BoundedCommandFailure> {
     if cancellation.is_cancelled() {
         return Err(BoundedCommandFailure::Cancelled);
@@ -251,11 +254,11 @@ pub(super) fn run_bounded_command_with_options(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
-    if clear_environment {
+    if options.clear_environment {
         command.env_clear();
     }
-    command.envs(environment.iter().cloned());
-    if let Some(directory) = current_directory {
+    command.envs(options.environment.iter().cloned());
+    if let Some(directory) = options.current_directory {
         command.current_dir(directory);
     }
     let mut child = command.spawn().map_err(|_| BoundedCommandFailure::Spawn)?;

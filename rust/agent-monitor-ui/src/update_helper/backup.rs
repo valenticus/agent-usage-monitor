@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use agent_usage_monitor_core::update::{TxId, TxName};
 use serde::{Deserialize, Serialize};
 
+pub use super::engine::{Faults, InjectedFailure, TxError};
 use super::fsx::{FsxError, PinnedDir, Step, plain_name, sha256_hex};
 use super::registry::{KeySnapshot, RegError, RegValue, Registry};
 
@@ -83,45 +84,22 @@ impl std::fmt::Display for BackupError {
 
 impl std::error::Error for BackupError {}
 
-/// Failure and crash injection (tests only; the production value is inert).
-#[derive(Debug, Default, Clone)]
-pub struct Faults {
-    /// Stop (as if killed) at the n-th numbered step, counted from 1.
-    pub crash_at: Option<u32>,
-    /// Fail every copy with "disk full" once this many chunks were written.
-    pub disk_full_after_chunks: Option<u32>,
-    /// Reading this `{app}` file fails (a locked or unreadable file).
-    pub unreadable_file: Option<String>,
-    counter: u32,
-    chunks: u32,
+impl From<BackupError> for TxError {
+    fn from(error: BackupError) -> Self {
+        match error {
+            BackupError::Crashed => TxError::Crashed,
+            other => TxError::Backup(other.to_string()),
+        }
+    }
+}
+
+impl From<InjectedFailure> for BackupError {
+    fn from(_: InjectedFailure) -> Self {
+        BackupError::Crashed
+    }
 }
 
 impl Faults {
-    pub fn none() -> Self {
-        Faults::default()
-    }
-
-    pub fn crash_at(step: u32) -> Self {
-        Faults {
-            crash_at: Some(step),
-            ..Faults::default()
-        }
-    }
-
-    /// A numbered point at which a killed process would stop.
-    pub fn point(&mut self) -> Result<(), BackupError> {
-        self.counter += 1;
-        if self.crash_at == Some(self.counter) {
-            Err(BackupError::Crashed)
-        } else {
-            Ok(())
-        }
-    }
-
-    pub fn points_seen(&self) -> u32 {
-        self.counter
-    }
-
     fn copy_hook(&mut self) -> impl FnMut(Step) -> std::io::Result<()> + '_ {
         move |step| {
             if step == Step::Chunk {

@@ -1,11 +1,8 @@
-//! The transaction driver of the Windows installer channel (F9.4a).
+//! Platform-independent transaction driver shared by update channels (F9.4a–F9.5e).
 //!
-//! It owns the **order** of the steps and the journal; the effects (registry,
-//! files, Setup, trust re-check, the application mutex, the clock) are traits,
-//! so every step can be driven with a fake Setup and injected failures. The
-//! real Setup runner, the post-install verification beyond the version check,
-//! the health report and the relaunch are F9.4b; production code in this build
-//! uses [`NotReady`], which makes every transaction fail before a file changes.
+//! It owns step ordering, journal/state transitions, recovery policy, health
+//! deadlines and rollback limits. Filesystem, locking, process, authorization,
+//! and channel effects enter through the runtime and operation traits.
 //!
 //! Journal phases used here: `Verified` (staged installer verified by F9.3)
 //! -> `Prepared` (backup complete) -> `WaitingForExit` -> `Installing` ->
@@ -15,29 +12,34 @@
 
 use std::time::Duration;
 
+#[cfg(windows)]
+use agent_usage_monitor_core::update::TxName;
 use agent_usage_monitor_core::update::{
     Fact, FailureKind, Journal, JournalError, JournalPhase, RecoveryAction, RecoveryFacts, TxId,
-    TxName, parse_release_version, recover,
+    parse_release_version, recover,
 };
 use serde::{Deserialize, Serialize};
 
-use super::backup::{self, BackupError, Faults, Layout};
-use super::fsx::PinnedDir;
-use super::lock::{GATE_WAIT, LockError, UpdateArea, UpdateLock};
-use super::registry::{RegError, Registry};
+#[cfg(all(test, windows))]
+use super::{
+    backup::Layout,
+    lock::UpdateArea,
+    registry::{RegError, Registry},
+};
 
 /// At most this many restore attempts per transaction before it is declared broken.
 pub const MAX_RESTORE_RUNS: u32 = 3;
 /// How long the helper waits for AUM to release the single-instance mutex.
 pub const EXIT_WAIT: Duration = Duration::from_secs(60);
+pub const GATE_WAIT: Duration = Duration::from_secs(3);
 const EXIT_POLL: Duration = Duration::from_millis(50);
 
 #[derive(Debug)]
 pub enum TxError {
     Journal(JournalError),
-    Backup(BackupError),
-    Registry(RegError),
-    Lock(LockError),
+    Backup(String),
+    Registry(String),
+    Lock(RuntimeError),
     /// The fresh authorization (trust, channel, signature, SHA-256) failed.
     NotAuthorized(String),
     /// The offered version is not strictly newer than the installed one, or
@@ -58,30 +60,59 @@ pub enum TxError {
     Broken,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InjectedFailure {
+    Crashed,
+}
+
+/// Shared deterministic fault script for transaction/channel regression tests.
+#[derive(Debug, Default, Clone)]
+pub struct Faults {
+    pub crash_at: Option<u32>,
+    pub disk_full_after_chunks: Option<u32>,
+    pub unreadable_file: Option<String>,
+    counter: u32,
+    #[cfg(windows)]
+    pub(super) chunks: u32,
+}
+
+impl Faults {
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    pub fn crash_at(step: u32) -> Self {
+        Self {
+            crash_at: Some(step),
+            ..Self::default()
+        }
+    }
+
+    pub fn point(&mut self) -> Result<(), InjectedFailure> {
+        self.counter += 1;
+        if self.crash_at == Some(self.counter) {
+            Err(InjectedFailure::Crashed)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn points_seen(&self) -> u32 {
+        self.counter
+    }
+}
+
+impl From<InjectedFailure> for TxError {
+    fn from(_: InjectedFailure) -> Self {
+        TxError::Crashed
+    }
+}
+
 impl From<JournalError> for TxError {
     fn from(error: JournalError) -> Self {
         TxError::Journal(error)
     }
 }
-impl From<BackupError> for TxError {
-    fn from(error: BackupError) -> Self {
-        match error {
-            BackupError::Crashed => TxError::Crashed,
-            other => TxError::Backup(other),
-        }
-    }
-}
-impl From<RegError> for TxError {
-    fn from(error: RegError) -> Self {
-        TxError::Registry(error)
-    }
-}
-impl From<LockError> for TxError {
-    fn from(error: LockError) -> Self {
-        TxError::Lock(error)
-    }
-}
-
 /// Runs the installer. F9.4b provides the real one.
 pub trait SetupRunner {
     /// `Ok(exit_code)`, or `Err(SetupKilled)` when the process died abruptly.
@@ -127,6 +158,36 @@ pub trait Host {
     }
 }
 
+/// Minimal transaction-runtime port used by the transaction driver. The Windows
+/// implementation keeps its existing pinned directory and LockFileEx behavior;
+/// another platform can supply equivalent journal and lock operations without
+/// replacing the Engine's transaction policy.
+pub trait RuntimeLock {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeError {
+    Busy,
+    Io(std::io::ErrorKind),
+}
+
+impl From<RuntimeError> for TxError {
+    fn from(error: RuntimeError) -> Self {
+        TxError::Lock(error)
+    }
+}
+
+pub trait EngineRuntime {
+    fn read_journal(&self) -> Result<Option<Journal>, JournalError>;
+    fn write_journal(&self, journal: &Journal) -> Result<(), JournalError>;
+    fn lock_gate(&self, wait: Duration) -> Result<Box<dyn RuntimeLock + '_>, RuntimeError>;
+    fn try_helper_lock(&self) -> Result<Option<Box<dyn RuntimeLock + '_>>, RuntimeError>;
+    fn helper_alive(&self) -> Result<bool, RuntimeError>;
+    fn read_private_file(&self, name: &str, max_bytes: u64) -> Result<Option<Vec<u8>>, String>;
+    fn write_private_file(&self, name: &str, bytes: &[u8]) -> Result<(), String>;
+    fn remove_private_file(&self, name: &str);
+    fn cleanup_terminal(&self, journal: &Journal);
+}
+
 /// Production stand-ins of this build: nothing can be installed yet.
 pub struct NotReady;
 
@@ -167,34 +228,25 @@ fn recovery_file(tx_id: &TxId) -> String {
 
 /// True when this transaction was declared broken by an earlier recovery
 /// (nothing more is touched automatically). Unreadable state counts as broken.
-pub fn recovery_marked_broken(area: &UpdateArea, tx_id: &TxId) -> bool {
-    let Ok(dir) = PinnedDir::open(area.root()) else {
-        return false;
-    };
+pub fn recovery_marked_broken(area: &dyn EngineRuntime, tx_id: &TxId) -> bool {
     let name = recovery_file(tx_id);
-    if !dir.exists(&name).unwrap_or(false) {
-        return false;
-    }
-    let mut bytes = Vec::new();
-    let read = dir.open_read(&name).ok().map(|file| {
-        std::io::Read::read_to_end(&mut std::io::Read::take(file, 16 * 1024), &mut bytes)
-    });
-    match read {
-        Some(Ok(_)) => serde_json::from_slice::<RecoveryState>(&bytes)
+    match area.read_private_file(&name, 16 * 1024) {
+        Ok(Some(bytes)) => serde_json::from_slice::<RecoveryState>(&bytes)
             .map(|state| state.tx_id != tx_id.as_str() || state.broken)
             .unwrap_or(true),
-        _ => true,
+        Ok(None) => false,
+        Err(_) => true,
     }
 }
 
 /// Records that an unfinished Portable transaction cannot be recovered because its target
 /// binding is absent or invalid. The journal remains authoritative and untouched; this
 /// transaction-scoped marker reports `Unconfirmed` and prevents automatic recovery loops.
-pub fn mark_recovery_broken_for_journal(area: &UpdateArea, journal: &Journal) -> bool {
+pub fn mark_recovery_broken_for_journal(area: &dyn EngineRuntime, journal: &Journal) -> bool {
     let Ok(_lock) = area.lock_gate(GATE_WAIT) else {
         return false;
     };
-    let Ok(Some(current)) = Journal::read(&area.journal_path()) else {
+    let Ok(Some(current)) = area.read_journal() else {
         return false;
     };
     if current.channel != agent_usage_monitor_core::update::Channel::WindowsPortable
@@ -204,16 +256,13 @@ pub fn mark_recovery_broken_for_journal(area: &UpdateArea, journal: &Journal) ->
     {
         return false;
     }
-    let Ok(root) = PinnedDir::open(area.root()) else {
-        return false;
-    };
     let state = RecoveryState {
         tx_id: journal.tx_id.as_str().to_string(),
         broken: true,
         ..RecoveryState::default()
     };
     serde_json::to_vec(&state).ok().is_some_and(|bytes| {
-        root.write_atomic(&recovery_file(&journal.tx_id), &bytes)
+        area.write_private_file(&recovery_file(&journal.tx_id), &bytes)
             .is_ok()
     })
 }
@@ -222,7 +271,8 @@ pub fn mark_recovery_broken_for_journal(area: &UpdateArea, journal: &Journal) ->
 /// how the old state is backed up, restored and compared, and what "install"
 /// means. The **order** of the steps, the journal, the locks, the waits, the health
 /// check and the bounded recovery stay in [`Engine`] and are shared by every channel.
-/// [`InnoOps`] is the Windows Installer channel (behaviour of F9.4, moved unchanged).
+/// Windows Installer channel effects stay in `installer_ops`, outside this
+/// shared transaction driver.
 pub trait ChannelOps {
     /// The installed application file is there.
     fn app_present(&self) -> bool;
@@ -248,96 +298,8 @@ pub trait ChannelOps {
     }
 }
 
-/// The Windows Installer channel: Inno layout, registry and Setup.
-pub struct InnoOps<'a> {
-    pub layout: &'a Layout,
-    pub registry: &'a mut dyn Registry,
-    pub setup: &'a mut dyn SetupRunner,
-}
-
-impl InnoOps<'_> {
-    fn name(journal: &Journal) -> Result<TxName, TxError> {
-        Engine::names(journal)
-    }
-}
-
-impl ChannelOps for InnoOps<'_> {
-    fn app_present(&self) -> bool {
-        PinnedDir::open(&self.layout.app_dir)
-            .and_then(|dir| dir.exists(&self.layout.app_exe))
-            .unwrap_or(false)
-    }
-
-    fn installed_version(&self) -> Result<Option<String>, TxError> {
-        Ok(self
-            .registry
-            .read_value(&self.layout.uninstall_key, "DisplayVersion")?
-            .and_then(|value| value.as_text()))
-    }
-
-    fn create_backup(&mut self, journal: &Journal, faults: &mut Faults) -> Result<(), TxError> {
-        let name = Self::name(journal)?;
-        let snapshot = backup::create(self.layout, self.registry, &name, &journal.tx_id, faults)?;
-        backup::verify(self.layout, &name, &snapshot)?;
-        Ok(())
-    }
-
-    fn remove_backup(&self, journal: &Journal) {
-        let Ok(name) = Self::name(journal) else {
-            return;
-        };
-        if let Ok(parent) = PinnedDir::open(&self.layout.update_dir) {
-            let _ = parent.remove_subdir(name.as_str());
-        }
-    }
-
-    fn backup_loadable(&self, journal: &Journal) -> Result<bool, TxError> {
-        let name = Self::name(journal)?;
-        match backup::load(self.layout, &name, &journal.tx_id) {
-            Ok(_) => Ok(true),
-            Err(BackupError::Crashed) => Err(TxError::Crashed),
-            Err(_) => Ok(false),
-        }
-    }
-
-    fn restore_backup(&mut self, journal: &Journal, faults: &mut Faults) -> Result<(), TxError> {
-        let name = Self::name(journal)?;
-        let snapshot = backup::load(self.layout, &name, &journal.tx_id)?;
-        backup::restore(self.layout, self.registry, &name, &snapshot, faults)?;
-        Ok(())
-    }
-
-    fn matches_backup(&self, journal: &Journal) -> Result<bool, TxError> {
-        let name = Self::name(journal)?;
-        let snapshot = backup::load(self.layout, &name, &journal.tx_id)?;
-        Ok(backup::differences(self.layout, self.registry, &snapshot)?.is_empty())
-    }
-
-    fn installed_matches_old(&self, journal: &Journal) -> Fact {
-        let snapshot = Self::name(journal)
-            .ok()
-            .and_then(|name| backup::load(self.layout, &name, &journal.tx_id).ok());
-        match snapshot {
-            Some(snapshot) => match backup::differences(self.layout, self.registry, &snapshot) {
-                Ok(diffs) if diffs.is_empty() => Fact::Yes,
-                Ok(_) => Fact::No,
-                Err(_) => Fact::Unknown,
-            },
-            None => Fact::Unknown,
-        }
-    }
-
-    fn run_install(
-        &mut self,
-        request: &SetupRequest,
-        _faults: &mut Faults,
-    ) -> Result<i32, TxError> {
-        self.setup.run(request)
-    }
-}
-
 pub struct Engine<'a> {
-    pub area: &'a UpdateArea,
+    pub area: &'a dyn EngineRuntime,
     pub ops: Box<dyn ChannelOps + 'a>,
     pub auth: &'a mut dyn Authorizer,
     pub host: &'a dyn Host,
@@ -356,6 +318,13 @@ fn health_file(tx_id: &TxId) -> String {
     format!("health-{}.json", tx_id.as_str())
 }
 
+pub(super) fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 #[derive(Serialize, Deserialize)]
 struct HealthReport {
     tx_id: String,
@@ -365,31 +334,30 @@ struct HealthReport {
 /// Called by the **new** application once it is up: records that this version
 /// of this transaction started. Does nothing unless the journal says
 /// `Installed` for exactly this version. Returns whether a report was written.
-pub fn report_health_in(area: &UpdateArea, running_version: &str) -> Result<bool, TxError> {
+pub fn report_health_in(area: &dyn EngineRuntime, running_version: &str) -> Result<bool, TxError> {
     let lock = area.lock_gate(GATE_WAIT)?;
-    let Some(journal) = Journal::read(&area.journal_path())? else {
+    let Some(journal) = area.read_journal()? else {
         return Ok(false);
     };
     if journal.phase != JournalPhase::Installed || journal.to_version != running_version {
         return Ok(false);
     }
-    let dir = PinnedDir::open(area.root()).map_err(BackupError::from)?;
     let report = HealthReport {
         tx_id: journal.tx_id.as_str().to_string(),
         version: running_version.to_string(),
     };
     let bytes = serde_json::to_vec(&report).map_err(|_| TxError::Broken)?;
-    dir.write_atomic(&health_file(&journal.tx_id), &bytes)
-        .map_err(BackupError::from)?;
+    area.write_private_file(&health_file(&journal.tx_id), &bytes)
+        .map_err(TxError::Backup)?;
     // A live helper ends the transaction. When it died (killed, crashed), the
     // application that is verifiably up does it, so the update is not left
     // "installed" forever.
     if matches!(area.helper_alive(), Ok(false)) {
         let mut journal = journal;
-        journal.advance(JournalPhase::Healthy, super::host::unix_now())?;
-        journal.write_atomic(&area.journal_path())?;
+        journal.advance(JournalPhase::Healthy, unix_now())?;
+        area.write_journal(&journal)?;
         drop(lock);
-        super::staging::cleanup_transaction(area.root(), &journal);
+        area.cleanup_terminal(&journal);
         return Ok(true);
     }
     drop(lock);
@@ -416,23 +384,19 @@ pub enum Outcome {
 }
 
 impl Engine<'_> {
-    fn journal_path(&self) -> std::path::PathBuf {
-        self.area.journal_path()
-    }
-
-    fn lock(&self) -> Result<UpdateLock, TxError> {
-        Ok(self.area.lock_gate(GATE_WAIT)?)
+    fn lock(area: &dyn EngineRuntime) -> Result<Box<dyn RuntimeLock + '_>, TxError> {
+        Ok(area.lock_gate(GATE_WAIT)?)
     }
 
     fn load(&self) -> Result<Option<Journal>, TxError> {
-        let _lock = self.lock()?;
-        Ok(Journal::read(&self.journal_path())?)
+        let _lock = Self::lock(self.area)?;
+        Ok(self.area.read_journal()?)
     }
 
     /// Writes the journal under `update.lock`.
     pub fn save(&self, journal: &Journal) -> Result<(), TxError> {
-        let _lock = self.lock()?;
-        journal.write_atomic(&self.journal_path())?;
+        let _lock = Self::lock(self.area)?;
+        self.area.write_journal(journal)?;
         Ok(())
     }
 
@@ -443,11 +407,6 @@ impl Engine<'_> {
 
     fn installed_version(&self) -> Result<Option<String>, TxError> {
         self.ops.installed_version()
-    }
-
-    /// Where this transaction's own files (health, recovery state) live.
-    fn update_dir(&self) -> &std::path::Path {
-        self.area.root()
     }
 
     /// Setup is started only for a strictly newer, parseable version (its own
@@ -465,7 +424,8 @@ impl Engine<'_> {
         Ok(())
     }
 
-    fn names(journal: &Journal) -> Result<TxName, TxError> {
+    #[cfg(windows)]
+    pub(super) fn names(journal: &Journal) -> Result<TxName, TxError> {
         Ok(agent_usage_monitor_core::update::expected_backup_name(
             journal.channel,
             &journal.from_version,
@@ -646,22 +606,12 @@ impl Engine<'_> {
     }
 
     fn health_reported(&self, journal: &Journal) -> bool {
-        let Ok(dir) = PinnedDir::open(self.update_dir()) else {
+        let Ok(Some(bytes)) = self
+            .area
+            .read_private_file(&health_file(&journal.tx_id), HEALTH_MAX_BYTES)
+        else {
             return false;
         };
-        let name = health_file(&journal.tx_id);
-        if !dir.exists(&name).unwrap_or(false) {
-            return false;
-        }
-        let Ok(file) = dir.open_read(&name) else {
-            return false;
-        };
-        let mut bytes = Vec::new();
-        if std::io::Read::read_to_end(&mut std::io::Read::take(file, HEALTH_MAX_BYTES), &mut bytes)
-            .is_err()
-        {
-            return false;
-        }
         serde_json::from_slice::<HealthReport>(&bytes).is_ok_and(|report| {
             report.tx_id == journal.tx_id.as_str() && report.version == journal.to_version
         })
@@ -672,10 +622,9 @@ impl Engine<'_> {
         self.save(&journal)?;
         // The backup, the marker and the counters are of no further use.
         self.remove_own_backup(&journal);
-        if let Ok(dir) = PinnedDir::open(self.update_dir()) {
-            let _ = dir.remove(&health_file(&journal.tx_id));
-            let _ = dir.remove(&recovery_file(&journal.tx_id));
-        }
+        self.area.remove_private_file(&health_file(&journal.tx_id));
+        self.area
+            .remove_private_file(&recovery_file(&journal.tx_id));
         Ok(Outcome::Healthy)
     }
 
@@ -697,8 +646,10 @@ impl Engine<'_> {
     /// say `WaitingForExit`; then write `Installing`. Returns `Ok(false)` when
     /// the application is still running.
     fn try_begin_installing(&mut self, journal: &mut Journal) -> Result<bool, TxError> {
-        let _lock = self.lock()?;
-        let fresh = Journal::read(&self.journal_path())?
+        let _lock = Self::lock(self.area)?;
+        let fresh = self
+            .area
+            .read_journal()?
             .ok_or(TxError::WrongPhase(JournalPhase::Failed))?;
         if fresh.phase != JournalPhase::WaitingForExit || fresh.tx_id != journal.tx_id {
             return Err(TxError::WrongPhase(fresh.phase));
@@ -711,7 +662,7 @@ impl Engine<'_> {
         self.preflight(&fresh)?;
         let mut next = fresh;
         next.advance(JournalPhase::Installing, self.host.now_unix())?;
-        next.write_atomic(&self.journal_path())?;
+        self.area.write_journal(&next)?;
         *journal = next;
         Ok(true)
     }
@@ -820,20 +771,17 @@ impl Engine<'_> {
     }
 
     fn recovery_state(&self, journal: &Journal) -> Result<RecoveryState, TxError> {
-        let dir = PinnedDir::open(self.update_dir()).map_err(BackupError::from)?;
         let name = recovery_file(&journal.tx_id);
-        if !dir.exists(&name).map_err(BackupError::from)? {
+        let Some(bytes) = self
+            .area
+            .read_private_file(&name, 16 * 1024)
+            .map_err(TxError::Backup)?
+        else {
             return Ok(RecoveryState {
                 tx_id: journal.tx_id.as_str().to_string(),
                 ..RecoveryState::default()
             });
-        }
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(
-            &mut std::io::Read::take(dir.open_read(&name).map_err(BackupError::from)?, 16 * 1024),
-            &mut bytes,
-        )
-        .map_err(BackupError::from)?;
+        };
         match serde_json::from_slice::<RecoveryState>(&bytes) {
             Ok(state) if state.tx_id == journal.tx_id.as_str() => Ok(state),
             // A damaged or foreign state file must not allow endless retries.
@@ -847,11 +795,11 @@ impl Engine<'_> {
     }
 
     fn save_recovery_state(&self, state: &RecoveryState) -> Result<(), TxError> {
-        let dir = PinnedDir::open(self.update_dir()).map_err(BackupError::from)?;
         let tx = TxId::new(&state.tx_id).map_err(|e| TxError::Journal(JournalError::Path(e)))?;
         let bytes = serde_json::to_vec(state).map_err(|_| TxError::Broken)?;
-        dir.write_atomic(&recovery_file(&tx), &bytes)
-            .map_err(BackupError::from)?;
+        self.area
+            .write_private_file(&recovery_file(&tx), &bytes)
+            .map_err(TxError::Backup)?;
         Ok(())
     }
 
@@ -956,7 +904,7 @@ impl Engine<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use std::cell::{Cell, RefCell};
     use std::collections::{BTreeMap, VecDeque};
@@ -965,6 +913,7 @@ mod tests {
 
     use agent_usage_monitor_core::update::Channel;
 
+    use super::super::installer_ops::InnoOps;
     use super::super::lock::{self, Entry};
     use super::super::registry::{KeySnapshot, MemoryRegistry, RegValue, sz};
     use super::*;
@@ -2068,6 +2017,26 @@ mod tests {
             !fx.layout.update_dir.join(backup.as_str()).exists(),
             "the backup is removed"
         );
+    }
+
+    #[test]
+    fn recovery_marker_read_errors_fail_closed_but_an_absent_marker_does_not() {
+        let tx = tx();
+
+        let missing_dir = tempfile::tempdir().unwrap();
+        let missing_area = UpdateArea::new(missing_dir.path().to_path_buf());
+        assert!(!recovery_marked_broken(&missing_area, &tx));
+
+        let unreadable_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(unreadable_dir.path().join(recovery_file(&tx))).unwrap();
+        let unreadable_area = UpdateArea::new(unreadable_dir.path().to_path_buf());
+        assert!(recovery_marked_broken(&unreadable_area, &tx));
+
+        let unavailable_parent = tempfile::tempdir().unwrap();
+        let unavailable_path = unavailable_parent.path().join("not-a-directory");
+        std::fs::write(&unavailable_path, b"file blocks directory open").unwrap();
+        let unavailable_area = UpdateArea::new(unavailable_path);
+        assert!(recovery_marked_broken(&unavailable_area, &tx));
     }
 
     pub(crate) mod race;

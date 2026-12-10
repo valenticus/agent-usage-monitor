@@ -32,6 +32,8 @@ use std::time::{Duration, Instant};
 
 use agent_usage_monitor_core::update::{Journal, JournalError, JournalPhase};
 
+pub use super::engine::GATE_WAIT;
+use super::engine::{EngineRuntime, RuntimeError, RuntimeLock};
 use super::fsx::{FsxError, PinnedDir};
 
 pub const UPDATE_DIR: &str = "update";
@@ -42,7 +44,6 @@ pub const JOURNAL_FILE: &str = "update-journal.json";
 /// taken `helper.lock` (the helper process is still starting).
 pub const HELPER_START_GRACE_SECONDS: i64 = 20;
 /// How long an AUM start waits for a helper's critical section.
-pub const GATE_WAIT: Duration = Duration::from_secs(3);
 const POLL: Duration = Duration::from_millis(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +95,17 @@ fn fs_error(error: FsxError) -> LockError {
 impl Drop for UpdateLock {
     fn drop(&mut self) {
         unlock(&self.file);
+    }
+}
+
+impl RuntimeLock for UpdateLock {}
+
+impl From<LockError> for RuntimeError {
+    fn from(error: LockError) -> Self {
+        match error {
+            LockError::Busy => RuntimeError::Busy,
+            LockError::Io(kind) => RuntimeError::Io(kind),
+        }
     }
 }
 
@@ -178,6 +190,63 @@ impl UpdateArea {
     /// True while a live helper owns `helper.lock`.
     pub fn helper_alive(&self) -> Result<bool, LockError> {
         Ok(self.try_helper_lock()?.is_none())
+    }
+}
+
+/// Windows implementation of the shared Engine runtime port. The existing
+/// pinned directory and LockFileEx semantics remain the authority for all I/O.
+impl EngineRuntime for UpdateArea {
+    fn read_journal(&self) -> Result<Option<Journal>, JournalError> {
+        Journal::read(&UpdateArea::journal_path(self))
+    }
+
+    fn write_journal(&self, journal: &Journal) -> Result<(), JournalError> {
+        journal.write_atomic(&UpdateArea::journal_path(self))
+    }
+
+    fn lock_gate(&self, wait: Duration) -> Result<Box<dyn RuntimeLock + '_>, RuntimeError> {
+        Ok(Box::new(UpdateArea::lock_gate(self, wait)?))
+    }
+
+    fn try_helper_lock(&self) -> Result<Option<Box<dyn RuntimeLock + '_>>, RuntimeError> {
+        Ok(UpdateArea::try_helper_lock(self)?.map(|lock| Box::new(lock) as Box<dyn RuntimeLock>))
+    }
+
+    fn helper_alive(&self) -> Result<bool, RuntimeError> {
+        UpdateArea::helper_alive(self).map_err(Into::into)
+    }
+
+    fn read_private_file(&self, name: &str, max_bytes: u64) -> Result<Option<Vec<u8>>, String> {
+        let dir = PinnedDir::open(self.root()).map_err(|error| error.to_string())?;
+        if !dir.exists(name).map_err(|error| error.to_string())? {
+            return Ok(None);
+        }
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(
+                dir.open_read(name).map_err(|error| error.to_string())?,
+                max_bytes,
+            ),
+            &mut bytes,
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(Some(bytes))
+    }
+
+    fn write_private_file(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        PinnedDir::open(self.root())
+            .and_then(|dir| dir.write_atomic(name, bytes))
+            .map_err(|error| error.to_string())
+    }
+
+    fn remove_private_file(&self, name: &str) {
+        if let Ok(dir) = PinnedDir::open(self.root()) {
+            let _ = dir.remove(name);
+        }
+    }
+
+    fn cleanup_terminal(&self, journal: &Journal) {
+        super::staging::cleanup_transaction(self.root(), journal);
     }
 }
 
@@ -281,5 +350,32 @@ mod tests {
         let pinned = PinnedDir::open(dir.path()).unwrap();
         drop(UpdateLock::acquire_in(pinned, HELPER_LOCK, Duration::from_millis(50)).unwrap());
         assert!(dir.path().join(HELPER_LOCK).is_file());
+    }
+
+    #[test]
+    fn runtime_error_preserves_lock_error_category() {
+        assert_eq!(RuntimeError::from(LockError::Busy), RuntimeError::Busy);
+        assert_eq!(
+            RuntimeError::from(LockError::Io(std::io::ErrorKind::PermissionDenied)),
+            RuntimeError::Io(std::io::ErrorKind::PermissionDenied)
+        );
+    }
+
+    #[test]
+    fn read_private_file_is_missing_bounded_and_fail_closed_on_access_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let area = UpdateArea::new(dir.path().to_path_buf());
+
+        assert_eq!(area.read_private_file("absent", 3).unwrap(), None);
+
+        std::fs::write(dir.path().join("larger"), b"abcdef").unwrap();
+        assert_eq!(
+            area.read_private_file("larger", 3).unwrap(),
+            Some(b"abc".to_vec()),
+            "reads are bounded at max_bytes"
+        );
+
+        std::fs::create_dir(dir.path().join("not-a-file")).unwrap();
+        assert!(area.read_private_file("not-a-file", 3).is_err());
     }
 }

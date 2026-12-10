@@ -27,10 +27,11 @@ use super::adapter::{
 use super::authorizer::{ProductionAuthorizer, TrustCheck, bundle_names};
 use super::backup::{Faults, Layout};
 use super::engine::{
-    Authorizer, Engine, Host, InnoOps, NotReady, Outcome, Relauncher, SetupRequest, SetupRunner,
-    TxError, report_health_in,
+    Authorizer, Engine, Host, NotReady, Outcome, Relauncher, SetupRequest, SetupRunner, TxError,
+    report_health_in,
 };
 use super::fsx::PinnedDir;
+use super::installer_ops::InnoOps;
 use super::lock::{self, Entry, UpdateArea};
 use super::registry::{KeySnapshot, MemoryRegistry, RegError, RegValue, Registry, sz};
 use super::setup_runner::HeldInstaller;

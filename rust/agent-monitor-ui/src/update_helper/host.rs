@@ -7,6 +7,7 @@ use std::time::Duration;
 use agent_usage_monitor_core::update::Fact;
 
 use super::engine::Host;
+pub(super) use super::engine::unix_now;
 
 /// Name of the application's single-instance mutex (see `main.rs`).
 pub const APP_MUTEX_NAME: &str = "Local\\AgentUsageMonitor.Singleton";
@@ -26,13 +27,6 @@ impl SystemHost {
             staged,
         }
     }
-}
-
-pub fn unix_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 impl Host for SystemHost {

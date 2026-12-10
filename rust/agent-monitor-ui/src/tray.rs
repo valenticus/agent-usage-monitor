@@ -718,11 +718,13 @@ pub fn render_macos_template_alpha(size: u32, values: [QuotaValue; 2]) -> Option
         paint_template_shape(
             &mut alpha,
             size,
-            x,
-            inset,
-            column_width,
-            bar_height,
-            radius,
+            TemplateShape {
+                x,
+                y: inset,
+                width: column_width,
+                height: bar_height,
+                radius,
+            },
             track_alpha,
             EDGE_SAMPLES,
             false,
@@ -739,11 +741,13 @@ pub fn render_macos_template_alpha(size: u32, values: [QuotaValue; 2]) -> Option
         paint_template_shape(
             &mut alpha,
             size,
-            x,
-            size as f32 - inset - fill_height,
-            column_width,
-            fill_height,
-            radius.min(fill_height / 2.0),
+            TemplateShape {
+                x,
+                y: size as f32 - inset - fill_height,
+                width: column_width,
+                height: fill_height,
+                radius: radius.min(fill_height / 2.0),
+            },
             fill_alpha,
             EDGE_SAMPLES,
             percent == 100,
@@ -753,18 +757,31 @@ pub fn render_macos_template_alpha(size: u32, values: [QuotaValue; 2]) -> Option
 }
 
 #[cfg(target_os = "macos")]
-fn paint_template_shape(
-    alpha: &mut [u8],
-    size: u32,
+#[derive(Clone, Copy)]
+struct TemplateShape {
     x: f32,
     y: f32,
     width: f32,
     height: f32,
     radius: f32,
+}
+
+#[cfg(target_os = "macos")]
+fn paint_template_shape(
+    alpha: &mut [u8],
+    size: u32,
+    shape: TemplateShape,
     value: u8,
     edge_samples: u32,
     replace_coverage: bool,
 ) {
+    let TemplateShape {
+        x,
+        y,
+        width,
+        height,
+        radius,
+    } = shape;
     let left = x.floor().max(0.0) as u32;
     let top = y.floor().max(0.0) as u32;
     let right = (x + width).ceil().min(size as f32) as u32;

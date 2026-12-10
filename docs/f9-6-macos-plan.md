@@ -1,0 +1,121 @@
+# F9.6 macOS native updater — audited plan
+
+**Plan status:** independent audit **PASS WITH CONDITIONS**. F9.6-A contracts, channel table, and trust model are documented below and await owner acceptance. B–G are not started. No production code, UI, architecture, version, production flag, or trust anchor changed. Baseline: F9.5 accepted at `c033d3f13ccf6cb23467f1286a93fc9181d3ed6d6`; GitHub CI 8/8 PASS (owner-reported).
+
+## Decisions incorporated (P1–P15)
+
+1. Update-management consent is an explicit, revocable opt-in for one AUM installation. Its record is bound to that installation's identity: generated install UUID, `CFBundleIdentifier`, canonical bundle location, and validated code-signing designated requirement/team identity. It is revalidated at every update boundary. Copying or moving a bundle does not transfer consent; if identity cannot be proven, consent does not apply. Consent authorizes update management only; it is not evidence that the app came from a DMG.
+2. Channel classification and consent are separate gates. Homebrew evidence has priority over all other signals. Contradictory or ambiguous evidence is `Unmanaged`. Direct Download requires positive, independent install provenance; a writable marker alone cannot establish it. Only a positively classified Direct Download copy with matching consent can become update-eligible. Homebrew remains managed by Homebrew and is never self-replaced by AUM.
+3. Homebrew casks support structured `postflight_steps` and `uninstall_postflight_steps`; official casks must use structured steps rather than legacy Ruby flight blocks. Third-party taps retain temporary legacy compatibility. Therefore the release tap can use these hooks, subject to the supported literal-step DSL and exact Homebrew version compatibility being checked in implementation. A hook-created marker is only a Homebrew signal, never update permission. [Homebrew Cask Cookbook](https://docs.brew.sh/Cask-Cookbook)
+4. Both Assisted Update and One-click Update are in scope. Assisted Update also requires native QA. One-click is the primary target, but production activation stays off until security review and runtime QA pass. Developer ID will not be purchased for this work; ad-hoc CI artifacts remain test-only, and production signing/notarization is an open release prerequisite.
+5. Replacement uses `renameatx_np(..., RENAME_SWAP)` only after querying the volume's `volumeSupportsSwapRenaming` capability and confirming same-volume staging. Unsupported or failed capability checks fail closed; there is no two-rename fallback. Probe/API result and actual swap errors are checked. Apple documents the volume capability and that FSKit volumes do not support flagged `renamex_np` calls; this makes runtime capability checking material. [Apple volumeSupportsSwapRenaming](https://developer.apple.com/documentation/foundation/urlresourcevalues/volumesupportsswaprenaming), [Apple FSKit rename semantics](https://developer.apple.com/documentation/fskit/fsvolume/handler/renameitem%28_%3Aindirectory%3Anamed%3Ato%3Aindirectory%3Aoveritem%3Acontext%3Areplyhandler%3A)
+6. Retain the downloaded DMG and signed manifest/status documents through transaction completion and recovery. Verify signature, freshness, artifact identity, size, and digest before invoking `hdiutil`; also verify the mounted bundle's identity, version, architecture, helper contents, and strict code signature.
+7. No `sudo`, authorization prompt for elevation, privileged helper, or privilege escalation. If the current user cannot safely update the selected bundle location, refuse and explain.
+8. Select artifact architecture from the running AUM executable/process architecture (`current_exe`/Mach-O slice), not the host hardware. Under Rosetta, select the x86_64 artifact for the x86_64 process. Unsupported or unprovable runtime architecture is `Unmanaged`/refusal.
+9. A behavior-preserving refactor of the shared helper engine is a separate gated stage before macOS adapter integration. It must preserve F9.2–F9.5 authorization, journal, recovery, locking, freshness, rollback, and refusal semantics.
+10. Preserve quarantine metadata. Do not clear quarantine, bypass Gatekeeper, weaken code-signature checks, or claim downloaded-app Gatekeeper behavior without physical QA.
+11. Verify the Claude Bridge mechanism remains explicit opt-in, independent of provider credentials/global CLI configuration, distribution-specific, and preserved across update/rollback. Do not invoke `/usage` during updater QA absent separate explicit authorization.
+12. Add the official Homebrew tap update and review to the release checklist; include install/uninstall hook behavior and custom prefix/`--appdir` validation.
+13. CI must include Windows plus native macOS Intel and Apple Silicon jobs. Physical Intel and Apple Silicon QA is a later mandatory gate for platform behavior that CI cannot establish.
+
+## F9.6-A — contracts, channel table, and trust model (awaiting acceptance)
+
+### Contracts
+
+- **Installation identity and consent:** on first explicit opt-in, issue a per-install UUID and bind the record to bundle ID, canonical install location, and validated code-signing identity. Re-check those fields and the recorded install identity before offer, download, handoff, swap, health acceptance, and recovery. Identity mismatch, unreadable consent, revocation, or uncertain copy identity means no update. Consent never establishes distribution source.
+- **Channel/provenance:** determine source independently of consent. Homebrew has precedence. Direct Download needs positive provenance from the controlled installation flow and cannot be inferred from the presence/absence of a Caskroom, a DMG-looking path, a marker, or user consent alone. Unprovable, conflicting, moved/copied, translocated, mounted-image, or otherwise ambiguous copies are `Unmanaged`.
+- **Authorization:** reuse the signed manifest and key-status, freshness and anti-replay rules, exact channel/artifact/architecture binding, held verified package, transaction journal, exclusive transaction ownership, and recovery guarantees from F9.2–F9.5. Re-detect consent, channel, path identity, and package identity at each dangerous boundary. Never accept an unsigned substitute or reduce cryptographic checks.
+- **Filesystem commit:** prepare the complete verified `.app` in a private same-volume staging location; pin/recheck identities and content; query volume swap support; commit only with `renameatx_np(RENAME_SWAP)`. Unsupported semantics, cross-volume staging, an unexpected object, or any ambiguous result is a hard refusal. Preserve the original bundle and journal evidence for rollback; never touch foreign leftovers.
+- **DMG / `hdiutil` TOCTOU:** signed manifest verification plus a full DMG hash authenticates the bytes at verification time. `hdiutil` accepts a path, not the updater's already-verified file descriptor, so hashing a download and later attaching its pathname leaves a path-replacement race. Mitigation for implementation: copy the verified DMG to a transaction-private, owner-only staging directory on a controlled volume; flush and hash the staged object; retain identity and recheck it immediately before attach; attach read-only with auto-open disabled; select only the exact expected bundle; copy into private same-volume app staging through no-follow, identity-checked operations; validate files/signature/hash after copy; then detach. `hdiutil verify` detects image corruption but does not prove publisher identity. Read-only mounting reduces writes through the mounted view but does not defend against a same-user process that can alter the backing staged file, nor does it turn path-based attach into descriptor binding. This residual same-user/kernel/filesystem race must remain documented and fail closed on any identity/hash change; native macOS race QA is required.
+- **Privacy and privileges:** use isolated QA profiles/bundle IDs and never inspect or rewrite production preferences, login items, provider accounts, credentials, transcripts, or global Claude configuration. Operate as the current user only; no `sudo` or elevated helper.
+- **Platform handling:** preserve quarantine and Gatekeeper behavior. Architecture follows the running binary. Keep macOS code isolated behind macOS-specific modules and shared settings/protocol behavior platform-neutral.
+
+### Channel and update eligibility table
+
+| Evidence and consent | Classified channel | Update eligibility |
+|---|---|---|
+| Positive Homebrew ownership evidence, with or without stale Direct Download marker or opt-in | Homebrew | No AUM self-update; Homebrew owns lifecycle |
+| Positive controlled Direct Download provenance; no contradictory Homebrew evidence; valid matching per-install consent; supported location and identity | Direct Download | Eligible for signed update flow |
+| Positive Direct Download provenance but no, revoked, unreadable, or identity-mismatched consent | Direct Download | Not eligible; ask through approved consent flow, otherwise notice-only |
+| Marker only, consent only, missing Caskroom, unknown installation origin, copied/moved bundle, conflicting signals | Unmanaged | Not eligible |
+| Translocated app, app still on mounted DMG, unsupported/unknown running architecture, unwritable or unsupported volume | Unmanaged/refused | Not eligible |
+| Homebrew evidence conflicts with Direct Download evidence | Homebrew if positively identified; otherwise Unmanaged | Never AUM self-update |
+
+### Trust model
+
+1. **Publisher/update authorization:** signed status and manifest authorize version, channel, runtime architecture, exact DMG name/size/hash, validity window, and anti-replay state. Download is streamed into transaction-owned storage and verified before `hdiutil` sees it.
+2. **Apple bundle trust:** after read-only mount and after copying into target-volume staging, validate exact bundle ID/version/runtime slice, main and helper executable identities, and strict code-signature requirements. The manifest signature/hash and Apple code signature are distinct checks; both must pass.
+3. **Installation authority:** matching per-copy consent plus positive Direct Download provenance grants the updater permission to manage that copy. It does not attest to DMG origin or replace either signature check. Homebrew ownership takes precedence.
+4. **Atomicity and recovery:** filesystem swap capability, transaction journal, pinned identities, exclusive locks, terminal cleanup, and rollback must retain F9.2–F9.5 fail-closed semantics. No update proceeds when swap support or recovery ownership is uncertain.
+5. **Gatekeeper:** preserve quarantine and normal Gatekeeper evaluation; do not strip flags, re-sign ad hoc for production, or automate bypass UI.
+
+**F9.6-A acceptance gate:** owner accepts the contracts, channel table, and trust/TOCTOU limits above. Until then B–G remain not started and no implementation work begins.
+
+## Subsequent stages — proposed; not started
+
+### F9.6-B — Behavior-preserving shared helper-engine refactor
+Extract/refactor shared helper behavior without changing externally observable behavior or weakening F9.2–F9.5 guarantees. Keep macOS-specific filesystem calls out of shared code.
+
+**Gate:** focused equivalence/fault tests and Windows CI pass; independent diff review confirms no policy, state-machine, cryptographic, journal, rollback, UI, or version change.
+
+### F9.6-B audit follow-up (M1, L2, L3, M2)
+
+- Preserve fail-closed recovery marker handling: an absent marker means no broken marker; malformed, mismatched, oversized/truncated, unreadable, or inaccessible marker state is treated as broken. Compared with baseline `c033d3f`, an inability to open the recovery directory or to inspect whether the marker exists previously returned `false`; it now returns `true`. A marker file read/parse error already returned `true` at that baseline. This deliberately prevents automatic helper handoff loops when marker state cannot be established.
+- Regression coverage must prove a missing marker remains non-broken, unavailable directory and marker read errors are broken, runtime lock errors retain their Busy/Io mapping, and bounded file reads preserve the missing/limit/access-error semantics. Integration coverage must assert unreadable marker state reports Unconfirmed, causes no repeated helper handoff or app exit, leaves live files/journal unchanged, and keeps the authoritative unfinished journal blocking another update.
+- Keep one `unix_now` implementation shared by Engine and the Windows host adapter. Correct the Engine module header to describe the platform-independent transaction driver.
+- Both native macOS CI jobs now run Clippy with `-D warnings`. Baseline comparison against `c033d3f` showed the same 78 app and 45 test-target diagnostics before the F9.6-B refactor; no new Clippy diagnostics were introduced by the refactor. Existing target-inactive Windows code is now cfg-gated to its platform, and the existing macOS lint findings were corrected without lint allowances or code deletion. Windows, Intel cross-target, and ARM64 cross-target Clippy now pass with `-D warnings`. Cross-target results do not substitute for native macOS workflow execution.
+
+**M1/L2/L3 verification:** focused regressions cover fail-closed recovery marker handling (including missing marker, inaccessible directory, and marker read error), no repeated Portable recovery handoff/app exit and refusal of a new update, lock-error mapping, and bounded/missing/error private-file reads. `unix_now` has a single Engine implementation and the Engine header describes its platform-independent role.
+
+**Verification status (2026-12-10):** Engine + Installer + Portable regression filters passed 108/108 (the 106 established cases plus two new M1 cases); lock adapter tests passed 4/4, including the two new L2 cases. The later M2 lint cleanup passed 160 focused Windows regressions across autostart, flyout, settings, tray and updater; Windows workspace Clippy and Intel/ARM64 cross-target workspace Clippy pass with `-D warnings`. Formatting and `git diff --check` pass. Apple Intel and ARM64 `cargo check` cross-target commands pass on Windows; these do not establish native macOS builds or runtime tests. Native workflow results remain separately verifiable in GitHub CI.
+
+### F9.6-C — Packaging and signed artifact contract
+Native builds for Intel and Apple Silicon, distinct DMGs, signed manifest/status binding, architecture-from-running-binary behavior, ad-hoc CI only. No Developer ID purchase now.
+
+**Gate:** native macOS CI validates both app/DMG variants, signatures, slices, helper contents, layout, and hostile package fixtures.
+
+### F9.6-D — Channel detection and Homebrew boundary
+Injectable positive channel probes, consent persistence/identity, channel changes and transitions. Review/update the Homebrew tap using supported structured `postflight_steps` and `uninstall_postflight_steps`; include custom prefix and `--appdir` cases.
+
+**Gate:** channel matrix and consent identity tests pass; Homebrew app never reaches AUM updater; tap hooks and uninstall cleanup are reviewed.
+
+### F9.6-E — macOS filesystem adapter and bundle transaction
+Native pinned/no-follow filesystem operations, private same-volume staging, runtime swap-capability query, `renameatx_np(RENAME_SWAP)`, journal phases and rollback; no elevation.
+
+**Gate:** native Intel and ARM64 CI fault tests cover races, symlinks, permissions, unsupported filesystems, interruption, recovery, and rollback; every uncertainty refuses safely.
+
+### F9.6-F — Helper, restart, health, rollback, and update modes
+Implement Assisted Update and One-click Update on shared authorization/transaction contracts. Preserve settings, quarantine, login item, notifications, and Claude Bridge opt-in. One-click is primary; Assisted receives the same required native QA.
+
+**Gate:** native macOS runtime QA for both modes on Intel and Apple Silicon validates process exit, restart, health, rollback, second-start stability, and distribution-scoped state. Physical QA is required for Gatekeeper, App Translocation, permissions, GUI prompts, and other CI-inaccessible behaviors.
+
+### F9.6-G — Activation and release review
+Security review and runtime evidence review before any separate request to activate production flags/anchors. Release checklist includes both signed manifest/DMG pairs and Homebrew tap changes. No Developer ID purchase is included; production signing/notarization remains unresolved and must be decided before a production release.
+
+**Gate:** explicit owner approval after Windows and native macOS CI plus required physical QA; production activation is a separate change and must not occur in this plan. No merge or release here.
+
+## Windows, CI, and physical Mac boundary
+
+| Work | Windows workstation | Native macOS CI | Physical Intel + Apple Silicon Mac |
+|---|---|---|---|
+| Contracts, channel table, trust docs, schemas, pure logic review | Yes | Optional | No |
+| Shared helper-engine refactor and platform-neutral fault tests | Yes | Required | No |
+| Compile native APIs, build/inspect app and DMGs, run adapter tests | Source/static review only | Required on both architectures | Runtime confirmation later |
+| Homebrew hook DSL/tap validation | Static review | Native runner can test supported steps | Required for custom prefix and `--appdir` real install/uninstall flow |
+| App Translocation, quarantine, Gatekeeper, real GUI/process/login behavior | No | Partial only | Required |
+| Assisted and One-click end-to-end runtime QA | No | Partial isolated runtime | Required on both architectures |
+
+## Open technical decisions
+
+1. Exact independent provenance mechanism for a drag-and-drop DMG install that remains durable without treating consent or a user-writable marker as proof.
+2. Supported code-signing identity model for future production updates and rollback while Developer ID purchase is deferred; ad-hoc CI is not production trust.
+3. Homebrew tap ownership/change approval and the precise marker cleanup semantics for `uninstall_postflight_steps`.
+4. Whether production will require notarization and which owner-managed signing route is used; no secrets or identities in repository/CI.
+5. Exact recovery and retention policy for the verified DMG and signed documents after terminal journal cleanup.
+
+## Preserved F9.8 work
+
+- Reduce Settings window height within approved accessibility/readability constraints.
+- Diagnose the exact native/system deletion error and timing behind delayed OneDrive Portable cleanup (P13c). Accepted limits remain: update Healthy, initial 30-second cleanup assertion unmet, deferred cleanup after restart confirmed, exact cause unknown.
+
+**Next action:** await owner acceptance of F9.6-A. Do not start B–G until accepted.

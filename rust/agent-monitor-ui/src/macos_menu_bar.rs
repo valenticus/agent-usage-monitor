@@ -320,7 +320,7 @@ impl MacosMenuBar {
                     NSMenu::popUpContextMenu_withEvent_forView(
                         &context_menu_for_monitor,
                         event_ref,
-                        &*button_for_monitor,
+                        &button_for_monitor,
                     );
                     trace_menu_event("context-menu presentation returned");
                     let pointer = NSEvent::mouseLocation();

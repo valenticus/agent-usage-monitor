@@ -614,10 +614,17 @@ fn begin_permission_request(
 }
 
 #[cfg(target_os = "macos")]
-fn complete_bool(
-    completion: &std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce(bool) + Send>>>>,
-    result: bool,
-) {
+type MacBoolCompletion = std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce(bool) + Send>>>>;
+#[cfg(target_os = "macos")]
+type MacStatusCompletion =
+    std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce(MacNotificationStatus) + Send>>>>;
+#[cfg(target_os = "macos")]
+type MacCompletion = std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+#[cfg(target_os = "macos")]
+type MacStatusSoundCompletion =
+    std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce(MacNotificationStatus, bool) + Send>>>>;
+#[cfg(target_os = "macos")]
+fn complete_bool(completion: &MacBoolCompletion, result: bool) {
     if let Ok(mut slot) = completion.lock()
         && let Some(callback) = slot.take()
     {
@@ -626,12 +633,7 @@ fn complete_bool(
 }
 
 #[cfg(target_os = "macos")]
-fn complete_mac(
-    completion: &std::sync::Arc<
-        std::sync::Mutex<Option<Box<dyn FnOnce(MacNotificationStatus) + Send>>>,
-    >,
-    status: MacNotificationStatus,
-) {
+fn complete_mac(completion: &MacStatusCompletion, status: MacNotificationStatus) {
     if let Ok(mut slot) = completion.lock()
         && let Some(callback) = slot.take()
     {
@@ -640,7 +642,7 @@ fn complete_mac(
 }
 
 #[cfg(target_os = "macos")]
-fn complete_once(completion: &std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>) {
+fn complete_once(completion: &MacCompletion) {
     if let Ok(mut slot) = completion.lock()
         && let Some(callback) = slot.take()
     {
@@ -650,9 +652,7 @@ fn complete_once(completion: &std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnO
 
 #[cfg(target_os = "macos")]
 fn complete_once_with(
-    completion: &std::sync::Arc<
-        std::sync::Mutex<Option<Box<dyn FnOnce(MacNotificationStatus, bool) + Send>>>,
-    >,
+    completion: &MacStatusSoundCompletion,
     status: MacNotificationStatus,
     sound_enabled: bool,
 ) {
@@ -696,11 +696,12 @@ fn schedule_macos_notification(
     let content = UNMutableNotificationContent::new();
     content.setTitle(&NSString::from_str(title));
     content.setBody(&NSString::from_str(message));
-    content.setSound(
-        sound_enabled
-            .then(|| UNNotificationSound::defaultSound())
-            .as_deref(),
-    );
+    let sound = if sound_enabled {
+        Some(UNNotificationSound::defaultSound())
+    } else {
+        None
+    };
+    content.setSound(sound.as_deref());
     let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
         &NSString::from_str(identifier),
         &content,

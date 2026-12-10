@@ -1027,6 +1027,58 @@ fn an_unbound_unfinished_recovery_is_unconfirmed_non_destructive_and_non_repeati
 }
 
 #[test]
+fn an_unreadable_recovery_marker_is_unconfirmed_non_repeating_and_blocks_a_new_update() {
+    let lab = Lab::new(false);
+    let tx = lab.stage();
+    lab.install().0.unwrap();
+    let journal = lab.journal();
+    assert_eq!(journal.phase, JournalPhase::WaitingForExit);
+    let journal_before = std::fs::read(lab.area.journal_path()).unwrap();
+    let installed_before = tree(&lab.portable);
+    let handoffs_before = lab.spawned.lock().unwrap().len();
+    let exits_before = lab.exits.load(Ordering::SeqCst);
+
+    // A directory at the transaction marker's name makes the pinned file read fail.
+    std::fs::create_dir(
+        lab.area
+            .root()
+            .join(format!("recovery-{}.json", tx.as_str())),
+    )
+    .unwrap();
+    assert!(recovery_marked_broken(&lab.area, &tx));
+    assert_eq!(
+        startup::unreported_outcome(&lab.area),
+        Some((tx.clone(), Failure::Unconfirmed))
+    );
+
+    assert_eq!(lab.recover(OLD, true), Startup::Continue);
+    assert_eq!(lab.recover(OLD, true), Startup::Continue, "no helper loop");
+    assert_eq!(
+        lab.spawned.lock().unwrap().len(),
+        handoffs_before,
+        "unsafe helper not started"
+    );
+    assert_eq!(
+        lab.exits.load(Ordering::SeqCst),
+        exits_before,
+        "application is not exited again"
+    );
+    assert_eq!(
+        std::fs::read(lab.area.journal_path()).unwrap(),
+        journal_before
+    );
+    assert_eq!(
+        tree(&lab.portable),
+        installed_before,
+        "live files untouched"
+    );
+    assert!(
+        lab.staging_for_portable().begin(&offer(), OLD).is_err(),
+        "authoritative unfinished journal blocks a second update"
+    );
+}
+
+#[test]
 fn a_foreign_dp6_leftover_reports_unconfirmed_and_is_never_changed() {
     let lab = Lab::new(false);
     lab.stage();

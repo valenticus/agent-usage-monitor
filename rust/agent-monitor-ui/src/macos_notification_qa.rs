@@ -316,7 +316,10 @@ mod tests {
     #[test]
     fn launcher_token_is_required_exactly_once_and_must_be_hex() {
         let valid = format!("--qa-notification-sequence-token={}", "ab".repeat(32));
-        assert_eq!(launcher_token(&[valid.clone()]).unwrap(), "ab".repeat(32));
+        assert_eq!(
+            launcher_token(std::slice::from_ref(&valid)).unwrap(),
+            "ab".repeat(32)
+        );
         assert!(launcher_token(&[]).is_err());
         assert!(launcher_token(&["--qa-notification-sequence-token=short".into()]).is_err());
         assert!(

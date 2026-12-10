@@ -27,10 +27,10 @@ use agent_usage_monitor_core::update::{Channel, Journal, JournalPhase, TxId};
 use super::apply;
 use super::backup::{Faults, Layout};
 use super::engine::{
-    Authorizer, ChannelOps, EXIT_WAIT, Engine, Host, InnoOps, NotReady, Outcome,
-    recovery_marked_broken,
+    Authorizer, ChannelOps, EXIT_WAIT, Engine, Host, NotReady, Outcome, recovery_marked_broken,
 };
 use super::fsx::PinnedDir;
+use super::installer_ops::InnoOps;
 use super::lock::{GATE_WAIT, HELPER_START_GRACE_SECONDS, UpdateArea};
 use super::portable_adapter::{self, HeldPackage, NoPackage};
 use super::portable_ops::{PortableChecks, PortableLayout, PortableOps};

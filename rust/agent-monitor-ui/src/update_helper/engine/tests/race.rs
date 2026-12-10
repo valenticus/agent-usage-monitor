@@ -11,6 +11,7 @@ use std::time::Instant;
 
 use super::super::super::fsx::{PinnedDir, make_junction};
 use super::super::super::host::SystemHost;
+use super::super::super::installer_ops::InnoOps;
 use super::*;
 
 // ------------------------------------------------------------ file-system races

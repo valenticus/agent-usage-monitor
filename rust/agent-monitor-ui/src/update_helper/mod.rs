@@ -13,6 +13,7 @@ pub mod backup;
 pub mod engine;
 pub mod fsx;
 pub mod host;
+pub mod installer_ops;
 pub mod lock;
 pub mod portable_adapter;
 pub mod portable_ops;
