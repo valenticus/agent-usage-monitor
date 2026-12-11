@@ -372,39 +372,9 @@ impl MacUpdateRuntime {
     }
 
     fn read_file(&self, name: &str, max_bytes: u64) -> Result<Option<Vec<u8>>, String> {
-        let name = c_name(name).map_err(|error| error.to_string())?;
-        let fd = unsafe {
-            libc::openat(
-                self.root.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-            )
-        };
-        if fd < 0 {
-            let error = io::Error::last_os_error();
-            return if error.kind() == io::ErrorKind::NotFound {
-                Ok(None)
-            } else {
-                Err(error.to_string())
-            };
-        }
-        // SAFETY: openat returned a new owned descriptor.
-        let file = unsafe { File::from_raw_fd(fd) };
-        let metadata = file.metadata().map_err(|error| error.to_string())?;
-        if !metadata.is_file() || metadata.uid() != unsafe { libc::geteuid() } {
-            return Err("private entry is not an owner-owned regular file".into());
-        }
-        if metadata.len() > max_bytes {
-            return Err("private file exceeds size limit".into());
-        }
-        let mut bytes = Vec::with_capacity(metadata.len() as usize);
-        file.take(max_bytes.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(|error| error.to_string())?;
-        if bytes.len() as u64 > max_bytes {
-            return Err("private file exceeds size limit".into());
-        }
-        Ok(Some(bytes))
+        // One rule for every private file: regular, ours, closed to group and
+        // other, and not aliased by a second hard link (L4/L6).
+        read_file_at(&self.root, name, max_bytes).map_err(|error| error.to_string())
     }
 
     fn write_file(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
@@ -4078,6 +4048,8 @@ mod test_support {
 
     pub(super) fn canonical_tempdir() -> CanonicalTemp {
         let dir = tempfile::tempdir().unwrap();
+        // `tempdir()` honours the umask (0755 here); a private root must be 0700.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let path = std::fs::canonicalize(dir.path()).unwrap();
         CanonicalTemp { _dir: dir, path }
     }
@@ -4411,6 +4383,11 @@ mod tests {
         let temp = canonical_tempdir();
         let root = temp.path();
         std::fs::create_dir(root.join("target")).unwrap();
+        std::fs::set_permissions(
+            root.join("target"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
         std::fs::create_dir(root.join("stage")).unwrap();
         std::fs::set_permissions(
             root.join("stage"),
@@ -4507,6 +4484,11 @@ mod tests {
         let temp = canonical_tempdir();
         let root = temp.path();
         std::fs::create_dir(root.join("target")).unwrap();
+        std::fs::set_permissions(
+            root.join("target"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
         std::fs::create_dir(root.join("stage")).unwrap();
         std::fs::set_permissions(
             root.join("stage"),
@@ -4552,6 +4534,11 @@ mod tests {
         swap.commit(|| Ok(())).unwrap();
         std::fs::rename(root.join("target"), root.join("displaced-new")).unwrap();
         std::fs::create_dir(root.join("target")).unwrap();
+        std::fs::set_permissions(
+            root.join("target"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
         std::fs::write(root.join("target/value"), b"foreign").unwrap();
         assert!(swap.rollback().is_err());
         assert_eq!(
@@ -6001,10 +5988,10 @@ mod integration_tests {
         };
         write_file_at(&handle, LEDGER_FILE, &serde_json::to_vec(&forged).unwrap()).unwrap();
         assert!(cleanup(&fx).is_err());
-        assert_eq!(
-            names(&fx.tx_dir()),
-            [vec![LEDGER_FILE.to_string()], before].concat()
-        );
+        let mut expected = before;
+        expected.push(LEDGER_FILE.to_string());
+        expected.sort();
+        assert_eq!(names(&fx.tx_dir()), expected);
     }
 
     #[test]
