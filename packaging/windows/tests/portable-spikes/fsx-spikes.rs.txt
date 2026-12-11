@@ -1,0 +1,266 @@
+// ======================= F9.5a SPIKES (disposable copy only, never in the repository) =======================
+#[cfg(test)]
+mod spike {
+    use super::*;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandle,
+        GetVolumeInformationW,
+    };
+
+    fn env(key: &str) -> String {
+        std::env::var(key).unwrap_or_default()
+    }
+    fn code(error: &FsxError) -> String {
+        match error {
+            FsxError::Io(e) => format!("io {:?} os={:?} {}", e.kind(), e.raw_os_error(), e),
+            other => format!("{other:?}"),
+        }
+    }
+    fn io_code(e: &std::io::Error) -> String {
+        format!("{:?} os={:?} {}", e.kind(), e.raw_os_error(), e)
+    }
+    fn say(step: &str, result: Result<String, String>) {
+        match result {
+            Ok(m) => println!("  [OK]   {step} {m}"),
+            Err(e) => println!("  [FAIL] {step} -> {e}"),
+        }
+    }
+    const SHARE_ALL: u32 = nt::SHARE_READ | nt::SHARE_WRITE | nt::SHARE_DELETE;
+
+    /// The primitive a portable swap needs: rename the live file `name` of `from` into `to` under
+    /// `new_name`, through a handle opened with DELETE access (no path is resolved).
+    fn rename_to(from: &PinnedDir, name: &str, to: &PinnedDir, new_name: &str) -> Result<(), String> {
+        let file = nt::open_relative(
+            from.dir(),
+            name,
+            nt::ACCESS_DELETE | nt::ACCESS_ATTRIBUTES,
+            SHARE_ALL,
+            nt::FILE_OPEN,
+            nt::AS_FILE,
+        )
+        .map_err(|e| format!("open for rename: {}", io_code(&e)))?;
+        nt::rename_into(&file, to.dir(), new_name).map_err(|e| format!("rename: {}", io_code(&e)))
+    }
+    fn delete_try(dir: &PinnedDir, name: &str) -> Result<(), String> {
+        dir.remove(name).map_err(|e| code(&e))?;
+        if dir.exists(name).map_err(|e| code(&e))? {
+            Err("still present after mark_delete".into())
+        } else {
+            Ok(())
+        }
+    }
+    fn stage(new: &PinnedDir, src_dir: &str, name: &str) -> Result<(), String> {
+        let mut f = File::open(Path::new(src_dir).join(name)).map_err(|e| io_code(&e))?;
+        let (_, hash) = hash_reader(&mut f.try_clone().map_err(|e| io_code(&e))?).map_err(|e| code(&e))?;
+        let mut f2 = File::open(Path::new(src_dir).join(name)).map_err(|e| io_code(&e))?;
+        let _ = &mut f;
+        new.copy_in(&mut f2, name, &hash, &mut |_| Ok(())).map_err(|e| code(&e))?;
+        Ok(())
+    }
+    fn identity(dir: &PinnedDir) -> String {
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe { GetFileInformationByHandle(dir.dir().as_raw_handle() as _, &mut info) };
+        if ok == 0 {
+            return "identity unavailable".into();
+        }
+        format!(
+            "volume_serial={:08x} file_index={:08x}{:08x} attrs={:#x}",
+            info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow, info.dwFileAttributes
+        )
+    }
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+    fn volume_facts(path: &str) -> String {
+        let root: String = path.chars().take(3).collect();
+        let r = wide(&root);
+        let kind = unsafe { GetDriveTypeW(r.as_ptr()) };
+        let kind = match kind {
+            0 => "UNKNOWN", 1 => "NO_ROOT_DIR", 2 => "REMOVABLE", 3 => "FIXED", 4 => "REMOTE", 5 => "CDROM", 6 => "RAMDISK", _ => "?",
+        };
+        let mut serial = 0u32;
+        let mut max_comp = 0u32;
+        let mut flags = 0u32;
+        let mut fsname = [0u16; 64];
+        let ok = unsafe {
+            GetVolumeInformationW(r.as_ptr(), std::ptr::null_mut(), 0, &mut serial, &mut max_comp, &mut flags, fsname.as_mut_ptr(), 64)
+        };
+        let fs = String::from_utf16_lossy(&fsname[..fsname.iter().position(|&c| c == 0).unwrap_or(0)]);
+        let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+        let okd = unsafe { GetDiskFreeSpaceExW(r.as_ptr(), &mut avail, &mut total, &mut free) };
+        format!(
+            "drive_type={kind} fs={} flags={:#x} (reparse={} acls={} case_sens_dirs={}) ok={} free_to_caller={} MB total_free={} MB total={} MB ok={}",
+            if ok != 0 { fs } else { "?".into() }, flags,
+            flags & 0x80 != 0, flags & 0x8 != 0, flags & 0x1000 != 0, ok != 0,
+            avail / 1048576, free / 1048576, total / 1048576, okd != 0
+        )
+    }
+
+    /// S1: replace the files of a folder whose EXE and bridge are RUNNING, by renames only.
+    /// env: S1_APP (folder of the running images), S1_NEW (folder with the new versions)
+    #[test]
+    fn s1_rename_swap_of_running_images() {
+        let app_path = env("S1_APP");
+        let new_src = env("S1_NEW");
+        if app_path.is_empty() {
+            return;
+        }
+        let exe = "agent-usage-monitor.exe";
+        let bridge = "agent-usage-monitor-claude-bridge.exe";
+        println!("S1 app={app_path}");
+        let app = PinnedDir::open(Path::new(&app_path)).expect("open app dir");
+        let upd = app.create_subdir("_aum-update").expect("create .aum-update");
+        let tx = upd.create_subdir("tx1").expect("tx");
+        let old = tx.create_subdir("old").expect("old");
+        let new = tx.create_subdir("new").expect("new");
+        say("stage new exe", stage(&new, &new_src, exe).map(|_| String::new()));
+        say("stage new bridge", stage(&new, &new_src, bridge).map(|_| String::new()));
+        // V8: replacing the running image by a rename over its name directly
+        say("V8 rename NEW over the RUNNING exe (replace in place), expected to fail", rename_to(&new, exe, &app, exe).map(|_| "UNEXPECTED SUCCESS".into()));
+        // V1/V2: the two-step swap
+        say("V1 rename the RUNNING exe into old\\", rename_to(&app, exe, &old, exe).map(|_| String::new()));
+        say("V2 rename the RUNNING bridge into old\\", rename_to(&app, bridge, &old, bridge).map(|_| String::new()));
+        say("    rename new\\exe into the live name", rename_to(&new, exe, &app, exe).map(|_| String::new()));
+        say("    rename new\\bridge into the live name", rename_to(&new, bridge, &app, bridge).map(|_| String::new()));
+        println!("  live now: exe hash {:?}", app.hash(exe).map(|h| h.1[..12].to_string()).map_err(|e| code(&e)));
+        // V5: deleting the old running image
+        say("V5 delete old\\exe while its process still runs, expected to fail", delete_try(&old, exe).map(|_| "UNEXPECTED SUCCESS".into()));
+        say("V5 delete old\\bridge while its process still runs, expected to fail", delete_try(&old, bridge).map(|_| "UNEXPECTED SUCCESS".into()));
+        // V6: rollback: new -> aside, old -> live (the new image is not running here)
+        say("V6 rollback: live(new) -> new\\ ", rename_to(&app, exe, &new, exe).map(|_| String::new()));
+        say("V6 rollback: old\\exe -> live name", rename_to(&old, exe, &app, exe).map(|_| String::new()));
+        say("V6 rollback: live(new) bridge -> new\\", rename_to(&app, bridge, &new, bridge).map(|_| String::new()));
+        say("V6 rollback: old\\bridge -> live name", rename_to(&old, bridge, &app, bridge).map(|_| String::new()));
+        println!("  live after rollback: exe {:?}", app.hash(exe).map(|h| h.1[..12].to_string()).map_err(|e| code(&e)));
+        println!("  new\\ now: {:?}   old\\ now: {:?}", new.list_files(), old.list_files());
+    }
+
+    /// V3: another process holds the bridge open WITHOUT delete sharing (FileShare.Read).
+    /// env: S1B_APP (folder with the held file)
+    #[test]
+    fn s1b_file_held_without_delete_sharing() {
+        let app_path = env("S1B_APP");
+        if app_path.is_empty() {
+            return;
+        }
+        let app = PinnedDir::open(Path::new(&app_path)).expect("open");
+        let held = "agent-usage-monitor-claude-bridge.exe";
+        let before = app.hash(held).map(|h| h.1).map_err(|e| code(&e));
+        let upd = app.create_subdir("_aum-update").expect("upd");
+        let old = upd.create_subdir("old").expect("old");
+        say("V3 rename a file held without delete sharing, expected to fail", rename_to(&app, held, &old, held).map(|_| "UNEXPECTED SUCCESS".into()));
+        let after = app.hash(held).map(|h| h.1).map_err(|e| code(&e));
+        println!("  file unchanged after the failed rename: {}", before == after && before.is_ok());
+        // the rename-permission probe the preflight would use: open with DELETE access, change nothing
+        let probe = nt::open_relative(app.dir(), held, nt::ACCESS_DELETE | nt::ACCESS_ATTRIBUTES, SHARE_ALL, nt::FILE_OPEN, nt::AS_FILE);
+        say("preflight probe: open with DELETE access (no change)", probe.map(|_| String::new()).map_err(|e| io_code(&e)));
+    }
+
+    /// S2: classify locations. env: S2_PATHS (semicolon separated absolute paths)
+    #[test]
+    fn s2_probe_locations() {
+        let paths = env("S2_PATHS");
+        for p in paths.split(';').filter(|p| !p.is_empty()) {
+            println!("== {p}");
+            println!("  volume: {}", volume_facts(p.trim_start_matches(r"\\?\")));
+            let dir = match PinnedDir::open(Path::new(p)) {
+                Ok(d) => d,
+                Err(e) => {
+                    println!("  PinnedDir::open -> REFUSED/FAILED: {}", code(&e));
+                    continue;
+                }
+            };
+            println!("  PinnedDir::open OK; {}", identity(&dir));
+            let sub = match dir.create_subdir("_aum-spike") {
+                Ok(s) => s,
+                Err(FsxError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => dir.open_subdir("_aum-spike").unwrap(),
+                Err(e) => {
+                    println!("  [FAIL] create_subdir -> {}", code(&e));
+                    continue;
+                }
+            };
+            say("write_atomic (create temp, flush, rename-over)", sub.write_atomic("a.bin", &[1u8; 70000]).map(|_| String::new()).map_err(|e| code(&e)));
+            say("hash", sub.hash("a.bin").map(|h| format!("{} bytes", h.0)).map_err(|e| code(&e)));
+            let other = sub.create_subdir("o").or_else(|_| sub.open_subdir("o")).unwrap();
+            say("rename file into another sub-directory (handle-relative)", rename_to(&sub, "a.bin", &other, "a.bin").map(|_| String::new()));
+            say("rename it back replacing an existing target", {
+                let _ = sub.write_atomic("a.bin", b"x");
+                rename_to(&other, "a.bin", &sub, "a.bin").map(|_| String::new())
+            });
+            let probe = nt::open_relative(sub.dir(), "a.bin", nt::ACCESS_DELETE | nt::ACCESS_ATTRIBUTES, SHARE_ALL, nt::FILE_OPEN, nt::AS_FILE);
+            say("open with DELETE access (rename-permission probe)", probe.map(|_| String::new()).map_err(|e| io_code(&e)));
+            say("remove file", delete_try(&sub, "a.bin").map(|_| String::new()));
+            let _ = other.list_files().map(|l| l.iter().for_each(|f| { let _ = other.remove(f); }));
+            let _ = sub.remove_subdir("o");
+            say("remove_subdir .aum-spike", dir.remove_subdir("_aum-spike").map(|_| String::new()).map_err(|e| code(&e)));
+        }
+    }
+
+    /// S1c: the same folder, files made ONLINE-ONLY by OneDrive (placeholders). env: S1C_APP, S1_NEW
+    #[test]
+    fn s1c_onedrive_placeholders() {
+        let app_path = env("S1C_APP");
+        let new_src = env("S1_NEW");
+        if app_path.is_empty() {
+            return;
+        }
+        let exe = "agent-usage-monitor.exe";
+        let bridge = "agent-usage-monitor-claude-bridge.exe";
+        let app = PinnedDir::open(Path::new(&app_path)).expect("open");
+        for n in [exe, bridge] {
+            let attrs = std::fs::metadata(Path::new(&app_path).join(n)).map(|m| { use std::os::windows::fs::MetadataExt; m.file_attributes() });
+            println!("  {n}: attributes before = {attrs:?}");
+        }
+        let upd = app.create_subdir("_aum-update").expect("upd");
+        let tx = upd.create_subdir("tx1").expect("tx");
+        let old = tx.create_subdir("old").expect("old");
+        let new = tx.create_subdir("new").expect("new");
+        say("stage new exe", stage(&new, &new_src, exe).map(|_| String::new()));
+        say("stage new bridge", stage(&new, &new_src, bridge).map(|_| String::new()));
+        // hashing the live files hydrates them: that is what the backup manifest does
+        let t = std::time::Instant::now();
+        say("hash live exe (hydrates a placeholder)", app.hash(exe).map(|h| format!("{} bytes in {} ms", h.0, t.elapsed().as_millis())).map_err(|e| code(&e)));
+        say("rename live exe into old\\", rename_to(&app, exe, &old, exe).map(|_| String::new()));
+        say("rename live bridge into old\\", rename_to(&app, bridge, &old, bridge).map(|_| String::new()));
+        say("rename new exe into place", rename_to(&new, exe, &app, exe).map(|_| String::new()));
+        say("rename new bridge into place", rename_to(&new, bridge, &app, bridge).map(|_| String::new()));
+        say("rollback exe", rename_to(&app, exe, &new, exe).and_then(|_| rename_to(&old, exe, &app, exe)).map(|_| String::new()));
+        say("rollback bridge", rename_to(&app, bridge, &new, bridge).and_then(|_| rename_to(&old, bridge, &app, bridge)).map(|_| String::new()));
+        println!("  new\\ {:?} old\\ {:?}", new.list_files(), old.list_files());
+    }
+
+    /// S5: free space numbers and failure injection inside a copy (no real disk-full without admin).
+    /// env: S5_DIR
+    #[test]
+    fn s5_space_and_failure_cleanup() {
+        let p = env("S5_DIR");
+        if p.is_empty() {
+            return;
+        }
+        println!("S5 {}", volume_facts(&p));
+        let dir = PinnedDir::open(Path::new(&p)).expect("open");
+        let sub = dir.create_subdir("s5").or_else(|_| dir.open_subdir("s5")).unwrap();
+        let src_path = Path::new(&p).join("s5-src.bin");
+        std::fs::write(&src_path, vec![7u8; 3 * 1024 * 1024]).unwrap();
+        let hash = {
+            let mut f = File::open(&src_path).unwrap();
+            hash_reader(&mut f).unwrap().1
+        };
+        let mut f = File::open(&src_path).unwrap();
+        let mut chunks = 0;
+        let result = sub.copy_in(&mut f, "big.bin", &hash, &mut |step| {
+            if step == Step::Chunk {
+                chunks += 1;
+                if chunks == 5 {
+                    return Err(std::io::Error::new(std::io::ErrorKind::StorageFull, "injected: no space left on device"));
+                }
+            }
+            Ok(())
+        });
+        println!("  copy_in with an injected StorageFull at chunk 5 -> {:?}", result.as_ref().map_err(|e| code(e)));
+        println!("  files left in the target folder: {:?} (expected none)", sub.list_files());
+        let _ = std::fs::remove_file(&src_path);
+        let _ = dir.remove_subdir("s5");
+    }
+}

@@ -1,0 +1,6 @@
+{
+    "Id":  "N1-sidecar-corrupt",
+    "Title":  "N1: corrupt sidecar fails closed, reports Unconfirmed, and does not loop",
+    "Verdict":  "PASS",
+    "Detail":  ""
+}

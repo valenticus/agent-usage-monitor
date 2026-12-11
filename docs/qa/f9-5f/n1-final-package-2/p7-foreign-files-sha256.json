@@ -1,0 +1,12 @@
+[
+  {
+    "Path": "C:\\aumlab\\portable\\AUM Portable\\_aum-update\\00000000000000000000000000000abc\\old\\agent-usage-monitor.exe",
+    "Exists": true,
+    "Sha256": "b0b18fde40ee0e2ae79298f2e7355553a699669311bf8aebff8e84a09a7640bf"
+  },
+  {
+    "Path": "C:\\aumlab\\portable\\AUM Portable\\_aum-update\\stray.bin",
+    "Exists": true,
+    "Sha256": "e224ddc6b55af8b2a88404a0b6cb2617db0dfc25b3584a4dd7c4358d911e91f5"
+  }
+]

@@ -1,0 +1,43 @@
+{
+  "CapturedAt": "2026-12-09T20:56:35.5624953+01:00",
+  "OneDriveTarget": {
+    "dir": "\\\\?\\C:\\Users\\fetis\\OneDrive\\AUMLab-QA-temp\\AUM Portable"
+  },
+  "JournalPhase": "healthy",
+  "Tx": "0fadac6be860f92215f769481a6f54b4",
+  "JournalSha256": "6b91efe4c572aca64d0a1e1d79c1600c3d16877c54be799b113dbed512473b22",
+  "TargetSidecarSha256": "af3cb3788bea055561149e198ddfb6bf454bc508a4c2c6ffdf9c3ccbaa6c14d1",
+  "HelperArtifact": {
+    "Exists": true,
+    "Length": 16836096,
+    "Sha256": "a31882c99a49667a185aa6240242d5cb75d0300d71b1328ce492188c26c6800b"
+  },
+  "UpdateFiles": [
+    {
+      "Name": "helper-0fadac6be860f92215f769481a6f54b4.exe",
+      "Length": 16836096,
+      "Sha256": "a31882c99a49667a185aa6240242d5cb75d0300d71b1328ce492188c26c6800b"
+    },
+    {
+      "Name": "helper.lock",
+      "Length": 0,
+      "Sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "Name": "target-0fadac6be860f92215f769481a6f54b4.json",
+      "Length": 431,
+      "Sha256": "af3cb3788bea055561149e198ddfb6bf454bc508a4c2c6ffdf9c3ccbaa6c14d1"
+    },
+    {
+      "Name": "update-journal.json",
+      "Length": 474,
+      "Sha256": "6b91efe4c572aca64d0a1e1d79c1600c3d16877c54be799b113dbed512473b22"
+    },
+    {
+      "Name": "update.lock",
+      "Length": 0,
+      "Sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ],
+  "OneDriveTargetExists": false
+}

@@ -136,7 +136,12 @@ pub(super) fn current_architecture() -> &'static str {
 }
 
 pub(super) fn macho_architectures(path: &Path) -> std::io::Result<Vec<&'static str>> {
-    let mut file = fs::File::open(path)?;
+    macho_architectures_from(&mut fs::File::open(path)?)
+}
+
+/// Reads the slices from an already opened file, so a caller that pinned the
+/// object with no-follow opens never resolves its path a second time.
+pub(super) fn macho_architectures_from(file: &mut fs::File) -> std::io::Result<Vec<&'static str>> {
     let mut bytes = vec![0u8; 8 + 32 * 32];
     let length = file.read(&mut bytes)?;
     bytes.truncate(length);
@@ -222,10 +227,15 @@ pub(super) fn run_bounded_command(
         cancellation,
         discovery_deadline,
         command_timeout,
-        &[],
-        None,
-        false,
+        BoundedCommandOptions::default(),
     )
+}
+
+#[derive(Default)]
+pub(super) struct BoundedCommandOptions<'a> {
+    pub environment: &'a [(OsString, OsString)],
+    pub current_directory: Option<&'a Path>,
+    pub clear_environment: bool,
 }
 
 pub(super) fn run_bounded_command_with_options(
@@ -234,9 +244,7 @@ pub(super) fn run_bounded_command_with_options(
     cancellation: &CancellationToken,
     discovery_deadline: Instant,
     command_timeout: Duration,
-    environment: &[(OsString, OsString)],
-    current_directory: Option<&Path>,
-    clear_environment: bool,
+    options: BoundedCommandOptions<'_>,
 ) -> Result<ExitStatus, BoundedCommandFailure> {
     if cancellation.is_cancelled() {
         return Err(BoundedCommandFailure::Cancelled);
@@ -251,11 +259,11 @@ pub(super) fn run_bounded_command_with_options(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
-    if clear_environment {
+    if options.clear_environment {
         command.env_clear();
     }
-    command.envs(environment.iter().cloned());
-    if let Some(directory) = current_directory {
+    command.envs(options.environment.iter().cloned());
+    if let Some(directory) = options.current_directory {
         command.current_dir(directory);
     }
     let mut child = command.spawn().map_err(|_| BoundedCommandFailure::Spawn)?;

@@ -1,0 +1,30 @@
+F9.5f targeted native run — 2026-12-09
+Branch worktree: feat/v0.5.0-updater, HEAD c4174d3018993a8f6947222f81bfffadf7351b3f
+
+Lab freshness
+- Existing release lab binaries predated the current startup.rs fix, so they were not reused.
+- Rebuilt 0.5.0 and 0.5.1 offline from the current working tree in isolated C:\aumlab\work-f95f-final.
+- New-LabBuild applied test-only identity, trust, transport, version and updater switches in disposable source copies.
+- The rebuilt 0.5.1 startup.rs matched the working-tree source by SHA-256.
+- Real AUM/MSIX remained running and was not intentionally controlled; no AUMLab/helper processes remained after the scenarios.
+- OneDrive\AUMLab-QA-temp was absent before P13c and absent after its cleanup.
+
+Scenarios run once each, sequentially in foreground
+- P13a Cyrillic path with spaces and parentheses (42 characters): PASS. Updated to 0.5.1; package marker, both executable hashes, LICENSE and README matched; user files intact; transaction folder cleaned. Elapsed 22 s.
+- P13b long path (220 characters, nested update path beyond MAX_PATH): PASS. Same integrity and cleanup checks. Elapsed 21 s.
+- P13c OneDrive path: PASS. Same integrity and cleanup checks; this run did not force files-on-demand hydration. Elapsed 20 s.
+- P14 gate: FAIL / UI evidence inconclusive. The read-only case opened the lab Updates page, showed Open release and no Update action. In the remaining four cases (missing marker, wrong-version marker, modified EXE, junction path), the harness reported NO WINDOW and could not establish the expected UI text. The overall P14 result is therefore not a product PASS.
+
+P14 diagnosis (no rerun)
+- Scenario code starts the app, waits only 2 s, then asks Open-Settings-Updates for the window (ScenariosPortable.ps1:491-494).
+- That helper selects a tray HWND globally by window class through FindWindowW and does not scope it to appPid (Run-NativeQa.ps1:28-30); only later does it search UI windows for the lab PID.
+- This permits a race with AUM's pre-existing tray window or with lab tray-window creation. Four cases had NO WINDOW, not a product error state. Windows Application Error/WER query showed no matching lab crash; post-run no lab process remained.
+- Root cause is attributed to insufficient PID-scoped/waited UI harness selection, not established as a product defect. P14's product behavior remains unverified for those four cases; fix the harness and rerun P14 before marking it accepted. Do not repeat unchanged.
+
+Evidence
+- Current P13 screenshots: final-p13a-*.png, final-p13b-*.png, final-p13c-*.png.
+- P14 read-only screenshot: final-p14-read-only.png.
+- Machine-readable P14 result: final-p14-qa-results.json.
+- Previous P14 screenshots in this directory are earlier non-final runs and are not evidence for this final run.
+
+No product-code change was made during this run. No commit, push, merge, release or F9.6 work.

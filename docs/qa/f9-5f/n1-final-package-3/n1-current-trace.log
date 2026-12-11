@@ -1,0 +1,1584 @@
+11:02:51.515    0,00s click Update
+11:02:52.263    0,75s clicked (mouse)
+11:02:52.294    0,79s journal phase: downloading
+11:02:53.198    1,69s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 9% (0.8 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:02:54.775    3,27s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 25% (2.1 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:02:56.329    4,82s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 41% (3.4 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:02:57.889    6,38s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 57% (4.8 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:02:59.448    7,94s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 74% (6.2 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:03:01.007    9,50s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 90% (7.5 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:03:02.343   10,84s UI: Updates | Distribution: GitHub Installer | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:03:02.730   11,22s journal phase: waitingforexit
+11:03:03.332   11,82s journal phase: installing
+11:03:04.019   12,51s Inno Setup window visible
+11:03:10.088   18,58s journal phase: rolledback
+11:03:10.568   19,06s finished (rolledback)
+11:03:29.850    0,00s click Update
+11:03:30.584    0,73s clicked (mouse)
+11:03:30.590    0,74s journal phase: downloading
+11:03:31.481    1,63s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 8% (0.7 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:03:33.056    3,21s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 24% (2.0 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:03:34.604    4,75s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 40% (3.4 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:03:36.162    6,31s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 57% (4.8 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:03:37.719    7,87s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 73% (6.1 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:03:39.298    9,45s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 90% (7.5 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:03:40.650   10,80s UI: Updates | Distribution: GitHub Installer | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:03:41.031   11,18s journal phase: waitingforexit
+11:03:41.640   11,79s journal phase: installing
+11:03:42.303   12,45s Inno Setup window visible
+11:03:43.746   13,90s Setup process tree killed
+11:03:44.377   14,53s journal phase: rollingback
+11:03:45.032   15,18s journal phase: rolledback
+11:03:45.382   15,53s finished (rolledback)
+11:04:16.989    0,00s click Update
+11:04:17.707    0,72s clicked (mouse)
+11:04:17.723    0,74s journal phase: downloading
+11:04:18.841    1,86s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 10% (0.9 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:04:20.652    3,67s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 30% (2.5 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:04:22.452    5,47s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 48% (4.0 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:04:24.321    7,34s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 68% (5.7 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:04:26.119    9,14s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 87% (7.2 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:04:28.085   11,10s UI: Updates | Distribution: GitHub Installer | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:04:28.471   11,49s journal phase: installing
+11:04:29.374   12,39s Inno Setup window visible
+11:04:30.394   13,41s journal phase: installed
+11:04:31.936   14,95s new version 8248 killed before its health report
+11:04:32.320   15,34s journal phase: rollingback
+11:04:32.890   15,91s journal phase: rolledback
+11:04:33.390   16,41s finished (rolledback)
+11:04:52.622    0,00s click Update
+11:04:53.387    0,77s clicked (mouse)
+11:04:53.391    0,77s journal phase: downloading
+11:04:54.321    1,70s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 9% (0.8 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:04:55.918    3,30s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 25% (2.1 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:04:57.453    4,83s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 41% (3.4 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:04:59.026    6,40s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 57% (4.8 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:05:00.575    7,95s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 74% (6.2 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:05:02.112    9,49s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 90% (7.5 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:05:03.433   10,81s UI: Updates | Distribution: GitHub Installer | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:05:03.823   11,20s journal phase: waitingforexit
+11:05:04.457   11,84s journal phase: installing
+11:05:05.128   12,51s Inno Setup window visible
+11:05:06.513   13,89s journal phase: installed
+11:05:12.110   19,49s journal phase: healthy
+11:05:12.612   19,99s finished (healthy/closed)
+11:05:46.990    0,00s click Update
+11:05:47.830    0,85s clicked (mouse)
+11:05:47.850    0,86s journal phase: downloading
+11:05:48.746    1,76s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 8% (0.7 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:05:50.395    3,41s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 25% (2.1 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:05:52.015    5,03s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 42% (3.5 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:05:53.585    6,60s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 59% (4.9 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:05:55.240    8,26s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 76% (6.4 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:05:56.777    9,79s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 92% (7.7 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:05:58.126   11,14s UI: Updates | Distribution: GitHub Installer | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:05:58.506   11,52s journal phase: waitingforexit
+11:05:59.164   12,18s journal phase: installing
+11:05:59.787   12,80s Inno Setup window visible
+11:06:00.998   14,01s helper 36204 killed while Setup ran
+11:06:01.356   14,37s journal phase: installed
+11:06:06.637   19,65s journal phase: healthy
+11:06:07.145   20,16s finished (healthy/closed)
+11:06:47.245    0,00s click Update
+11:06:47.985    0,75s clicked (mouse)
+11:06:48.000    0,76s journal phase: downloading
+11:06:48.889    1,65s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 8% (0.7 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:06:50.511    3,27s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 25% (2.1 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:06:52.110    4,87s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 42% (3.5 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:06:53.704    6,46s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 58% (4.9 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:06:55.298    8,06s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 75% (6.2 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:06:56.863    9,62s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 91% (7.6 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:06:58.331   11,09s UI: Updates | Distribution: GitHub Installer | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:06:58.704   11,46s journal phase: waitingforexit
+11:06:59.377   12,14s journal phase: installing
+11:06:59.988   12,75s Inno Setup window visible
+11:07:00.493   13,25s helper 3880 killed while Setup ran
+11:08:21.028    0,00s click Update
+11:08:21.783    0,76s clicked (mouse)
+11:08:21.803    0,78s journal phase: downloading
+11:08:22.717    1,70s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 8% (0.7 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:08:24.314    3,29s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 25% (2.1 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:08:25.913    4,89s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 42% (3.5 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:08:27.475    6,45s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 58% (4.9 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:08:29.064    8,04s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 75% (6.2 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:08:30.625    9,60s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 91% (7.6 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:08:31.943   10,92s UI: Updates | Distribution: GitHub Installer | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:08:32.338   11,32s journal phase: waitingforexit
+11:08:32.590   11,57s helper 25316 suspended (hang)
+11:08:32.994   11,97s journal phase: installing
+11:09:30.126    0,00s click Update
+11:09:30.875    0,75s clicked (mouse)
+11:09:30.887    0,77s application 25152 suspended (it cannot exit)
+11:09:30.905    0,78s journal phase: downloading
+11:10:46.312   76,19s application resumed
+11:10:47.578   77,46s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 12% (1.0 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:10:49.129   79,01s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 28% (2.4 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:10:50.672   80,55s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 45% (3.8 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:10:52.349   82,23s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 62% (5.2 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:10:53.914   83,79s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 78% (6.5 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:10:55.475   85,35s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 95% (7.9 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:10:56.782   86,66s UI: Updates | Distribution: GitHub Installer | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:10:57.146   87,03s journal phase: installing
+11:10:58.299   88,18s Inno Setup window visible
+11:10:59.103   88,98s journal phase: installed
+11:11:04.822   94,70s journal phase: healthy
+11:11:05.313   95,19s finished (healthy/closed)
+11:11:38.154    0,00s click Update
+11:11:38.885    0,74s clicked (mouse)
+11:11:48.991   10,84s application 35468 suspended after the hand-over (it cannot exit)
+11:11:48.998   10,85s journal phase: waitingforexit
+11:13:04.075   85,93s application resumed
+11:13:05.039   86,89s journal phase: installing
+11:13:05.688   87,54s Inno Setup window visible
+11:13:07.066   88,92s journal phase: installed
+11:13:12.741   94,59s journal phase: healthy
+11:13:13.221   95,07s finished (healthy/closed)
+11:13:53.956    0,00s click Update
+11:13:54.692    0,74s clicked (mouse)
+11:14:04.837   10,89s application 31604 suspended after the hand-over (it cannot exit)
+11:14:04.843   10,89s journal phase: waitingforexit
+11:14:14.246   20,30s while held: helpers=0 phase=waitingforexit
+11:14:24.017   30,07s while held: helpers=0 phase=waitingforexit
+11:14:33.812   39,86s while held: helpers=0 phase=waitingforexit
+11:14:44.299   50,35s while held: helpers=0 phase=waitingforexit
+11:14:54.020   60,07s while held: helpers=0 phase=waitingforexit
+11:15:03.878   69,93s while held: helpers=0 phase=waitingforexit
+11:15:13.809   79,86s while held: helpers=0 phase=waitingforexit
+11:15:20.238   86,29s application resumed
+11:15:21.196   87,25s journal phase: installing
+11:15:21.831   87,88s Inno Setup window visible
+11:15:23.279   89,33s journal phase: installed
+11:15:28.892   94,94s journal phase: healthy
+11:15:29.385   95,44s finished (healthy/closed)
+11:15:57.263    0,00s click Update
+11:15:58.018    0,76s clicked (mouse)
+11:16:40.942    0,00s click Update
+11:16:41.685    0,75s clicked (mouse)
+11:16:41.709    0,77s application 19728: UI thread frozen (the process cannot exit)
+11:16:41.740    0,80s journal phase: downloading
+11:16:51.226   10,29s while held: helpers=0 phase=downloading
+11:16:51.543   10,61s journal phase: verified
+11:16:52.112   11,18s journal phase: waitingforexit
+11:17:01.002   20,07s while held: helpers=1 phase=waitingforexit
+11:17:10.915   29,98s while held: helpers=1 phase=waitingforexit
+11:17:20.796   39,86s while held: helpers=1 phase=waitingforexit
+11:17:31.310   50,37s while held: helpers=1 phase=waitingforexit
+11:17:41.131   60,19s while held: helpers=1 phase=waitingforexit
+11:17:51.046   70,11s while held: helpers=1 phase=waitingforexit
+11:17:52.725   71,79s journal phase: failed
+11:17:56.833   75,90s application UI thread resumed
+11:19:57.905    0,00s click Update
+11:19:58.622    0,72s clicked (mouse)
+11:19:58.652    0,75s application 34440: UI thread frozen (the process cannot exit)
+11:19:58.663    0,76s journal phase: downloading
+11:20:08.220   10,32s while held: helpers=0 phase=downloading
+11:20:08.613   10,71s journal phase: verified
+11:20:09.188   11,29s journal phase: waitingforexit
+11:20:18.016   20,12s while held: helpers=1 phase=waitingforexit
+11:20:27.909   30,01s while held: helpers=1 phase=waitingforexit
+11:20:37.817   39,92s while held: helpers=1 phase=waitingforexit
+11:20:47.741   49,84s while held: helpers=1 phase=waitingforexit
+11:20:58.225   60,33s while held: helpers=1 phase=waitingforexit
+11:21:08.205   70,31s while held: helpers=1 phase=waitingforexit
+11:21:09.250   71,35s journal phase: failed
+11:21:17.257   79,36s application UI thread resumed
+11:21:17.452   79,55s finished (failed)
+12:05:31.747    0,00s click Update
+12:05:32.525    0,79s clicked (mouse)
+12:05:32.556    0,82s application 14020: UI thread frozen (the process cannot exit)
+12:05:32.605    0,87s journal phase: downloading
+12:05:41.947   10,21s while held: helpers=0 phase=downloading
+12:05:42.355   10,62s journal phase: verified
+12:05:42.973   11,23s journal phase: waitingforexit
+12:05:51.595   19,86s while held: helpers=1 phase=waitingforexit
+12:06:01.882   30,14s while held: helpers=1 phase=waitingforexit
+12:06:11.972   40,23s while held: helpers=1 phase=waitingforexit
+12:06:22.022   50,28s while held: helpers=1 phase=waitingforexit
+12:06:31.975   60,24s while held: helpers=1 phase=waitingforexit
+12:06:42.075   70,34s while held: helpers=1 phase=waitingforexit
+12:06:43.791   72,05s journal phase: failed
+12:06:50.629   78,89s application UI thread resumed
+12:06:50.882   79,14s finished (failed)
+15:01:12.322    0,00s click Update
+15:01:13.072    0,76s clicked (mouse)
+15:01:13.116    0,80s journal phase: downloading
+15:01:14.032    1,72s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 9% (0.8 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press "Update".
+15:01:15.624    3,31s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 25% (2.1 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press "Update".
+15:01:17.205    4,89s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 42% (3.5 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press "Update".
+15:01:18.763    6,45s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 58% (4.9 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press "Update".
+15:01:20.362    8,05s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 75% (6.2 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press "Update".
+15:01:21.894    9,58s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 90% (7.5 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press "Update".
+15:01:23.214   10,90s UI: Updates | Distribution: GitHub Installer | Installing: | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press "Update".
+15:01:23.596   11,28s journal phase: waitingforexit
+15:01:24.224   11,91s journal phase: installing
+15:01:24.879   12,57s Inno Setup window visible
+15:01:25.742   13,43s journal phase: installed
+15:01:32.029   19,72s journal phase: healthy
+15:01:32.540   20,23s finished (healthy/closed)
+15:37:32.363    0,01s click Update
+15:37:33.939    1,59s clicked (mouse)
+15:37:34.024    1,68s journal phase: downloading
+15:37:36.022    3,68s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 20% (1.7 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press "Update".
+15:37:38.685    6,34s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 48% (4.0 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press "Update".
+15:37:41.314    8,97s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 75% (6.2 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press "Update".
+15:37:43.934   11,59s UI: Updates | Distribution: GitHub Installer | Preparing the installation: | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press "Update".
+15:37:44.719   12,37s journal phase: waitingforexit
+15:37:46.221   13,88s journal phase: installing
+15:37:46.993   14,65s Inno Setup window visible
+15:37:53.526   21,18s journal phase: rolledback
+15:37:54.097   21,75s finished (rolledback)
+16:05:28.200    0,01s click Update
+16:05:29.960    1,78s clicked (mouse)
+16:05:30.075    1,89s journal phase: downloading
+16:05:32.175    3,99s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 21% (1.8 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+16:05:35.026    6,85s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 50% (4.2 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+16:05:37.813    9,63s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 79% (6.6 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+16:05:40.495   12,32s UI: Updates | Distribution: GitHub Installer | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+16:05:41.280   13,10s journal phase: waitingforexit
+16:05:42.070   13,89s journal phase: installing
+16:05:43.731   15,55s Inno Setup window visible
+16:05:45.383   17,20s Setup process tree killed
+16:05:46.209   18,03s journal phase: rollingback
+16:05:47.002   18,82s journal phase: rolledback
+16:05:47.585   19,40s finished (rolledback)
+16:06:25.673    0,01s click Update
+16:06:27.474    1,82s clicked (mouse)
+16:06:27.564    1,91s journal phase: downloading
+16:06:29.805    4,15s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 22% (1.9 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press "Update".
+16:06:32.818    7,16s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 54% (4.5 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press "Update".
+16:06:35.699   10,04s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 84% (7.0 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press "Update".
+16:06:38.558   12,90s UI: Updates | Distribution: GitHub Installer | Installing: | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press "Update".
+16:06:39.346   13,69s journal phase: installing
+16:06:40.878   15,22s Inno Setup window visible
+16:06:41.461   15,81s helper 35344 killed while Setup ran
+16:20:43.482    0,00s click Update
+16:20:44.226    0,75s clicked (mouse)
+16:20:44.259    0,78s journal phase: downloading
+16:20:45.424    1,95s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 11% (0.9 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+16:20:47.343    3,87s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 31% (2.6 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+16:20:49.192    5,72s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 51% (4.2 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+16:20:51.052    7,58s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 69% (5.8 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+16:20:52.907    9,43s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 89% (7.4 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+16:20:54.801   11,33s UI: Updates | Distribution: GitHub Installer | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+16:20:55.172   11,70s journal phase: installing
+16:20:56.107   12,63s Inno Setup window visible
+16:20:57.191   13,72s journal phase: installed
+16:20:57.920   14,45s new version 37936 killed before its health report
+16:20:58.314   14,84s journal phase: rollingback
+16:20:58.845   15,37s journal phase: rolledback
+16:20:59.307   15,83s finished (rolledback)
+16:24:20.200    0,00s click Update
+16:24:20.924    0,73s clicked (mouse)
+16:24:20.940    0,75s journal phase: downloading
+16:24:21.853    1,66s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 8% (0.7 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+16:24:23.480    3,29s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 25% (2.1 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+16:24:25.062    4,87s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 42% (3.5 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+16:24:26.623    6,43s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 58% (4.9 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+16:24:28.211    8,02s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 75% (6.2 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+16:24:29.797    9,60s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 91% (7.6 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+16:24:31.144   10,95s UI: Updates | Distribution: GitHub Installer | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+16:24:31.522   11,33s journal phase: waitingforexit
+16:24:31.813   11,62s helper 15272 suspended (hang)
+16:24:32.211   12,02s journal phase: installing
+16:24:32.843   12,65s Inno Setup window visible
+16:25:27.271    0,00s click Update
+16:25:28.017    0,75s clicked (mouse)
+16:25:28.051    0,78s application 13344: UI thread frozen (the process cannot exit)
+16:25:28.062    0,80s journal phase: downloading
+16:25:37.205    9,94s while held: helpers=0 phase=downloading
+16:25:38.290   11,02s journal phase: waitingforexit
+16:25:47.350   20,08s while held: helpers=1 phase=waitingforexit
+16:25:57.638   30,37s while held: helpers=1 phase=waitingforexit
+16:26:07.353   40,09s while held: helpers=1 phase=waitingforexit
+16:26:17.397   50,13s while held: helpers=1 phase=waitingforexit
+16:26:27.320   60,05s while held: helpers=1 phase=waitingforexit
+16:26:37.233   69,97s while held: helpers=1 phase=waitingforexit
+16:26:39.022   71,76s journal phase: failed
+16:26:46.193   78,93s application UI thread resumed
+16:26:46.444   79,18s finished (failed)
+17:28:07.922    0,01s click Update
+17:28:09.433    1,53s clicked (mouse)
+17:28:09.559    1,66s journal phase: downloading
+17:28:11.202    3,30s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 17% (1.4 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press "Update".
+17:28:13.565    5,67s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 41% (3.4 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press "Update".
+17:28:15.835    7,94s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 65% (5.5 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press "Update".
+17:28:18.128   10,23s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 88% (7.4 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press "Update".
+17:28:20.675   12,78s journal phase: installing
+17:28:21.892   13,99s Inno Setup window visible
+17:28:23.253   15,35s journal phase: installed
+17:28:29.106   21,21s journal phase: healthy
+17:28:29.621   21,72s finished (healthy/closed)
+17:38:50.444    0,01s click Update
+17:38:51.987    1,56s clicked (mouse)
+17:38:52.098    1,67s journal phase: downloading
+17:38:53.932    3,50s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 18% (1.6 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:38:56.362    5,93s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 44% (3.7 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:38:58.848    8,42s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 69% (5.8 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:39:01.317   10,89s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 95% (8.0 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:39:02.043   11,61s journal phase: verified
+17:39:03.730   13,30s journal phase: installing
+17:39:04.380   13,95s Inno Setup window visible
+17:39:10.148   19,72s journal phase: rollingback
+17:39:10.760   20,33s journal phase: rolledback
+17:39:11.303   20,88s finished (rolledback)
+17:39:41.055    0,01s click Update
+17:39:42.705    1,67s clicked (mouse)
+17:39:42.756    1,72s journal phase: downloading
+17:39:44.509    3,47s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 17% (1.4 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:39:46.910    5,87s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 42% (3.6 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:39:49.252    8,22s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 67% (5.6 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:39:51.613   10,58s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 91% (7.6 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:39:54.138   13,10s journal phase: installing
+17:39:54.785   13,75s Inno Setup window visible
+17:39:56.346   15,31s Setup process tree killed
+17:39:56.927   15,89s journal phase: installed
+17:40:01.847   20,81s journal phase: healthy
+17:40:02.346   21,31s finished (healthy/closed)
+17:40:29.173    0,01s click Update
+17:40:30.760    1,61s clicked (mouse)
+17:40:30.795    1,65s journal phase: downloading
+17:40:32.370    3,22s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 15% (1.3 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:40:34.790    5,64s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 41% (3.4 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:40:37.261    8,11s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 66% (5.6 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:40:39.609   10,46s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 91% (7.6 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:40:42.144   13,00s journal phase: installing
+17:40:43.407   14,26s Inno Setup window visible
+17:40:43.925   14,78s helper 22524 killed while Setup ran
+17:40:44.293   15,14s journal phase: installed
+17:42:08.802    0,01s click Update
+17:42:10.332    1,56s clicked (mouse)
+17:42:10.402    1,63s journal phase: downloading
+17:42:12.348    3,57s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 19% (1.6 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:42:15.003    6,23s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 47% (3.9 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:42:17.634    8,86s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 74% (6.2 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:42:20.345   11,57s UI: Updates | Distribution: GitHub Installer | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:42:21.049   12,27s journal phase: waitingforexit
+17:42:21.914   13,14s journal phase: installing
+17:42:22.761   13,99s Inno Setup window visible
+17:42:23.831   15,06s journal phase: installed
+17:42:24.623   15,85s new version 36808 killed before its health report
+17:42:25.069   16,29s journal phase: rollingback
+17:42:26.280   17,50s journal phase: rolledback
+17:42:26.704   17,93s finished (rolledback)
+17:43:06.746    0,00s click Update
+17:43:08.322    1,59s clicked (mouse)
+17:43:08.377    1,65s journal phase: downloading
+17:43:10.007    3,28s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 16% (1.4 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:43:12.404    5,67s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 41% (3.4 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:43:14.835    8,10s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 66% (5.6 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:43:17.188   10,46s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 91% (7.6 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:43:19.728   13,00s journal phase: installing
+17:43:20.923   14,19s Inno Setup window visible
+17:43:22.424   15,69s Setup process tree killed
+17:43:23.093   16,36s journal phase: installed
+17:43:27.893   21,16s journal phase: healthy
+17:43:28.413   21,68s finished (healthy/closed)
+17:43:55.236    0,01s click Update
+17:43:56.787    1,57s clicked (mouse)
+17:43:56.806    1,59s journal phase: downloading
+17:43:58.349    3,13s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 14% (1.2 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:44:00.754    5,53s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 39% (3.3 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:44:03.019    7,80s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 63% (5.3 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:44:05.416   10,20s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 88% (7.4 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:44:07.951   12,73s journal phase: installing
+17:44:09.305   14,09s Inno Setup window visible
+17:44:10.833   15,62s Setup process tree killed
+17:44:11.501   16,28s journal phase: installed
+17:44:16.053   20,83s journal phase: healthy
+17:44:16.579   21,36s finished (healthy/closed)
+17:44:43.270    0,01s click Update
+17:44:44.853    1,61s clicked (mouse)
+17:44:44.887    1,64s journal phase: downloading
+17:44:46.388    3,14s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 14% (1.2 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:44:48.751    5,51s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 39% (3.3 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:44:51.102    7,86s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 63% (5.3 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:44:53.505   10,26s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 88% (7.4 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:44:56.020   12,77s journal phase: installing
+17:44:57.238   13,99s Inno Setup window visible
+17:44:58.756   15,51s Setup process tree killed
+17:44:59.390   16,14s journal phase: installed
+17:45:04.204   20,96s journal phase: healthy
+17:45:04.721   21,48s finished (healthy/closed)
+17:45:52.661    0,01s click Update
+17:45:54.386    1,74s clicked (mouse)
+17:45:54.422    1,78s journal phase: downloading
+17:45:56.241    3,60s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 17% (1.4 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:45:58.631    5,99s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 42% (3.6 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:46:01.123    8,48s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 68% (5.8 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:46:03.505   10,86s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 93% (7.8 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:46:04.250   11,61s journal phase: verified
+17:46:06.200   13,56s journal phase: installing
+17:46:06.791   14,15s Inno Setup window visible
+17:46:08.320   15,68s Setup process tree killed
+17:46:08.946   16,30s journal phase: installed
+17:46:13.834   21,19s journal phase: healthy
+17:46:14.339   21,70s finished (healthy/closed)
+17:47:15.840    0,01s click Update
+17:47:17.485    1,67s clicked (mouse)
+17:47:17.521    1,70s journal phase: downloading
+17:47:19.269    3,45s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 17% (1.4 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:47:21.632    5,81s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 42% (3.5 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:47:24.095    8,28s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 67% (5.6 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:47:26.518   10,70s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 93% (7.8 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:47:27.241   11,42s journal phase: verified
+17:47:29.034   13,22s journal phase: installing
+17:47:29.625   13,81s Inno Setup window visible
+17:47:31.175   15,36s Setup process tree killed
+17:47:31.745   15,93s journal phase: installed
+17:47:36.612   20,79s journal phase: healthy
+17:47:37.131   21,31s finished (healthy/closed)
+17:48:03.824    0,01s click Update
+17:48:05.282    1,48s clicked (mouse)
+17:48:05.319    1,52s journal phase: downloading
+17:48:07.018    3,22s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 16% (1.4 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:48:09.468    5,67s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 42% (3.5 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:48:11.839    8,04s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 66% (5.5 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:48:14.335   10,53s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 92% (7.7 of 8.3 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:48:15.051   11,25s journal phase: verified
+17:48:16.854   13,05s journal phase: installing
+17:48:17.475   13,67s Inno Setup window visible
+17:48:19.032   15,23s Setup process tree killed
+17:48:19.574   15,77s journal phase: installed
+17:48:24.463   20,66s journal phase: healthy
+17:48:24.994   21,19s finished (healthy/closed)
+17:49:06.776    0,01s click Update
+17:49:08.424    1,67s clicked (mouse)
+17:49:08.458    1,70s journal phase: downloading
+17:49:10.198    3,44s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 17% (1.4 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:49:12.568    5,81s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 41% (3.4 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:49:14.978    8,22s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 66% (5.6 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:49:17.356   10,60s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 91% (7.6 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:49:19.823   13,07s journal phase: installing
+17:49:21.030   14,27s Inno Setup window visible
+17:49:21.733   14,98s Setup process tree killed
+17:49:22.346   15,59s journal phase: installed
+17:49:27.747   20,99s journal phase: healthy
+17:49:28.194   21,44s finished (healthy/closed)
+17:49:54.878    0,01s click Update
+17:49:56.467    1,61s clicked (mouse)
+17:49:56.496    1,64s journal phase: downloading
+17:49:58.040    3,18s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 14% (1.2 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:50:00.458    5,60s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 40% (3.4 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:50:02.823    7,97s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 64% (5.4 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:50:05.375   10,52s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 91% (7.6 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:50:07.920   13,06s journal phase: installing
+17:50:08.560   13,70s Inno Setup window visible
+17:50:09.237   14,38s Setup process tree killed
+17:50:09.826   14,97s journal phase: rollingback
+17:50:10.515   15,66s journal phase: rolledback
+17:50:11.028   16,17s finished (rolledback)
+17:50:50.076    0,01s click Update
+17:50:51.696    1,64s clicked (mouse)
+17:50:51.733    1,68s journal phase: downloading
+17:50:53.449    3,40s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 17% (1.4 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:50:55.804    5,75s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 41% (3.4 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:50:58.173    8,12s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 66% (5.6 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:51:00.572   10,52s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 91% (7.6 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:51:02.225   12,17s UI: Updates | Distribution: GitHub Installer | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+17:51:02.902   12,85s journal phase: waitingforexit
+17:51:04.882   14,83s journal phase: installing
+17:51:05.156   15,10s helper 36256 suspended (hang)
+17:51:05.544   15,49s Inno Setup window visible
+17:51:57.133    0,00s click Update
+17:51:57.891    0,76s clicked (mouse)
+17:51:57.936    0,81s application 2292: UI thread frozen (the process cannot exit)
+17:51:57.956    0,83s journal phase: downloading
+17:52:07.069    9,94s while held: helpers=0 phase=downloading
+17:52:08.110   10,98s journal phase: waitingforexit
+17:52:17.177   20,05s while held: helpers=1 phase=waitingforexit
+17:52:27.372   30,24s while held: helpers=1 phase=waitingforexit
+17:52:36.936   39,81s while held: helpers=1 phase=waitingforexit
+17:52:47.129   50,00s while held: helpers=1 phase=waitingforexit
+17:52:57.506   60,38s while held: helpers=1 phase=waitingforexit
+17:53:06.947   69,82s while held: helpers=1 phase=waitingforexit
+17:53:08.671   71,54s journal phase: failed
+17:53:16.160   79,03s application UI thread resumed
+17:53:16.395   79,27s finished (failed)
+18:39:30.457    0,01s click Update
+18:39:32.237    1,80s clicked (mouse)
+18:39:32.364    1,93s journal phase: downloading
+18:39:34.330    3,89s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 20% (1.7 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:39:37.119    6,68s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 48% (4.1 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:39:39.905    9,47s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 77% (6.5 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:39:42.598   12,16s UI: Updates | Distribution: GitHub Installer | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:39:43.369   12,93s journal phase: waitingforexit
+18:39:44.842   14,40s journal phase: installing
+18:39:46.456   16,02s Inno Setup window visible
+18:39:47.341   16,90s Setup reached the file installation stage (log); process tree frozen and killed
+18:39:48.127   17,69s journal phase: rollingback
+18:39:48.942   18,51s journal phase: rolledback
+18:39:49.629   19,19s finished (rolledback)
+18:40:22.120    0,01s click Update
+18:40:23.917    1,82s clicked (mouse)
+18:40:24.014    1,91s journal phase: downloading
+18:40:26.030    3,93s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 20% (1.7 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:40:28.795    6,69s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 48% (4.1 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:40:31.630    9,53s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 78% (6.6 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:40:34.739   12,64s UI: Updates | Distribution: GitHub Installer | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:40:35.515   13,41s journal phase: waitingforexit
+18:40:36.281   14,18s journal phase: installing
+18:40:37.868   15,77s Inno Setup window visible
+18:40:38.719   16,62s Setup reached the file installation stage (log); process tree frozen and killed
+18:40:39.484   17,38s journal phase: rolledback
+18:40:40.075   17,97s finished (rolledback)
+18:41:12.439    0,01s click Update
+18:41:14.198    1,78s clicked (mouse)
+18:41:14.289    1,87s journal phase: downloading
+18:41:16.183    3,76s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 18% (1.6 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:41:18.955    6,54s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 47% (3.9 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:41:21.704    9,28s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 76% (6.4 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:41:24.409   11,99s UI: Updates | Distribution: GitHub Installer | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:41:25.199   12,78s journal phase: waitingforexit
+18:41:26.768   14,35s journal phase: installing
+18:41:27.558   15,14s Inno Setup window visible
+18:41:28.384   15,96s Setup reached the file installation stage (log); process tree frozen and killed
+18:41:29.121   16,70s journal phase: rolledback
+18:41:29.766   17,35s finished (rolledback)
+18:42:00.397    0,01s click Update
+18:42:03.003    2,63s clicked (mouse)
+18:42:05.896    5,53s UI: Updates | Distribution: GitHub Installer | Update | Open release | A new version is available: v0.5.0 > v0.5.1 | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:45:18.145    0,01s click Update
+18:45:20.514    2,39s clicked (mouse)
+18:45:20.641    2,52s journal phase: downloading
+18:45:23.288    5,17s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 26% (2.2 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:45:26.178    8,06s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 56% (4.8 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:45:29.044   10,92s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 86% (7.2 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:45:31.788   13,67s UI: Updates | Distribution: GitHub Installer | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:45:32.633   14,51s journal phase: installing
+18:45:35.230   17,11s Inno Setup window visible
+18:45:36.118   18,00s Setup reached the file installation stage (log); process tree frozen and killed
+18:45:36.927   18,81s journal phase: rolledback
+18:45:37.593   19,47s finished (rolledback)
+18:46:14.874    0,01s click Update
+18:46:17.306    2,46s clicked (mouse)
+18:46:17.415    2,56s journal phase: downloading
+18:46:20.118    5,27s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 27% (2.3 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:46:23.051    8,20s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 57% (4.8 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:46:25.976   11,13s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 88% (7.4 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:46:28.742   13,89s UI: Updates | Distribution: GitHub Installer | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:46:29.639   14,79s journal phase: installing
+18:46:31.312   16,46s Inno Setup window visible
+18:46:32.224   17,37s Setup reached the file installation stage (log); process tree frozen and killed
+18:46:33.155   18,30s journal phase: rolledback
+18:46:33.884   19,03s finished (rolledback)
+18:47:10.505    0,01s click Update
+18:47:12.874    2,40s clicked (mouse)
+18:47:12.997    2,52s journal phase: downloading
+18:47:15.606    5,13s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 26% (2.2 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:47:18.596    8,12s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 57% (4.8 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:47:21.478   11,00s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 87% (7.3 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:47:24.582   14,10s UI: Updates | Distribution: GitHub Installer | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:47:25.527   15,05s journal phase: waitingforexit
+18:47:27.293   16,82s journal phase: installing
+18:47:29.063   18,59s Inno Setup window visible
+18:47:29.945   19,47s Setup reached the file installation stage (log); process tree frozen and killed
+18:47:30.802   20,32s journal phase: rolledback
+18:47:31.480   21,00s finished (rolledback)
+18:48:08.529    0,01s click Update
+18:48:10.927    2,42s clicked (mouse)
+18:48:11.039    2,54s journal phase: downloading
+18:48:13.705    5,20s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 26% (2.2 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:48:16.752    8,25s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 58% (4.9 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:48:19.653   11,15s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 88% (7.4 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:48:22.341   13,84s UI: Updates | Distribution: GitHub Installer | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:48:23.282   14,78s journal phase: installing
+18:48:25.041   16,54s Inno Setup window visible
+18:48:25.882   17,38s Setup reached the file installation stage (log); process tree frozen and killed
+18:48:26.772   18,27s journal phase: rolledback
+18:48:27.418   18,92s finished (rolledback)
+18:51:39.733    0,01s click Update
+18:51:42.180    2,47s clicked (mouse)
+18:51:42.291    2,58s journal phase: downloading
+18:51:45.066    5,35s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 35% (2.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:51:48.701    8,99s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 81% (5.6 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:51:51.750   12,04s UI: Updates | Distribution: GitHub Portable | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:51:52.588   12,88s journal phase: installing
+18:51:53.513   13,80s journal phase: installed
+18:51:59.856   20,15s journal phase: healthy
+18:52:00.438   20,73s finished (healthy/closed)
+18:52:39.400    0,01s click Update
+18:52:41.768    2,39s clicked (mouse)
+18:52:41.883    2,50s journal phase: downloading
+18:52:44.643    5,26s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 35% (2.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:52:47.562    8,18s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 72% (4.9 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:52:50.411   11,03s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:52:51.236   11,86s journal phase: waitingforexit
+18:52:52.105   12,73s journal phase: installing
+18:52:52.950   13,57s journal phase: installed
+18:52:59.097   19,72s journal phase: healthy
+18:52:59.681   20,30s finished (healthy/closed)
+18:54:15.197    0,01s click Update
+18:54:17.557    2,38s clicked (mouse)
+18:54:17.676    2,50s journal phase: downloading
+18:54:20.334    5,16s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 34% (2.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:54:23.377    8,20s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 73% (5.0 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:54:26.425   11,25s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:54:27.179   12,00s journal phase: verified
+18:54:32.214   17,04s journal phase: waitingforexit
+18:54:32.641   17,47s helper 30960 killed at phase waitingforexit
+18:54:33.495   18,32s journal phase: installing
+18:58:37.446    0,01s click Update
+18:58:39.896    2,48s clicked (mouse)
+18:58:40.006    2,59s journal phase: downloading
+18:58:42.717    5,30s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 34% (2.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:58:45.675    8,25s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 72% (4.9 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:58:48.510   11,09s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:58:49.264   11,84s journal phase: verified
+18:58:55.387   17,97s journal phase: installing
+18:58:56.352   18,93s helper killed with a MIXED pair on disk (bridge=absent app=129070cb)
+19:02:59.741    0,01s click Update
+19:03:02.130    2,41s clicked (mouse)
+19:03:02.256    2,54s journal phase: downloading
+19:03:05.040    5,32s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 35% (2.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:03:08.062    8,34s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 74% (5.1 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:03:11.164   11,44s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:03:11.984   12,27s journal phase: verified
+19:03:17.513   17,79s UI: Updates | Distribution: GitHub Portable | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:03:18.437   18,72s journal phase: waitingforexit
+19:03:19.231   19,51s journal phase: installing
+19:03:23.680   23,96s journal phase: installed
+19:03:23.993   24,27s helper 37928 killed at phase installed
+19:04:34.818    0,01s click Update
+19:04:37.442    2,64s clicked (mouse)
+19:04:37.560    2,76s journal phase: downloading
+19:04:40.228    5,43s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 34% (2.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:04:43.254    8,45s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 73% (5.0 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:04:46.062   11,26s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:04:46.845   12,04s journal phase: verified
+19:04:51.703   16,90s UI: ERR Exception calling "FromHandle" with "1" argument(s): "Unrecognized error."
+19:04:52.257   17,46s journal phase: installing
+19:04:53.788   18,99s helper killed with a MIXED pair on disk (bridge=absent app=129070cb)
+19:10:36.955    0,01s click Update
+19:10:39.368    2,45s clicked (mouse)
+19:10:39.498    2,58s journal phase: downloading
+19:10:42.141    5,22s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 33% (2.3 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:10:45.242    8,32s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 73% (5.0 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:10:48.035   11,11s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:10:48.862   11,94s journal phase: waitingforexit
+19:10:49.766   12,84s journal phase: installed
+19:10:56.504   19,58s journal phase: healthy
+19:10:57.059   20,14s finished (healthy/closed)
+19:11:26.655    0,01s click Update
+19:11:29.086    2,45s clicked (mouse)
+19:11:29.202    2,57s journal phase: downloading
+19:11:31.831    5,20s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 33% (2.3 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:11:34.791    8,16s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 71% (4.9 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:11:37.745   11,11s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:11:38.522   11,89s journal phase: verified
+19:11:43.816   17,18s journal phase: waitingforexit
+19:11:44.193   17,56s helper 10512 killed at phase waitingforexit
+19:11:45.062   18,43s journal phase: installing
+19:12:58.735    0,01s click Update
+19:13:00.846    2,13s clicked (mouse)
+19:13:00.949    2,23s journal phase: downloading
+19:13:03.233    4,51s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 29% (2.0 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:13:05.967    7,25s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 64% (4.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:13:08.688    9,97s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 98% (6.7 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:13:09.443   10,72s journal phase: verified
+19:13:11.480   12,76s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:13:14.235   15,52s UI: Updates | Distribution: GitHub Portable | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:13:14.999   16,28s journal phase: waitingforexit
+19:13:15.701   16,98s journal phase: installing
+19:13:16.900   18,18s helper killed with a MIXED pair on disk (bridge=absent app=129070cb)
+19:14:44.585    0,01s click Update
+19:14:46.741    2,17s clicked (mouse)
+19:14:46.845    2,28s journal phase: downloading
+19:14:49.432    4,86s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 32% (2.2 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:14:52.468    7,90s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 71% (4.9 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:14:55.404   10,84s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:14:56.197   11,63s journal phase: waitingforexit
+19:14:57.314   12,75s journal phase: installed
+19:14:59.439   14,87s new version 8228 killed before its health report
+19:14:59.876   15,31s journal phase: rolledback
+19:15:00.402   15,83s finished (rolledback)
+19:15:32.970    0,01s click Update
+19:15:35.369    2,41s clicked (mouse)
+19:15:35.479    2,52s journal phase: failed
+19:15:36.060    3,11s finished (failed)
+19:16:13.375    0,01s click Update
+19:16:15.433    2,08s clicked (mouse)
+19:16:15.502    2,14s application 11008: UI thread frozen (the process cannot exit)
+19:16:15.602    2,24s journal phase: downloading
+19:16:23.548   10,19s while held: helpers=0 phase=verified
+19:16:23.958   10,60s journal phase: verified
+19:16:25.417   12,06s journal phase: waitingforexit
+19:16:25.626   12,27s the staged new application was REPLACED by other bytes while the application was held
+19:16:27.554   14,20s application UI thread resumed
+19:16:28.051   14,69s journal phase: rollingback
+19:16:28.868   15,51s journal phase: rolledback
+19:16:29.518   16,16s finished (rolledback)
+19:16:58.659    0,01s click Update
+19:17:00.844    2,21s clicked (mouse)
+19:17:00.944    2,31s journal phase: downloading
+19:17:03.312    4,68s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 30% (2.1 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:17:06.025    7,39s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 65% (4.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:17:08.729   10,09s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 98% (6.7 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:17:09.501   10,87s journal phase: failed
+19:17:09.994   11,36s finished (failed)
+19:17:51.132    0,01s click Update
+19:17:53.243    2,13s clicked (mouse)
+19:17:53.341    2,23s journal phase: failed
+19:17:54.000    2,89s finished (failed)
+19:18:48.320    0,01s click Update
+19:18:50.410    2,11s clicked (mouse)
+19:18:50.509    2,21s journal phase: failed
+19:18:51.094    2,79s finished (failed)
+19:19:28.293    0,01s click Update
+19:19:30.396    2,12s clicked (mouse)
+19:19:30.494    2,22s journal phase: downloading
+19:19:32.754    4,48s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 29% (2.0 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:19:35.520    7,24s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 64% (4.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:19:38.264    9,99s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 98% (6.7 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:19:39.071   10,79s journal phase: failed
+19:19:39.748   11,47s finished (failed)
+19:20:16.616    0,01s click Update
+19:20:18.749    2,15s clicked (mouse)
+19:20:18.847    2,25s journal phase: downloading
+19:20:21.154    4,56s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 29% (2.0 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:20:23.896    7,30s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 64% (4.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:20:26.580    9,98s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 98% (6.7 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:20:27.338   10,74s journal phase: verified
+19:20:29.812   13,21s journal phase: installed
+19:20:30.166   13,57s helper 20804 suspended (hang)
+19:22:17.453    0,01s click Update
+19:22:19.655    2,22s clicked (mouse)
+19:22:19.694    2,26s journal phase: downloading
+19:22:22.195    4,76s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 31% (2.1 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:22:25.197    7,76s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 69% (4.8 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:22:28.277   10,84s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:22:29.005   11,57s journal phase: waitingforexit
+19:22:30.071   12,64s helper 17568 suspended (hang)
+19:22:30.557   13,12s journal phase: installed
+19:25:38.714    0,01s click Update
+19:25:40.969    2,27s clicked (mouse)
+19:25:41.007    2,31s journal phase: downloading
+19:25:43.328    4,63s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 29% (2.0 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:25:46.076    7,38s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 64% (4.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:25:48.751   10,06s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 98% (6.7 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:25:49.532   10,84s journal phase: verified
+19:25:51.602   12,91s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:26:15.387   36,69s journal phase: waitingforexit
+19:26:18.107   39,41s journal phase: installing
+19:26:42.798   64,10s journal phase: installed
+19:26:52.498   73,80s journal phase: healthy
+19:26:53.004   74,31s finished (healthy/closed)
+19:28:06.632    0,01s click Update
+19:28:08.726    2,11s clicked (mouse)
+19:28:08.764    2,15s journal phase: downloading
+19:28:11.067    4,45s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 28% (1.9 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:28:13.885    7,27s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 65% (4.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:28:16.632   10,02s UI: Updates | Distribution: GitHub Portable | Verifying the package… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:28:17.412   10,80s journal phase: failed
+19:28:17.884   11,27s finished (failed)
+19:28:53.521    0,01s click Update
+19:28:55.637    2,13s clicked (mouse)
+19:28:55.742    2,24s journal phase: downloading
+19:28:58.094    4,59s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 30% (2.1 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:29:00.851    7,35s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 65% (4.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:29:03.574   10,07s UI: Updates | Distribution: GitHub Portable | Verifying the package… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:29:04.291   10,79s journal phase: verified
+19:29:06.559   13,06s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:29:09.568   16,06s UI: Updates | Distribution: GitHub Portable | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:29:10.321   16,82s journal phase: waitingforexit
+19:29:11.205   17,70s journal phase: installing
+19:29:12.631   19,13s LICENSE replaced by an unknown file and the application image locked, mid-swap
+19:29:14.901   21,40s journal phase: rollingback
+19:31:02.035    0,01s click Update
+19:31:04.210    2,19s clicked (mouse)
+19:31:04.322    2,31s journal phase: downloading
+19:31:08.760    6,74s clicked Cancel (mouse)
+19:31:10.903    8,89s UI: Updates | Distribution: GitHub Portable | Update | Open release | A new version is available: v0.5.0 > v0.5.1 | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:31:11.654    9,64s journal phase: 
+19:32:08.393    0,01s click Update
+19:32:10.483    2,11s clicked (mouse)
+19:32:10.583    2,21s journal phase: downloading
+19:32:12.888    4,51s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 29% (2.0 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:32:15.609    7,23s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 64% (4.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:32:18.353    9,98s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 98% (6.7 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:32:19.133   10,76s journal phase: verified
+19:32:21.707   13,33s journal phase: installed
+19:32:27.835   19,46s journal phase: healthy
+19:32:28.343   19,97s finished (healthy/closed)
+19:32:53.861    0,01s click Update
+19:32:56.006    2,16s clicked (mouse)
+19:32:56.108    2,27s journal phase: downloading
+19:32:58.348    4,51s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 29% (2.0 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:33:01.124    7,28s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 64% (4.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:33:03.829    9,99s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 98% (6.7 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:33:04.628   10,78s journal phase: verified
+19:33:07.044   13,20s journal phase: installed
+19:33:13.274   19,43s journal phase: healthy
+19:33:13.772   19,93s finished (healthy/closed)
+19:33:42.945    0,01s click Update
+19:33:45.544    2,62s clicked (mouse)
+19:33:45.688    2,76s journal phase: downloading
+19:33:48.432    5,51s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 35% (2.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:33:51.969    9,04s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 80% (5.5 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:33:55.286   12,36s UI: Updates | Distribution: GitHub Portable | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:33:56.102   13,18s journal phase: installing
+19:33:56.898   13,97s journal phase: installed
+19:34:02.881   19,96s journal phase: healthy
+19:34:03.427   20,50s finished (healthy/closed)
+19:38:32.207    0,01s click Update
+19:38:34.132    1,94s clicked (mouse)
+19:38:34.223    2,03s journal phase: downloading
+19:38:36.425    4,24s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 28% (1.9 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:38:39.066    6,88s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 62% (4.2 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:38:41.664    9,47s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 95% (6.5 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:38:42.373   10,18s journal phase: verified
+19:38:44.251   12,06s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:38:48.966   16,78s UI: ERR Exception calling "FromHandle" with "1" argument(s): "Unrecognized error."
+19:38:49.400   17,21s journal phase: waitingforexit
+19:38:50.059   17,87s journal phase: installing
+19:38:51.010   18,82s LICENSE replaced by an unknown file and the application image locked, mid-swap
+19:38:52.945   20,76s journal phase: rollingback
+19:49:10.310    0,01s click Update
+19:49:12.158    1,87s clicked (mouse)
+19:49:12.281    1,99s journal phase: downloading
+19:49:14.262    3,97s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 25% (1.8 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:49:17.102    6,81s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 62% (4.2 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:49:19.893    9,60s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 97% (6.6 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:49:20.592   10,30s journal phase: verified
+19:49:22.695   12,40s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:49:26.145   15,85s journal phase: waitingforexit
+19:49:28.593   18,30s journal phase: installing
+19:49:29.372   19,08s LICENSE replaced by an unknown file and the application image locked, mid-swap
+19:49:31.470   21,18s journal phase: rollingback
+20:03:30.369    0,01s click Update
+20:03:32.205    1,85s clicked (mouse)
+20:03:32.301    1,95s journal phase: downloading
+20:03:34.571    4,22s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 29% (2.0 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:03:37.665    7,31s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 68% (4.7 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:03:40.632   10,28s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:03:41.406   11,05s journal phase: waitingforexit
+20:03:42.488   12,14s journal phase: installing
+20:03:43.632   13,28s journal phase: installed
+20:03:44.673   14,32s new version 33692 killed before its health report
+20:03:45.168   14,82s journal phase: rolledback
+20:03:45.808   15,46s finished (rolledback)
+20:16:17.278    0,01s click Update
+20:16:19.453    2,19s clicked (mouse)
+20:16:19.570    2,31s journal phase: downloading
+20:16:21.894    4,64s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 30% (2.1 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press "Update".
+20:16:24.879    7,62s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 67% (4.6 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press "Update".
+20:16:27.625   10,37s UI: Updates | Distribution: GitHub Portable | Preparing the installation: | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press "Update".
+20:16:28.396   11,14s journal phase: verified
+20:16:31.102   13,84s journal phase: installed
+20:16:36.917   19,66s journal phase: healthy
+20:16:37.431   20,17s finished (healthy/closed)
+20:25:49.721    0,01s click Update
+20:25:51.512    1,81s clicked (mouse)
+20:25:51.614    1,91s journal phase: downloading
+20:25:53.582    3,88s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 25% (1.8 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:25:56.381    6,68s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 61% (4.2 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:25:59.110    9,40s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 95% (6.5 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:25:59.892   10,19s journal phase: verified
+20:26:02.026   12,32s journal phase: installed
+20:26:08.725   19,02s journal phase: healthy
+20:26:09.356   19,65s finished (healthy/closed)
+20:26:37.742    0,01s click Update
+20:26:39.563    1,84s clicked (mouse)
+20:26:39.696    1,98s journal phase: downloading
+20:26:41.753    4,03s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 26% (1.8 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:26:44.534    6,81s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 62% (4.2 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:26:47.362    9,64s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 98% (6.7 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:26:48.107   10,39s journal phase: verified
+20:26:50.408   12,69s journal phase: installed
+20:26:56.487   18,77s journal phase: healthy
+20:26:56.999   19,28s finished (healthy/closed)
+20:27:24.947    0,01s click Update
+20:27:26.773    1,85s clicked (mouse)
+20:27:26.888    1,96s journal phase: downloading
+20:27:28.943    4,01s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 26% (1.8 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:27:31.751    6,82s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 62% (4.2 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:27:34.487    9,56s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 97% (6.6 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:27:35.189   10,26s journal phase: verified
+20:27:37.170   12,24s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:27:40.081   15,15s UI: Updates | Distribution: GitHub Portable | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:27:40.874   15,95s journal phase: waitingforexit
+20:27:41.282   16,35s helper 19708 killed at phase waitingforexit
+20:29:05.368    0,01s click Update
+20:29:07.146    1,79s clicked (mouse)
+20:29:07.266    1,91s journal phase: downloading
+20:29:09.411    4,06s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 27% (1.9 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:29:12.314    6,96s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 65% (4.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:29:15.114    9,76s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:29:15.886   10,53s journal phase: verified
+20:29:21.085   15,73s UI: Updates | Distribution: GitHub Portable | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:29:21.837   16,49s journal phase: waitingforexit
+20:29:22.604   17,25s journal phase: installing
+20:29:23.464   18,11s helper killed with a MIXED pair on disk (bridge=absent app=46ceb018)
+20:30:40.754    0,01s click Update
+20:30:42.580    1,85s clicked (mouse)
+20:30:42.698    1,97s journal phase: downloading
+20:30:44.662    3,93s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 25% (1.8 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:30:47.423    6,69s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 60% (4.1 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:30:50.162    9,43s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 95% (6.5 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:30:50.881   10,15s journal phase: verified
+20:30:52.890   12,16s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:30:56.174   15,44s journal phase: waitingforexit
+20:30:57.789   17,06s journal phase: installing
+20:31:01.926   21,19s journal phase: installed
+20:31:02.212   21,48s helper 8704 killed at phase installed
+20:32:11.207    0,01s click Update
+20:32:13.283    2,10s clicked (mouse)
+20:32:13.422    2,24s journal phase: downloading
+20:32:16.025    4,84s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 33% (2.3 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:32:19.145    7,96s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 73% (5.0 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:32:22.339   11,15s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:32:23.131   11,95s journal phase: waitingforexit
+20:32:23.951   12,77s journal phase: installing
+20:32:24.702   13,52s journal phase: installed
+20:32:31.044   19,86s journal phase: healthy
+20:32:31.568   20,38s finished (healthy/closed)
+20:32:59.433    0,01s click Update
+20:33:01.333    1,92s clicked (mouse)
+20:33:01.427    2,01s journal phase: downloading
+20:33:03.635    4,22s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 28% (1.9 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:33:06.677    7,26s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 66% (4.6 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:33:09.665   10,25s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:33:10.461   11,05s journal phase: waitingforexit
+20:33:11.570   12,15s journal phase: installing
+20:33:12.653   13,24s journal phase: installed
+20:33:13.618   14,20s new version 15256 killed before its health report
+20:33:14.118   14,70s journal phase: rolledback
+20:33:14.761   15,35s finished (rolledback)
+20:33:54.812    0,01s click Update
+20:33:56.617    1,82s clicked (mouse)
+20:33:56.752    1,96s journal phase: failed
+20:33:57.435    2,64s finished (failed)
+20:34:36.548    0,01s click Update
+20:34:38.327    1,80s clicked (mouse)
+20:34:38.390    1,86s application 30956: UI thread frozen (the process cannot exit)
+20:34:38.491    1,96s journal phase: downloading
+20:34:46.643   10,11s while held: helpers=0 phase=verified
+20:34:47.029   10,50s journal phase: verified
+20:34:47.663   11,14s journal phase: waitingforexit
+20:34:47.814   11,29s the staged new application was REPLACED by other bytes while the application was held
+20:34:50.866   14,34s application UI thread resumed
+20:34:51.289   14,76s journal phase: rolledback
+20:34:51.808   15,28s finished (rolledback)
+20:35:22.214    0,01s click Update
+20:35:24.002    1,81s clicked (mouse)
+20:35:24.099    1,91s journal phase: downloading
+20:35:26.190    4,00s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 26% (1.8 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:35:28.982    6,79s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 62% (4.2 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:35:31.777    9,58s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 98% (6.7 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:35:32.495   10,30s journal phase: failed
+20:35:33.026   10,83s finished (failed)
+20:36:00.952    0,01s click Update
+20:36:02.842    1,91s clicked (mouse)
+20:36:02.939    2,00s journal phase: downloading
+20:36:05.013    4,08s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 26% (1.8 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:36:07.840    6,91s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 62% (4.2 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:36:10.633    9,70s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 98% (6.7 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:36:11.349   10,42s journal phase: failed
+20:36:11.885   10,95s finished (failed)
+20:36:58.050    0,01s click Update
+20:37:00.008    1,98s clicked (mouse)
+20:37:00.124    2,10s journal phase: downloading
+20:37:02.166    4,14s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 26% (1.8 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:37:05.145    7,12s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 64% (4.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:37:08.551   10,53s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:37:09.315   11,29s journal phase: verified
+20:37:10.535   12,51s UI: Updates | Distribution: GitHub Portable | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:37:11.199   13,17s journal phase: installed
+20:37:17.377   19,35s journal phase: healthy
+20:37:18.215   20,19s finished (healthy/closed)
+20:41:58.569    0,01s click Update
+20:42:00.409    1,86s clicked (mouse)
+20:42:00.445    1,90s journal phase: downloading
+20:42:02.450    3,90s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 24% (1.7 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:42:05.226    6,68s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 60% (4.1 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:42:07.977    9,43s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 95% (6.5 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:42:08.701   10,15s journal phase: failed
+20:42:09.227   10,68s finished (failed)
+20:42:36.621    0,01s click Update
+20:42:38.390    1,79s clicked (mouse)
+20:42:38.483    1,88s journal phase: downloading
+20:42:40.434    3,83s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 24% (1.7 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:42:43.235    6,63s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 60% (4.1 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:42:46.002    9,40s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 95% (6.5 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:42:46.717   10,11s journal phase: verified
+20:42:48.815   12,21s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:42:53.978   17,37s journal phase: installing
+20:42:55.192   18,59s LICENSE replaced by an unknown file and the application image locked, mid-swap
+20:42:57.320   20,72s journal phase: rollingback
+20:44:53.630    0,01s click Update
+20:44:55.478    1,86s clicked (mouse)
+20:44:55.571    1,96s journal phase: downloading
+20:45:00.007    6,38s clicked Cancel (mouse)
+20:45:02.037    8,42s UI: Updates | Distribution: GitHub Portable | Update | Open release | A new version is available: v0.5.0 > v0.5.1 | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:45:02.803    9,19s journal phase: 
+10:36:32.719    0,00s click Update
+10:36:33.585    0,87s clicked (mouse)
+10:36:33.606    0,90s journal phase: downloading
+10:36:34.645    1,93s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 12% (0.9 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:36:36.218    3,51s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 32% (2.2 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:36:37.833    5,12s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 54% (3.7 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:36:39.405    6,69s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 74% (5.1 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:36:40.905    8,19s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 93% (6.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:36:41.564    8,85s journal phase: verified
+10:36:42.490    9,78s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:37:06.245   33,53s UI: Updates | Distribution: GitHub Portable | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:37:06.596   33,88s journal phase: waitingforexit
+10:37:10.442   37,73s journal phase: installing
+10:37:34.114   61,40s journal phase: installed
+10:37:44.104   71,39s journal phase: healthy
+10:37:44.645   71,93s finished (healthy/closed)
+10:38:29.731    0,00s click Update
+10:38:30.718    1,00s clicked (mouse)
+10:38:30.734    1,01s journal phase: downloading
+10:38:31.916    2,19s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 14% (1.0 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:38:33.597    3,87s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 35% (2.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:38:35.289    5,57s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 57% (3.9 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:38:37.104    7,38s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 80% (5.5 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:38:38.859    9,14s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:38:39.597    9,87s journal phase: verified
+10:39:04.377   34,65s journal phase: waitingforexit
+10:39:07.139   37,42s journal phase: installing
+10:39:31.667   61,94s journal phase: installed
+10:39:41.643   71,92s journal phase: healthy
+10:39:42.140   72,42s finished (healthy/closed)
+10:40:04.411    0,00s click Update
+10:40:05.363    0,96s clicked (mouse)
+10:40:05.377    0,97s journal phase: downloading
+10:40:06.499    2,10s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 13% (0.9 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:40:08.223    3,82s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 35% (2.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:40:10.021    5,62s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 58% (4.0 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:40:11.792    7,39s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 81% (5.6 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:40:13.670    9,27s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:40:14.385    9,98s journal phase: verified
+10:40:38.644   34,24s journal phase: waitingforexit
+10:40:42.512   38,11s journal phase: installing
+10:41:06.522   62,12s journal phase: installed
+10:41:15.598   71,20s journal phase: healthy
+10:41:16.086   71,68s finished (healthy/closed)
+10:41:37.813    0,00s click Update
+10:41:38.657    0,85s clicked (mouse)
+10:41:38.679    0,87s journal phase: downloading
+10:41:39.765    1,96s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 13% (0.9 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:41:41.439    3,63s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 34% (2.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:41:43.110    5,30s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 55% (3.8 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:41:44.771    6,96s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 77% (5.3 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:41:46.402    8,60s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 98% (6.7 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:41:47.107    9,30s journal phase: verified
+10:41:48.070   10,26s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:42:11.685   33,88s UI: Updates | Distribution: GitHub Portable | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:42:12.095   34,29s journal phase: waitingforexit
+10:42:15.569   37,76s journal phase: installing
+10:42:39.720   61,91s journal phase: installed
+10:42:49.189   71,38s journal phase: healthy
+10:42:49.738   71,93s finished (healthy/closed)
+10:55:42.750    0,01s click Update
+10:55:44.725    1,99s clicked (mouse)
+10:55:44.866    2,13s journal phase: downloading
+10:55:47.490    4,76s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 33% (2.3 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:55:50.282    7,55s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 69% (4.8 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:55:53.258   10,53s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:55:54.045   11,31s journal phase: waitingforexit
+10:55:55.526   12,79s journal phase: installed
+10:56:01.459   18,73s journal phase: healthy
+10:56:02.070   19,34s finished (healthy/closed)
+10:56:32.842    0,00s click Update
+10:56:33.862    1,03s clicked (mouse)
+10:56:33.878    1,04s journal phase: downloading
+10:56:35.005    2,17s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 13% (0.9 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:56:36.784    3,95s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 36% (2.5 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:56:38.761    5,93s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 61% (4.2 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:56:40.503    7,67s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 84% (5.8 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:56:42.282    9,45s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:56:43.004   10,17s journal phase: waitingforexit
+10:56:43.731   10,90s journal phase: installed
+10:56:49.998   17,16s journal phase: healthy
+10:56:50.584   17,75s finished (healthy/closed)
+10:57:17.684    0,00s click Update
+10:57:18.554    0,88s clicked (mouse)
+10:57:18.568    0,89s journal phase: downloading
+10:57:19.588    1,91s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 12% (0.9 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:57:21.400    3,72s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 35% (2.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:57:23.143    5,47s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 57% (3.9 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:57:24.878    7,20s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 79% (5.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:57:26.693    9,02s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+10:57:27.416    9,74s journal phase: waitingforexit
+10:57:28.053   10,38s journal phase: installed
+10:57:33.773   16,10s journal phase: healthy
+10:57:34.318   16,64s finished (healthy/closed)
+11:47:26.220    0,01s click Update
+11:47:27.887    1,69s clicked (mouse)
+11:47:27.988    1,79s journal phase: downloading
+11:47:29.979    3,78s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 20% (1.7 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:47:32.757    6,56s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 48% (4.1 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:47:35.425    9,23s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 76% (6.4 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:47:38.131   11,93s UI: Updates | Distribution: GitHub Installer | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:47:38.911   12,71s journal phase: waitingforexit
+11:47:39.677   13,48s journal phase: installing
+11:47:41.267   15,07s Inno Setup window visible
+11:47:43.923   17,72s journal phase: installed
+11:47:49.557   23,36s journal phase: healthy
+11:47:50.066   23,87s finished (healthy/closed)
+11:48:21.433    0,01s click Update
+11:48:23.073    1,67s clicked (mouse)
+11:48:23.157    1,75s journal phase: downloading
+11:48:25.036    3,63s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 18% (1.6 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:48:27.854    6,45s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 47% (3.9 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:48:30.593    9,19s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 76% (6.4 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:48:33.204   11,80s UI: Updates | Distribution: GitHub Installer | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:48:33.944   12,54s journal phase: waitingforexit
+11:48:34.713   13,31s journal phase: installing
+11:48:36.122   14,72s Inno Setup window visible
+11:48:42.521   21,12s journal phase: rolledback
+11:48:43.029   21,62s finished (rolledback)
+11:49:15.604    0,01s click Update
+11:49:17.339    1,76s clicked (mouse)
+11:49:17.370    1,79s journal phase: downloading
+11:49:19.366    3,78s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 19% (1.6 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:49:22.210    6,63s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 48% (4.1 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:49:24.912    9,33s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 76% (6.4 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:49:27.498   11,91s UI: Updates | Distribution: GitHub Installer | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:49:28.287   12,70s journal phase: waitingforexit
+11:49:28.947   13,36s journal phase: installing
+11:49:30.328   14,74s Inno Setup window visible
+11:49:31.070   15,49s Setup reached the file installation stage (log); process tree frozen and killed
+11:49:31.797   16,21s journal phase: rolledback
+11:49:32.385   16,80s finished (rolledback)
+11:50:07.312    0,01s click Update
+11:50:09.080    1,79s clicked (mouse)
+11:50:09.122    1,83s journal phase: downloading
+11:50:11.001    3,71s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 17% (1.4 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:50:13.688    6,40s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 46% (3.9 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:50:16.397    9,10s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 73% (6.1 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:50:19.022   11,73s UI: Updates | Distribution: GitHub Installer | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:50:19.779   12,49s journal phase: waitingforexit
+11:50:21.168   13,88s journal phase: installing
+11:50:22.684   15,39s Inno Setup window visible
+11:50:23.264   15,97s helper 14796 killed while Setup ran
+11:51:45.819    0,01s click Update
+11:51:47.498    1,71s clicked (mouse)
+11:51:47.598    1,81s journal phase: downloading
+11:51:49.692    3,90s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 20% (1.7 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:51:52.581    6,79s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 50% (4.2 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:51:55.399    9,61s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 80% (6.8 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:51:58.203   12,41s UI: Updates | Distribution: GitHub Installer | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:51:58.948   13,16s journal phase: installing
+11:52:01.021   15,23s Inno Setup window visible
+11:52:04.299   18,51s journal phase: installed
+11:52:05.219   19,43s new version 26480 killed before its health report
+11:52:05.712   19,92s journal phase: rollingback
+11:52:06.436   20,65s journal phase: rolledback
+11:52:07.009   21,22s finished (rolledback)
+11:52:39.744    0,01s click Update
+11:52:41.449    1,73s clicked (mouse)
+11:52:41.486    1,76s journal phase: downloading
+11:52:43.486    3,76s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 19% (1.6 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:52:46.377    6,65s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 49% (4.1 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:52:49.286    9,56s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 79% (6.6 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:52:52.179   12,46s UI: Updates | Distribution: GitHub Installer | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+11:52:52.941   13,22s journal phase: waitingforexit
+11:52:53.235   13,51s helper 29684 suspended (hang)
+11:52:53.651   13,93s journal phase: installing
+11:52:54.404   14,68s Inno Setup window visible
+11:53:55.944    0,01s click Update
+11:53:57.601    1,68s clicked (mouse)
+11:53:57.669    1,75s application 17568: UI thread frozen (the process cannot exit)
+11:53:57.708    1,79s journal phase: downloading
+11:54:06.339   10,42s while held: helpers=0 phase=downloading
+11:54:07.450   11,53s journal phase: verified
+11:54:08.679   12,76s journal phase: waitingforexit
+11:54:15.941   20,02s while held: helpers=1 phase=waitingforexit
+11:54:25.990   30,07s while held: helpers=1 phase=waitingforexit
+11:54:35.933   40,02s while held: helpers=1 phase=waitingforexit
+11:54:45.951   50,04s while held: helpers=1 phase=waitingforexit
+11:54:55.858   59,94s while held: helpers=1 phase=waitingforexit
+11:55:05.695   69,78s while held: helpers=1 phase=waitingforexit
+11:55:09.304   73,39s journal phase: failed
+11:55:16.145   80,23s while held: helpers=0 phase=failed
+11:55:16.157   80,24s application UI thread resumed
+11:55:16.380   80,46s finished (failed)
+18:15:58.588    0,00s click Update
+18:15:59.328    0,75s clicked (mouse)
+18:15:59.370    0,79s journal phase: downloading
+18:16:00.278    1,70s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 11% (0.8 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:16:01.889    3,31s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 32% (2.2 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:16:03.486    4,91s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 52% (3.6 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:16:05.159    6,58s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 73% (5.0 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:16:06.737    8,16s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 93% (6.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:16:07.459    8,88s journal phase: verified
+18:16:08.370    9,79s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:16:12.771   14,19s journal phase: waitingforexit
+18:16:13.079   14,50s helper 16076 killed at phase waitingforexit
+18:16:13.740   15,16s journal phase: installing
+18:27:30.490    0,00s click Update
+18:27:31.301    0,82s clicked (mouse)
+18:27:31.312    0,83s journal phase: downloading
+18:27:32.206    1,72s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 10% (0.7 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:27:33.789    3,30s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 31% (2.1 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:27:35.399    4,91s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 51% (3.5 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:27:36.970    6,48s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 71% (4.9 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:27:38.660    8,17s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 93% (6.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:27:39.380    8,89s journal phase: verified
+18:27:40.230    9,74s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:27:44.100   13,61s UI: Updates | Distribution: GitHub Portable | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:27:44.487   14,00s journal phase: waitingforexit
+18:27:45.157   14,67s journal phase: installing
+18:27:46.338   15,85s helper killed with a MIXED pair on disk (bridge=absent app=f310755c)
+18:29:06.901    0,00s click Update
+18:29:07.629    0,74s clicked (mouse)
+18:29:07.642    0,75s journal phase: downloading
+18:29:08.508    1,62s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 10% (0.7 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:29:10.090    3,20s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 31% (2.1 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:29:11.674    4,78s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 51% (3.5 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:29:13.225    6,33s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 70% (4.8 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:29:14.921    8,03s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 92% (6.3 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:29:15.613    8,72s journal phase: verified
+18:29:16.467    9,57s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:29:20.307   13,41s UI: Updates | Distribution: GitHub Portable | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:29:20.695   13,80s journal phase: waitingforexit
+18:29:21.285   14,39s journal phase: installing
+18:29:25.856   18,96s journal phase: installed
+18:29:26.136   19,24s helper 7396 killed at phase installed
+18:30:20.464    0,00s click Update
+18:30:21.193    0,73s clicked (mouse)
+18:30:21.204    0,75s journal phase: downloading
+18:30:22.484    2,03s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 15% (1.1 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:30:24.295    3,84s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 39% (2.7 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:30:26.109    5,65s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 62% (4.2 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:30:27.901    7,44s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 85% (5.8 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:30:29.798    9,34s UI: Updates | Distribution: GitHub Portable | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+18:30:30.459   10,00s journal phase: installing
+18:30:31.335   10,88s journal phase: installed
+18:30:32.071   11,61s new version 18104 killed before its health report
+18:30:32.471   12,01s journal phase: rolledback
+18:30:32.935   12,48s finished (rolledback)
+18:36:06.380    0,00s click Update
+18:36:07.139    0,77s clicked (mouse)
+18:36:07.162    0,79s application 36164: UI thread frozen (the process cannot exit)
+18:36:07.172    0,81s journal phase: downloading
+18:36:15.153    8,79s journal phase: verified
+18:36:16.269    9,90s while held: helpers=0 phase=verified
+18:36:17.884   11,52s journal phase: waitingforexit
+18:36:17.934   11,57s release key revoked while journal was WaitingForExit and AUM was held open
+18:36:26.256   19,89s while held: helpers=1 phase=waitingforexit
+18:36:36.291   29,92s while held: helpers=1 phase=waitingforexit
+18:36:37.602   31,24s application UI thread resumed
+18:36:37.953   31,59s journal phase: installing
+18:36:40.593   34,23s journal phase: installed
+18:36:46.403   40,04s journal phase: healthy
+18:36:46.861   40,49s finished (healthy/closed)
+18:49:59.094    0,00s click Update
+18:49:59.969    0,88s clicked (mouse)
+18:50:00.003    0,91s application 19792: UI thread frozen (the process cannot exit)
+18:50:00.061    0,97s journal phase: downloading
+18:50:08.029    8,94s journal phase: verified
+18:50:09.250   10,16s while held: helpers=0 phase=verified
+18:50:11.006   11,92s journal phase: waitingforexit
+19:00:28.362    0,01s click Update
+19:00:30.228    1,88s clicked (mouse)
+19:00:30.323    1,98s application 17228: UI thread frozen (the process cannot exit)
+19:00:30.362    2,02s journal phase: downloading
+19:00:38.530   10,19s while held: helpers=0 phase=verified
+19:00:38.972   10,63s journal phase: verified
+19:00:41.820   13,48s journal phase: waitingforexit
+19:00:41.963   13,62s release key revoked while journal was WaitingForExit and AUM was held open
+19:00:48.541   20,20s while held: helpers=1 phase=waitingforexit
+19:00:58.290   29,95s while held: helpers=1 phase=waitingforexit
+19:01:00.616   32,27s application UI thread resumed
+19:01:01.132   32,79s journal phase: failed
+19:01:01.718   33,37s finished (failed)
+19:03:15.890    0,01s click Update
+19:03:17.785    1,92s clicked (mouse)
+19:03:17.853    1,99s application 4152: UI thread frozen (the process cannot exit)
+19:03:17.888    2,02s journal phase: downloading
+19:03:26.071   10,20s while held: helpers=0 phase=verified
+19:03:26.524   10,66s journal phase: verified
+19:03:29.365   13,50s journal phase: waitingforexit
+19:03:29.514   13,65s release key revoked while journal was WaitingForExit and AUM was held open
+19:03:36.284   20,42s while held: helpers=1 phase=waitingforexit
+19:03:45.651   29,78s while held: helpers=1 phase=waitingforexit
+19:03:47.939   32,07s application UI thread resumed
+19:03:48.424   32,56s journal phase: failed
+19:03:49.013   33,15s finished (failed)
+19:06:29.355    0,01s click Update
+19:06:31.175    1,84s clicked (mouse)
+19:06:31.233    1,90s application 11552: UI thread frozen (the process cannot exit)
+19:06:31.277    1,94s journal phase: downloading
+19:06:39.469   10,13s while held: helpers=0 phase=verified
+19:06:39.920   10,58s journal phase: verified
+19:06:42.825   13,49s journal phase: waitingforexit
+19:06:43.019   13,68s release key revoked while journal was WaitingForExit and AUM was held open
+19:06:49.879   20,54s while held: helpers=1 phase=waitingforexit
+19:06:59.247   29,91s while held: helpers=1 phase=waitingforexit
+19:07:01.816   32,48s application UI thread resumed
+19:07:02.318   32,98s journal phase: failed
+19:07:02.907   33,57s finished (failed)
+19:08:01.037    0,01s click Update
+19:08:03.313    2,30s clicked (mouse)
+19:08:03.425    2,41s journal phase: downloading
+19:08:05.926    4,91s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 32% (2.2 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:08:09.195    8,18s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 74% (5.1 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:08:12.265   11,25s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:08:13.091   12,08s journal phase: verified
+19:08:18.493   17,48s journal phase: installing
+19:08:20.432   19,42s release key revoked in Installing; helper killed after a live/backup pair was split
+19:09:42.439    0,01s click Update
+19:09:44.484    2,06s clicked (mouse)
+19:09:44.588    2,17s journal phase: downloading
+19:09:46.895    4,47s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 29% (2.0 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:09:49.977    7,55s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 68% (4.7 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:09:53.038   10,62s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:09:53.849   11,43s journal phase: verified
+19:09:58.479   16,06s UI: ERR Exception calling "FromHandle" with "1" argument(s): "Unrecognized error."
+19:09:58.904   16,48s journal phase: waitingforexit
+19:09:59.703   17,28s journal phase: installing
+19:10:01.027   18,60s helper killed in Installing after a split live/backup pair
+19:11:21.138    0,01s click Update
+19:11:23.021    1,90s clicked (mouse)
+19:11:23.118    2,00s journal phase: downloading
+19:11:25.324    4,20s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 28% (1.9 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:11:28.260    7,14s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 65% (4.5 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:11:31.149   10,03s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:11:31.941   10,82s journal phase: verified
+19:11:36.694   15,57s UI: Updates | Distribution: GitHub Portable | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:11:37.493   16,37s journal phase: waitingforexit
+19:11:38.317   17,20s journal phase: installing
+19:11:39.531   18,41s helper killed at Installing before the missing sidecar case
+19:13:06.977    0,01s click Update
+19:13:08.943    1,98s clicked (mouse)
+19:13:09.035    2,08s journal phase: downloading
+19:13:11.246    4,29s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 28% (1.9 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:13:14.131    7,17s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 64% (4.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:13:16.989   10,03s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:13:17.812   10,85s journal phase: verified
+19:13:22.516   15,56s UI: Updates | Distribution: GitHub Portable | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:13:23.267   16,31s journal phase: waitingforexit
+19:13:24.130   17,17s journal phase: installing
+19:13:25.245   18,29s helper killed at Installing before the corrupt sidecar case
+19:31:51.988    0,01s click Update
+19:31:53.999    2,03s clicked (mouse)
+19:31:54.121    2,15s journal phase: downloading
+19:31:56.363    4,39s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 29% (2.0 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:31:59.280    7,31s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 65% (4.5 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:32:02.180   10,21s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+19:32:03.013   11,04s journal phase: waitingforexit
+19:32:04.595   12,63s journal phase: installed
+19:32:11.451   19,48s journal phase: healthy
+19:32:12.057   20,09s finished (healthy/closed)
+19:33:12.419    0,01s click Update
+19:33:14.418    2,02s clicked (mouse)
+19:33:14.500    2,11s application 29516: UI thread frozen (the process cannot exit)
+19:33:14.601    2,21s journal phase: downloading
+19:33:22.359    9,97s while held: helpers=0 phase=verified
+19:33:22.772   10,38s journal phase: verified
+19:33:23.474   11,08s journal phase: waitingforexit
+19:33:23.625   11,23s the staged new application was REPLACED by other bytes while the application was held
+19:33:27.098   14,70s application UI thread resumed
+19:33:27.602   15,21s journal phase: installing
+19:33:28.379   15,98s journal phase: rolledback
+19:33:29.134   16,74s finished (rolledback)
+20:01:23.822    0,00s click Update
+20:01:24.706    0,89s clicked (mouse)
+20:01:24.754    0,94s journal phase: downloading
+20:01:25.650    1,83s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 10% (0.7 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:01:27.216    3,40s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 31% (2.1 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:01:28.736    4,92s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 50% (3.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:01:30.227    6,41s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 69% (4.8 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:01:31.976    8,16s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 91% (6.2 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:01:32.661    8,85s journal phase: failed
+20:01:33.113    9,30s finished (failed)
+20:02:37.501    0,00s click Update
+20:02:38.387    0,89s clicked (mouse)
+20:02:38.400    0,91s journal phase: downloading
+20:02:39.312    1,82s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 10% (0.7 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:02:40.854    3,36s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 31% (2.1 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:02:42.405    4,91s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 50% (3.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:02:43.948    6,45s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 70% (4.8 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:02:45.495    8,00s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 89% (6.1 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:02:47.100    9,61s UI: Updates | Distribution: GitHub Portable | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:02:47.472    9,98s journal phase: installing
+20:02:48.050   10,56s journal phase: installed
+20:02:53.764   16,27s journal phase: healthy
+20:02:54.230   16,74s finished (healthy/closed)
+20:04:39.246    0,00s click Update
+20:04:40.111    0,87s clicked (mouse)
+20:04:40.121    0,88s journal phase: downloading
+20:04:41.090    1,85s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 11% (0.8 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:04:42.642    3,40s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 32% (2.2 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:04:44.241    5,00s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 52% (3.6 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:04:45.820    6,58s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 72% (4.9 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:04:47.470    8,23s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 93% (6.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:04:48.141    8,90s journal phase: verified
+20:04:48.986    9,75s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:05:05.801   26,56s journal phase: waitingforexit
+20:05:07.099   27,86s journal phase: installing
+20:05:23.542   44,30s journal phase: installed
+20:05:32.388   53,15s journal phase: healthy
+20:05:32.856   53,62s finished (healthy/closed)
+20:08:36.452    0,00s click Update
+20:08:37.330    0,88s clicked (mouse)
+20:08:37.359    0,91s journal phase: downloading
+20:08:38.352    1,91s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 11% (0.8 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:08:39.892    3,45s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 32% (2.2 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:08:41.395    4,95s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 51% (3.5 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:08:42.916    6,47s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 70% (4.8 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:08:44.465    8,02s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 90% (6.2 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:08:46.014    9,57s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:08:46.421    9,98s journal phase: verified
+20:09:02.915   26,47s journal phase: waitingforexit
+20:09:04.857   28,41s journal phase: installing
+20:09:20.734   44,29s journal phase: installed
+20:09:30.218   53,77s journal phase: healthy
+20:09:30.692   54,25s finished (healthy/closed)
+20:10:25.668    0,00s click Update
+20:10:26.545    0,88s clicked (mouse)
+20:10:26.556    0,89s journal phase: downloading
+20:10:27.457    1,79s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 10% (0.7 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:10:29.020    3,36s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 31% (2.1 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:10:30.573    4,91s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 50% (3.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:10:32.117    6,45s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 70% (4.8 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:10:33.677    8,01s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 89% (6.1 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:10:35.220    9,56s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:10:35.566    9,90s journal phase: verified
+20:10:52.197   26,53s journal phase: waitingforexit
+20:10:54.129   28,47s journal phase: installing
+20:11:10.216   44,55s journal phase: installed
+20:11:19.383   53,72s journal phase: healthy
+20:11:19.853   54,19s finished (healthy/closed)
+20:12:18.857    0,00s click Update
+20:12:19.786    0,93s clicked (mouse)
+20:12:19.797    0,95s journal phase: downloading
+20:12:20.706    1,85s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 10% (0.7 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:12:22.384    3,53s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 32% (2.2 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:12:23.927    5,08s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 52% (3.6 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:12:25.579    6,73s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 73% (5.0 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:12:27.171    8,32s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 93% (6.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:12:27.857    9,01s journal phase: verified
+20:12:28.728    9,88s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:12:44.429   25,58s journal phase: waitingforexit
+20:12:46.972   28,12s journal phase: installing
+20:13:03.534   44,68s journal phase: installed
+20:13:12.375   53,52s journal phase: healthy
+20:13:12.849   53,99s finished (healthy/closed)
+20:14:40.123    0,00s click Update
+20:14:41.011    0,89s clicked (mouse)
+20:14:41.028    0,91s journal phase: downloading
+20:14:41.911    1,79s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 10% (0.7 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:14:43.495    3,38s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 31% (2.1 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:14:45.072    4,95s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 51% (3.5 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:14:46.624    6,50s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 70% (4.8 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:14:48.413    8,29s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 93% (6.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:14:49.104    8,98s journal phase: verified
+20:14:50.059    9,94s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:15:05.627   25,51s UI: Updates | Distribution: GitHub Portable | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:15:05.999   25,88s journal phase: waitingforexit
+20:15:08.521   28,40s journal phase: installing
+20:15:24.587   44,47s journal phase: installed
+20:15:33.336   53,22s journal phase: healthy
+20:15:33.821   53,70s finished (healthy/closed)
+20:16:09.265    0,00s click Update
+20:16:10.194    0,94s clicked (mouse)
+20:16:10.210    0,95s journal phase: downloading
+20:16:11.263    2,00s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 12% (0.9 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:16:12.955    3,70s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 34% (2.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:16:14.482    5,22s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 53% (3.6 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:16:16.019    6,76s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 73% (5.0 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:16:17.712    8,45s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 95% (6.5 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:16:18.387    9,13s journal phase: verified
+20:16:19.299   10,04s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:16:35.019   25,76s journal phase: waitingforexit
+20:16:37.538   28,28s journal phase: installing
+20:16:53.806   44,55s journal phase: installed
+20:17:02.503   53,24s journal phase: healthy
+20:17:02.975   53,72s finished (healthy/closed)
+20:17:31.522    0,00s click Update
+20:17:32.445    0,93s clicked (mouse)
+20:17:32.455    0,94s journal phase: downloading
+20:17:33.338    1,82s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 10% (0.7 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:17:34.937    3,42s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 31% (2.1 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:17:36.562    5,05s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 52% (3.6 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:17:38.165    6,65s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 72% (4.9 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:17:39.769    8,25s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 92% (6.3 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:17:40.466    8,95s journal phase: verified
+20:17:41.389    9,87s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:17:57.784   26,27s journal phase: waitingforexit
+20:17:59.742   28,23s journal phase: installing
+20:18:16.064   44,55s journal phase: installed
+20:18:25.081   53,56s journal phase: healthy
+20:18:25.576   54,06s finished (healthy/closed)
+20:19:21.199    0,00s click Update
+20:19:22.142    0,95s clicked (mouse)
+20:19:22.155    0,96s journal phase: downloading
+20:19:23.189    1,99s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 12% (0.9 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:19:24.964    3,77s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 35% (2.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:19:26.768    5,57s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 58% (4.0 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:19:28.377    7,18s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 78% (5.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:19:30.033    8,84s UI: Updates | Distribution: GitHub Portable | Verifying the package… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:19:30.729    9,54s journal phase: verified
+20:19:31.671   10,48s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:19:46.793   25,60s journal phase: waitingforexit
+20:19:49.429   28,23s journal phase: installing
+20:20:05.629   44,44s journal phase: installed
+20:20:14.705   53,51s journal phase: healthy
+20:20:15.210   54,02s finished (healthy/closed)
+20:22:33.813    0,00s click Update
+20:22:34.754    0,95s clicked (mouse)
+20:22:34.785    0,98s journal phase: downloading
+20:22:35.771    1,96s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 11% (0.8 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:22:37.365    3,56s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 32% (2.2 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:22:39.029    5,22s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 53% (3.6 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:22:40.789    6,98s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 75% (5.1 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:22:42.416    8,61s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 96% (6.6 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:22:43.090    9,28s journal phase: verified
+20:22:44.011   10,21s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:23:00.157   26,35s journal phase: waitingforexit
+20:23:02.110   28,30s journal phase: installing
+20:23:18.240   44,43s journal phase: installed
+20:23:27.333   53,53s journal phase: healthy
+20:23:27.801   53,99s finished (healthy/closed)
+20:57:10.494    0,00s click Update
+20:57:11.403    0,92s clicked (mouse)
+20:57:11.434    0,95s journal phase: downloading
+20:57:12.343    1,85s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 10% (0.7 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:57:13.930    3,44s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 31% (2.1 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:57:15.523    5,04s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 52% (3.6 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:57:17.165    6,68s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 72% (4.9 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:57:18.747    8,26s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 93% (6.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:57:19.436    8,95s journal phase: verified
+20:57:20.317    9,83s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:57:36.178   25,69s UI: Updates | Distribution: GitHub Portable | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+20:57:36.558   26,07s journal phase: waitingforexit
+20:57:38.551   28,06s journal phase: installing
+20:57:55.261   44,77s journal phase: installed
+20:58:04.210   53,72s journal phase: healthy
+20:58:04.696   54,21s finished (healthy/closed)
+21:11:18.630    0,00s click Update
+21:11:19.569    0,95s clicked (mouse)
+21:11:19.602    0,98s journal phase: downloading
+21:11:20.521    1,90s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 8% (0.7 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+21:11:22.087    3,47s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 25% (2.1 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+21:11:23.588    4,97s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 41% (3.4 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+21:11:25.201    6,58s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 57% (4.8 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+21:11:26.745    8,12s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 73% (6.1 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+21:11:28.341    9,72s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 90% (7.6 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+21:11:29.598   10,98s UI: Updates | Distribution: GitHub Installer | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+21:11:29.981   11,36s journal phase: waitingforexit
+21:11:30.539   11,92s journal phase: installing
+21:11:31.183   12,56s Inno Setup window visible
+21:11:32.459   13,84s journal phase: installed
+21:11:38.066   19,45s journal phase: healthy
+21:11:38.546   19,93s finished (healthy/closed)
+21:15:03.689    0,00s click Update
+21:15:04.582    0,90s clicked (mouse)
+21:15:04.614    0,93s journal phase: downloading
+21:15:05.564    1,88s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 8% (0.7 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+21:15:07.108    3,43s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 25% (2.1 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+21:15:08.661    4,98s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 41% (3.4 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+21:15:10.183    6,50s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 57% (4.8 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+21:15:11.726    8,04s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 73% (6.1 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+21:15:13.238    9,56s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 88% (7.4 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+21:15:14.502   10,82s UI: Updates | Distribution: GitHub Installer | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+21:15:14.877   11,20s journal phase: waitingforexit
+21:15:15.472   11,79s journal phase: installing
+21:15:16.145   12,46s Inno Setup window visible
+21:15:17.458   13,78s journal phase: installed
+21:15:23.016   19,33s journal phase: healthy
+21:15:23.490   19,81s finished (healthy/closed)

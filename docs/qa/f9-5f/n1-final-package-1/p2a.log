@@ -1,0 +1,173 @@
+   using tray HWND 4721604 owned by AUMLab PID 7908
+   after the crash: phase= marker=0.5.0 apps=1 helpers=0
+   application started again
+   +  0s phase= marker=0.5.0 apps=1 helpers=0
+   +  1s phase= marker=0.5.0 apps=1 helpers=0
+   +  2s phase= marker=0.5.0 apps=1 helpers=0
+   +  3s phase= marker=0.5.0 apps=1 helpers=0
+   +  4s phase= marker=0.5.0 apps=1 helpers=0
+   +  5s phase= marker=0.5.0 apps=1 helpers=0
+   +  6s phase= marker=0.5.0 apps=1 helpers=0
+   +  7s phase= marker=0.5.0 apps=1 helpers=0
+   +  8s phase= marker=0.5.0 apps=1 helpers=0
+   +  9s phase= marker=0.5.0 apps=1 helpers=0
+   + 10s phase= marker=0.5.0 apps=1 helpers=0
+   + 11s phase= marker=0.5.0 apps=1 helpers=0
+   + 12s phase= marker=0.5.0 apps=1 helpers=0
+   + 13s phase= marker=0.5.0 apps=1 helpers=0
+   + 14s phase= marker=0.5.0 apps=1 helpers=0
+   + 15s phase= marker=0.5.0 apps=1 helpers=0
+   + 16s phase= marker=0.5.0 apps=1 helpers=0
+   + 17s phase= marker=0.5.0 apps=1 helpers=0
+   + 18s phase= marker=0.5.0 apps=1 helpers=0
+   + 19s phase= marker=0.5.0 apps=1 helpers=0
+   + 20s phase= marker=0.5.0 apps=1 helpers=0
+   + 21s phase= marker=0.5.0 apps=1 helpers=0
+   + 22s phase= marker=0.5.0 apps=1 helpers=0
+   + 23s phase= marker=0.5.0 apps=1 helpers=0
+   + 24s phase= marker=0.5.0 apps=1 helpers=0
+   + 25s phase= marker=0.5.0 apps=1 helpers=0
+   + 26s phase= marker=0.5.0 apps=1 helpers=0
+   + 27s phase= marker=0.5.0 apps=1 helpers=0
+   + 28s phase= marker=0.5.0 apps=1 helpers=0
+   + 30s phase= marker=0.5.0 apps=1 helpers=0
+   + 31s phase= marker=0.5.0 apps=1 helpers=0
+   + 32s phase= marker=0.5.0 apps=1 helpers=0
+   + 33s phase= marker=0.5.0 apps=1 helpers=0
+   + 34s phase= marker=0.5.0 apps=1 helpers=0
+   + 35s phase= marker=0.5.0 apps=1 helpers=0
+   + 36s phase= marker=0.5.0 apps=1 helpers=0
+   + 37s phase= marker=0.5.0 apps=1 helpers=0
+   + 38s phase= marker=0.5.0 apps=1 helpers=0
+   + 39s phase= marker=0.5.0 apps=1 helpers=0
+   + 40s phase= marker=0.5.0 apps=1 helpers=0
+   + 41s phase= marker=0.5.0 apps=1 helpers=0
+   + 42s phase= marker=0.5.0 apps=1 helpers=0
+   + 43s phase= marker=0.5.0 apps=1 helpers=0
+   + 44s phase= marker=0.5.0 apps=1 helpers=0
+   + 45s phase= marker=0.5.0 apps=1 helpers=0
+   + 46s phase= marker=0.5.0 apps=1 helpers=0
+   + 47s phase= marker=0.5.0 apps=1 helpers=0
+   + 49s phase= marker=0.5.0 apps=1 helpers=0
+   + 50s phase= marker=0.5.0 apps=1 helpers=0
+   + 51s phase= marker=0.5.0 apps=1 helpers=0
+   + 52s phase= marker=0.5.0 apps=1 helpers=0
+   + 53s phase= marker=0.5.0 apps=1 helpers=0
+   + 54s phase= marker=0.5.0 apps=1 helpers=0
+   + 55s phase= marker=0.5.0 apps=1 helpers=0
+   + 56s phase= marker=0.5.0 apps=1 helpers=0
+   + 57s phase= marker=0.5.0 apps=1 helpers=0
+   + 58s phase= marker=0.5.0 apps=1 helpers=0
+   + 59s phase= marker=0.5.0 apps=1 helpers=0
+   + 60s phase= marker=0.5.0 apps=1 helpers=0
+   + 61s phase= marker=0.5.0 apps=1 helpers=0
+   + 62s phase= marker=0.5.0 apps=1 helpers=0
+   + 63s phase= marker=0.5.0 apps=1 helpers=0
+   + 64s phase= marker=0.5.0 apps=1 helpers=0
+   + 65s phase= marker=0.5.0 apps=1 helpers=0
+   + 66s phase= marker=0.5.0 apps=1 helpers=0
+   + 67s phase= marker=0.5.0 apps=1 helpers=0
+   + 68s phase= marker=0.5.0 apps=1 helpers=0
+   + 69s phase= marker=0.5.0 apps=1 helpers=0
+   + 70s phase= marker=0.5.0 apps=1 helpers=0
+   + 71s phase= marker=0.5.0 apps=1 helpers=0
+   + 72s phase= marker=0.5.0 apps=1 helpers=0
+   + 73s phase= marker=0.5.0 apps=1 helpers=0
+   + 74s phase= marker=0.5.0 apps=1 helpers=0
+   + 75s phase= marker=0.5.0 apps=1 helpers=0
+   + 77s phase= marker=0.5.0 apps=1 helpers=0
+   + 78s phase= marker=0.5.0 apps=1 helpers=0
+   + 79s phase= marker=0.5.0 apps=1 helpers=0
+   + 80s phase= marker=0.5.0 apps=1 helpers=0
+   + 81s phase= marker=0.5.0 apps=1 helpers=0
+   + 82s phase= marker=0.5.0 apps=1 helpers=0
+   + 83s phase= marker=0.5.0 apps=1 helpers=0
+   + 84s phase= marker=0.5.0 apps=1 helpers=0
+   + 85s phase= marker=0.5.0 apps=1 helpers=0
+   + 86s phase= marker=0.5.0 apps=1 helpers=0
+   + 87s phase= marker=0.5.0 apps=1 helpers=0
+   + 88s phase= marker=0.5.0 apps=1 helpers=0
+   + 89s phase= marker=0.5.0 apps=1 helpers=0
+   + 90s phase= marker=0.5.0 apps=1 helpers=0
+   + 91s phase= marker=0.5.0 apps=1 helpers=0
+   + 92s phase= marker=0.5.0 apps=1 helpers=0
+   + 93s phase= marker=0.5.0 apps=1 helpers=0
+   + 94s phase= marker=0.5.0 apps=1 helpers=0
+   + 95s phase= marker=0.5.0 apps=1 helpers=0
+   + 96s phase= marker=0.5.0 apps=1 helpers=0
+   + 97s phase= marker=0.5.0 apps=1 helpers=0
+   + 98s phase= marker=0.5.0 apps=1 helpers=0
+   + 99s phase= marker=0.5.0 apps=1 helpers=0
+   +100s phase= marker=0.5.0 apps=1 helpers=0
+   +101s phase= marker=0.5.0 apps=1 helpers=0
+   +102s phase= marker=0.5.0 apps=1 helpers=0
+   +103s phase= marker=0.5.0 apps=1 helpers=0
+   +104s phase= marker=0.5.0 apps=1 helpers=0
+   +105s phase= marker=0.5.0 apps=1 helpers=0
+   +106s phase= marker=0.5.0 apps=1 helpers=0
+   +107s phase= marker=0.5.0 apps=1 helpers=0
+   +108s phase= marker=0.5.0 apps=1 helpers=0
+   +109s phase= marker=0.5.0 apps=1 helpers=0
+   +110s phase= marker=0.5.0 apps=1 helpers=0
+   +111s phase= marker=0.5.0 apps=1 helpers=0
+   +112s phase= marker=0.5.0 apps=1 helpers=0
+   +113s phase= marker=0.5.0 apps=1 helpers=0
+   +114s phase= marker=0.5.0 apps=1 helpers=0
+   +115s phase= marker=0.5.0 apps=1 helpers=0
+   +116s phase= marker=0.5.0 apps=1 helpers=0
+   +117s phase= marker=0.5.0 apps=1 helpers=0
+   +118s phase= marker=0.5.0 apps=1 helpers=0
+   +119s phase= marker=0.5.0 apps=1 helpers=0
+   +120s phase= marker=0.5.0 apps=1 helpers=0
+   +121s phase= marker=0.5.0 apps=1 helpers=0
+   +122s phase= marker=0.5.0 apps=1 helpers=0
+   +123s phase= marker=0.5.0 apps=1 helpers=0
+   +124s phase= marker=0.5.0 apps=1 helpers=0
+   +125s phase= marker=0.5.0 apps=1 helpers=0
+   +126s phase= marker=0.5.0 apps=1 helpers=0
+   +127s phase= marker=0.5.0 apps=1 helpers=0
+   +128s phase= marker=0.5.0 apps=1 helpers=0
+   +129s phase= marker=0.5.0 apps=1 helpers=0
+   +130s phase= marker=0.5.0 apps=1 helpers=0
+   +131s phase= marker=0.5.0 apps=1 helpers=0
+   +132s phase= marker=0.5.0 apps=1 helpers=0
+   +133s phase= marker=0.5.0 apps=1 helpers=0
+   +134s phase= marker=0.5.0 apps=1 helpers=0
+   +135s phase= marker=0.5.0 apps=1 helpers=0
+   +136s phase= marker=0.5.0 apps=1 helpers=0
+   +137s phase= marker=0.5.0 apps=1 helpers=0
+   +138s phase= marker=0.5.0 apps=1 helpers=0
+   +139s phase= marker=0.5.0 apps=1 helpers=0
+   +140s phase= marker=0.5.0 apps=1 helpers=0
+   +141s phase= marker=0.5.0 apps=1 helpers=0
+   +142s phase= marker=0.5.0 apps=1 helpers=0
+   +143s phase= marker=0.5.0 apps=1 helpers=0
+   +144s phase= marker=0.5.0 apps=1 helpers=0
+   +145s phase= marker=0.5.0 apps=1 helpers=0
+   +146s phase= marker=0.5.0 apps=1 helpers=0
+   +147s phase= marker=0.5.0 apps=1 helpers=0
+   +148s phase= marker=0.5.0 apps=1 helpers=0
+   +149s phase= marker=0.5.0 apps=1 helpers=0
+   after the restart: phase= marker=0.5.0
+    ok   the marker is of one definite version (0.5.0)
+    ok   recovered (waitingforexit) : the marker is back at 0.5.0 (got 0.5.0)
+    ok   recovered (waitingforexit) : the application is byte-identical to the old one
+    ok   recovered (waitingforexit) : every file of the folder is byte-identical to before
+    ok   recovered (waitingforexit) : the marker says 0.5.0 (got 0.5.0)
+    ok   recovered (waitingforexit) : agent-usage-monitor.exe matches the marker (size and SHA-256)
+    ok   recovered (waitingforexit) : agent-usage-monitor-claude-bridge.exe matches the marker (size and SHA-256)
+    ok   recovered (waitingforexit) : agent-usage-monitor.exe is the 0.5.0 file
+    ok   recovered (waitingforexit) : agent-usage-monitor-claude-bridge.exe is the 0.5.0 file
+    ok   recovered (waitingforexit) : LICENSE is the 0.5.0 file
+    ok   recovered (waitingforexit) : README.md is the 0.5.0 file
+    FAIL the transaction is closed (phase )
+    ok   an application is running at the end
+    ok   no helper is left running
+    ok   files of the user were not touched
+    ok   the user settings survived
+    ok   the hidden folder is gone after the next start
+    ok   the sidecar is gone
+[FAIL] P2-waitingforexit Portable: helper killed at phase 'waitingforexit', then start-up recovery - the transaction is closed (phase ) | before restart:  | final marker 0.5.0 | phase 
+
+==== RESULTS ====
+FAIL       P2-waitingforexit Portable: helper killed at phase 'waitingforexit', then start-up recovery

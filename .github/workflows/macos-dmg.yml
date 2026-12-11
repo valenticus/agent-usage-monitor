@@ -1,8 +1,7 @@
 name: macOS DMGs
 
 # Builds the Intel and Apple Silicon DMGs on GitHub-hosted macOS runners, with
-# the repository's existing packaging scripts (build-app.sh, build-dmgs.sh) and
-# no changes to the application or the DMG layout. Run it from the Actions tab
+# the repository's packaging scripts (build-app.sh, build-dmgs.sh). Run it from the Actions tab
 # or with: gh workflow run macos-dmg.yml --ref <branch>
 #
 # Signing: CI holds no signing identity and no secrets. Both bundles are
@@ -22,6 +21,7 @@ on:
     paths:
       - ".github/workflows/macos-dmg.yml"
       - "packaging/macos/**"
+      - "rust/**"
 
 permissions:
   contents: read
@@ -114,6 +114,18 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Fetch locked workspace dependencies
+        run: cargo fetch --locked
+        working-directory: rust
+
+      - name: Test signed release documents and DMG assets
+        run: |
+          cargo test -p agent-usage-monitor-core update::package::dmg_asset_tests --locked
+          cargo test -p agent-usage-monitor-core update::macos_release::tests --locked
+        working-directory: rust
 
       - uses: actions/download-artifact@v4
         with:

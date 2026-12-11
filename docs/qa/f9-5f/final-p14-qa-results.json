@@ -1,0 +1,6 @@
+{
+    "Id":  "P14",
+    "Title":  "Portable gate: read-only, no marker, wrong marker, modified EXE and a junction in the path are not offered an update",
+    "Verdict":  "FAIL",
+    "Detail":  "the tab only offers the release page (manual update), no self-update flow: no marker; the tab only offers the release page (manual update), no self-update flow: marker of another version; the tab only offers the release page (manual update), no self-update flow: application modified after packaging; the tab only offers the release page (manual update), no self-update flow: started through a junction"
+}

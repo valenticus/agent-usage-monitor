@@ -261,6 +261,7 @@ pub enum ChangePlan {
     Disable,
 }
 
+#[cfg(any(windows, test))]
 pub fn plan_change(current: StartupStatus, want: bool) -> ChangePlan {
     if current.enabled == want {
         ChangePlan::Keep
@@ -285,6 +286,7 @@ pub enum StartupRequest {
 /// The request a click on the sign-in toggle submits. Without a verified
 /// current state the click only re-reads the state, so a stale or unknown UI
 /// can never flip the task blindly.
+#[cfg(any(windows, test))]
 pub fn toggle_request(last: Option<&StartupResult>) -> StartupRequest {
     match last {
         Some(Ok(status)) => StartupRequest::Set(!status.enabled),
@@ -989,14 +991,17 @@ fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+#[cfg(any(windows, test))]
 fn quote_executable(executable: &std::path::Path) -> String {
     format!("\"{}\"", executable.to_string_lossy())
 }
 
+#[cfg(any(windows, test))]
 fn startup_command(executable: &std::path::Path) -> String {
     quote_executable(executable)
 }
 
+#[cfg(any(windows, test))]
 fn command_matches_executable(command: &str, executable: &std::path::Path) -> bool {
     let Some((path, arguments)) = command
         .strip_prefix('"')
@@ -1010,6 +1015,7 @@ fn command_matches_executable(command: &str, executable: &std::path::Path) -> bo
     path_matches && arguments_match
 }
 
+#[cfg(any(windows, test))]
 fn legacy_bridge_command_matches(command: &str, executable: &std::path::Path) -> bool {
     let Some((path, arguments)) = command
         .strip_prefix('"')

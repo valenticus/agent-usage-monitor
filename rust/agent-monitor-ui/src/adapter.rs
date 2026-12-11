@@ -702,7 +702,7 @@ pub(crate) fn theme_kind(mode: crate::settings::ThemeMode, _system_light: bool) 
     #[cfg(target_os = "macos")]
     {
         let _ = mode;
-        return if _system_light { 2 } else { 0 };
+        if _system_light { 2 } else { 0 }
     }
     #[cfg(not(target_os = "macos"))]
     match mode {

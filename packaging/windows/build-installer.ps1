@@ -107,7 +107,10 @@ $forbidden = Get-ChildItem $stage -Recurse -File | Where-Object {
 }
 if ($forbidden) { throw "Provider artwork found in the staging folder: $($forbidden.Name -join ', ')" }
 
-Compress-Archive -Path (Join-Path $stage '*.exe'), (Join-Path $stage 'LICENSE'), (Join-Path $stage 'README.md') -DestinationPath $zip
+# F9.5b: deterministic ZIP with the aum-portable.json marker (replaces Compress-Archive),
+# then an independent strict check of the bytes it just wrote.
+& (Join-Path $PSScriptRoot 'New-PortableZip.ps1') -StageDirectory $stage -Version $version -OutputZip $zip
+& (Join-Path $PSScriptRoot 'tests\portable-package\Test-PortableZip.ps1') -Zip $zip -StageDirectory $stage -Version $version
 Write-Host "Portable ZIP: $zip"
 
 if (-not $Iscc) {

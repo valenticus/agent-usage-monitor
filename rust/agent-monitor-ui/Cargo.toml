@@ -16,9 +16,14 @@ tokio-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 chrono.workspace = true
 semver = "1"
+
+# Strict Portable ZIP reader (F9.5c): inflate only. Already in the lock file through the PNG stack;
+# no new crate and no feature that is not already enabled there.
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 
 # Encodes the notification identity PNG and decodes embedded provider marks.
 png = "0.18"

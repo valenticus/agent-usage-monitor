@@ -19,7 +19,7 @@ impl Locale {
         }
     }
 
-    pub fn claude_refresh_failure(
+    pub(crate) fn claude_refresh_failure(
         self,
         failure: ClaudeRefreshFailure,
     ) -> Option<(&'static str, &'static str)> {
@@ -378,7 +378,8 @@ impl Locale {
             Self::Uk => SettingsStrings {
                 title: "Налаштування",
                 general: "Загальне",
-                providers: "Провайдери",
+                agents: "Агенти",
+                updates: "Оновлення",
                 notifications: "Сповіщення",
                 about: "Про програму",
                 appearance: "Вигляд",
@@ -461,7 +462,6 @@ impl Locale {
                 popup_seconds: "с",
                 thresholds: "Пороги",
                 display: "Показ",
-                connections: "Підключення",
                 warning_description: "Залишок, при якому з'явиться перше сповіщення",
                 critical_description: "Залишок для термінового сповіщення",
                 exhausted_description: "Окреме сповіщення, коли залишок досягає нуля",
@@ -495,7 +495,8 @@ impl Locale {
             Self::En => SettingsStrings {
                 title: "Settings",
                 general: "General",
-                providers: "Providers",
+                agents: "Agents",
+                updates: "Updates",
                 notifications: "Notifications",
                 about: "About",
                 appearance: "Appearance",
@@ -578,7 +579,6 @@ impl Locale {
                 popup_seconds: "sec",
                 thresholds: "Thresholds",
                 display: "Display",
-                connections: "Connections",
                 warning_description: "Remaining share that triggers the first notification",
                 critical_description: "Remaining share for an urgent notification",
                 exhausted_description: "A separate notification when nothing is left",
@@ -612,7 +612,8 @@ impl Locale {
             Self::Pl => SettingsStrings {
                 title: "Ustawienia",
                 general: "Ogólne",
-                providers: "Dostawcy",
+                agents: "Agenci",
+                updates: "Aktualizacje",
                 notifications: "Powiadomienia",
                 about: "O programie",
                 appearance: "Wygląd",
@@ -695,7 +696,6 @@ impl Locale {
                 popup_seconds: "s",
                 thresholds: "Progi",
                 display: "Wyświetlanie",
-                connections: "Połączenia",
                 warning_description: "Pozostała część, przy której pojawi się pierwsze powiadomienie",
                 critical_description: "Pozostała część dla pilnego powiadomienia",
                 exhausted_description: "Osobne powiadomienie, gdy limit się wyczerpie",
@@ -729,7 +729,8 @@ impl Locale {
             Self::Ru => SettingsStrings {
                 title: "Настройки",
                 general: "Общие",
-                providers: "Провайдеры",
+                agents: "Агенты",
+                updates: "Обновления",
                 notifications: "Уведомления",
                 about: "О программе",
                 appearance: "Внешний вид",
@@ -812,7 +813,6 @@ impl Locale {
                 popup_seconds: "с",
                 thresholds: "Пороги",
                 display: "Показ",
-                connections: "Подключения",
                 warning_description: "Остаток, при котором появится первое уведомление",
                 critical_description: "Остаток для срочного уведомления",
                 exhausted_description: "Отдельное уведомление, когда остаток достигает нуля",
@@ -918,7 +918,8 @@ pub struct PopupStrings {
 pub struct SettingsStrings {
     pub title: &'static str,
     pub general: &'static str,
-    pub providers: &'static str,
+    pub agents: &'static str,
+    pub updates: &'static str,
     pub notifications: &'static str,
     pub about: &'static str,
     pub appearance: &'static str,
@@ -1001,7 +1002,6 @@ pub struct SettingsStrings {
     pub popup_seconds: &'static str,
     pub thresholds: &'static str,
     pub display: &'static str,
-    pub connections: &'static str,
     pub warning_description: &'static str,
     pub critical_description: &'static str,
     pub exhausted_description: &'static str,
@@ -1051,7 +1051,8 @@ mod tests {
             let strings = locale.settings();
             for value in [
                 strings.general,
-                strings.providers,
+                strings.agents,
+                strings.updates,
                 strings.notifications,
                 strings.about,
                 strings.appearance,

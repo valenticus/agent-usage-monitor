@@ -1,0 +1,31 @@
+// ---------- F9.5c: differential against the production reader's verdicts ----------
+fn digest(files: &Files) -> String {
+    use sha2::{Digest, Sha256};
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let mut lines: Vec<String> = files.iter().map(|(n, d)| format!("{n}:{};", hex(&Sha256::digest(d)))).collect();
+    lines.sort();
+    hex(&Sha256::digest(lines.join("\n").as_bytes()))
+}
+fn diffdir(dir: &str) {
+    let text = std::fs::read_to_string(format!("{dir}/verdicts.tsv")).unwrap();
+    let (mut n, mut both_accept, mut prod_only, mut lib_only, mut both_reject, mut mismatch, mut panics) = (0, 0, 0, 0, 0, 0, 0);
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split('\t').collect();
+        let bytes = std::fs::read(format!("{dir}/{}", parts[0])).unwrap();
+        let r = catch_unwind(AssertUnwindSafe(|| lib_read(&bytes)));
+        n += 1;
+        let prod_accept = parts[1] == "accept";
+        match r {
+            Err(_) => panics += 1,
+            Ok(Ok(files)) => {
+                if prod_accept {
+                    if digest(&files) == parts[2] { both_accept += 1 } else { mismatch += 1; println!("CONTENT MISMATCH {}", parts[0]) }
+                } else { lib_only += 1 }
+            }
+            Ok(Err(e)) => {
+                if prod_accept { prod_only += 1; println!("PRODUCTION-ONLY accept {} (lib: {e})", parts[0]) } else { both_reject += 1 }
+            }
+        }
+    }
+    println!("zip 9.9.0 vs production on {n} files: both accept {both_accept}, both reject {both_reject}, only the library accepts {lib_only} (production stricter), only production accepts {prod_only}, content mismatches {mismatch}, library panics {panics}");
+}

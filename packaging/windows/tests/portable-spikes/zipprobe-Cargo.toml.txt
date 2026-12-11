@@ -1,0 +1,13 @@
+[package]
+name = "zipprobe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+crc32fast = "1"
+
+[profile.release]
+debug = false

@@ -80,6 +80,8 @@ export global Theme {
     out property <color> text-muted: native-active ? native.text-muted : (light ? #525252 : (bluish ? #8c97a4 : #9c9c9c));
     out property <color> text-disabled: native-active ? native.text-disabled : (light ? #737373 : (bluish ? #6b7684 : #7a7a7a));
     out property <color> accent: native-active ? native.accent : (light ? #4f6a8f : #6f87a8);
+    // Caption on an accent-filled button (primary action).
+    out property <color> accent-text: native-active ? #ffffff : (light ? #ffffff : #0f141a);
 
     // Switches: neutral monochrome in every theme (never an accent colour).
     // ON = darker/stronger grey track, white knob right; OFF = lighter grey
@@ -192,6 +194,10 @@ global NavIcons {
     // Bell: 8 px body with a rounded top on a base line, and a separate
     // clapper arc 1 px clear of the base.
     out property <string> bell: "M4.5 10.5V6.5a4 4 0 0 1 8 0V10.5 M2.5 10.5H14.5 M7 13a1.5 1.5 0 0 0 3 0";
+    // Agents: a chip body with three pins per side pair.
+    out property <string> agents: "M5 5h7v7h-7z M7 2.5V5 M10 2.5V5 M7 12v2.5 M10 12v2.5 M2.5 7H5 M2.5 10H5 M12 7h2.5 M12 10h2.5";
+    // Updates: a download arrow onto a base line.
+    out property <string> updates: "M8.5 2.5V10 M5.2 7l3.3 3.3 3.3 -3.3 M3 13.5H14";
     // Info: 12 px circle, stem and dot on the same centre column.
     out property <string> info: "M14.5 8.5a6 6 0 1 1 -12 0a6 6 0 1 1 12 0 M8.5 7.5V11.5 M8.5 5.5h0.01";
 }
@@ -514,15 +520,27 @@ component SettingsButton inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> external: false;
     in property <bool> small: false;
+    // The one main action of a block: filled with the accent colour.
+    in property <bool> primary: false;
     in property <length> label-optical-padding-bottom: 0px;
     callback clicked();
     height: root.small ? Theme.button-small-height : Theme.button-height;
     border-radius: 6px;
     border-width: 1px;
-    border-color: Theme.input-border;
-    background: Theme.button-bg;
+    border-color: root.primary ? Theme.accent : Theme.input-border;
+    background: root.primary ? Theme.accent : Theme.button-bg;
     accessible-role: button;
     accessible-label: root.text;
+    // Never shown: its size is the caption's natural width, so the UI tests can
+    // tell whether utton-label was squeezed (clipped or elided).
+    button-label-natural := Text {
+        visible: false;
+        x: 0px;
+        y: 0px;
+        text: root.text;
+        font-size: Typography.body;
+        font-weight: Theme.native-active ? 400 : 500;
+    }
     Rectangle {
         border-radius: parent.border-radius;
         background: touch.pressed ? Theme.pressed : (touch.has-hover ? Theme.hover : transparent);
@@ -533,11 +551,11 @@ component SettingsButton inherits Rectangle {
         padding-bottom: root.label-optical-padding-bottom;
         spacing: 10px;
         alignment: center;
-        Text {
+        button-label := Text {
             text: root.text;
             font-size: Typography.body;
             font-weight: Theme.native-active ? 400 : 500;
-            color: Theme.text-primary;
+            color: root.primary ? Theme.accent-text : Theme.text-primary;
             vertical-alignment: center;
             // macOS: long translated captions shrink with an ellipsis instead
             // of overflowing the button. Windows keeps its original clipping.
@@ -740,6 +758,7 @@ component ProviderSettingsHeader inherits Rectangle {
     in property <string> state;
     in property <int> state-level;
     in property <string> detail;
+    in property <string> source;
     in property <bool> enabled;
     in property <image> icon;
     in property <bool> has-icon;
@@ -783,6 +802,12 @@ component ProviderSettingsHeader inherits Rectangle {
             }
             Text {
                 text: root.detail;
+                font-size: Typography.caption;
+                color: Theme.text-muted;
+                wrap: word-wrap;
+            }
+            if root.source != "": Text {
+                text: root.source;
                 font-size: Typography.caption;
                 color: Theme.text-muted;
                 wrap: word-wrap;
@@ -1450,13 +1475,19 @@ export component TrayMenu inherits Window {
     in property <string> refresh-label: "";
     in property <string> settings-label: "";
     in property <string> exit-label: "";
+    // F9.3: an update waits for the user (hidden when empty). It sits between
+    // Settings and Exit and opens Settings, About.
+    in property <string> update-label: "";
+    out property <bool> update-visible: root.update-label != "";
     // -1 = nothing highlighted (pointer not over an item, no key pressed yet).
     in-out property <int> highlighted: -1;
-    // 0 Open, 1 Refresh, 2 Settings, 3 Exit.
+    // Command ids: 0 Open, 1 Refresh, 2 Settings, 3 Exit, 4 Update. The
+    // highlighted position counts the visible rows from the top.
     callback activated(int);
     callback dismissed();
     out property <length> menu-width: 232px;
-    out property <length> menu-height: 4px + 3 * 32px + 9px + 32px + 4px;
+    out property <int> row-count: root.update-visible ? 5 : 4;
+    out property <length> menu-height: 4px + (root.update-visible ? 4 : 3) * 32px + 9px + 32px + 4px;
     // Localized by Rust on every open; read by screen readers.
     in property <string> menu-title: "AgentUsageMonitor";
 
@@ -1479,8 +1510,14 @@ export component TrayMenu inherits Window {
     }
 
     function activate(index: int) {
-        if (index >= 0 && index <= 3) {
-            root.activated(index);
+        if (index >= 0 && index < root.row-count) {
+            if (root.update-visible && index == 3) {
+                root.activated(4);
+            } else if (root.update-visible && index == 4) {
+                root.activated(3);
+            } else {
+                root.activated(index);
+            }
         }
     }
 
@@ -1491,11 +1528,11 @@ export component TrayMenu inherits Window {
                 return accept;
             }
             if (event.text == Key.DownArrow) {
-                root.highlighted = root.highlighted < 0 ? 0 : mod(root.highlighted + 1, 4);
+                root.highlighted = root.highlighted < 0 ? 0 : mod(root.highlighted + 1, root.row-count);
                 return accept;
             }
             if (event.text == Key.UpArrow) {
-                root.highlighted = root.highlighted < 0 ? 3 : mod(root.highlighted + 3, 4);
+                root.highlighted = root.highlighted < 0 ? root.row-count - 1 : mod(root.highlighted + root.row-count - 1, root.row-count);
                 return accept;
             }
             if (event.text == Key.Home) {
@@ -1503,7 +1540,7 @@ export component TrayMenu inherits Window {
                 return accept;
             }
             if (event.text == Key.End) {
-                root.highlighted = 3;
+                root.highlighted = root.row-count - 1;
                 return accept;
             }
             if (event.text == Key.Return || event.text == " ") {
@@ -1544,6 +1581,13 @@ export component TrayMenu inherits Window {
             hovered => { root.highlighted = 2; }
             activated => { root.activate(2); }
         }
+        if root.update-visible: MenuItem {
+            text: root.update-label;
+            icon: Icons.refresh;
+            highlighted: root.highlighted == 3;
+            hovered => { root.highlighted = 3; }
+            activated => { root.activate(3); }
+        }
         Rectangle {
             height: 9px;
             Rectangle {
@@ -1557,9 +1601,9 @@ export component TrayMenu inherits Window {
         MenuItem {
             text: root.exit-label;
             icon: Icons.power;
-            highlighted: root.highlighted == 3;
-            hovered => { root.highlighted = 3; }
-            activated => { root.activate(3); }
+            highlighted: root.highlighted == root.row-count - 1;
+            hovered => { root.highlighted = root.row-count - 1; }
+            activated => { root.activate(root.row-count - 1); }
         }
     }
 }
@@ -1618,10 +1662,8 @@ export component SettingsWindow inherits Window {
     in property <string> notifications-label: "";
     in property <string> about-label: "";
     in property <string> appearance-label: "";
-    in property <string> providers-label: "";
     in property <string> thresholds-label: "";
     in property <string> display-label: "";
-    in property <string> connections-label: "";
     in property <string> theme-name-label: "";
     in property <string> language-name-label: "";
     in property <string> codex-description: "";
@@ -1677,10 +1719,31 @@ export component SettingsWindow inherits Window {
     in property <string> update-check-label: "";
     in property <string> update-release-label: "";
     in property <string> update-distribution-label: "";
-    in property <bool> update-checking: false;
     in property <bool> update-available: false;
+    // A warning on its own line under the status (a revoked installed version).
+    in property <string> update-warning: "";
     in property <bool> update-release-visible: false;
-    in property <bool> update-check-available: true;
+    // F9.3: the controls of the update block (Rust fills them from one view
+    // model, see update_ui.rs). The check button is also the retry of a failed
+    // check; at most two buttons are visible at a time.
+    in property <bool> update-check-visible: true;
+    in property <bool> update-check-enabled: true;
+    in property <bool> update-primary-visible: false;
+    in property <string> update-primary-label: "";
+    in property <bool> update-cancel-visible: false;
+    in property <string> update-cancel-label: "";
+    in property <bool> update-progress-visible: false;
+    in property <bool> update-progress-indeterminate: false;
+    in property <float> update-progress: 0;
+    in property <bool> update-auto-visible: false;
+    in property <bool> update-invitation-visible: false;
+    in property <string> update-invitation-title: "";
+    in property <string> update-invitation-description: "";
+    in property <string> update-invitation-accept: "";
+    in property <string> update-invitation-decline: "";
+    out property <bool> update-buttons-present: root.update-check-visible
+        || root.update-primary-visible || root.update-cancel-visible
+        || root.update-release-visible;
     in property <bool> automatic-update-checks-enabled: false;
     // Application update controls are not released yet (Rust sets this from
     // update_checker::APP_UPDATES_ENABLED); false collapses the whole block.
@@ -1692,12 +1755,13 @@ export component SettingsWindow inherits Window {
     out property <length> general-page-required-height: general-page.preferred-height;
     out property <length> notifications-page-required-height: notifications-page.preferred-height;
     out property <length> about-page-required-height: about-page.preferred-height;
-    out property <length> about-page-window-required-height: about-page.preferred-height
-        - max(
-            0px,
-            root.settings-about-status-layout-expansion
-                - root.settings-about-status-space-reclaimed
-        );
+    // F9.3: the window height follows the whole About content, status and
+    // progress rows included, so no update state ever needs a scrollbar.
+    out property <length> about-page-window-required-height: about-page.preferred-height;
+    out property <length> agents-page-required-height: agents-page.preferred-height;
+    out property <length> updates-page-required-height: root.updates-ui-visible ? updates-page.preferred-height : 0px;
+    in property <string> agents-label: "Agents";
+    in property <string> updates-label: "Updates";
     out property <length> about-update-button-gap: update-actions.absolute-position.y
         - update-distribution-label.absolute-position.y
         - update-distribution-label.height;
@@ -1705,8 +1769,8 @@ export component SettingsWindow inherits Window {
     out property <length> update-status-text-height: update-status-label.preferred-height;
     out property <length> settings-content-width: content.width;
     out property <length> settings-scroll-viewport-height: content.height;
-    out property <length> required-settings-height: max(max(general-page.preferred-height, notifications-page.preferred-height), about-page-window-required-height);
-    out property <length> active-page-required-height: root.selected-tab == 0 ? general-page.preferred-height : (root.selected-tab == 1 ? notifications-page.preferred-height : about-page.preferred-height);
+    out property <length> required-settings-height: max(max(max(general-page.preferred-height, agents-page.preferred-height), max(notifications-page.preferred-height, root.updates-page-required-height)), about-page-window-required-height);
+    out property <length> active-page-required-height: root.selected-tab == 0 ? general-page.preferred-height : (root.selected-tab == 1 ? agents-page.preferred-height : (root.selected-tab == 2 ? notifications-page.preferred-height : (root.selected-tab == 3 ? root.updates-page-required-height : about-page.preferred-height)));
     out property <length> settings-scroll-y: content.content-y;
     out property <length> settings-scroll-content-height: content.content-height;
     out property <length> settings-scroll-max-extent: max(0px, content.content-height - content.height);
@@ -1726,35 +1790,25 @@ export component SettingsWindow inherits Window {
     out property <length> settings-about-feature-agents-overflow: about-feature-agents.text-overflow;
     out property <length> settings-about-feature-local-height: about-feature-local.preferred-height;
     out property <length> settings-about-feature-agents-height: about-feature-agents.preferred-height;
-    out property <length> settings-about-connections-title-height: about-connections-title.preferred-height;
-    out property <length> settings-about-connections-height: about-connections.preferred-height;
-    out property <length> settings-about-codex-row-height: about-codex-row.preferred-height;
-    out property <length> settings-about-claude-row-height: about-claude-row.preferred-height;
     out property <length> settings-about-distribution-height: update-distribution-label.preferred-height;
     out property <length> settings-about-status-text-height: update-status-label.preferred-height;
     out property <length> settings-about-links-height: about-links.height;
     out property <length> settings-about-legal-note-height: legal-note-label.preferred-height;
     out property <length> settings-about-copyright-height: copyright-label.preferred-height;
     out property <length> settings-about-legal-note-y: legal-note-label.absolute-position.y;
-    out property <length> settings-about-connections-y: about-connections.absolute-position.y;
     out property <length> settings-about-features-y: about-features.absolute-position.y;
     out property <length> settings-about-top-padding: about-page.padding-top;
     out property <length> settings-about-bottom-padding: about-page.padding-bottom;
     out property <length> settings-about-status-layout-expansion: update-status-container.height
         + (!root.updates-ui-visible || root.update-status == "" ? 0px : 8px);
-    out property <length> settings-about-gap-after-update-actions: 16px
-        - min(root.settings-about-status-layout-expansion, 8px);
-    out property <length> settings-about-gap-after-links: 16px
-        - min(max(root.settings-about-status-layout-expansion - 8px, 0px), 8px);
-    out property <length> settings-about-gap-before-footer: 16px
-        - min(max(root.settings-about-status-layout-expansion - 16px, 0px), 8px);
-    out property <length> settings-about-gap-after-divider: 10px
-        - min(max(root.settings-about-status-layout-expansion - 24px, 0px), 2px);
-    out property <length> settings-about-status-space-reclaimed:
-        16px - root.settings-about-gap-after-update-actions
-        + 16px - root.settings-about-gap-after-links
-        + 16px - root.settings-about-gap-before-footer
-        + 10px - root.settings-about-gap-after-divider;
+    // The gaps no longer give way to a growing status: the window grows
+    // instead (spacing is never reduced).
+    out property <length> settings-about-gap-after-update-actions: 16px;
+    out property <length> settings-about-gap-after-links: 16px;
+    out property <length> settings-about-gap-before-footer: 16px;
+    out property <length> settings-about-gap-after-divider: 10px;
+    out property <length> settings-about-status-space-reclaimed: 0px;
+    out property <length> update-progress-slot-height: root.updates-ui-visible && root.update-progress-visible ? 6px : 0px;
     in property <string> codex-source: "";
     in property <string> claude-source: "";
     in property <string> legal-note: "";
@@ -1782,6 +1836,10 @@ export component SettingsWindow inherits Window {
     callback open-issues();
     callback check-for-updates();
     callback open-update-release();
+    callback update-now();
+    callback cancel-update();
+    callback accept-update-invitation();
+    callback decline-update-invitation();
     callback toggle-automatic-update-checks();
     callback close-settings();
     // The measured content height changed (tab, language, wrapped text or
@@ -1879,8 +1937,8 @@ export component SettingsWindow inherits Window {
         x: 12px;
         y: Theme.nav-top + 1 * Theme.nav-pitch;
         width: Theme.settings-sidebar-width - 24px;
-        text: root.notifications-label;
-        icon: NavIcons.bell;
+        text: root.agents-label;
+        icon: NavIcons.agents;
         active: root.selected-tab == 1;
         clicked => { root.select-tab(1); }
     }
@@ -1888,10 +1946,30 @@ export component SettingsWindow inherits Window {
         x: 12px;
         y: Theme.nav-top + 2 * Theme.nav-pitch;
         width: Theme.settings-sidebar-width - 24px;
-        text: root.about-label;
-        icon: NavIcons.info;
+        text: root.notifications-label;
+        icon: NavIcons.bell;
         active: root.selected-tab == 2;
         clicked => { root.select-tab(2); }
+    }
+    // The Updates tab exists only while the updater UI is visible
+    // (APP_UPDATES_ENABLED); About then moves up one slot.
+    if root.updates-ui-visible: NavItem {
+        x: 12px;
+        y: Theme.nav-top + 3 * Theme.nav-pitch;
+        width: Theme.settings-sidebar-width - 24px;
+        text: root.updates-label;
+        icon: NavIcons.updates;
+        active: root.selected-tab == 3;
+        clicked => { root.select-tab(3); }
+    }
+    NavItem {
+        x: 12px;
+        y: Theme.nav-top + (root.updates-ui-visible ? 4 : 3) * Theme.nav-pitch;
+        width: Theme.settings-sidebar-width - 24px;
+        text: root.about-label;
+        icon: NavIcons.info;
+        active: root.selected-tab == 4;
+        clicked => { root.select-tab(4); }
     }
     Text {
         x: 27px;
@@ -2003,9 +2081,34 @@ export component SettingsWindow inherits Window {
                         }
                     }
                 }
+            }
+        }
+
+        agents-page := VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: content.width;
+            height: self.preferred-height;
+            visible: root.selected-tab == 1;
+            padding-top: Theme.page-pad-top;
+            padding-left: Theme.page-pad-side;
+            padding-right: Theme.page-pad-side;
+            padding-bottom: Theme.page-pad-bottom;
+            spacing: 0px;
+            alignment: start;
+
+            Text {
+                height: 28px;
+                text: root.agents-label;
+                font-size: Typography.title;
+                font-weight: 600;
+                color: Theme.text-primary;
+                vertical-alignment: center;
+            }
+
+            VerticalLayout {
+                spacing: 0px;
                 Rectangle { height: Theme.section-gap; }
-                SectionLabel { text: root.providers-label; }
-                Rectangle { height: 4px; }
                 Card {
                     ProviderSettingsHeader {
                         name: "Codex";
@@ -2014,6 +2117,7 @@ export component SettingsWindow inherits Window {
                         state: root.codex-state;
                         state-level: root.codex-state-level;
                         detail: root.codex-description;
+                        source: root.codex-source;
                         enabled: root.codex-enabled;
                         toggled => { root.toggle-codex(); }
                     }
@@ -2028,6 +2132,7 @@ export component SettingsWindow inherits Window {
                             state: root.claude-state;
                             state-level: root.claude-state-level;
                             detail: root.claude-description;
+                            source: root.claude-source;
                             enabled: root.claude-enabled;
                             toggled => { root.toggle-claude(); }
                         }
@@ -2102,7 +2207,7 @@ export component SettingsWindow inherits Window {
             y: 0px;
             width: content.width;
             height: self.preferred-height;
-            visible: root.selected-tab == 1;
+            visible: root.selected-tab == 2;
             padding-top: Theme.page-pad-top;
             padding-left: Theme.page-pad-side;
             padding-right: Theme.page-pad-side;
@@ -2229,12 +2334,178 @@ export component SettingsWindow inherits Window {
             }
         }
 
+        updates-page := VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: content.width;
+            height: root.updates-ui-visible ? self.preferred-height : 0px;
+            visible: root.updates-ui-visible && root.selected-tab == 3;
+            padding-top: Theme.page-pad-top;
+            padding-left: Theme.page-pad-side;
+            padding-right: Theme.page-pad-side;
+            padding-bottom: Theme.page-pad-bottom;
+            spacing: 0px;
+            alignment: start;
+
+            Text {
+                height: 28px;
+                text: root.updates-label;
+                font-size: Typography.title;
+                font-weight: 600;
+                color: Theme.text-primary;
+                vertical-alignment: center;
+            }
+
+            VerticalLayout {
+                spacing: 0px;
+                Rectangle { height: 10px; }
+                update-distribution-label := Text {
+                    text: root.update-distribution-label;
+                    font-size: Typography.caption;
+                    color: Theme.text-muted;
+                    wrap: word-wrap;
+                }
+                // Spacing before the update actions; none while they are hidden.
+                Rectangle { height: root.updates-ui-visible ? 12px : 0px; }
+                update-actions := VerticalLayout {
+                    update-button-row := HorizontalLayout {
+                        height: root.updates-ui-visible && root.update-buttons-present ? 32px : 0px;
+                        spacing: 8px;
+                        // Every visible action has the same width and together they fill
+                        // the row: one button takes the whole row, two share it equally.
+                        property <int> visible-buttons: (root.updates-ui-visible && root.update-check-visible ? 1 : 0)
+                            + (root.updates-ui-visible && root.update-primary-visible ? 1 : 0)
+                            + (root.updates-ui-visible && root.update-cancel-visible ? 1 : 0)
+                            + (root.updates-ui-visible && root.update-release-visible ? 1 : 0);
+                        property <length> button-width: self.visible-buttons <= 0 ? 0px
+                            : (self.width - (self.visible-buttons - 1) * self.spacing) / self.visible-buttons;
+                        if root.updates-ui-visible && root.update-check-visible: update-check-button := SettingsButton {
+                            width: update-button-row.button-width;
+                            text: root.update-check-label;
+                            enabled: root.update-check-enabled;
+                            clicked => { root.check-for-updates(); }
+                        }
+                        if root.updates-ui-visible && root.update-primary-visible: update-primary-button := SettingsButton {
+                            width: update-button-row.button-width;
+                            text: root.update-primary-label;
+                            clicked => { root.update-now(); }
+                        }
+                        if root.updates-ui-visible && root.update-cancel-visible: update-cancel-button := SettingsButton {
+                            width: update-button-row.button-width;
+                            text: root.update-cancel-label;
+                            clicked => { root.cancel-update(); }
+                        }
+                        if root.updates-ui-visible && root.update-release-visible: update-release-button := SettingsButton {
+                            width: update-button-row.button-width;
+                            text: root.update-release-label;
+                            external: true;
+                            clicked => { root.open-update-release(); }
+                        }
+                    }
+                    Rectangle { height: root.updates-ui-visible && root.update-buttons-present ? 8px : 0px; }
+                    update-status-container := Rectangle {
+                        width: parent.width;
+                        visible: root.updates-ui-visible;
+                        // Idle version information is already shown in the
+                        // product header's version chip. Collapse only this
+                        // status row while idle; the update button stays above.
+                        height: !root.updates-ui-visible || root.update-status == "" ? 0px : update-status-label.preferred-height;
+                        update-status-label := Text {
+                            width: parent.width;
+                            text: root.update-status;
+                            font-size: Typography.body;
+                            color: root.update-available ? Theme.accent : Theme.text-secondary;
+                            wrap: word-wrap;
+                        }
+                    }
+                    Rectangle { height: !root.updates-ui-visible || root.update-status == "" ? 0px : 8px; }
+                    update-warning-container := Rectangle {
+                        width: parent.width;
+                        visible: root.updates-ui-visible && root.update-warning != "";
+                        height: !root.updates-ui-visible || root.update-warning == "" ? 0px : update-warning-label.preferred-height;
+                        update-warning-label := Text {
+                            width: parent.width;
+                            text: root.update-warning;
+                            font-size: Typography.body;
+                            font-weight: 600;
+                            color: Theme.level-text(1);
+                            wrap: word-wrap;
+                        }
+                    }
+                    Rectangle { height: !root.updates-ui-visible || root.update-warning == "" ? 0px : 8px; }
+                    // Real progress only: a determinate bar while bytes arrive,
+                    // a moving segment (no percentage) for the other busy steps.
+                    update-progress-slot := Rectangle {
+                        height: root.update-progress-slot-height;
+                        visible: root.updates-ui-visible && root.update-progress-visible;
+                        accessible-role: progress-indicator;
+                        accessible-label: root.update-status;
+                        accessible-value: root.update-progress-indeterminate ? "" : Math.round(root.update-progress * 100) + "%";
+                        Rectangle {
+                            width: parent.width;
+                            height: 6px;
+                            border-radius: 3px;
+                            background: Theme.border;
+                            clip: true;
+                            Rectangle {
+                                width: root.update-progress-indeterminate ? parent.width * 0.3 : parent.width * clamp(root.update-progress, 0, 1);
+                                height: parent.height;
+                                x: root.update-progress-indeterminate ? (parent.width - self.width) * mod(animation-tick() / 1.6s, 1) : 0px;
+                                border-radius: 3px;
+                                background: Theme.accent;
+                            }
+                        }
+                    }
+                    Rectangle { height: root.updates-ui-visible && root.update-progress-visible ? 8px : 0px; }
+                    // Always instantiated (not an `if`), so its height is part of
+                    // the measured page height before the first layout pass.
+                    update-invitation-card := Card {
+                        visible: root.updates-ui-visible && root.update-invitation-visible;
+                        height: self.visible ? self.preferred-height : 0px;
+                        VerticalLayout {
+                            SettingsRow {
+                                title: root.update-invitation-title;
+                                description: root.update-invitation-description;
+                            }
+                            HorizontalLayout {
+                                height: Theme.button-height + 12px;
+                                padding-left: 16px;
+                                padding-right: 16px;
+                                padding-bottom: 12px;
+                                spacing: 8px;
+                                SettingsButton {
+                                    text: root.update-invitation-accept;
+                                    clicked => { root.accept-update-invitation(); }
+                                }
+                                SettingsButton {
+                                    text: root.update-invitation-decline;
+                                    clicked => { root.decline-update-invitation(); }
+                                }
+                            }
+                        }
+                    }
+                    update-auto-card := Card {
+                        visible: root.updates-ui-visible && !root.store-build && root.update-auto-visible;
+                        height: self.visible ? self.preferred-height : 0px;
+                        SettingsRow {
+                            title: root.update-auto-label;
+                            description: root.update-auto-description;
+                            ToggleSwitch {
+                                checked: root.automatic-update-checks-enabled;
+                                toggled => { root.toggle-automatic-update-checks(); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         about-page := VerticalLayout {
             x: 0px;
             y: 0px;
             width: content.width;
             height: self.preferred-height;
-            visible: root.selected-tab == 2;
+            visible: root.selected-tab == 4;
             padding-top: Theme.page-pad-top;
             padding-left: Theme.page-pad-side;
             padding-right: Theme.page-pad-side;
@@ -2307,81 +2578,13 @@ export component SettingsWindow inherits Window {
                         }
                     }
                 }
-                Rectangle { height: 16px; }
-                about-connections-title := SectionLabel { text: root.connections-label; }
-                Rectangle { height: 4px; }
-                about-connections := Card {
-                    VerticalLayout {
-                        about-codex-row := SettingsRow {
-                            title: "Codex";
-                            description: root.codex-source;
-                            StatusChip {
-                                text: root.codex-state;
-                                level: root.codex-state-level;
-                            }
-                        }
-                        Divider { }
-                        about-claude-row := SettingsRow {
-                            title: "Claude";
-                            description: root.claude-source;
-                            StatusChip {
-                                text: root.claude-state;
-                                level: root.claude-state-level;
-                            }
-                        }
-                    }
-                }
-                Rectangle { height: 16px; }
-                update-distribution-label := Text {
+                // Without the updater UI (production) the channel is still named here.
+                Rectangle { height: root.updates-ui-visible ? 0px : 16px; }
+                if !root.updates-ui-visible: Text {
                     text: root.update-distribution-label;
                     font-size: Typography.caption;
                     color: Theme.text-muted;
                     wrap: word-wrap;
-                }
-                // Spacing before the update actions; none while they are hidden.
-                Rectangle { height: root.updates-ui-visible ? 12px : 0px; }
-                update-actions := VerticalLayout {
-                    HorizontalLayout {
-                        height: root.updates-ui-visible ? 32px : 0px;
-                        spacing: 8px;
-                        if root.updates-ui-visible && root.update-check-available: update-check-button := SettingsButton {
-                            text: root.update-check-label;
-                            enabled: !root.update-checking;
-                            clicked => { root.check-for-updates(); }
-                        }
-                        if root.updates-ui-visible && root.update-release-visible: SettingsButton {
-                            text: root.update-release-label;
-                            external: true;
-                            clicked => { root.open-update-release(); }
-                        }
-                    }
-                    Rectangle { height: root.updates-ui-visible ? 8px : 0px; }
-                    update-status-container := Rectangle {
-                        width: parent.width;
-                        visible: root.updates-ui-visible;
-                        // Idle version information is already shown in the
-                        // product header's version chip. Collapse only this
-                        // status row while idle; the update button stays above.
-                        height: !root.updates-ui-visible || root.update-status == "" ? 0px : update-status-label.preferred-height;
-                        update-status-label := Text {
-                            width: parent.width;
-                            text: root.update-status;
-                            font-size: Typography.body;
-                            color: root.update-available ? Theme.accent : Theme.text-secondary;
-                            wrap: word-wrap;
-                        }
-                    }
-                    Rectangle { height: !root.updates-ui-visible || root.update-status == "" ? 0px : 8px; }
-                    if root.updates-ui-visible && !root.store-build && root.update-check-available: Card {
-                        SettingsRow {
-                            title: root.update-auto-label;
-                            description: root.update-auto-description;
-                            ToggleSwitch {
-                                checked: root.automatic-update-checks-enabled;
-                                toggled => { root.toggle-automatic-update-checks(); }
-                            }
-                        }
-                    }
                 }
                 Rectangle {
                     height: root.settings-about-gap-after-update-actions;

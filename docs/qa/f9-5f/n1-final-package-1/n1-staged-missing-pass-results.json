@@ -1,0 +1,6 @@
+{
+    "Id":  "N1-staged-missing",
+    "Title":  "N1: missing staged ZIP during Installing permits safe rollback and stable restart",
+    "Verdict":  "PASS",
+    "Detail":  ""
+}

@@ -1,0 +1,83 @@
+{
+  "p7": [
+    {
+      "Name": "aum-portable.json",
+      "Length": 336,
+      "Sha256": "4f444d5a1eddccd551305e5feaeefa7b7ddde6e115499efe7c9c56e5ada93887"
+    },
+    {
+      "Name": "agent-usage-monitor.exe",
+      "Length": 16836096,
+      "Sha256": "a31882c99a49667a185aa6240242d5cb75d0300d71b1328ce492188c26c6800b"
+    },
+    {
+      "Name": "agent-usage-monitor-claude-bridge.exe",
+      "Length": 378880,
+      "Sha256": "c8477d8fc18030702afe5826f2101141fdc20572b153413c9b38b96f3e2508b6"
+    },
+    {
+      "Name": "LICENSE",
+      "Length": 1074,
+      "Sha256": "529588c76fdb5e6041001fb1ccd87b25274d54cb76b00ec2d80a2da0a0af6fa3"
+    },
+    {
+      "Name": "README.md",
+      "Length": 16996,
+      "Sha256": "f53e776d3360466397e6d540c8aa29aab3bcfdaac3608086743eaaa7a281d550"
+    }
+  ],
+  "p13b": [
+    {
+      "Name": "aum-portable.json",
+      "Length": 336,
+      "Sha256": "4f02e71aabb7fe8092455f61c2d9689a346cfe130d9d6d4d3191a842e4b3daec"
+    },
+    {
+      "Name": "agent-usage-monitor.exe",
+      "Length": 16836096,
+      "Sha256": "044e5fdcb54f8a7ee9d918e6a135bbc4fd1a2c0ada04fa65424f511c41e9b33e"
+    },
+    {
+      "Name": "agent-usage-monitor-claude-bridge.exe",
+      "Length": 378880,
+      "Sha256": "8d053d706062c9e5f3e8c2651fa5705ff561a0c2763e99f865bdae951712e7fc"
+    },
+    {
+      "Name": "LICENSE",
+      "Length": 1074,
+      "Sha256": "529588c76fdb5e6041001fb1ccd87b25274d54cb76b00ec2d80a2da0a0af6fa3"
+    },
+    {
+      "Name": "README.md",
+      "Length": 16996,
+      "Sha256": "f53e776d3360466397e6d540c8aa29aab3bcfdaac3608086743eaaa7a281d550"
+    }
+  ],
+  "p13a": [
+    {
+      "Name": "aum-portable.json",
+      "Length": 336,
+      "Sha256": "4f02e71aabb7fe8092455f61c2d9689a346cfe130d9d6d4d3191a842e4b3daec"
+    },
+    {
+      "Name": "agent-usage-monitor.exe",
+      "Length": 16836096,
+      "Sha256": "044e5fdcb54f8a7ee9d918e6a135bbc4fd1a2c0ada04fa65424f511c41e9b33e"
+    },
+    {
+      "Name": "agent-usage-monitor-claude-bridge.exe",
+      "Length": 378880,
+      "Sha256": "8d053d706062c9e5f3e8c2651fa5705ff561a0c2763e99f865bdae951712e7fc"
+    },
+    {
+      "Name": "LICENSE",
+      "Length": 1074,
+      "Sha256": "529588c76fdb5e6041001fb1ccd87b25274d54cb76b00ec2d80a2da0a0af6fa3"
+    },
+    {
+      "Name": "README.md",
+      "Length": 16996,
+      "Sha256": "f53e776d3360466397e6d540c8aa29aab3bcfdaac3608086743eaaa7a281d550"
+    }
+  ]
+}

@@ -1,0 +1,42 @@
+19:03:26.071   10,20s while held: helpers=0 phase=verified
+19:03:26.524   10,66s journal phase: verified
+19:03:29.365   13,50s journal phase: waitingforexit
+19:03:29.514   13,65s release key revoked while journal was WaitingForExit and AUM was held open
+19:03:36.284   20,42s while held: helpers=1 phase=waitingforexit
+19:03:45.651   29,78s while held: helpers=1 phase=waitingforexit
+19:03:47.939   32,07s application UI thread resumed
+19:03:48.424   32,56s journal phase: failed
+19:03:49.013   33,15s finished (failed)
+19:06:29.355    0,01s click Update
+19:06:31.175    1,84s clicked (mouse)
+19:06:31.233    1,90s application 11552: UI thread frozen (the process cannot exit)
+19:06:31.277    1,94s journal phase: downloading
+19:06:39.469   10,13s while held: helpers=0 phase=verified
+19:06:39.920   10,58s journal phase: verified
+19:06:42.825   13,49s journal phase: waitingforexit
+19:06:43.019   13,68s release key revoked while journal was WaitingForExit and AUM was held open
+19:06:49.879   20,54s while held: helpers=1 phase=waitingforexit
+19:06:59.247   29,91s while held: helpers=1 phase=waitingforexit
+19:07:01.816   32,48s application UI thread resumed
+19:07:02.318   32,98s journal phase: failed
+19:07:02.907   33,57s finished (failed)
+19:08:01.037    0,01s click Update
+19:08:03.313    2,30s clicked (mouse)
+19:08:03.425    2,41s journal phase: downloading
+19:08:05.926    4,91s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 32% (2.2 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press �Update�.
+19:08:09.195    8,18s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 74% (5.1 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press �Update�.
+19:08:12.265   11,25s UI: Updates | Distribution: GitHub Portable | Preparing the installation� | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press �Update�.
+19:08:13.091   12,08s journal phase: verified
+19:08:18.493   17,48s journal phase: installing
+19:08:20.432   19,42s release key revoked in Installing; helper killed after a live/backup pair was split
+19:09:42.439    0,01s click Update
+19:09:44.484    2,06s clicked (mouse)
+19:09:44.588    2,17s journal phase: downloading
+19:09:46.895    4,47s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 29% (2.0 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press �Update�.
+19:09:49.977    7,55s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 68% (4.7 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press �Update�.
+19:09:53.038   10,62s UI: Updates | Distribution: GitHub Portable | Preparing the installation� | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press �Update�.
+19:09:53.849   11,43s journal phase: verified
+19:09:58.479   16,06s UI: ERR Exception calling "FromHandle" with "1" argument(s): "Unrecognized error."
+19:09:58.904   16,48s journal phase: waitingforexit
+19:09:59.703   17,28s journal phase: installing
+19:10:01.027   18,60s helper killed in Installing after a split live/backup pair

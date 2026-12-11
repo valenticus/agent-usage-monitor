@@ -632,7 +632,10 @@ begin
   WizardDefaultHeight := WizardForm.Height;
   WizardForm.Caption := '{#AppName} {#AppVersion}';
   WizardForm.BackButton.Visible := False;
-  WizardForm.NextButton.Visible := False;
+  { Silent runs (the updater) need Inno to click Next itself; the control stays
+    invisible to a person by having no size. Interactive runs are unchanged. }
+  WizardForm.NextButton.Visible := WizardSilent;
+  if WizardSilent then WizardForm.NextButton.SetBounds(0, 0, 0, 0);
   { The visually hidden label stays in place as the license viewer's
     accessible name; replace Inno's generic radio-button instruction. }
   WizardForm.LicenseLabel1.Caption := CustomMessage('LicenseViewerLabel');
@@ -690,7 +693,10 @@ begin
     exit;
 
   WizardForm.BackButton.Visible := False;
-  WizardForm.NextButton.Visible := False;
+  { Silent runs (the updater) need Inno to click Next itself; the control stays
+    invisible to a person by having no size. Interactive runs are unchanged. }
+  WizardForm.NextButton.Visible := WizardSilent;
+  if WizardSilent then WizardForm.NextButton.SetBounds(0, 0, 0, 0);
   WizardForm.CancelButton.Visible := True;
 
   if CurPageID = wpLicense then begin

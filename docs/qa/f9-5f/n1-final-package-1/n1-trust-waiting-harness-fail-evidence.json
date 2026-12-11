@@ -1,0 +1,54 @@
+{
+  "scenario": "N1 trust revocation WaitingForExit",
+  "verdict": "NOT TESTED - harness failure",
+  "failure": "harness searched staging for *.zip, while authoritative journal points to extensionless staged filename",
+  "phase": "waiting_for_exit",
+  "journal_staged_name": "staged-windows_portable-0.5.1-6137f2f3001ff20a9c83411a87bfc05b",
+  "staged_file": {
+    "name": "staged-windows_portable-0.5.1-6137f2f3001ff20a9c83411a87bfc05b",
+    "length": 7163997,
+    "sha256": "dfba48da106c88ef64fda90ed78e627aad645db5bd4c3b12a0eb6d97bdab63df"
+  },
+  "staged_sidecars": [
+    {
+      "name": "staged-windows_portable-0.5.1-6137f2f3001ff20a9c83411a87bfc05b.manifest",
+      "length": 469,
+      "sha256": "c34e93f57e5f4a13540877b50a8867b6be40433cd332d0264a786f61e9991f06"
+    },
+    {
+      "name": "staged-windows_portable-0.5.1-6137f2f3001ff20a9c83411a87bfc05b.manifest.sig",
+      "length": 146,
+      "sha256": "2a70cede2c863c39a92f296ba82114545a28978afa83953a04d2d4103f22011a"
+    },
+    {
+      "name": "staged-windows_portable-0.5.1-6137f2f3001ff20a9c83411a87bfc05b.status",
+      "length": 335,
+      "sha256": "8021d50bd5141ebcd24663792fc841c615e5aa55c03e4a31a9a4f843a37e67bf"
+    },
+    {
+      "name": "staged-windows_portable-0.5.1-6137f2f3001ff20a9c83411a87bfc05b.status.sig",
+      "length": 146,
+      "sha256": "11c32cab1469685e41bc6728c940d7696858cc2b2f7e8ec7957274d9f84c6370"
+    }
+  ],
+  "auth_trace": "pid=19792 channel=WindowsPortable authorized\\n",
+  "auth_trace_interpretation": "PID is the lab AUM process; no helper refusal was observed",
+  "portable_marker_version": "0.5.0",
+  "portable_files": [
+    {
+      "name": "agent-usage-monitor.exe",
+      "expected_sha256": "a31882c99a49667a185aa6240242d5cb75d0300d71b1328ce492188c26c6800b",
+      "actual_sha256": "a31882c99a49667a185aa6240242d5cb75d0300d71b1328ce492188c26c6800b",
+      "expected_size": 16836096,
+      "actual_size": 16836096
+    },
+    {
+      "name": "agent-usage-monitor-claude-bridge.exe",
+      "expected_sha256": "c8477d8fc18030702afe5826f2101141fdc20572b153413c9b38b96f3e2508b6",
+      "actual_sha256": "c8477d8fc18030702afe5826f2101141fdc20572b153413c9b38b96f3e2508b6",
+      "expected_size": 378880,
+      "actual_size": 378880
+    }
+  ],
+  "lab_processes_after_cleanup": 0
+}

@@ -28,6 +28,8 @@ pub struct MenuActions {
     pub open: Rc<dyn Fn()>,
     pub refresh: Rc<dyn Fn()>,
     pub settings: Rc<dyn Fn()>,
+    /// The pending-update item: opens Settings, About.
+    pub update: Rc<dyn Fn()>,
     pub quit: Rc<dyn Fn()>,
     pub icon_entered: Rc<dyn Fn()>,
     pub icon_exited: Rc<dyn Fn()>,
@@ -65,6 +67,12 @@ define_class!(
         fn settings(&self, _sender: &AnyObject) {
             trace_menu_event("Settings action dispatched");
             (self.ivars().actions.settings)();
+        }
+
+        #[unsafe(method(update:))]
+        fn update(&self, _sender: &AnyObject) {
+            trace_menu_event("Update item action dispatched");
+            (self.ivars().actions.update)();
         }
 
         #[unsafe(method(quit:))]
@@ -117,6 +125,9 @@ pub struct MacosMenuBar {
     button: Retained<NSStatusBarButton>,
     context_menu: Retained<NSMenu>,
     menu_items: [Retained<NSMenuItem>; 4],
+    /// "Update available" item, hidden until an update waits (F9.3).
+    update_item: Retained<NSMenuItem>,
+    update_version: RefCell<Option<String>>,
     action_target: Retained<MenuActionTarget>,
     _hover_target: Retained<HoverTarget>,
     _preview_hover_target: Retained<HoverTarget>,
@@ -184,6 +195,10 @@ impl MacosMenuBar {
         for item in &menu_items {
             context_menu.addItem(item);
         }
+        let update_item = menu_item(mtm, "", sel!(update:), &action_target);
+        update_item.setHidden(true);
+        // Between Settings and Quit.
+        context_menu.insertItem_atIndex(&update_item, 3);
         // The native button's bounds omit AppKit's horizontal host padding.
         // We therefore classify mouse-down events against the complete host
         // content view instead of attaching a recognizer only to the 16 pt art.
@@ -305,7 +320,7 @@ impl MacosMenuBar {
                     NSMenu::popUpContextMenu_withEvent_forView(
                         &context_menu_for_monitor,
                         event_ref,
-                        &*button_for_monitor,
+                        &button_for_monitor,
                     );
                     trace_menu_event("context-menu presentation returned");
                     let pointer = NSEvent::mouseLocation();
@@ -348,6 +363,8 @@ impl MacosMenuBar {
             button,
             context_menu,
             menu_items,
+            update_item,
+            update_version: RefCell::new(None),
             action_target,
             _hover_target: hover_target,
             _preview_hover_target: preview_hover_target,
@@ -385,6 +402,23 @@ impl MacosMenuBar {
     pub fn set_locale(&self, locale: Locale) {
         for (item, title) in self.menu_items.iter().zip(tray::menu_labels(locale)) {
             item.setTitle(&NSString::from_str(title));
+        }
+        let version = self.update_version.borrow().clone();
+        self.set_update(version.as_deref(), locale);
+    }
+
+    /// Shows or hides the "update available" item.
+    pub fn set_update(&self, version: Option<&str>, locale: Locale) {
+        *self.update_version.borrow_mut() = version.map(str::to_string);
+        match version {
+            Some(version) => {
+                self.update_item
+                    .setTitle(&NSString::from_str(&crate::update_ui::tray_item(
+                        locale, version,
+                    )));
+                self.update_item.setHidden(false);
+            }
+            None => self.update_item.setHidden(true),
         }
     }
 
@@ -446,6 +480,14 @@ impl MacosMenuBar {
         MENU_BAR.with(|slot| {
             if let Some(manager) = slot.borrow().as_ref().and_then(Weak::upgrade) {
                 manager.update_from_snapshot(snapshot, settings);
+            }
+        });
+    }
+
+    pub fn installed_set_update(version: Option<&str>, locale: Locale) {
+        MENU_BAR.with(|slot| {
+            if let Some(manager) = slot.borrow().as_ref().and_then(Weak::upgrade) {
+                manager.set_update(version, locale);
             }
         });
     }

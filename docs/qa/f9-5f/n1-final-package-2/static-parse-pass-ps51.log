@@ -1,0 +1,4 @@
+PASS PS=5.1.26100.10068 packaging/windows/tests/native-qa/Lab.ps1
+PASS PS=5.1.26100.10068 packaging/windows/tests/native-qa/Lab-Ui.ps1
+PASS PS=5.1.26100.10068 packaging/windows/tests/native-qa/Run-NativeQa.ps1
+PASS PS=5.1.26100.10068 packaging/windows/tests/native-qa/ScenariosPortable.ps1

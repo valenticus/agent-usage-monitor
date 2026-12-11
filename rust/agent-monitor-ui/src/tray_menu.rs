@@ -17,6 +17,8 @@ pub const OPEN: i32 = 0;
 pub const REFRESH: i32 = 1;
 pub const SETTINGS: i32 = 2;
 pub const EXIT: i32 = 3;
+/// The pending-update item (only present while an update waits).
+pub const UPDATE: i32 = 4;
 
 /// Opens (or re-opens) the menu next to `anchor`, in physical screen pixels.
 pub fn open(
@@ -31,6 +33,12 @@ pub fn open(
     menu.set_refresh_label(refresh.into());
     menu.set_settings_label(settings.into());
     menu.set_exit_label(exit.into());
+    menu.set_update_label(
+        crate::pending_update_version()
+            .map(|version| crate::update_ui::tray_item(locale, &version))
+            .unwrap_or_default()
+            .into(),
+    );
     menu.set_theme_kind(theme_kind);
 
     let work = crate::flyout::work_area_at(anchor.0, anchor.1);
