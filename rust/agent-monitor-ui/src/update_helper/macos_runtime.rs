@@ -1165,11 +1165,13 @@ impl MacOps {
         let requirement = CfOwned(requirement);
         let validation_flags =
             SEC_CS_STRICT_VALIDATE | SEC_CS_CHECK_NESTED_CODE | SEC_CS_CHECK_ALL_ARCHITECTURES;
-        if unsafe {
+        let validity = unsafe {
             SecStaticCodeCheckValidity(code.0 as *mut _, validation_flags, requirement.0 as *mut _)
-        } != 0
-        {
-            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        };
+        if validity != 0 {
+            return Err(denied(format!(
+                "bundle signature check failed (OSStatus {validity})"
+            )));
         }
         let mut signing_info = std::ptr::null_mut();
         if unsafe {
@@ -1354,7 +1356,7 @@ impl MacOps {
         let result = (|| {
             let mounted = open_dir_at(transaction.as_raw_fd(), &c_name(mount_name)?)?;
             if !mount.is_read_only_mount(&mounted)? {
-                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                return Err(denied("mounted image is not a separate read-only volume"));
             }
             let source_bundle = select_exact_bundle(&mount_path)?;
             verify_bundle_contents(&source_bundle, install_identity, metadata)?;
@@ -1382,7 +1384,9 @@ impl MacOps {
             if quarantine_xattr(&stage_path)? != source_quarantine
                 || bundle_digest(&stage_path)? != source_digest
             {
-                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                return Err(denied(
+                    "staged copy differs from the mounted source (quarantine or digest)",
+                ));
             }
             // The verified staged tree is what this transaction owns. After a
             // restore swap the rejected new bundle sits behind `restore.app`,
@@ -2201,16 +2205,18 @@ fn prove_mount(
         .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
         .open(dmg)?;
     if identity(&image)? != dmg_identity || !is_private_file(&image.metadata()?) {
-        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        return Err(denied("mount proof: DMG copy identity or privacy changed"));
     }
     let mounted = open_directory_no_follow(mountpoint)?;
     let volume = identity(&mounted)?;
     if volume.device == tx_device {
-        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        return Err(denied("mount proof: mountpoint is not a separate volume"));
     }
     let (from, on) = mount_names(&mounted)?;
     if on != mountpoint.as_os_str().as_bytes() {
-        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        return Err(denied(
+            "mount proof: kernel mount name differs from the mountpoint",
+        ));
     }
     let info = run_capture(std::process::Command::new("/usr/bin/hdiutil").arg("info"))?;
     let info = String::from_utf8_lossy(&info);
@@ -2220,7 +2226,9 @@ fn prove_mount(
         .iter()
         .any(|(device, point)| *device == from_text && *point == on_text)
     {
-        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        return Err(denied(
+            "mount proof: hdiutil info does not attribute this mount to the DMG copy",
+        ));
     }
     // The image file must not have been swapped while we asked.
     if identity(&image)? != dmg_identity
@@ -2233,7 +2241,9 @@ fn prove_mount(
         volume,
     };
     if expected.is_some_and(|expected| *expected != binding) {
-        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        return Err(denied(
+            "mount proof: mount differs from the one observed before",
+        ));
     }
     Ok(binding)
 }
@@ -2383,6 +2393,12 @@ impl Drop for StagingCleanup<'_> {
                 cleanup_transaction_dir(self.parent, self.tx_id, None, CleanupScope::FailedStaging);
         }
     }
+}
+
+/// A refusal that keeps the `PermissionDenied` kind but names its reason, so a
+/// rare failure is diagnosable from a CI log.
+fn denied(reason: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, reason)
 }
 
 fn invalid_path() -> io::Error {
@@ -2687,7 +2703,7 @@ impl ReadOnlyDmgMount {
         mount.binding = Some(mount.prove(None)?);
         let mounted = open_directory_no_follow(mountpoint)?;
         if !mount.is_read_only_mount(&mounted)? {
-            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+            return Err(denied("mounted image is not a separate read-only volume"));
         }
         Ok(mount)
     }
@@ -3365,6 +3381,30 @@ impl MacChannelOps {
 }
 
 impl MacChannelOps {
+    /// True only while the target and the staged slot still hold the objects
+    /// recorded before the swap (installed old bundle, verified new bundle).
+    fn pair_is_unswapped(&self) -> bool {
+        let Ok(Some(bytes)) = read_file_at(&self.work, SWAP_STATE_FILE, 1024) else {
+            return false;
+        };
+        let Ok((tx, old_identity, staged_identity)) =
+            serde_json::from_slice::<(String, FileIdentity, FileIdentity)>(&bytes)
+        else {
+            return false;
+        };
+        let current = |parent: &File, name: &CString| {
+            open_dir_at(parent.as_raw_fd(), name)
+                .and_then(|directory| identity(&directory))
+                .ok()
+        };
+        tx == self.tx_id.as_str()
+            && swap_pair_is_unswapped(
+                (old_identity, staged_identity),
+                current(&self.ops.target_parent, &self.ops.target_name),
+                current(&self.ops.staged_parent, &self.ops.staged_name),
+            )
+    }
+
     fn swap_state(
         &self,
         journal: &Journal,
@@ -3657,6 +3697,11 @@ impl ChannelOps for MacChannelOps {
             Ok(Some(digest)) => digest,
             _ => return Ok(1),
         };
+        // A helper restarted after the exchange pins the already reversed pair;
+        // only the recorded pre-swap pair may ever be exchanged (no retry swap).
+        if !self.pair_is_unswapped() {
+            return Ok(1);
+        }
         let authorization = &mut self.authorization;
         let identity = &self.identity;
         let target = &self.target_bundle_path;
@@ -3690,6 +3735,17 @@ impl ChannelOps for MacChannelOps {
     fn install_retry_allowed(&self) -> bool {
         false
     }
+}
+
+/// The recorded pre-swap pair `(old target, staged)` against what the target
+/// and the staged slot hold now; anything else (reversed, replaced, missing)
+/// must never be exchanged again.
+fn swap_pair_is_unswapped(
+    recorded: (FileIdentity, FileIdentity),
+    target: Option<FileIdentity>,
+    slot: Option<FileIdentity>,
+) -> bool {
+    target == Some(recorded.0) && slot == Some(recorded.1)
 }
 
 fn hex_digest(digest: &[u8; 32]) -> String {
@@ -4397,7 +4453,7 @@ mod tests {
         assert!(MacOps::prepare(root, "target", root, "missing").is_err());
         std::fs::set_permissions(
             root.join("stage"),
-            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+            std::os::unix::fs::PermissionsExt::from_mode(0o775),
         )
         .unwrap();
         assert!(MacOps::prepare(root, "target", root, "stage").is_err());
@@ -4579,8 +4635,20 @@ mod tests {
             identity(&open_directory_no_follow(&root.join("stage")).unwrap()).unwrap(),
             old_id
         );
-        let mut recovered = MacOps::prepare(root, "target", root, "stage").unwrap();
-        assert!(recovered.commit(|| Ok(())).is_err());
+        // A fresh primitive pins whatever it finds, so it cannot know a swap
+        // already happened; the refusal lives in the recorded pair that
+        // `run_install` checks before it may exchange anything.
+        let recorded = (old_id, new_id);
+        let current =
+            |name: &str| identity(&open_directory_no_follow(&root.join(name)).unwrap()).unwrap();
+        assert!(!swap_pair_is_unswapped(
+            recorded,
+            Some(current("target")),
+            Some(current("stage"))
+        ));
+        assert!(swap_pair_is_unswapped(recorded, Some(old_id), Some(new_id)));
+        assert!(!swap_pair_is_unswapped(recorded, None, Some(new_id)));
+        assert!(!swap_pair_is_unswapped(recorded, Some(old_id), None));
         assert_eq!(std::fs::read(root.join("target/value")).unwrap(), b"new");
         assert_eq!(std::fs::read(root.join("stage/value")).unwrap(), b"old");
     }
