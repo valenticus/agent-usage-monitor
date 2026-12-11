@@ -5234,9 +5234,12 @@ mod integration_tests {
             })
         }
 
-        fn hand_over(&self, ops: &SharedOps) -> Result<(), TxError> {
-            self.run(Box::new(ops.clone()), Faults::none(), NOW + 2, |engine| {
-                engine.hand_over()
+        fn prepare_and_hand_over(
+            &self,
+            ops: &SharedOps,
+        ) -> Result<(), crate::update_orchestration::HandoffError<Outcome, TxError>> {
+            self.run(Box::new(ops.clone()), Faults::none(), NOW + 1, |engine| {
+                engine.prepare_and_hand_over()
             })
         }
 
@@ -5271,12 +5274,7 @@ mod integration_tests {
         fn waiting_for_exit(&self) -> SharedOps {
             let ops = self.stage();
             assert_eq!(digest(&self.target), self.original_digest);
-            assert!(matches!(
-                self.prepare(&ops, Faults::none()),
-                Ok(Outcome::Nothing)
-            ));
-            assert_eq!(self.journal().phase, JournalPhase::Prepared);
-            self.hand_over(&ops).unwrap();
+            self.prepare_and_hand_over(&ops).unwrap();
             assert_eq!(self.journal().phase, JournalPhase::WaitingForExit);
             ops
         }

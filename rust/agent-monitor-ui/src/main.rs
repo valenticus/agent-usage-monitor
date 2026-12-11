@@ -50,6 +50,7 @@ mod update_channel;
 mod update_checker;
 #[cfg(windows)]
 mod update_helper;
+pub mod update_orchestration;
 // Compile the same transaction Engine on non-Windows targets so the shared
 // policy cannot silently acquire a Windows-only dependency.
 #[cfg(target_os = "macos")]

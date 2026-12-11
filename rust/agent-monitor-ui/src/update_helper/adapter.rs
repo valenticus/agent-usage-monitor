@@ -27,7 +27,7 @@ use agent_usage_monitor_core::update::{Channel, Journal, JournalPhase, TxId};
 use super::apply;
 use super::backup::{Faults, Layout};
 use super::engine::{
-    Authorizer, ChannelOps, EXIT_WAIT, Engine, Host, NotReady, Outcome, recovery_marked_broken,
+    Authorizer, ChannelOps, EXIT_WAIT, Engine, Host, NotReady, recovery_marked_broken,
 };
 use super::fsx::PinnedDir;
 use super::installer_ops::InnoOps;
@@ -487,11 +487,7 @@ impl WindowsInstallerAdapter {
                 launcher: &mut launcher,
                 faults: &mut faults,
             };
-            match engine.prepare() {
-                Ok(Outcome::Nothing) => {}
-                _ => return Err(()),
-            }
-            engine.hand_over().map_err(|_| ())
+            engine.prepare_and_hand_over().map_err(|_| ())
         })
     }
 }

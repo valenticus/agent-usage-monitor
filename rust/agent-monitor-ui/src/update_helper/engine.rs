@@ -307,6 +307,32 @@ pub struct Engine<'a> {
     pub faults: &'a mut Faults,
 }
 
+impl crate::update_orchestration::HandoffEngine for Engine<'_> {
+    type Outcome = Outcome;
+    type Error = TxError;
+
+    fn prepare(&mut self) -> Result<Self::Outcome, Self::Error> {
+        Engine::prepare(self)
+    }
+
+    fn prepared_outcome(&self) -> Self::Outcome {
+        Outcome::Nothing
+    }
+
+    fn hand_over(&mut self) -> Result<(), Self::Error> {
+        Engine::hand_over(self)
+    }
+}
+
+impl Engine<'_> {
+    /// Shared application-side orchestration used by each platform adapter.
+    pub fn prepare_and_hand_over(
+        &mut self,
+    ) -> Result<(), crate::update_orchestration::HandoffError<Outcome, TxError>> {
+        crate::update_orchestration::prepare_and_hand_over(self)
+    }
+}
+
 /// How long the new version has to report that it started well: the 30 s of the
 /// core's recovery rules (`HEALTH_DEADLINE_SECONDS`, architecture 17), polled 5x a second.
 pub const HEALTH_SECONDS: u32 = 30;
