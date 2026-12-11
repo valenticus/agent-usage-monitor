@@ -51,8 +51,10 @@ mod update_checker;
 #[cfg(windows)]
 mod update_helper;
 // Compile the same transaction Engine on non-Windows targets so the shared
-// policy cannot silently acquire a Windows-only dependency. Platform adapters
-// remain Windows-only until their separately approved implementation stage.
+// policy cannot silently acquire a Windows-only dependency.
+#[cfg(target_os = "macos")]
+#[path = "update_helper/macos_runtime.rs"]
+pub mod macos_update_runtime;
 #[cfg(not(windows))]
 #[path = "update_helper/engine.rs"]
 pub mod shared_update_engine;
@@ -5762,6 +5764,18 @@ fn start_update_service(wiring: UpdateWiring, window: &SettingsWindow) -> Option
                 }
             })
         };
+        #[cfg(target_os = "macos")]
+        let mac_staging = if matches!(
+            channel,
+            agent_usage_monitor_core::update::Channel::MacDmgIntel
+                | agent_usage_monitor_core::update::Channel::MacDmgArm64
+        ) {
+            macos_update_runtime::MacDmgStaging::create(&dir, channel)
+                .ok()
+                .map(Arc::new)
+        } else {
+            None
+        };
         let engine = CoreEngine::new(
             &dir,
             Arc::new(SystemClock::new()),
@@ -5772,6 +5786,11 @@ fn start_update_service(wiring: UpdateWiring, window: &SettingsWindow) -> Option
             env!("CARGO_PKG_VERSION"),
         )
         .ok()?;
+        #[cfg(target_os = "macos")]
+        let engine = match mac_staging {
+            Some(staging) => engine.with_staging(staging),
+            None => engine,
+        };
         // The Windows installer channel stages the package under the
         // transaction journal and installs through the helper (F9.4c); every
         // other channel keeps `UnavailableInstaller`. Not ready in this build.

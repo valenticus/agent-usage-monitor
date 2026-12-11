@@ -582,6 +582,11 @@ pub trait StagingPolicy: Send + Sync {
     /// The package was downloaded and verified: stores the signed documents
     /// next to it and records it as verified.
     fn verified(&self, bundle: &SignedBundle) -> Result<(), Failure>;
+    /// Receives the capability produced by the shared package verifier. Most
+    /// existing platform staging policies need no additional package metadata.
+    fn package_verified(&self, _package: &VerifiedPackage) -> Result<(), Failure> {
+        Ok(())
+    }
     /// The download did not complete: ends the transaction and removes what it staged.
     fn failed(&self, failure: Failure);
 }
@@ -936,6 +941,10 @@ impl UpdateEngine for CoreEngine {
             }
         };
         if let Some(policy) = &self.staging {
+            if let Err(failure) = policy.package_verified(&verified) {
+                policy.failed(failure);
+                return Err(failure);
+            }
             let stored = match self.bundle.lock().ok().and_then(|slot| slot.clone()) {
                 Some(bundle) => policy.verified(&bundle),
                 // Without the signed documents the helper could never verify it.

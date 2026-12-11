@@ -91,6 +91,26 @@ impl MacInstallIdentity {
         }
         Ok(())
     }
+
+    pub fn install_id(&self) -> &str {
+        &self.install_id
+    }
+
+    pub fn bundle_id(&self) -> &str {
+        &self.bundle_id
+    }
+
+    pub fn canonical_bundle_path(&self) -> &str {
+        &self.canonical_bundle_path
+    }
+
+    pub fn designated_requirement(&self) -> &str {
+        &self.designated_requirement
+    }
+
+    pub fn team_id(&self) -> &str {
+        &self.team_id
+    }
 }
 
 /// Explicit update-management choice, bound to one validated AUM installation.
@@ -117,6 +137,10 @@ impl MacUpdateManagementConsent {
     /// installation identity. Invalid records must be treated as no consent.
     pub fn is_valid(&self) -> bool {
         self.schema == CONSENT_SCHEMA && self.identity.validate().is_ok()
+    }
+
+    pub fn identity(&self) -> &MacInstallIdentity {
+        &self.identity
     }
 
     /// Consent applies only to an exact fresh identity snapshot. A copied or

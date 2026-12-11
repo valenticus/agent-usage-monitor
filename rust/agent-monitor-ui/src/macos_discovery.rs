@@ -136,7 +136,12 @@ pub(super) fn current_architecture() -> &'static str {
 }
 
 pub(super) fn macho_architectures(path: &Path) -> std::io::Result<Vec<&'static str>> {
-    let mut file = fs::File::open(path)?;
+    macho_architectures_from(&mut fs::File::open(path)?)
+}
+
+/// Reads the slices from an already opened file, so a caller that pinned the
+/// object with no-follow opens never resolves its path a second time.
+pub(super) fn macho_architectures_from(file: &mut fs::File) -> std::io::Result<Vec<&'static str>> {
     let mut bytes = vec![0u8; 8 + 32 * 32];
     let length = file.read(&mut bytes)?;
     bytes.truncate(length);
