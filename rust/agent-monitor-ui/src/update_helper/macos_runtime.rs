@@ -2622,12 +2622,71 @@ fn run_bounded_command(command: &mut std::process::Command) -> io::Result<()> {
     run_bounded_command_real(command)
 }
 
+/// Operation name for diagnostics: the tool and, for `hdiutil`, its verb.
+fn command_label(command: &std::process::Command) -> String {
+    let program = Path::new(command.get_program())
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    match command.get_args().next() {
+        Some(first) if program == "hdiutil" => format!("hdiutil {}", first.to_string_lossy()),
+        _ => program,
+    }
+}
+
+/// Captured tail of a child's stderr: the first 4 KiB, the rest is drained so a
+/// noisy tool can never block on a full pipe.
+struct StderrCapture {
+    buffer: std::sync::Arc<Mutex<Vec<u8>>>,
+    reader: thread::JoinHandle<()>,
+}
+
+impl StderrCapture {
+    fn start(mut stderr: std::process::ChildStderr) -> Self {
+        let buffer = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let shared = std::sync::Arc::clone(&buffer);
+        let reader = thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            while let Ok(read) = stderr.read(&mut chunk) {
+                if read == 0 {
+                    break;
+                }
+                if let Ok(mut kept) = shared.lock() {
+                    let room = 4096usize.saturating_sub(kept.len());
+                    kept.extend_from_slice(&chunk[..read.min(room)]);
+                }
+            }
+        });
+        Self { buffer, reader }
+    }
+
+    /// A daemon started by the tool may keep the pipe open after the tool has
+    /// exited, so the reader is given a short grace period and never joined
+    /// unconditionally.
+    fn text(self) -> String {
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while !self.reader.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let bytes = self
+            .buffer
+            .lock()
+            .map(|kept| kept.clone())
+            .unwrap_or_default();
+        String::from_utf8_lossy(&bytes)
+            .trim()
+            .replace(['\n', '\r'], " | ")
+    }
+}
+
 fn run_bounded_command_real(command: &mut std::process::Command) -> io::Result<()> {
+    let label = command_label(command);
     let mut child = command
         .env_clear()
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .spawn()?;
+    let capture = child.stderr.take().map(StderrCapture::start);
     let deadline = Instant::now() + command_timeout();
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -2638,7 +2697,7 @@ fn run_bounded_command_real(command: &mut std::process::Command) -> io::Result<(
             let _ = child.wait();
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "macOS update command timed out",
+                format!("macOS update command timed out: {label}"),
             ));
         }
         thread::sleep(Duration::from_millis(50));
@@ -2646,7 +2705,10 @@ fn run_bounded_command_real(command: &mut std::process::Command) -> io::Result<(
     if status.success() {
         Ok(())
     } else {
-        Err(io::Error::other("macOS update command failed"))
+        let stderr = capture.map(StderrCapture::text).unwrap_or_default();
+        Err(io::Error::other(format!(
+            "macOS update command failed: {label}, {status}, stderr: [{stderr}]"
+        )))
     }
 }
 
@@ -2803,6 +2865,7 @@ fn mount_names(file: &File) -> io::Result<(Vec<u8>, Vec<u8>)> {
 
 /// Runs a tool with a bounded runtime and returns at most 1 MiB of stdout.
 fn run_capture(command: &mut std::process::Command) -> io::Result<Vec<u8>> {
+    let label = command_label(command);
     let mut child = command
         .env_clear()
         .stdin(std::process::Stdio::null())
@@ -2829,7 +2892,7 @@ fn run_capture(command: &mut std::process::Command) -> io::Result<Vec<u8>> {
             let _ = reader.join();
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "macOS update command timed out",
+                format!("macOS update command timed out: {label}"),
             ));
         }
         thread::sleep(Duration::from_millis(50));
@@ -2840,7 +2903,9 @@ fn run_capture(command: &mut std::process::Command) -> io::Result<Vec<u8>> {
     if status.success() {
         Ok(bytes)
     } else {
-        Err(io::Error::other("macOS update command failed"))
+        Err(io::Error::other(format!(
+            "macOS update command failed: {label}, {status}"
+        )))
     }
 }
 
@@ -4102,6 +4167,40 @@ mod test_support {
         }
     }
 
+    thread_local! {
+        static NATIVE_HELD: Cell<u32> = const { Cell::new(0) };
+    }
+
+    static NATIVE_TOOLS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Serialises the tests that drive `hdiutil`, `ditto`, mounts or the
+    /// Security daemons. Those tools share machine-global state (the disk image
+    /// daemon, `hdiutil info`, Spotlight/xattr activity), and the production
+    /// mount proof reads that global view, so two native tests must not overlap.
+    /// Re-entrant per thread (a test may build two fixtures).
+    pub(super) struct NativeToolsLock {
+        _guard: Option<std::sync::MutexGuard<'static, ()>>,
+    }
+
+    pub(super) fn serialize_native_tools() -> NativeToolsLock {
+        let first = NATIVE_HELD.with(|held| {
+            held.set(held.get() + 1);
+            held.get() == 1
+        });
+        let guard = first.then(|| {
+            NATIVE_TOOLS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        NativeToolsLock { _guard: guard }
+    }
+
+    impl Drop for NativeToolsLock {
+        fn drop(&mut self) {
+            NATIVE_HELD.with(|held| held.set(held.get() - 1));
+        }
+    }
+
     pub(super) fn canonical_tempdir() -> CanonicalTemp {
         let dir = tempfile::tempdir().unwrap();
         // `tempdir()` honours the umask (0755 here); a private root must be 0700.
@@ -4746,8 +4845,9 @@ mod tests {
 #[cfg(test)]
 mod integration_tests {
     use super::test_support::{
-        AdHocTrust, BUNDLE_ID, CanonicalTemp, DESIGNATED_REQUIREMENT, FaultMode, TEAM_ID,
-        build_test_app, canonical_tempdir, pending_faults, script_fault,
+        AdHocTrust, BUNDLE_ID, CanonicalTemp, DESIGNATED_REQUIREMENT, FaultMode, NativeToolsLock,
+        TEAM_ID, build_test_app, canonical_tempdir, pending_faults, script_fault,
+        serialize_native_tools,
     };
     use super::*;
     use crate::shared_update_engine::{
@@ -4957,10 +5057,13 @@ mod integration_tests {
         identity: MacInstallIdentity,
         original_digest: [u8; 32],
         consent: Arc<AtomicBool>,
+        // Declared last: released after the temp tree and mounts are gone.
+        _serial: NativeToolsLock,
     }
 
     impl Fixture {
         fn new() -> Self {
+            let serial = serialize_native_tools();
             let trust = AdHocTrust::enable();
             let temp = canonical_tempdir();
             let apps = temp.path().join("apps");
@@ -4999,6 +5102,7 @@ mod integration_tests {
             let original_digest = digest(&target);
             Self {
                 _trust: trust,
+                _serial: serial,
                 temp,
                 apps,
                 target,
@@ -6837,5 +6941,30 @@ int main(void) {
         build_test_app(&bundle, "1.0.0", "x");
         std::fs::write(bundle.join("Contents/Resources/marker.txt"), b"tampered").unwrap();
         assert!(MacOps::verify_bundle_identity(&bundle, BUNDLE_ID, TEAM_ID, &canonical).is_err());
+    }
+
+    #[test]
+    fn failed_commands_report_operation_status_and_stderr() {
+        let error = run_bounded_command_real(
+            std::process::Command::new("/bin/sh").args(["-c", "echo boom-detail >&2; exit 3"]),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("sh"), "{error}");
+        assert!(error.contains("exit status: 3"), "{error}");
+        assert!(error.contains("boom-detail"), "{error}");
+        let error = run_bounded_command_real(
+            std::process::Command::new("/usr/bin/hdiutil").args(["detach", "/nonexistent-aum"]),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("hdiutil detach"), "{error}");
+        let captured = run_capture(std::process::Command::new("/bin/sh").args(["-c", "exit 4"]))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            captured.contains("sh") && captured.contains("exit status: 4"),
+            "{captured}"
+        );
     }
 }
