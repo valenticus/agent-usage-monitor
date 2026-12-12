@@ -282,6 +282,15 @@ pub trait ChannelOps {
     fn create_backup(&mut self, journal: &Journal, faults: &mut Faults) -> Result<(), TxError>;
     /// Removes this transaction's own backup (best effort, never follows links).
     fn remove_backup(&self, journal: &Journal);
+    /// Removes the backup when cleanup must be durable before the journal is
+    /// advanced. Returns `true` when the journal may clear its backup record,
+    /// or `false` when cleanup was safely deferred. Channels that can report
+    /// cleanup failures override this; the default preserves the established
+    /// best-effort behavior.
+    fn remove_backup_checked(&self, journal: &Journal) -> Result<bool, TxError> {
+        self.remove_backup(journal);
+        Ok(true)
+    }
     /// The backup of this transaction can be loaded and is intact.
     fn backup_loadable(&self, journal: &Journal) -> Result<bool, TxError>;
     /// One idempotent restore attempt.
@@ -887,9 +896,10 @@ impl Engine<'_> {
             }
             RecoveryAction::CleanUpBackup => {
                 let mut journal = journal;
-                self.remove_own_backup(&journal);
-                journal.backup = None;
-                self.save(&journal)?;
+                if self.ops.remove_backup_checked(&journal)? {
+                    journal.backup = None;
+                    self.save(&journal)?;
+                }
                 Ok(Outcome::Nothing)
             }
             RecoveryAction::ReportBrokenInstall => {
@@ -1925,6 +1935,29 @@ mod tests {
         assert!(leftovers.is_empty(), "{leftovers:?}");
         fx.assert_new();
         fx.assert_user_data_untouched();
+    }
+
+    #[test]
+    fn windows_default_checked_cleanup_keeps_best_effort_and_clears_metadata() {
+        let mut fx = Fx::new(vec![Act::Install]);
+        fx.ready();
+        assert_eq!(fx.engine().run_helper().unwrap(), Outcome::Healthy);
+        let healthy = Journal::read(&fx.area.journal_path()).unwrap().unwrap();
+        assert_eq!(healthy.phase, JournalPhase::Healthy);
+        assert!(healthy.backup.is_some());
+
+        // The default trait implementation invokes the existing Windows
+        // channel's best-effort cleanup and authorizes Engine to persist the
+        // completed metadata transition even if the backup was already gone.
+        assert_eq!(
+            fx.engine().recover_on_start(false).unwrap(),
+            Outcome::Nothing
+        );
+        let cleaned = Journal::read(&fx.area.journal_path()).unwrap().unwrap();
+        assert_eq!(cleaned.phase, JournalPhase::Healthy);
+        assert!(cleaned.backup.is_none());
+        assert_eq!(backup_folders(&fx), 0);
+        fx.assert_new();
     }
 
     #[test]

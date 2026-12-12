@@ -53,6 +53,9 @@ mod update_helper;
 pub mod update_orchestration;
 // Compile the same transaction Engine on non-Windows targets so the shared
 // policy cannot silently acquire a Windows-only dependency.
+#[cfg(any(target_os = "macos", test))]
+#[path = "update_helper/macos_recovery.rs"]
+mod macos_recovery;
 #[cfg(target_os = "macos")]
 #[path = "update_helper/macos_runtime.rs"]
 pub mod macos_update_runtime;
