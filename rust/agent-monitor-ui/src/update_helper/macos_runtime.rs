@@ -111,7 +111,7 @@ unsafe extern "C" {
     ) -> i32;
     static kSecCodeInfoIdentifier: *const c_void;
     static kSecCodeInfoTeamIdentifier: *const c_void;
-    static kSecCodeInfoCdHash: *const c_void;
+    static kSecCodeInfoUnique: *const c_void;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -1015,7 +1015,7 @@ fn signing_facts(code: &CfOwned) -> io::Result<(String, Option<String>, String, 
     let info = CfOwned(info);
     let identifier = unsafe { CFDictionaryGetValue(info.0, kSecCodeInfoIdentifier) };
     let team = unsafe { CFDictionaryGetValue(info.0, kSecCodeInfoTeamIdentifier) };
-    let cdhash = unsafe { CFDictionaryGetValue(info.0, kSecCodeInfoCdHash) };
+    let cdhash = unsafe { CFDictionaryGetValue(info.0, kSecCodeInfoUnique) };
     if identifier.is_null() {
         return Err(io::Error::from(io::ErrorKind::PermissionDenied));
     }
