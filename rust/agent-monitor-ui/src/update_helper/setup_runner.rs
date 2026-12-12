@@ -297,9 +297,21 @@ mod tests {
 
     /// A copy of the test executable acts as "Setup"; it ignores the Inno switches.
     struct Rig {
-        _dir: tempfile::TempDir,
+        // Drop the runner first: its HeldInstaller retains both the installer
+        // File (opened without delete sharing) and a cloned PinnedDir chain.
         runner: InnoSetupRunner,
+        _dir: tempfile::TempDir,
         pidfile: PathBuf,
+    }
+
+    impl Rig {
+        /// Explicit teardown for the regression test, where cleanup errors must
+        /// be returned instead of being swallowed by TempDir::drop.
+        fn close(self) -> std::io::Result<()> {
+            let Rig { runner, _dir, .. } = self;
+            drop(runner);
+            _dir.close()
+        }
     }
 
     fn rig(role: &str, exit: Option<i32>, timeout: Duration) -> Rig {
@@ -334,8 +346,8 @@ mod tests {
                 .push(("AUM_TEST_EXIT".into(), code.to_string().into()));
         }
         Rig {
-            _dir: dir,
             runner,
+            _dir: dir,
             pidfile,
         }
     }
@@ -347,6 +359,20 @@ mod tests {
             tx_id: agent_usage_monitor_core::update::TxId::new("0123456789abcdef0123456789abcdef")
                 .unwrap(),
         }
+    }
+
+    #[test]
+    fn fixture_teardown_removes_temp_directory_after_releasing_pinned_handles() {
+        let rig = rig("setup-exit", Some(0), Duration::from_secs(60));
+        let path = rig._dir.path().to_path_buf();
+
+        rig.close().unwrap_or_else(|error| {
+            panic!("failed to remove setup_runner fixture directory {path:?}: {error}")
+        });
+        assert!(
+            !path.exists(),
+            "setup_runner fixture directory still exists after teardown: {path:?}"
+        );
     }
 
     fn running(pid: u32) -> bool {
