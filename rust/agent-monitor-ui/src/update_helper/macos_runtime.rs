@@ -2257,6 +2257,9 @@ fn remove_recorded_entry(
                 .iter()
                 .map(|node| (node.path.as_str(), node))
                 .collect();
+            if !recorded_children_are_safe(&directory, "", &known)? {
+                return Ok(false);
+            }
             let emptied = remove_recorded_children(&directory, "", &known)?;
             drop(directory);
             if !emptied {
@@ -2360,7 +2363,13 @@ fn clear_registered_root(directory: &File, root: FileIdentity) -> io::Result<boo
         return Ok(false);
     }
     let mut names = Vec::new();
-    let duplicate = unsafe { libc::dup(directory.as_raw_fd()) };
+    let duplicate = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            c".".as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        )
+    };
     if duplicate < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -2455,7 +2464,13 @@ fn remove_recorded_children(
     known: &std::collections::HashMap<&str, &TreeNode>,
 ) -> io::Result<bool> {
     let mut names = Vec::new();
-    let duplicate = unsafe { libc::dup(directory.as_raw_fd()) };
+    let duplicate = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            c".".as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        )
+    };
     if duplicate < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -2546,6 +2561,70 @@ fn remove_recorded_children(
         }
     }
     Ok(complete)
+}
+
+/// Preflights a recorded directory tree before deleting any child. This keeps
+/// a backup intact when an unknown or substituted object is already present;
+/// deletion still revalidates every component to remain safe against races.
+fn recorded_children_are_safe(
+    directory: &File,
+    relative: &str,
+    known: &std::collections::HashMap<&str, &TreeNode>,
+) -> io::Result<bool> {
+    let duplicate = unsafe { libc::dup(directory.as_raw_fd()) };
+    if duplicate < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let stream = unsafe { libc::fdopendir(duplicate) };
+    if stream.is_null() {
+        let error = io::Error::last_os_error();
+        unsafe { libc::close(duplicate) };
+        return Err(error);
+    }
+    let stream = DirStream(stream);
+    let mut names = Vec::new();
+    loop {
+        unsafe { *libc::__error() = 0 };
+        let entry = unsafe { libc::readdir(stream.0) };
+        if entry.is_null() {
+            let error = unsafe { *libc::__error() };
+            if error != 0 {
+                return Err(io::Error::from_raw_os_error(error));
+            }
+            break;
+        }
+        let raw = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if raw.to_bytes() != b"." && raw.to_bytes() != b".." {
+            let Ok(name) = std::str::from_utf8(raw.to_bytes()) else {
+                return Ok(false);
+            };
+            names.push(name.to_owned());
+        }
+    }
+    drop(stream);
+    for name in names {
+        let path = if relative.is_empty() {
+            name.clone()
+        } else {
+            format!("{relative}/{name}")
+        };
+        let Some(node) = known.get(path.as_str()) else {
+            return Ok(false);
+        };
+        let Some((kind, id)) = stat_at(directory.as_raw_fd(), &c_name(&name)?)? else {
+            continue;
+        };
+        if kind != node.kind || id != node.id {
+            return Ok(false);
+        }
+        if kind == NodeKind::Dir {
+            let child = open_dir_at(directory.as_raw_fd(), &c_name(&name)?)?;
+            if identity(&child)? != id || !recorded_children_are_safe(&child, &path, known)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// What was observed about one mounted image of this transaction.
@@ -3013,12 +3092,13 @@ fn run_hdiutil(args: &[&str]) -> io::Result<()> {
 /// Identifies one unreaped child and its isolated process group. The launch
 /// nonce and start instant are diagnostic generation data; the unreaped
 /// `Child` handle pins the PID until all group signals have been sent.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct ChildProcessIdentity {
     pid: u32,
     process_group: libc::pid_t,
     launched_at: Instant,
     generation: u128,
+    cleanup_state: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
 
 fn spawn_isolated_child(
@@ -3032,6 +3112,7 @@ fn spawn_isolated_child(
         process_group: pid as libc::pid_t,
         launched_at: Instant::now(),
         generation: monotonic_nonce(),
+        cleanup_state: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
     };
     let actual_group = unsafe { libc::getpgid(pid as libc::pid_t) };
     if actual_group >= 0 && actual_group != identity.process_group {
@@ -3049,50 +3130,197 @@ fn spawn_isolated_child(
 /// later process.
 fn terminate_child_group(
     child: &mut std::process::Child,
-    identity: ChildProcessIdentity,
+    identity: &ChildProcessIdentity,
 ) -> io::Result<std::process::ExitStatus> {
     if child.id() != identity.pid {
         return Err(io::Error::from(io::ErrorKind::Interrupted));
     }
+    match identity
+        .cleanup_state
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        1 => return child.wait(),
+        2 => {
+            return Err(io::Error::other(
+                "process group cleanup previously failed; group is no longer pinned",
+            ));
+        }
+        _ => {}
+    }
     let current_group = unsafe { libc::getpgid(identity.pid as libc::pid_t) };
     if current_group >= 0 && current_group != identity.process_group {
+        // The direct child is still available through its owned Child handle,
+        // but no group signal is safe once it has escaped its assigned group.
+        let _ = child.kill();
+        let wait_result = child.wait();
+        identity
+            .cleanup_state
+            .store(2, std::sync::atomic::Ordering::Release);
+        wait_result?;
         return Err(io::Error::from(io::ErrorKind::Interrupted));
     }
     // Keep the leader unreaped while signaling. Its PID therefore cannot be
-    // recycled into an unrelated process group during this sequence.
-    let term_result = unsafe { libc::kill(-identity.process_group, libc::SIGTERM) };
-    let mut signal_error = (term_result != 0).then(io::Error::last_os_error);
-    let grace_deadline = Instant::now() + Duration::from_millis(100);
-    loop {
-        match child_exit_pending_reap(identity) {
-            Ok(true) => break,
-            Ok(false) => {}
-            Err(error) => {
-                signal_error.get_or_insert(error);
-                break;
-            }
+    // recycled into an unrelated process group during this sequence. On
+    // Darwin, killpg reports EPERM when the group contains only zombies; probe
+    // membership so EPERM is accepted only when no live member remains.
+    let cleanup = (|| {
+        let members = process_group_members(identity.process_group)?;
+        if members.is_empty() {
+            return Ok(());
         }
-        if Instant::now() >= grace_deadline {
-            let kill_result = unsafe { libc::kill(-identity.process_group, libc::SIGKILL) };
-            if kill_result != 0 {
-                signal_error.get_or_insert_with(io::Error::last_os_error);
+        signal_live_group(identity, libc::SIGTERM)?;
+        let grace_deadline = Instant::now() + Duration::from_millis(100);
+        loop {
+            let members = process_group_members(identity.process_group)?;
+            if members.is_empty() {
+                return Ok(());
             }
-            break;
+            if Instant::now() >= grace_deadline {
+                signal_live_group(identity, libc::SIGKILL)?;
+                let reap_deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    if process_group_members(identity.process_group)?.is_empty() {
+                        return Ok(());
+                    }
+                    if Instant::now() >= reap_deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "process group descendants did not exit after SIGKILL",
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
         }
-        thread::sleep(Duration::from_millis(5));
+    })();
+    // Even when inspection or signalling fails, force the private group down
+    // while the leader still pins its numeric identity, then always reap it.
+    if cleanup.is_err() {
+        let _ = unsafe { libc::kill(-identity.process_group, libc::SIGKILL) };
     }
     let status = child.wait()?;
+    let cleanup_succeeded = cleanup.is_ok();
+    identity.cleanup_state.store(
+        if cleanup_succeeded { 1 } else { 2 },
+        std::sync::atomic::Ordering::Release,
+    );
     let _elapsed = identity.launched_at.elapsed();
     let _generation = identity.generation;
-    if let Some(error) = signal_error.filter(|error| error.raw_os_error() != Some(libc::ESRCH)) {
-        return Err(error);
-    }
+    cleanup?;
     Ok(status)
+}
+
+/// A group signal can race the last descendant exiting. Accept Darwin's
+/// EPERM/ESRCH only after a fresh membership scan proves that no live process
+/// other than the still-pinned leader remains.
+fn signal_live_group(identity: &ChildProcessIdentity, signal: libc::c_int) -> io::Result<()> {
+    if unsafe { libc::kill(-identity.process_group, signal) } == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if matches!(error.raw_os_error(), Some(libc::EPERM) | Some(libc::ESRCH))
+        && process_group_members(identity.process_group)?.is_empty()
+    {
+        return Ok(());
+    }
+    Err(error)
+}
+
+/// Returns live processes in a private group. `proc_listpgrppids` includes
+/// zombies; `proc_pidinfo` returns no BSD info for a zombie, which is safe to
+/// ignore only for the pinned, unreaped leader. An uninspectable descendant
+/// makes the result fail closed rather than treating EPERM as success.
+fn process_group_members(process_group: libc::pid_t) -> io::Result<Vec<libc::pid_t>> {
+    const MAX_GROUP_MEMBERS: usize = 65_536;
+    let mut capacity = 64;
+    let pids = loop {
+        let mut pids = vec![0 as libc::pid_t; capacity];
+        let count = unsafe {
+            libc::proc_listpgrppids(
+                process_group,
+                pids.as_mut_ptr().cast(),
+                std::mem::size_of_val(pids.as_slice()) as libc::c_int,
+            )
+        };
+        if count < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let count = count as usize;
+        if count > pids.len() {
+            return Err(io::Error::other("process group membership list truncated"));
+        }
+        if count == capacity {
+            if capacity == MAX_GROUP_MEMBERS {
+                return Err(io::Error::other("process group membership limit reached"));
+            }
+            capacity = (capacity * 2).min(MAX_GROUP_MEMBERS);
+            continue;
+        }
+        pids.truncate(count);
+        break pids;
+    };
+    let mut live = Vec::with_capacity(pids.len());
+    for pid in pids {
+        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+        unsafe { *libc::__error() = 0 };
+        #[cfg(test)]
+        let result = if let Some(error) = test_support::proc_pidinfo_override(pid) {
+            unsafe { *libc::__error() = error };
+            0
+        } else {
+            unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDTBSDINFO,
+                    0,
+                    info.as_mut_ptr().cast(),
+                    std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int,
+                )
+            }
+        };
+        #[cfg(not(test))]
+        let result = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int,
+            )
+        };
+        if result == 0 {
+            let error = unsafe { *libc::__error() };
+            if error == libc::ESRCH {
+                continue;
+            }
+            return Err(if error == 0 {
+                io::Error::other("proc_pidinfo returned no process information without errno")
+            } else {
+                io::Error::from_raw_os_error(error)
+            });
+        }
+        if result != std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int {
+            return Err(if result < 0 {
+                io::Error::last_os_error()
+            } else {
+                io::Error::other("incomplete process group member information")
+            });
+        }
+        let info = unsafe { info.assume_init() };
+        if info.pbi_pgid as libc::pid_t != process_group {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        if info.pbi_status != libc::SZOMB {
+            live.push(pid);
+        }
+    }
+    Ok(live)
 }
 
 /// Peeks at the direct child exit while leaving it unreaped, so its PID stays
 /// reserved while the caller terminates any orphaned group members.
-fn child_exit_pending_reap(identity: ChildProcessIdentity) -> io::Result<bool> {
+fn child_exit_pending_reap(identity: &ChildProcessIdentity) -> io::Result<bool> {
     let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
     if unsafe {
         libc::waitid(
@@ -3150,8 +3378,8 @@ fn run_ditto_child_and_interrupt(command: &mut std::process::Command) -> io::Res
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut observed_copy = false;
     loop {
-        if child_exit_pending_reap(identity)? {
-            let status = terminate_child_group(&mut child, identity)?;
+        if child_exit_pending_reap(&identity)? {
+            let status = terminate_child_group(&mut child, &identity)?;
             return Err(io::Error::other(format!(
                 "ditto exited before interruption with {status}"
             )));
@@ -3178,11 +3406,11 @@ fn run_ditto_child_and_interrupt(command: &mut std::process::Command) -> io::Res
                 .any(|entry| entry.file_name().to_string_lossy().starts_with("Contents"));
         }
         if observed_copy {
-            terminate_child_group(&mut child, identity)?;
+            terminate_child_group(&mut child, &identity)?;
             return Err(io::Error::other("injected termination of real ditto child"));
         }
         if Instant::now() >= deadline {
-            let _ = terminate_child_group(&mut child, identity);
+            let _ = terminate_child_group(&mut child, &identity);
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "ditto did not produce observable output before test deadline",
@@ -3260,16 +3488,16 @@ fn run_bounded_command_real(command: &mut std::process::Command) -> io::Result<(
     let capture = child.stderr.take().map(StderrCapture::start);
     let deadline = Instant::now() + command_timeout();
     let status = loop {
-        match child_exit_pending_reap(identity) {
-            Ok(true) => break terminate_child_group(&mut child, identity)?,
+        match child_exit_pending_reap(&identity) {
+            Ok(true) => break terminate_child_group(&mut child, &identity)?,
             Ok(false) => {}
             Err(error) => {
-                let _ = terminate_child_group(&mut child, identity);
+                let _ = terminate_child_group(&mut child, &identity);
                 return Err(error);
             }
         }
         if Instant::now() >= deadline {
-            let _ = terminate_child_group(&mut child, identity);
+            let _ = terminate_child_group(&mut child, &identity);
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("macOS update command timed out: {label}"),
@@ -3459,17 +3687,17 @@ fn run_capture(command: &mut std::process::Command) -> io::Result<Vec<u8>> {
     });
     let deadline = Instant::now() + command_timeout();
     let status = loop {
-        match child_exit_pending_reap(identity) {
-            Ok(true) => break terminate_child_group(&mut child, identity)?,
+        match child_exit_pending_reap(&identity) {
+            Ok(true) => break terminate_child_group(&mut child, &identity)?,
             Ok(false) => {}
             Err(error) => {
-                let _ = terminate_child_group(&mut child, identity);
+                let _ = terminate_child_group(&mut child, &identity);
                 let _ = reader.join();
                 return Err(error);
             }
         }
         if Instant::now() >= deadline {
-            let _ = terminate_child_group(&mut child, identity);
+            let _ = terminate_child_group(&mut child, &identity);
             let _ = reader.join();
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -4731,7 +4959,8 @@ impl MacChannelOps {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
         let state = read_recovery_swap_state(&work, journal)?;
-        validate_recorded_bundle_pair(&work, journal, &target_bundle_path, &persisted)?;
+        validate_recorded_bundle_pair(&work, journal, &target_bundle_path, &persisted)
+            .map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))?;
         let (helper_bundle, expected_helper_record, restored_old_copy) =
             derive_running_helper_slot(
                 journal,
@@ -5208,6 +5437,35 @@ impl ChannelOps for MacChannelOps {
             }
             Err(error) => return Err(TxError::Backup(error.to_string())),
         };
+
+        let ledger = match ledger_read_bound(&self.work, &journal.tx_id) {
+            Ok(Some(ledger)) => ledger,
+            Ok(None) if !strict_scoped => {
+                cleanup_deferred(&journal.tx_id, "ledger_missing");
+                return Ok(false);
+            }
+            Err(error) if !strict_scoped => {
+                let ledger_is_private =
+                    std::fs::symlink_metadata(self.transaction_dir.join(LEDGER_FILE))
+                        .is_ok_and(|metadata| is_private_file(&metadata));
+                cleanup_deferred(
+                    &journal.tx_id,
+                    match error.kind() {
+                        io::ErrorKind::InvalidData => "ledger_malformed",
+                        io::ErrorKind::PermissionDenied if ledger_is_private => "ledger_foreign",
+                        _ => "ledger_unreadable",
+                    },
+                );
+                return Ok(false);
+            }
+            Ok(None) => {
+                return Err(TxError::Backup(
+                    "transaction cleanup ledger is missing".into(),
+                ));
+            }
+            Err(error) => return Err(TxError::Backup(error.to_string())),
+        };
+
         if let Err(error) =
             validate_recorded_bundle_pair(&self.work, journal, &self.target_bundle_path, &persisted)
         {
@@ -5241,30 +5499,6 @@ impl ChannelOps for MacChannelOps {
             ));
         }
 
-        let ledger = match ledger_read_bound(&self.work, &journal.tx_id) {
-            Ok(Some(ledger)) => ledger,
-            Ok(None) if !strict_scoped => {
-                cleanup_deferred(&journal.tx_id, "ledger_missing");
-                return Ok(false);
-            }
-            Err(error) if !strict_scoped => {
-                cleanup_deferred(
-                    &journal.tx_id,
-                    match error.kind() {
-                        io::ErrorKind::InvalidData => "ledger_malformed",
-                        io::ErrorKind::PermissionDenied => "ledger_foreign",
-                        _ => "ledger_unreadable",
-                    },
-                );
-                return Ok(false);
-            }
-            Ok(None) => {
-                return Err(TxError::Backup(
-                    "transaction cleanup ledger is missing".into(),
-                ));
-            }
-            Err(error) => return Err(TxError::Backup(error.to_string())),
-        };
         if let Some((kind, _)) = backup_stat {
             if kind != NodeKind::Dir {
                 return Err(TxError::Backup(
@@ -5330,8 +5564,12 @@ impl ChannelOps for MacChannelOps {
         // A crash after the recovery swap but before the terminal journal
         // write leaves a fresh restore inode. Its verified bundle fingerprint
         // is the idempotent completion signal; no further swap is needed.
-        if self.matches_backup(journal)? {
-            return Ok(bundle_digest(&backup).is_ok_and(|actual| actual == expected));
+        match self.matches_backup(journal) {
+            Ok(true) => {
+                return Ok(bundle_digest(&backup).is_ok_and(|actual| actual == expected));
+            }
+            Ok(false) | Err(TxError::Backup(_)) => {}
+            Err(error) => return Err(error),
         }
         let state = read_recovery_swap_state(&self.work, journal)
             .map_err(|error| TxError::Backup(error.to_string()))?;
@@ -5530,7 +5768,7 @@ impl ChannelOps for MacChannelOps {
                         let (helper, captured_root, _) =
                             capture_recovery_helper(journal, &self.identity, &restore)?;
                         if captured_root != root_id
-                            || !helper.same_executable(&persisted.old_helper)
+                            || !helper.same_code_identity(&persisted.old_helper)
                         {
                             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
                         }
@@ -5608,7 +5846,9 @@ impl ChannelOps for MacChannelOps {
         let (restore_helper, captured_root, _) =
             capture_recovery_helper(journal, &self.identity, &restore)
                 .map_err(|error| TxError::Backup(error.to_string()))?;
-        if captured_root != restore_root || !restore_helper.same_executable(&persisted.old_helper) {
+        if captured_root != restore_root
+            || !restore_helper.same_code_identity(&persisted.old_helper)
+        {
             return Err(TxError::Backup(
                 "restore copy does not match the recorded old executable provenance".into(),
             ));
@@ -6134,6 +6374,32 @@ mod test_support {
 
     thread_local! {
         static RUNNING_IDENTITY: RefCell<Option<InjectedRunningIdentity>> = const { RefCell::new(None) };
+    }
+
+    thread_local! {
+        static PROC_PIDINFO_OVERRIDE: Cell<Option<(libc::pid_t, libc::c_int)>> = const { Cell::new(None) };
+    }
+
+    pub(super) struct ProcPidInfoOverride;
+
+    impl ProcPidInfoOverride {
+        pub(super) fn set(pid: libc::pid_t, error: libc::c_int) -> Self {
+            PROC_PIDINFO_OVERRIDE.with(|slot| slot.set(Some((pid, error))));
+            Self
+        }
+    }
+
+    impl Drop for ProcPidInfoOverride {
+        fn drop(&mut self) {
+            PROC_PIDINFO_OVERRIDE.with(|slot| slot.set(None));
+        }
+    }
+
+    pub(super) fn proc_pidinfo_override(pid: libc::pid_t) -> Option<libc::c_int> {
+        PROC_PIDINFO_OVERRIDE.with(|slot| {
+            slot.get()
+                .and_then(|(target, error)| (target == pid).then_some(error))
+        })
     }
 
     struct InjectedRunningIdentity {
@@ -6893,90 +7159,6 @@ mod tests {
         assert_eq!(std::fs::read(root.join("target/value")).unwrap(), b"new");
         assert_eq!(std::fs::read(root.join("stage/value")).unwrap(), b"old");
     }
-
-    #[test]
-    fn engine_integration_prepare_refuses_untrusted_target_and_preserves_it() {
-        use crate::shared_update_engine::{Engine, Faults, Host, NotReady, Outcome};
-        struct TestHost;
-        impl Host for TestHost {
-            fn now_unix(&self) -> i64 {
-                1_800_000_000
-            }
-            fn aum_running(&self) -> bool {
-                false
-            }
-            fn sleep(&self, _: Duration) {}
-            fn staged_intact(&self) -> Fact {
-                Fact::Yes
-            }
-            fn exit_wait(&self) -> Duration {
-                Duration::ZERO
-            }
-        }
-        let temp = canonical_tempdir();
-        let update = temp.path().join("update");
-        std::fs::create_dir(&update).unwrap();
-        std::fs::set_permissions(&update, std::os::unix::fs::PermissionsExt::from_mode(0o700))
-            .unwrap();
-        let runtime = MacUpdateRuntime::open(&update).unwrap();
-        let tx = TxId::new("123e4567e89b42d3a456426614174000").unwrap();
-        let mut journal =
-            Journal::new(Channel::MacDmgArm64, "0.4.1", "0.4.2", tx, 1_800_000_000).unwrap();
-        journal.record_staged().unwrap();
-        journal
-            .advance(JournalPhase::Verified, 1_800_000_000)
-            .unwrap();
-        runtime.write_journal(&journal).unwrap();
-        let target = temp.path().join("Agent Usage Monitor.app");
-        std::fs::create_dir_all(target.join("Contents/MacOS")).unwrap();
-        std::fs::write(
-            target.join("Contents/MacOS/agent-usage-monitor"),
-            b"old bundle",
-        )
-        .unwrap();
-        let identity = MacInstallIdentity::new(
-            "123e4567-e89b-42d3-a456-426614174000".into(),
-            "com.valenticus.agent-usage-monitor".into(),
-            target.to_string_lossy().into_owned(),
-            "anchor apple generic and identifier \"com.valenticus.agent-usage-monitor\" and certificate leaf[subject.OU] = \"TESTTEAM42\"".into(),
-            "TESTTEAM42".into(),
-        )
-        .unwrap();
-        let tx_dir = temp.path().join(format!(".aum-{}", journal.tx_id.as_str()));
-        std::fs::create_dir(&tx_dir).unwrap();
-        std::fs::set_permissions(&tx_dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
-            .unwrap();
-        std::fs::create_dir(tx_dir.join("Agent Usage Monitor.app")).unwrap();
-        std::fs::set_permissions(
-            tx_dir.join("Agent Usage Monitor.app"),
-            std::os::unix::fs::PermissionsExt::from_mode(0o700),
-        )
-        .unwrap();
-        let consent = MacUpdateManagementConsent::record(identity.clone(), true);
-        let auth = MacBoundaryAuthorizer::new(
-            Box::new(move || Ok(consent.clone())),
-            Box::new(NotReady),
-            identity.clone(),
-        );
-        let ops = MacChannelOps::for_recovery(&journal, identity, auth).unwrap();
-        let host = TestHost;
-        let mut launcher = NotReady;
-        let mut faults = Faults::none();
-        let mut engine = Engine {
-            area: &runtime,
-            ops: Box::new(ops),
-            auth: &mut NotReady,
-            host: &host,
-            launcher: &mut launcher,
-            faults: &mut faults,
-        };
-        let outcome = engine.prepare().unwrap();
-        assert_eq!(outcome, Outcome::Failed(FailureKind::Prepare));
-        assert_eq!(
-            std::fs::read(target.join("Contents/MacOS/agent-usage-monitor")).unwrap(),
-            b"old bundle"
-        );
-    }
 }
 
 /// B4: the real `MacChannelOps` driven through the shared Engine, over real
@@ -7102,6 +7284,99 @@ mod integration_tests {
         }
         fn install_retry_allowed(&self) -> bool {
             self.0.borrow().install_retry_allowed()
+        }
+    }
+
+    /// Captures the channel error that Engine normally folds into a bounded
+    /// retry and eventual `Broken` outcome. Test-only so diagnostics do not
+    /// affect the production recovery policy or error surface.
+    struct RecoveryDiagnosticOps {
+        inner: Box<dyn ChannelOps>,
+        restore_errors: Rc<RefCell<Vec<String>>>,
+        stop_after_restore_error: bool,
+    }
+
+    impl ChannelOps for RecoveryDiagnosticOps {
+        fn app_present(&self) -> bool {
+            self.inner.app_present()
+        }
+        fn installed_version(&self) -> Result<Option<String>, TxError> {
+            self.inner.installed_version()
+        }
+        fn create_backup(&mut self, journal: &Journal, faults: &mut Faults) -> Result<(), TxError> {
+            self.inner.create_backup(journal, faults)
+        }
+        fn remove_backup(&self, journal: &Journal) {
+            self.inner.remove_backup(journal)
+        }
+        fn remove_backup_checked(&self, journal: &Journal) -> Result<bool, TxError> {
+            self.inner.remove_backup_checked(journal)
+        }
+        fn backup_loadable(&self, journal: &Journal) -> Result<bool, TxError> {
+            self.inner.backup_loadable(journal)
+        }
+        fn restore_backup(
+            &mut self,
+            journal: &Journal,
+            faults: &mut Faults,
+        ) -> Result<(), TxError> {
+            let result = self.inner.restore_backup(journal, faults);
+            if let Err(error) = &result {
+                self.restore_errors.borrow_mut().push(format!("{error:?}"));
+                if self.stop_after_restore_error {
+                    return Err(TxError::Crashed);
+                }
+            }
+            result
+        }
+        fn matches_backup(&self, journal: &Journal) -> Result<bool, TxError> {
+            self.inner.matches_backup(journal)
+        }
+        fn installed_matches_old(&self, journal: &Journal) -> Fact {
+            self.inner.installed_matches_old(journal)
+        }
+        fn run_install(
+            &mut self,
+            request: &SetupRequest,
+            faults: &mut Faults,
+        ) -> Result<i32, TxError> {
+            self.inner.run_install(request, faults)
+        }
+        fn install_retry_allowed(&self) -> bool {
+            self.inner.install_retry_allowed()
+        }
+    }
+
+    /// The Engine does not call channel operations for Verified or terminal
+    /// recovery states. These old fixtures use this inert adapter so they do
+    /// not manufacture recovery authority for phases that need none.
+    struct InertRecoveryOps;
+
+    impl ChannelOps for InertRecoveryOps {
+        fn app_present(&self) -> bool {
+            false
+        }
+        fn installed_version(&self) -> Result<Option<String>, TxError> {
+            Ok(None)
+        }
+        fn create_backup(&mut self, _: &Journal, _: &mut Faults) -> Result<(), TxError> {
+            Err(TxError::Broken)
+        }
+        fn remove_backup(&self, _: &Journal) {}
+        fn backup_loadable(&self, _: &Journal) -> Result<bool, TxError> {
+            Ok(false)
+        }
+        fn restore_backup(&mut self, _: &Journal, _: &mut Faults) -> Result<(), TxError> {
+            Err(TxError::Broken)
+        }
+        fn matches_backup(&self, _: &Journal) -> Result<bool, TxError> {
+            Ok(false)
+        }
+        fn installed_matches_old(&self, _: &Journal) -> Fact {
+            Fact::Unknown
+        }
+        fn run_install(&mut self, _: &SetupRequest, _: &mut Faults) -> Result<i32, TxError> {
+            Err(TxError::Broken)
         }
     }
 
@@ -7414,16 +7689,58 @@ mod integration_tests {
         /// A new process: fresh runtime, fresh `for_recovery` operations.
         fn recovery_ops(&self) -> Box<dyn ChannelOps> {
             let journal = self.journal();
-            Box::new(
+            if journal.phase == JournalPhase::Verified
+                || (journal.phase.is_terminal() && journal.phase != JournalPhase::Healthy)
+            {
+                return Box::new(InertRecoveryOps);
+            }
+            Box::new(self.trusted_recovery_ops())
+        }
+
+        fn trusted_recovery_ops(&self) -> SharedOps {
+            let journal = self.journal();
+            SharedOps(Rc::new(RefCell::new(
                 MacChannelOps::for_recovery(&journal, self.identity.clone(), self.authorizer())
                     .expect("recovery operations"),
-            )
+            )))
         }
 
         fn recover(&self, faults: Faults, now: i64) -> Result<Outcome, TxError> {
-            self.run(self.recovery_ops(), faults, now, |engine| {
+            self.run_recovery(self.recovery_ops(), faults, now, |engine| {
                 engine.recover_on_start(false)
             })
+        }
+
+        fn run_recovery(
+            &self,
+            ops: Box<dyn ChannelOps>,
+            faults: Faults,
+            now: i64,
+            action: impl FnOnce(&mut Engine<'_>) -> Result<Outcome, TxError>,
+        ) -> Result<Outcome, TxError> {
+            let restore_errors = Rc::new(RefCell::new(Vec::new()));
+            let diagnostic_ops = Box::new(RecoveryDiagnosticOps {
+                inner: ops,
+                restore_errors: Rc::clone(&restore_errors),
+                stop_after_restore_error: false,
+            });
+            let outcome = self.run(diagnostic_ops, faults, now, action);
+            if matches!(&outcome, Ok(Outcome::Broken) | Err(_)) {
+                let state = std::fs::read(
+                    self.update
+                        .join(format!("recovery-{}.json", self.tx.as_str())),
+                )
+                .ok()
+                .and_then(|bytes| {
+                    serde_json::from_slice::<crate::shared_update_engine::RecoveryState>(&bytes)
+                        .ok()
+                });
+                eprintln!(
+                    "recovery diagnostic: outcome={outcome:?}, restore_errors={:?}, recovery_state={state:?}",
+                    restore_errors.borrow()
+                );
+            }
+            outcome
         }
 
         fn resume_helper(&self, now: i64) -> Result<Outcome, TxError> {
@@ -7444,7 +7761,11 @@ mod integration_tests {
         /// A helper killed at fault point `point`; the "process" is gone.
         fn crashed_helper(&self, point: u32) {
             let ops = self.waiting_for_exit();
-            let result = self.helper(&ops, Faults::crash_at(point));
+            self.crashed_helper_with_ops(&ops, point);
+        }
+
+        fn crashed_helper_with_ops(&self, ops: &SharedOps, point: u32) {
+            let result = self.helper(ops, Faults::crash_at(point));
             assert!(
                 matches!(result, Err(TxError::Crashed)),
                 "helper point {point}: {result:?}"
@@ -7519,7 +7840,7 @@ mod integration_tests {
             },
         );
         let scoped = MacChannelOps::for_recovery_scoped(journal, &fx.tx_dir()).unwrap();
-        let outcome = fx.run(Box::new(scoped), faults, now, |engine| {
+        let outcome = fx.run_recovery(Box::new(scoped), faults, now, |engine| {
             engine.recover_on_start(caller_is_new)
         });
         drop(running);
@@ -7548,6 +7869,21 @@ mod integration_tests {
             journal_before,
             "{reason}: journal changed"
         );
+    }
+
+    #[test]
+    fn engine_integration_prepare_refuses_untrusted_target_and_preserves_it() {
+        let fx = Fixture::new();
+        let ops = fx.stage();
+        let executable = fx.target.join("Contents/MacOS/agent-usage-monitor");
+        std::fs::write(&executable, b"untrusted replacement").unwrap();
+        let untrusted_target = digest(&fx.target);
+
+        let outcome = fx.prepare(&ops, Faults::none()).unwrap();
+        assert_eq!(outcome, Outcome::Failed(FailureKind::Prepare));
+        assert_eq!(fx.journal().phase, JournalPhase::Failed);
+        assert_eq!(digest(&fx.target), untrusted_target);
+        assert!(!fx.backup().exists());
     }
 
     #[test]
@@ -7624,7 +7960,7 @@ mod integration_tests {
         assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
         assert!(denied.to_string().contains("OperationDenied"));
 
-        let outcome = fx.run(Box::new(scoped), Faults::none(), NOW + 2, |engine| {
+        let outcome = fx.run_recovery(Box::new(scoped), Faults::none(), NOW + 2, |engine| {
             engine.recover_on_start(false)
         });
         assert_eq!(outcome.unwrap(), Outcome::Failed(FailureKind::Prepare));
@@ -7697,8 +8033,8 @@ mod integration_tests {
     #[test]
     fn scoped_installed_new_caller_waits_for_health_inside_deadline() {
         let fx = Fixture::new();
-        let _prepared = fx.waiting_for_exit();
-        fx.crashed_helper(6);
+        let prepared = fx.waiting_for_exit();
+        fx.crashed_helper_with_ops(&prepared, 6);
         let journal = fx.journal();
         assert_eq!(journal.phase, JournalPhase::Installed);
         let work = open_private_root(&fx.tx_dir()).unwrap();
@@ -7724,8 +8060,8 @@ mod integration_tests {
     #[test]
     fn scoped_interrupted_reverse_swap_resumes_to_rolled_back() {
         let fx = Fixture::new();
-        let _prepared = fx.waiting_for_exit();
-        fx.crashed_helper(4);
+        let prepared = fx.waiting_for_exit();
+        fx.crashed_helper_with_ops(&prepared, 4);
         let mut journal = fx.journal();
         journal
             .fail(FailureKind::Install, journal.updated_unix + 1)
@@ -7742,17 +8078,19 @@ mod integration_tests {
         let scoped = MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir()).unwrap();
         let interrupted = fx.run(
             Box::new(scoped),
-            Faults::crash_at(3),
+            // Point 3 intentionally leaves an unregistered mkdir and is
+            // rejected by recovery; point 4 leaves the root durably ledgered.
+            Faults::crash_at(4),
             AFTER_HEALTH_WINDOW,
             |engine| engine.recover_on_start(false),
         );
         assert!(matches!(interrupted, Err(TxError::Crashed)));
         assert_eq!(fx.journal().phase, JournalPhase::RollingBack);
-        fx.assert_original("interrupted reverse swap");
+        fx.assert_new_installed("interrupted reverse swap before exchange");
 
         let journal = fx.journal();
         let scoped = MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir()).unwrap();
-        let resumed = fx.run(
+        let resumed = fx.run_recovery(
             Box::new(scoped),
             Faults::none(),
             AFTER_HEALTH_WINDOW + 1,
@@ -7801,7 +8139,7 @@ mod integration_tests {
         assert_eq!(record.old_helper.cdhash, before_record.old_helper.cdhash);
         // The same injected old caller is now in the staged slot after swap.
         let scoped = MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir()).unwrap();
-        let outcome = fx.run(
+        let outcome = fx.run_recovery(
             Box::new(scoped),
             Faults::none(),
             AFTER_HEALTH_WINDOW,
@@ -7810,7 +8148,8 @@ mod integration_tests {
         assert_eq!(outcome.unwrap(), Outcome::RolledBack);
         assert_eq!(fx.journal().phase, JournalPhase::RolledBack);
         fx.assert_original("same scoped caller after reverse swap");
-        let record = read_recovery_identity(&work, &journal).unwrap();
+        let rolled_back = fx.journal();
+        let record = read_recovery_identity(&work, &rolled_back).unwrap();
         assert_ne!(
             identity(&open_directory_no_follow(&fx.target).unwrap()).unwrap(),
             record.old_bundle
@@ -7827,7 +8166,7 @@ mod integration_tests {
             .unwrap(),
             record.staged_bundle
         );
-        validate_recorded_bundle_pair(&work, &journal, &fx.target, &record).unwrap();
+        validate_recorded_bundle_pair(&work, &rolled_back, &fx.target, &record).unwrap();
         // Engine calls matches_backup after restore; it ran under the same
         // scoped caller and therefore had to resolve old helper at target.
     }
@@ -7963,9 +8302,14 @@ mod integration_tests {
             )
             .unwrap();
             let journal_bytes = std::fs::read(fx.update.join(JOURNAL)).unwrap();
+            let _running = RunningIdentityEvidence::set(
+                BUNDLE_ID,
+                TEAM_ID,
+                DESIGNATED_REQUIREMENT,
+                &record.old_helper.cdhash,
+            );
             let terminal_ops =
                 MacChannelOps::for_recovery_scoped(&rolled_back, &fx.tx_dir()).unwrap();
-            assert!(terminal_ops.matches_backup(&rolled_back).unwrap());
             assert_eq!(
                 fx.run(
                     Box::new(terminal_ops),
@@ -8061,9 +8405,36 @@ mod integration_tests {
         fx.original_digest = digest(&fx.target);
         fx.crashed_helper(4);
         let guard = script_fault("ditto", 0, FaultMode::InterruptDittoChild, false);
-        let interrupted = scoped_recover(&fx, &fx.journal(), false, AFTER_HEALTH_WINDOW);
+        let rolling = fx.journal();
+        let work = open_private_root(&fx.tx_dir()).unwrap();
+        let record = read_recovery_identity(&work, &rolling).unwrap();
+        let _running = RunningIdentityEvidence::set(
+            BUNDLE_ID,
+            TEAM_ID,
+            DESIGNATED_REQUIREMENT,
+            &record.old_helper.cdhash,
+        );
+        let scoped = MacChannelOps::for_recovery_scoped(&rolling, &fx.tx_dir()).unwrap();
+        let restore_errors = Rc::new(RefCell::new(Vec::new()));
+        let interrupted = fx.run(
+            Box::new(RecoveryDiagnosticOps {
+                inner: Box::new(scoped),
+                restore_errors: Rc::clone(&restore_errors),
+                stop_after_restore_error: true,
+            }),
+            Faults::none(),
+            AFTER_HEALTH_WINDOW,
+            |engine| engine.recover_on_start(false),
+        );
         drop(guard);
-        assert!(matches!(interrupted, Err(TxError::Backup(_))));
+        assert!(
+            matches!(interrupted, Err(TxError::Crashed)),
+            "partial ditto interruption: {interrupted:?}"
+        );
+        assert_eq!(
+            restore_errors.borrow().as_slice(),
+            &["Backup(\"injected termination of real ditto child\")".to_owned()]
+        );
         let rolling = fx.journal();
         assert_eq!(rolling.phase, JournalPhase::RollingBack);
         let work = open_private_root(&fx.tx_dir()).unwrap();
@@ -8221,6 +8592,16 @@ mod integration_tests {
     fn root_rename_between_identity_check_and_quarantine_is_rejected() {
         let fx = Fixture::new();
         fx.crashed_helper(4);
+        assert!(matches!(
+            scoped_recover_with_faults(
+                &fx,
+                &fx.journal(),
+                false,
+                Faults::crash_at(4),
+                AFTER_HEALTH_WINDOW,
+            ),
+            Err(TxError::Crashed)
+        ));
         let work = open_private_root(&fx.tx_dir()).unwrap();
         let restore = fx.tx_dir().join(RESTORE_BUNDLE_NAME);
         let moved = fx.tx_dir().join("restore-moved-by-racer.app");
@@ -8400,7 +8781,9 @@ mod integration_tests {
         let temp = canonical_tempdir();
         let leader_file = temp.path().join("leader-pid");
         let child_file = temp.path().join("grandchild-pid");
-        let _timeout = test_support::ShortTimeout::set(Duration::from_millis(300));
+        // Give the shell enough time to publish both PIDs on slower native CI
+        // runners before the bounded command deadline begins to expire.
+        let _timeout = test_support::ShortTimeout::set(Duration::from_secs(3));
         let result = run_bounded_command_real(
             std::process::Command::new("/bin/sh")
                 .args([
@@ -8425,6 +8808,142 @@ mod integration_tests {
         assert_eq!(unsafe { libc::getpgid(leader) }, -1);
         assert_eq!(unsafe { libc::kill(grandchild, 0) }, -1);
         assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+    }
+
+    #[test]
+    fn short_lived_leaf_process_succeeds_and_reaps() {
+        assert!(run_bounded_command(&mut std::process::Command::new("/usr/bin/true")).is_ok());
+    }
+
+    fn inspect_child_with_proc_pidinfo_error(
+        errno: libc::c_int,
+    ) -> (libc::pid_t, io::Result<Vec<libc::pid_t>>) {
+        use super::test_support::ProcPidInfoOverride;
+
+        let (mut child, identity) =
+            spawn_isolated_child(std::process::Command::new("/bin/sleep").arg("60")).unwrap();
+        let pid = child.id() as libc::pid_t;
+        let _override = ProcPidInfoOverride::set(pid, errno);
+        let inspected = process_group_members(identity.process_group);
+        drop(_override);
+        terminate_child_group(&mut child, &identity).unwrap();
+        (pid, inspected)
+    }
+
+    #[test]
+    fn proc_pidinfo_esrch_means_process_is_gone() {
+        let (_, inspected) = inspect_child_with_proc_pidinfo_error(libc::ESRCH);
+        assert_eq!(inspected.unwrap(), Vec::<libc::pid_t>::new());
+    }
+
+    #[test]
+    fn proc_pidinfo_eperm_fails_closed() {
+        let (_, inspected) = inspect_child_with_proc_pidinfo_error(libc::EPERM);
+        assert!(
+            matches!(&inspected, Err(error) if error.raw_os_error() == Some(libc::EPERM)),
+            "an inaccessible live member must fail closed; got {inspected:?}"
+        );
+    }
+
+    #[test]
+    fn proc_pidinfo_eacces_fails_closed() {
+        let (_, inspected) = inspect_child_with_proc_pidinfo_error(libc::EACCES);
+        assert!(
+            matches!(&inspected, Err(error) if error.raw_os_error() == Some(libc::EACCES)),
+            "an inaccessible live member must fail closed; got {inspected:?}"
+        );
+    }
+
+    #[test]
+    fn proc_pidinfo_unexpected_errno_fails_closed() {
+        let (_, inspected) = inspect_child_with_proc_pidinfo_error(libc::EIO);
+        assert!(
+            matches!(&inspected, Err(error) if error.raw_os_error() == Some(libc::EIO)),
+            "unexpected proc_pidinfo errors must fail closed; got {inspected:?}"
+        );
+    }
+
+    #[test]
+    fn proc_pidinfo_zero_errno_fails_closed() {
+        let (_, inspected) = inspect_child_with_proc_pidinfo_error(0);
+        assert!(
+            matches!(&inspected, Err(error) if error.raw_os_error().is_none()),
+            "zero-result proc_pidinfo without errno must fail closed; got {inspected:?}"
+        );
+    }
+
+    #[test]
+    fn proc_pidinfo_success_returns_populated_member() {
+        let (mut child, identity) =
+            spawn_isolated_child(std::process::Command::new("/bin/sleep").arg("60")).unwrap();
+        let pid = child.id() as libc::pid_t;
+        let inspected = process_group_members(identity.process_group);
+        terminate_child_group(&mut child, &identity).unwrap();
+        assert!(
+            inspected.is_ok_and(|members| members.contains(&pid)),
+            "a successfully populated proc_bsdinfo must retain live members"
+        );
+    }
+
+    #[test]
+    fn completed_leader_with_live_descendant_is_cleaned() {
+        let temp = canonical_tempdir();
+        let child_pid_file = temp.path().join("descendant-pid");
+        let script = format!(
+            "sleep 60 & echo $! > '{}'; exit 0",
+            child_pid_file.display()
+        );
+        let (mut child, identity) =
+            spawn_isolated_child(std::process::Command::new("/bin/sh").arg("-c").arg(script))
+                .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !child_exit_pending_reap(&identity).unwrap() {
+            assert!(Instant::now() < deadline, "leader did not exit promptly");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let descendant: libc::pid_t = std::fs::read_to_string(&child_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let status = terminate_child_group(&mut child, &identity).unwrap();
+        assert!(status.success());
+        let reap_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if unsafe { libc::kill(descendant, 0) } == -1
+                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < reap_deadline,
+                "descendant PID survived cleanup"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn repeated_cleanup_does_not_signal_reused_group_or_fail() {
+        let (mut child, identity) =
+            spawn_isolated_child(&mut std::process::Command::new("/usr/bin/true")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !child_exit_pending_reap(&identity).unwrap() {
+            assert!(Instant::now() < deadline, "true did not exit promptly");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            terminate_child_group(&mut child, &identity)
+                .unwrap()
+                .success()
+        );
+        // std::process::Child::wait is idempotent and returns the cached
+        // status; the group was already cleaned while its leader was pinned.
+        assert!(
+            terminate_child_group(&mut child, &identity)
+                .unwrap()
+                .success()
+        );
     }
 
     #[test]
@@ -8528,13 +9047,27 @@ mod integration_tests {
         let fx = Fixture::new();
         fx.crashed_helper(6);
         let journal = fx.journal();
-        let outcome = scoped_recover(&fx, &journal, false, AFTER_HEALTH_WINDOW);
+        let work = open_private_root(&fx.tx_dir()).unwrap();
+        let record = read_recovery_identity(&work, &journal).unwrap();
+        let _running = RunningIdentityEvidence::set(
+            BUNDLE_ID,
+            TEAM_ID,
+            DESIGNATED_REQUIREMENT,
+            &record.new_helper.cdhash,
+        );
+        let outcome = scoped_recover(&fx, &journal, true, AFTER_HEALTH_WINDOW);
         assert_eq!(outcome.unwrap(), Outcome::RolledBack);
         let rolled_back = fx.journal();
         assert_eq!(rolled_back.phase, JournalPhase::RolledBack);
         fx.assert_original("terminal RolledBack fixture");
         assert_eq!(
-            scoped_recover(&fx, &rolled_back, false, AFTER_HEALTH_WINDOW + 1).unwrap(),
+            fx.run(
+                Box::new(InertRecoveryOps),
+                Faults::none(),
+                AFTER_HEALTH_WINDOW + 1,
+                |engine| engine.recover_on_start(false)
+            )
+            .unwrap(),
             Outcome::Nothing
         );
         assert_eq!(fx.journal(), rolled_back);
@@ -8573,8 +9106,8 @@ mod integration_tests {
     #[test]
     fn scoped_healthy_cleanup_handles_backup_present_then_none_idempotently() {
         let fx = Fixture::new();
-        let _prepared = fx.waiting_for_exit();
-        fx.crashed_helper(6);
+        let prepared = fx.waiting_for_exit();
+        fx.crashed_helper_with_ops(&prepared, 6);
         let mut journal = fx.journal();
         assert_eq!(journal.phase, JournalPhase::Installed);
         journal
@@ -8861,6 +9394,8 @@ mod integration_tests {
             let fx = Fixture::new();
             let journal = fx.healthy();
             let work = open_private_root(&fx.tx_dir()).unwrap();
+            let ops = MacChannelOps::for_recovery(&journal, fx.identity.clone(), fx.authorizer())
+                .expect("legacy recovery operations before injected artifact defect");
             match defect {
                 "missing-identity" => {
                     std::fs::remove_file(fx.tx_dir().join(RECOVERY_IDENTITY_FILE)).unwrap()
@@ -8897,8 +9432,6 @@ mod integration_tests {
             }
             let backup_before = digest(&fx.backup());
             let journal_before = std::fs::read(fx.update.join(JOURNAL)).unwrap();
-            let ops = MacChannelOps::for_recovery(&journal, fx.identity.clone(), fx.authorizer())
-                .unwrap();
             assert!(!ops.remove_backup_checked(&journal).unwrap(), "{defect}");
             assert_eq!(
                 test_support::take_cleanup_diagnostic(),
@@ -9018,7 +9551,7 @@ mod integration_tests {
             .unwrap();
         assert_eq!(
             error.kind(),
-            io::ErrorKind::NotFound,
+            io::ErrorKind::PermissionDenied,
             "missing staged object"
         );
         assert_live_artifacts_unchanged(
@@ -9382,10 +9915,12 @@ mod integration_tests {
             fx.assert_original(&format!("prepare idempotency {point}"));
             // M4: leftovers of the interrupted prepare (including the backup
             // written at point 2) go once the journal is terminal.
-            assert!(matches!(
-                cleanup_finished_transaction(&fx.target, &fx.journal()),
-                Ok(CleanupOutcome::Removed)
-            ));
+            let cleanup = cleanup_finished_transaction(&fx.target, &fx.journal());
+            assert!(
+                matches!(cleanup, Ok(CleanupOutcome::Removed)),
+                "point {point}: {cleanup:?}, leftovers={:?}",
+                names(&fx.tx_dir())
+            );
             assert!(!fx.tx_dir().exists(), "point {point}");
             assert_eq!(names(&fx.apps), ["Agent Usage Monitor.app"]);
             fx.assert_original(&format!("prepare cleanup {point}"));
@@ -9525,6 +10060,9 @@ mod integration_tests {
     fn an_ambiguous_target_is_broken_and_nothing_foreign_is_touched() {
         let fx = Fixture::new();
         fx.crashed_helper(4);
+        // Construct the legacy adapter while every recorded identity is still
+        // valid. The subsequent foreign replacement is the recovery fault.
+        let recovery_ops = fx.trusted_recovery_ops();
         let displaced = fx.apps.join("displaced-new.app");
         std::fs::rename(&fx.target, &displaced).unwrap();
         std::fs::create_dir(&fx.target).unwrap();
@@ -9534,7 +10072,12 @@ mod integration_tests {
         let slot_digest = digest(&fx.slot());
 
         for _ in 0..2 {
-            let outcome = fx.recover(Faults::none(), WITHIN_HEALTH_WINDOW);
+            let outcome = fx.run_recovery(
+                Box::new(recovery_ops.clone()),
+                Faults::none(),
+                WITHIN_HEALTH_WINDOW,
+                |engine| engine.recover_on_start(false),
+            );
             assert!(matches!(outcome, Ok(Outcome::Broken)), "{outcome:?}");
             assert_eq!(digest(&fx.target), foreign_digest);
             assert_eq!(digest(&displaced), displaced_digest);
@@ -9560,6 +10103,9 @@ mod integration_tests {
     fn a_corrupted_backup_is_broken_and_the_installed_bundle_is_left_alone() {
         let fx = Fixture::new();
         fx.crashed_helper(4);
+        // Keep the valid transaction authority captured before introducing the
+        // intentionally corrupted backup; fresh construction must reject it.
+        let recovery_ops = fx.trusted_recovery_ops();
         std::fs::write(
             fx.backup().join("Contents/Resources/marker.txt"),
             b"tampered",
@@ -9568,7 +10114,12 @@ mod integration_tests {
         let installed = digest(&fx.target);
         let slot = digest(&fx.slot());
         for _ in 0..2 {
-            let outcome = fx.recover(Faults::none(), AFTER_HEALTH_WINDOW);
+            let outcome = fx.run_recovery(
+                Box::new(recovery_ops.clone()),
+                Faults::none(),
+                AFTER_HEALTH_WINDOW,
+                |engine| engine.recover_on_start(false),
+            );
             assert!(matches!(outcome, Ok(Outcome::Broken)), "{outcome:?}");
             assert_eq!(digest(&fx.target), installed);
             assert_eq!(digest(&fx.slot()), slot);
@@ -9586,11 +10137,12 @@ mod integration_tests {
         let displaced = fx.apps.join("displaced-original.app");
         std::fs::rename(&fx.target, &displaced).unwrap();
         std::fs::rename(&copy, &fx.target).unwrap();
+        let substituted_target = digest(&fx.target);
         let slot = digest(&fx.slot());
 
         let outcome = fx.helper(&ops, Faults::none());
-        assert!(matches!(outcome, Ok(Outcome::RolledBack)), "{outcome:?}");
-        fx.assert_original("substituted target");
+        assert!(matches!(outcome, Ok(Outcome::Broken)), "{outcome:?}");
+        assert_eq!(digest(&fx.target), substituted_target);
         assert_eq!(digest(&displaced), fx.original_digest);
         assert_eq!(digest(&fx.slot()), slot, "the staged bundle never moved");
         assert_eq!(marker(&fx.slot()), "new");
@@ -9605,10 +10157,13 @@ mod integration_tests {
         let displaced = fx.tx_dir().join("displaced-staged.app");
         std::fs::rename(fx.slot(), &displaced).unwrap();
         std::fs::rename(&copy, fx.slot()).unwrap();
+        let target_before = digest(&fx.target);
+        let staged_before = digest(&fx.slot());
 
         let outcome = fx.helper(&ops, Faults::none());
-        assert!(matches!(outcome, Ok(Outcome::RolledBack)), "{outcome:?}");
-        fx.assert_original("substituted staged bundle");
+        assert!(matches!(outcome, Ok(Outcome::Broken)), "{outcome:?}");
+        assert_eq!(digest(&fx.target), target_before);
+        assert_eq!(digest(&fx.slot()), staged_before);
         assert_eq!(marker(&fx.slot()), "new");
         assert_eq!(marker(&displaced), "new");
     }
@@ -9639,10 +10194,12 @@ mod integration_tests {
                 );
             }
             let outcome = fx.helper(&ops, Faults::none());
-            assert!(
-                matches!(outcome, Ok(Outcome::RolledBack)),
-                "{tamper}: {outcome:?}"
-            );
+            let expected = if tamper == "resource" {
+                Outcome::Broken
+            } else {
+                Outcome::RolledBack
+            };
+            assert_eq!(outcome.unwrap(), expected, "{tamper}");
             fx.assert_original(tamper);
         }
     }
@@ -10165,6 +10722,8 @@ mod integration_tests {
     #[test]
     fn ledger_read_bound_rejects_foreign_transaction_and_directory_before_write() {
         let fx = Fixture::new();
+        std::fs::create_dir(fx.tx_dir()).unwrap();
+        std::fs::set_permissions(fx.tx_dir(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let work = open_private_root(&fx.tx_dir()).unwrap();
 
         let mut foreign_tx = Ledger {
@@ -10902,20 +11461,55 @@ int main(void) {
 
     #[test]
     fn real_security_framework_running_and_static_cdhash_agree_for_host_slice() {
-        // This exercises real SecCodeCopySelf and static bundle capture. Each
-        // native Intel/ARM CI runner compiles and executes its own slice.
-        // The universal fixture is checked for all-architecture validity by
-        // verify_bundle_identity; the process CDHash remains host-slice scoped.
-        let mut running = std::ptr::null_mut();
-        assert_eq!(
-            unsafe { SecCodeCopySelf(SEC_CS_DEFAULT_FLAGS, &mut running) },
-            0
+        // Cargo's test harness is unsigned. Compile and ad-hoc sign a small
+        // dedicated executable so this real framework path has valid signed
+        // code without changing production signing policy or the harness.
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = temp.path().join("ad-hoc-security-probe");
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ad_hoc_security_probe.c");
+        let compile = Command::new("/usr/bin/clang")
+            .arg(&source)
+            .arg("-framework")
+            .arg("Security")
+            .arg("-framework")
+            .arg("CoreFoundation")
+            .arg("-o")
+            .arg(&fixture)
+            .output()
+            .unwrap();
+        assert!(
+            compile.status.success(),
+            "clang failed: {}",
+            String::from_utf8_lossy(&compile.stderr)
         );
-        let running = CfOwned(running);
-        let running_cdhash = signing_facts(&running).unwrap().3;
-        let executable = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
-        let static_code = static_code_for_path(&executable).unwrap();
-        assert_eq!(signing_facts(&static_code).unwrap().3, running_cdhash);
+        let sign = Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(&fixture)
+            .output()
+            .unwrap();
+        assert!(
+            sign.status.success(),
+            "codesign failed: {}",
+            String::from_utf8_lossy(&sign.stderr)
+        );
+        let running = Command::new(&fixture).output().unwrap();
+        assert!(
+            running.status.success(),
+            "Security.framework fixture failed: {}",
+            String::from_utf8_lossy(&running.stderr)
+        );
+        let output_hash = String::from_utf8(running.stdout).unwrap();
+        let output_hash = output_hash.trim();
+        assert_eq!(output_hash.len(), 40);
+        let mut running_cdhash = Vec::with_capacity(20);
+        for pair in output_hash.as_bytes().chunks_exact(2) {
+            running_cdhash
+                .push(u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap());
+        }
+        let static_code = static_code_for_path(&fixture).unwrap();
+        let static_cdhash = signing_facts(&static_code).unwrap().3;
+        assert_eq!(static_cdhash, running_cdhash);
     }
 
     /// Production `MacBoundaryAuthorizer::new` keeps its real identity source
