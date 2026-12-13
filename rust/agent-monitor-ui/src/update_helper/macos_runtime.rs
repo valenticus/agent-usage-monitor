@@ -221,8 +221,12 @@ impl Drop for DirectoryWriteLock<'_> {
 /// private DMG copy): a regular file of this user, closed to group and other,
 /// with no second hard link that could alias it to a foreign object.
 fn is_private_file(metadata: &std::fs::Metadata) -> bool {
+    is_private_file_owned_by(metadata, unsafe { libc::geteuid() })
+}
+
+fn is_private_file_owned_by(metadata: &std::fs::Metadata, owner: libc::uid_t) -> bool {
     metadata.is_file()
-        && metadata.uid() == unsafe { libc::geteuid() }
+        && metadata.uid() == owner
         && metadata.mode() & 0o077 == 0
         && metadata.nlink() == 1
 }
@@ -2127,6 +2131,14 @@ fn is_exact_aum_temp_name(name: &str) -> bool {
 /// advisory lock is shared with `write_file_at`; its acquisition time is the
 /// lock epoch, so no writer can have an eligible temp while this lock is held.
 fn sweep_orphan_temps(tx: &File, ledger: &Ledger) -> io::Result<std::collections::HashSet<String>> {
+    sweep_orphan_temps_owned_by(tx, ledger, unsafe { libc::geteuid() })
+}
+
+fn sweep_orphan_temps_owned_by(
+    tx: &File,
+    ledger: &Ledger,
+    owner: libc::uid_t,
+) -> io::Result<std::collections::HashSet<String>> {
     if identity(tx)? != ledger.directory {
         return Err(io::Error::from(io::ErrorKind::PermissionDenied));
     }
@@ -2150,7 +2162,7 @@ fn sweep_orphan_temps(tx: &File, ledger: &Ledger) -> io::Result<std::collections
         }
         let file = unsafe { File::from_raw_fd(fd) };
         let metadata = file.metadata()?;
-        if !is_private_file(&metadata)
+        if !is_private_file_owned_by(&metadata, owner)
             || metadata.dev() != ledger.directory.device
             || metadata
                 .modified()
@@ -2347,7 +2359,9 @@ fn remove_recorded_entry(
             if variant.root_owned {
                 // Refuse a bounded/ownership/immutable violation before the
                 // same-parent rename changes even the root's transaction name.
-                if !preflight_registered_root(&directory, id, id.device, 0)? {
+                if !preflight_registered_root(&directory, id, id.device, 0, unsafe {
+                    libc::geteuid()
+                })? {
                     return Ok(false);
                 }
                 // Persist the quarantine authorization before moving the name.
@@ -2579,7 +2593,7 @@ fn resume_root_quarantine(
 const MAX_REGISTERED_ROOT_DEPTH: usize = 64;
 
 fn clear_registered_root(directory: &File, root: FileIdentity) -> io::Result<bool> {
-    if !preflight_registered_root(directory, root, root.device, 0)? {
+    if !preflight_registered_root(directory, root, root.device, 0, unsafe { libc::geteuid() })? {
         return Ok(false);
     }
     clear_registered_root_inner(directory, root)
@@ -2590,11 +2604,12 @@ fn preflight_registered_root(
     root: FileIdentity,
     device: u64,
     depth: usize,
+    owner: libc::uid_t,
 ) -> io::Result<bool> {
     if depth > MAX_REGISTERED_ROOT_DEPTH
         || identity(directory)? != root
         || root.device != device
-        || directory.metadata()?.uid() != unsafe { libc::geteuid() }
+        || directory.metadata()?.uid() != owner
         || has_immutable_flags(directory.as_raw_fd())?
     {
         return Ok(false);
@@ -2615,7 +2630,7 @@ fn preflight_registered_root(
         }
         let stat = unsafe { stat.assume_init() };
         if stat.st_dev as u64 != device
-            || stat.st_uid != unsafe { libc::geteuid() }
+            || stat.st_uid != owner
             || stat.st_flags & (libc::UF_IMMUTABLE | libc::SF_IMMUTABLE) != 0
         {
             return Ok(false);
@@ -2628,7 +2643,7 @@ fn preflight_registered_root(
                     device,
                     inode: stat.st_ino,
                 };
-                if !preflight_registered_root(&nested, child_id, device, depth + 1)? {
+                if !preflight_registered_root(&nested, child_id, device, depth + 1, owner)? {
                     return Ok(false);
                 }
             }
@@ -9119,15 +9134,24 @@ mod integration_tests {
             .into_iter()
             .find(|entry| entry.name == RESTORE_BUNDLE_NAME)
             .unwrap();
-        let child_c = std::ffi::CString::new(child.as_os_str().as_bytes()).unwrap();
-        let owner_change = unsafe { libc::chown(child_c.as_ptr(), 65534, 65534) } == 0;
-        if owner_change {
-            assert!(!remove_recorded_entry(&tx, &tx_id, RESTORE_BUNDLE_NAME, &entry).unwrap());
-            assert_eq!(std::fs::read(child.join("keep")).unwrap(), b"outside data");
-            unsafe { libc::chown(child_c.as_ptr(), libc::geteuid(), libc::getegid()) };
-        } else {
-            eprintln!("SKIP foreign-owner subcase: chown to another uid is unavailable");
-        }
+        let opened_root = open_private_root(&root_path).unwrap();
+        let foreign_uid = unsafe { libc::geteuid() }.wrapping_add(1);
+        assert_eq!(opened_root.metadata().unwrap().uid(), unsafe {
+            libc::geteuid()
+        });
+        assert!(
+            !preflight_registered_root(
+                &opened_root,
+                identity(&opened_root).unwrap(),
+                identity(&opened_root).unwrap().device,
+                0,
+                foreign_uid,
+            )
+            .unwrap()
+        );
+        // The injected foreign expected UID simulates a foreign-owned registered
+        // root without requiring chown privileges.
+        assert_eq!(std::fs::read(child.join("keep")).unwrap(), b"outside data");
         let flags_path = std::ffi::CString::new(child.as_os_str().as_bytes()).unwrap();
         let immutable_set = unsafe { libc::chflags(flags_path.as_ptr(), libc::UF_IMMUTABLE) } == 0;
         if immutable_set {
@@ -9178,19 +9202,16 @@ mod integration_tests {
         std::fs::set_permissions(&foreign_path, std::fs::Permissions::from_mode(0o600)).unwrap();
         age_test_file(&foreign_path);
         let foreign_uid = unsafe { libc::geteuid() }.wrapping_add(1);
-        let foreign_owner = unsafe {
-            libc::chown(
-                std::ffi::CString::new(foreign_path.as_os_str().as_bytes())
-                    .unwrap()
-                    .as_ptr(),
-                foreign_uid,
-                foreign_uid,
-            )
-        } == 0;
-        if !foreign_owner {
-            eprintln!("SKIP foreign temp-owner subcase: chown to another uid is unavailable");
-            std::fs::remove_file(&foreign_path).unwrap();
-        }
+        let foreign_metadata = std::fs::metadata(&foreign_path).unwrap();
+        assert!(!is_private_file_owned_by(&foreign_metadata, foreign_uid));
+        let outcome = sweep_orphan_temps_owned_by(
+            &tx,
+            &ledger_read_bound(&tx, &tx_id).unwrap().unwrap(),
+            foreign_uid,
+        )
+        .unwrap();
+        assert!(outcome.is_empty());
+        assert!(foreign_path.exists());
         let outcome =
             cleanup_transaction_dir(&parent, &tx_id, None, CleanupScope::FailedStaging).unwrap();
         assert_eq!(outcome, CleanupOutcome::Kept);
@@ -9198,9 +9219,6 @@ mod integration_tests {
         assert!(hardlink_path.exists());
         assert!(parent.join(format!(".aum-{TX}")).join(malformed).exists());
         assert!(future_path.exists());
-        if foreign_owner {
-            assert!(foreign_path.exists());
-        }
         assert_eq!(
             std::fs::read(parent.join("outside-link")).unwrap(),
             b"linked"
