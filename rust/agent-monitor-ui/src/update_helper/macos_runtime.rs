@@ -15,7 +15,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use agent_usage_monitor_core::update::{
     Arch, ArtifactPlatform, Channel, Distribution, Fact, FailureKind, Journal, JournalError,
@@ -179,6 +179,42 @@ fn identity(file: &File) -> io::Result<FileIdentity> {
         device: metadata.dev(),
         inode: metadata.ino(),
     })
+}
+
+fn full_sync(file: &File) -> io::Result<()> {
+    #[cfg(test)]
+    test_support::record_full_sync(file.metadata().is_ok_and(|metadata| metadata.is_dir()));
+    let result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() != Some(libc::ENOTSUP) {
+        return Err(error);
+    }
+    static FSYNC_FALLBACK_RECORDED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    if !FSYNC_FALLBACK_RECORDED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("macOS updater durability limitation: F_FULLFSYNC unsupported; using fsync");
+    }
+    file.sync_all()
+}
+
+struct DirectoryWriteLock<'a>(&'a File);
+
+impl<'a> DirectoryWriteLock<'a> {
+    fn acquire(directory: &'a File) -> io::Result<Self> {
+        if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(directory))
+    }
+}
+
+impl Drop for DirectoryWriteLock<'_> {
+    fn drop(&mut self) {
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 /// One rule for every private transaction file (journal, state files, locks, the
@@ -459,6 +495,7 @@ fn create_private_dir_exclusive_at(parent: &File, name: &str) -> io::Result<File
 }
 
 fn write_file_at(directory: &File, name: &str, bytes: &[u8]) -> Result<(), String> {
+    let _writer_lock = DirectoryWriteLock::acquire(directory).map_err(|error| error.to_string())?;
     let target = c_name(name).map_err(|error| error.to_string())?;
     let temp_name = format!(".aum-tmp-{}-{}", std::process::id(), monotonic_nonce());
     let temp = c_name(&temp_name).map_err(|error| error.to_string())?;
@@ -477,7 +514,7 @@ fn write_file_at(directory: &File, name: &str, bytes: &[u8]) -> Result<(), Strin
     let mut file = unsafe { File::from_raw_fd(fd) };
     let result = (|| -> io::Result<()> {
         file.write_all(bytes)?;
-        file.sync_all()?;
+        full_sync(&file)?;
         let metadata = file.metadata()?;
         if !is_private_file(&metadata) {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
@@ -493,7 +530,7 @@ fn write_file_at(directory: &File, name: &str, bytes: &[u8]) -> Result<(), Strin
         {
             return Err(io::Error::last_os_error());
         }
-        directory.sync_all()?;
+        full_sync(directory)?;
         Ok(())
     })();
     if result.is_err() {
@@ -1713,14 +1750,14 @@ fn cleanup_deferred(tx_id: &TxId, reason: &'static str) {
     test_support::record_cleanup_diagnostic(reason);
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 enum NodeKind {
     File,
     Dir,
     Link,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileIdentity {
     device: u64,
@@ -1983,6 +2020,12 @@ fn cleanup_transaction_dir(
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
     };
+    let swept_temps = if let Some(ledger) = ledger.as_ref() {
+        sweep_orphan_temps(&tx, ledger)?
+    } else {
+        std::collections::HashSet::new()
+    };
+    names.retain(|name| !swept_temps.contains(name));
     // The mount goes first: its ownership is proven through the DMG copy.
     names.sort_by_key(|entry| {
         if entry == MOUNT_DIR {
@@ -2059,6 +2102,75 @@ fn cleanup_transaction_dir(
         };
     }
     Ok(CleanupOutcome::Removed)
+}
+
+fn is_exact_aum_temp_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(".aum-tmp-") else {
+        return false;
+    };
+    let Some((pid, nonce)) = rest.split_once('-') else {
+        return false;
+    };
+    if nonce.contains('-') {
+        return false;
+    }
+    let (Ok(pid_number), Ok(nonce_number)) = (pid.parse::<u32>(), nonce.parse::<u128>()) else {
+        return false;
+    };
+    pid_number > 0
+        && nonce_number > 0
+        && pid_number.to_string() == pid
+        && nonce_number.to_string() == nonce
+}
+
+/// Sweeps only abandoned atomic-write temps. The transaction directory's
+/// advisory lock is shared with `write_file_at`; its acquisition time is the
+/// lock epoch, so no writer can have an eligible temp while this lock is held.
+fn sweep_orphan_temps(tx: &File, ledger: &Ledger) -> io::Result<std::collections::HashSet<String>> {
+    if identity(tx)? != ledger.directory {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
+    let _lock = DirectoryWriteLock::acquire(tx)?;
+    let lock_epoch = SystemTime::now();
+    let mut removed = std::collections::HashSet::new();
+    for name in read_directory_names(tx)? {
+        if !is_exact_aum_temp_name(&name) {
+            continue;
+        }
+        let c_name = c_name(&name)?;
+        let fd = unsafe {
+            libc::openat(
+                tx.as_raw_fd(),
+                c_name.as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+            )
+        };
+        if fd < 0 {
+            continue;
+        }
+        let file = unsafe { File::from_raw_fd(fd) };
+        let metadata = file.metadata()?;
+        if !is_private_file(&metadata)
+            || metadata.dev() != ledger.directory.device
+            || metadata
+                .modified()
+                .map_or(true, |modified| modified >= lock_epoch)
+        {
+            continue;
+        }
+        let expected = metadata_identity(&metadata);
+        drop(file);
+        if stat_at(tx.as_raw_fd(), &c_name)? != Some((NodeKind::File, expected)) {
+            continue;
+        }
+        if unsafe { libc::unlinkat(tx.as_raw_fd(), c_name.as_ptr(), 0) } == 0 {
+            removed.insert(name);
+        }
+    }
+    if !removed.is_empty() {
+        full_sync(tx)?;
+    }
+    Ok(removed)
 }
 
 /// The ledger is removed last, and only while it is still the user's own
@@ -2152,30 +2264,62 @@ fn remove_recorded_entry(
     if current_entry != recorded {
         return Ok(false);
     }
-    // A previous attempt can die after the root's same-parent rename. Resume
-    // only the deterministic ledgered quarantine for the recorded inode.
-    if let Some(variant) = recorded.variants.iter().find(|variant| variant.root_owned) {
-        let quarantine_name = root_quarantine_name(name, variant.root);
-        if ledger_read_bound(tx, tx_id)?.is_some_and(|ledger| {
-            ledger.entries.iter().any(|entry| {
-                entry.name == quarantine_name
-                    && entry.variants.iter().any(|item| {
-                        item.kind == NodeKind::Dir && item.root == variant.root && item.root_owned
-                    })
-            })
+    let c_entry = c_name(name)?;
+    let on_disk = stat_at(tx.as_raw_fd(), &c_entry)?;
+    // Choose the root-owned variant from the inode actually named on disk.
+    // Ledger ordering is not evidence that a stale variant is authoritative.
+    if let Some((NodeKind::Dir, actual)) = on_disk {
+        if let Some(variant) = recorded.variants.iter().find(|variant| {
+            variant.root_owned && variant.kind == NodeKind::Dir && variant.root == actual
         }) {
-            if !resume_root_quarantine(tx, tx_id, &quarantine_name, variant.root)? {
-                return Ok(false);
+            let quarantine_name = root_quarantine_name(name, variant.root);
+            if ledger_read_bound(tx, tx_id)?.is_some_and(|ledger| {
+                ledger.entries.iter().any(|entry| {
+                    entry.name == quarantine_name
+                        && entry.variants.iter().any(|item| {
+                            item.kind == NodeKind::Dir
+                                && item.root == variant.root
+                                && item.root_owned
+                        })
+                })
+            }) {
+                if !resume_root_quarantine(tx, tx_id, &quarantine_name, variant.root)? {
+                    return Ok(false);
+                }
+                return remove_stale_root_variants(tx, tx_id, name, variant.root);
             }
-            match stat_at(tx.as_raw_fd(), &c_name(name)?)? {
-                Some((NodeKind::Dir, current)) if current == variant.root => {}
-                // A missing root is ambiguous; preserve the remaining ledger
-                // and refuse to claim cleanup success.
-                _ => return Ok(false),
+        }
+    } else if on_disk.is_none() {
+        // After a crash between quarantine rename and resume, identify the
+        // live object through the deterministic quarantined name itself.
+        for variant in recorded
+            .variants
+            .iter()
+            .filter(|variant| variant.root_owned && variant.kind == NodeKind::Dir)
+        {
+            let quarantine_name = root_quarantine_name(name, variant.root);
+            let quarantine = c_name(&quarantine_name)?;
+            if stat_at(tx.as_raw_fd(), &quarantine)? != Some((NodeKind::Dir, variant.root)) {
+                continue;
+            }
+            let ledgered = ledger_read_bound(tx, tx_id)?.is_some_and(|ledger| {
+                ledger.entries.iter().any(|entry| {
+                    entry.name == quarantine_name
+                        && entry.variants.iter().any(|item| {
+                            item.kind == NodeKind::Dir
+                                && item.root == variant.root
+                                && item.root_owned
+                        })
+                })
+            });
+            if ledgered {
+                if !resume_root_quarantine(tx, tx_id, &quarantine_name, variant.root)? {
+                    return Ok(false);
+                }
+                return remove_stale_root_variants(tx, tx_id, name, variant.root);
             }
         }
     }
-    let c_entry = c_name(name)?;
     let Some((kind, id)) = stat_at(tx.as_raw_fd(), &c_entry)? else {
         // A registered restore root missing at its recorded name is ambiguous
         // (it may have been renamed by a same-UID process). Keep the ledger and
@@ -2201,6 +2345,11 @@ fn remove_recorded_entry(
                 return Ok(false);
             }
             if variant.root_owned {
+                // Refuse a bounded/ownership/immutable violation before the
+                // same-parent rename changes even the root's transaction name.
+                if !preflight_registered_root(&directory, id, id.device, 0)? {
+                    return Ok(false);
+                }
                 // Persist the quarantine authorization before moving the name.
                 // Recovery can then distinguish a crash after rename from an
                 // unknown transaction artifact and resume by inode.
@@ -2232,13 +2381,17 @@ fn remove_recorded_entry(
                     return Err(io::Error::last_os_error());
                 }
                 tx.sync_all()?;
+                #[cfg(test)]
+                test_support::run_root_after_rename_hook();
                 let quarantined = open_dir_at(tx.as_raw_fd(), &quarantine)?;
                 if identity(tx)? != tx_identity || identity(&quarantined)? != id {
+                    #[cfg(test)]
+                    test_support::record_root_rename_mismatch();
                     // This is the exact rename race: the name changed after
                     // the identity check. Put the moved substitution back only
                     // if the original name is still vacant, and never delete it.
                     drop(quarantined);
-                    let _ = unsafe {
+                    let returned = unsafe {
                         renameatx_np(
                             tx.as_raw_fd(),
                             quarantine.as_ptr(),
@@ -2247,10 +2400,17 @@ fn remove_recorded_entry(
                             RENAME_EXCL,
                         )
                     };
+                    if returned == 0 {
+                        ledger_remove_entry(tx, tx_id, &quarantine_name)?;
+                        tx.sync_all()?;
+                    }
                     return Ok(false);
                 }
                 drop(quarantined);
-                return resume_root_quarantine(tx, tx_id, &quarantine_name, id);
+                if resume_root_quarantine(tx, tx_id, &quarantine_name, id)? {
+                    return remove_stale_root_variants(tx, tx_id, name, id);
+                }
+                return Ok(false);
             }
             let known: std::collections::HashMap<&str, &TreeNode> = variant
                 .tree
@@ -2282,6 +2442,64 @@ fn remove_recorded_entry(
             }
             Ok(true)
         }
+    }
+}
+
+fn remove_stale_root_variants(
+    tx: &File,
+    tx_id: &TxId,
+    name: &str,
+    removed_root: FileIdentity,
+) -> io::Result<bool> {
+    let original = c_name(name)?;
+    if stat_at(tx.as_raw_fd(), &original)?.is_some() {
+        return Ok(false);
+    }
+    let mut present_roots = std::collections::HashSet::new();
+    for candidate in read_directory_names(tx)? {
+        let candidate = c_name(&candidate)?;
+        if let Some((NodeKind::Dir, id)) = stat_at(tx.as_raw_fd(), &candidate)? {
+            present_roots.insert(id);
+        }
+    }
+    if present_roots.contains(&removed_root) {
+        return Ok(false);
+    }
+    let mut ledger =
+        ledger_read_bound(tx, tx_id)?.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+    if let Some(entry) = ledger.entries.iter_mut().find(|entry| entry.name == name) {
+        entry
+            .variants
+            .retain(|variant| !variant.root_owned || present_roots.contains(&variant.root));
+        let bytes =
+            serde_json::to_vec(&ledger).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+        write_file_at(tx, LEDGER_FILE, &bytes).map_err(io::Error::other)?;
+    }
+    Ok(true)
+}
+
+fn remove_backup_with_ledger(tx: &File, tx_id: &TxId, backup_name: &str) -> io::Result<bool> {
+    let ledger =
+        ledger_read_bound(tx, tx_id)?.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+    let Some(backup) = ledger
+        .entries
+        .iter()
+        .find(|entry| entry.name == backup_name)
+    else {
+        return Ok(false);
+    };
+    if !remove_recorded_entry(tx, tx_id, backup_name, backup)? {
+        return Ok(false);
+    }
+    let ledger =
+        ledger_read_bound(tx, tx_id)?.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+    match ledger
+        .entries
+        .iter()
+        .find(|entry| entry.name == BACKUP_DIGEST_FILE)
+    {
+        Some(digest) => remove_recorded_entry(tx, tx_id, BACKUP_DIGEST_FILE, digest),
+        None => Ok(stat_at(tx.as_raw_fd(), &c_name(BACKUP_DIGEST_FILE)?)?.is_none()),
     }
 }
 
@@ -2358,9 +2576,132 @@ fn resume_root_quarantine(
 /// and durably registered before the external copier ran. Traversal is
 /// descriptor-relative and never follows links; unknown special files,
 /// cross-device entries, or a root substitution fail closed.
+const MAX_REGISTERED_ROOT_DEPTH: usize = 64;
+
 fn clear_registered_root(directory: &File, root: FileIdentity) -> io::Result<bool> {
+    if !preflight_registered_root(directory, root, root.device, 0)? {
+        return Ok(false);
+    }
+    clear_registered_root_inner(directory, root)
+}
+
+fn preflight_registered_root(
+    directory: &File,
+    root: FileIdentity,
+    device: u64,
+    depth: usize,
+) -> io::Result<bool> {
+    if depth > MAX_REGISTERED_ROOT_DEPTH
+        || identity(directory)? != root
+        || root.device != device
+        || directory.metadata()?.uid() != unsafe { libc::geteuid() }
+        || has_immutable_flags(directory.as_raw_fd())?
+    {
+        return Ok(false);
+    }
+    for name in read_directory_names(directory)? {
+        let child = c_name(&name)?;
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        if unsafe {
+            libc::fstatat(
+                directory.as_raw_fd(),
+                child.as_ptr(),
+                stat.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let stat = unsafe { stat.assume_init() };
+        if stat.st_dev as u64 != device
+            || stat.st_uid != unsafe { libc::geteuid() }
+            || stat.st_flags & (libc::UF_IMMUTABLE | libc::SF_IMMUTABLE) != 0
+        {
+            return Ok(false);
+        }
+        match stat.st_mode & libc::S_IFMT {
+            libc::S_IFREG | libc::S_IFLNK => {}
+            libc::S_IFDIR => {
+                let nested = open_dir_at(directory.as_raw_fd(), &child)?;
+                let child_id = FileIdentity {
+                    device,
+                    inode: stat.st_ino,
+                };
+                if !preflight_registered_root(&nested, child_id, device, depth + 1)? {
+                    return Ok(false);
+                }
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+fn has_immutable_flags(fd: RawFd) -> io::Result<bool> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let stat = unsafe { stat.assume_init() };
+    Ok(stat.st_flags & (libc::UF_IMMUTABLE | libc::SF_IMMUTABLE) != 0)
+}
+
+fn read_directory_names(directory: &File) -> io::Result<Vec<String>> {
+    let mut names = Vec::new();
+    let duplicate = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            c".".as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        )
+    };
+    if duplicate < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let stream = unsafe { libc::fdopendir(duplicate) };
+    if stream.is_null() {
+        let error = io::Error::last_os_error();
+        unsafe { libc::close(duplicate) };
+        return Err(error);
+    }
+    let stream = DirStream(stream);
+    loop {
+        unsafe { *libc::__error() = 0 };
+        let entry = unsafe { libc::readdir(stream.0) };
+        if entry.is_null() {
+            let error = unsafe { *libc::__error() };
+            if error != 0 {
+                return Err(io::Error::from_raw_os_error(error));
+            }
+            break;
+        }
+        let raw = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if raw.to_bytes() != b"." && raw.to_bytes() != b".." {
+            names.push(
+                std::str::from_utf8(raw.to_bytes())
+                    .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?
+                    .to_owned(),
+            );
+        }
+    }
+    Ok(names)
+}
+
+fn clear_registered_root_inner(directory: &File, root: FileIdentity) -> io::Result<bool> {
     if identity(directory)? != root {
         return Ok(false);
+    }
+    let metadata = directory.metadata()?;
+    if metadata.mode() & 0o700 != 0o700
+        && unsafe {
+            libc::fchmod(
+                directory.as_raw_fd(),
+                ((metadata.mode() & 0o7777) | 0o700) as libc::mode_t,
+            )
+        } != 0
+    {
+        return Err(io::Error::last_os_error());
     }
     let mut names = Vec::new();
     let duplicate = unsafe {
@@ -2413,7 +2754,9 @@ fn clear_registered_root(directory: &File, root: FileIdentity) -> io::Result<boo
             }
             NodeKind::Dir => {
                 let nested = open_dir_at(directory.as_raw_fd(), &child)?;
-                if identity(&nested)? != child_id || !clear_registered_root(&nested, child_id)? {
+                if identity(&nested)? != child_id
+                    || !clear_registered_root_inner(&nested, child_id)?
+                {
                     return Ok(false);
                 }
                 drop(nested);
@@ -5101,26 +5444,6 @@ impl MacChannelOps {
         Ok(Some(digest))
     }
 
-    fn safe_remove_bundle(&self, path: &Path) -> io::Result<()> {
-        let metadata = match std::fs::symlink_metadata(path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error),
-        };
-        if metadata.file_type().is_symlink()
-            || !metadata.is_dir()
-            || metadata.uid() != unsafe { libc::geteuid() }
-            || metadata.mode() & 0o022 != 0
-        {
-            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
-        }
-        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
-            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
-        }
-        std::fs::remove_dir_all(path)?;
-        Ok(())
-    }
-
     fn copy_bundle(&self, source: &Path, destination: &Path) -> io::Result<()> {
         let source_dir = open_private_root(source)?;
         let before = identity(&source_dir)?;
@@ -5410,8 +5733,16 @@ impl ChannelOps for MacChannelOps {
             return;
         }
         if let Ok(path) = self.backup_path(journal) {
-            let _ = self.safe_remove_bundle(&path);
-            let _ = unlink_name(&self.work, BACKUP_DIGEST_FILE);
+            let backup_name = path.file_name().and_then(|name| name.to_str());
+            let Some(backup_name) = backup_name else {
+                return;
+            };
+            if !matches!(
+                remove_backup_with_ledger(&self.work, &journal.tx_id, backup_name),
+                Ok(true)
+            ) {
+                cleanup_deferred(&journal.tx_id, "backup_removal_deferred");
+            }
         }
     }
 
@@ -6488,6 +6819,8 @@ mod test_support {
         static AD_HOC: Cell<u32> = const { Cell::new(0) };
         static SCRIPT: RefCell<Vec<Scripted>> = const { RefCell::new(Vec::new()) };
         static ROOT_RENAME_HOOK: RefCell<Option<Box<dyn FnOnce() + Send>>> = const { RefCell::new(None) };
+        static ROOT_AFTER_RENAME_HOOK: RefCell<Option<Box<dyn FnOnce() + Send>>> = const { RefCell::new(None) };
+        static ROOT_RENAME_MISMATCH_SEEN: Cell<bool> = const { Cell::new(false) };
         static DITTO_WATCH_DESTINATION: RefCell<Option<(PathBuf, usize)>> = const { RefCell::new(None) };
     }
 
@@ -6515,8 +6848,32 @@ mod test_support {
         ROOT_RENAME_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
     }
 
+    pub(super) fn set_root_after_rename_hook(hook: impl FnOnce() + Send + 'static) {
+        ROOT_AFTER_RENAME_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn reset_root_rename_mismatch() {
+        ROOT_RENAME_MISMATCH_SEEN.with(|slot| slot.set(false));
+    }
+
+    pub(super) fn record_root_rename_mismatch() {
+        ROOT_RENAME_MISMATCH_SEEN.with(|slot| slot.set(true));
+    }
+
+    pub(super) fn root_rename_mismatch_seen() -> bool {
+        ROOT_RENAME_MISMATCH_SEEN.with(Cell::get)
+    }
+
     pub(super) fn run_root_rename_hook() {
         ROOT_RENAME_HOOK.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().take() {
+                hook();
+            }
+        });
+    }
+
+    pub(super) fn run_root_after_rename_hook() {
+        ROOT_AFTER_RENAME_HOOK.with(|slot| {
             if let Some(hook) = slot.borrow_mut().take() {
                 hook();
             }
@@ -6573,6 +6930,15 @@ mod test_support {
         static POLICY: Cell<&'static [agent_usage_monitor_core::update::ApprovedPublisher]> =
             const { Cell::new(agent_usage_monitor_core::update::PRODUCTION_PUBLISHERS) };
         static CLEANUP_DIAGNOSTIC: Cell<Option<&'static str>> = const { Cell::new(None) };
+        static FULL_SYNC_KINDS: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn record_full_sync(is_directory: bool) {
+        FULL_SYNC_KINDS.with(|calls| calls.borrow_mut().push(is_directory));
+    }
+
+    pub(super) fn take_full_sync_kinds() -> Vec<bool> {
+        FULL_SYNC_KINDS.with(|calls| std::mem::take(&mut *calls.borrow_mut()))
     }
 
     /// The publisher policy in force on this thread: the compiled production
@@ -8519,6 +8885,456 @@ mod integration_tests {
         );
     }
 
+    fn lightweight_transaction() -> (CanonicalTemp, PathBuf, File, TxId) {
+        let temp = canonical_tempdir();
+        let parent = temp.path().join("apps");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let tx_path = parent.join(format!(".aum-{TX}"));
+        std::fs::create_dir(&tx_path).unwrap();
+        std::fs::set_permissions(&tx_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let tx = open_private_root(&tx_path).unwrap();
+        let tx_id = TxId::new(TX).unwrap();
+        let ledger = Ledger {
+            tx_id: tx_id.as_str().to_owned(),
+            directory: identity(&tx).unwrap(),
+            entries: Vec::new(),
+        };
+        write_file_at(&tx, LEDGER_FILE, &serde_json::to_vec(&ledger).unwrap()).unwrap();
+        (temp, parent, tx, tx_id)
+    }
+
+    fn root_owned_variant(path: &Path) -> Variant {
+        Variant {
+            kind: NodeKind::Dir,
+            root: identity(&open_private_root(path).unwrap()).unwrap(),
+            tree: Vec::new(),
+            root_owned: true,
+        }
+    }
+
+    fn age_test_file(path: &Path) {
+        let earlier = SystemTime::now() - Duration::from_secs(5);
+        let since_epoch = earlier.duration_since(std::time::UNIX_EPOCH).unwrap();
+        let times = [
+            libc::timeval {
+                tv_sec: since_epoch.as_secs() as libc::time_t,
+                tv_usec: 0,
+            },
+            libc::timeval {
+                tv_sec: since_epoch.as_secs() as libc::time_t,
+                tv_usec: 0,
+            },
+        ];
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::utimes(path.as_ptr(), times.as_ptr()) }, 0);
+    }
+
+    fn make_test_file_future(path: &Path) {
+        let later = SystemTime::now() + Duration::from_secs(60);
+        let since_epoch = later.duration_since(std::time::UNIX_EPOCH).unwrap();
+        let times = [
+            libc::timeval {
+                tv_sec: since_epoch.as_secs() as libc::time_t,
+                tv_usec: 0,
+            },
+            libc::timeval {
+                tv_sec: since_epoch.as_secs() as libc::time_t,
+                tv_usec: 0,
+            },
+        ];
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::utimes(path.as_ptr(), times.as_ptr()) }, 0);
+    }
+
+    #[test]
+    fn r2_selects_quarantine_inode_and_prunes_stale_variants() {
+        let (_temp, parent, tx, tx_id) = lightweight_transaction();
+        let name = RESTORE_BUNDLE_NAME;
+        let stale = Variant {
+            kind: NodeKind::Dir,
+            root: FileIdentity {
+                device: identity(&tx).unwrap().device,
+                inode: u64::MAX - 1,
+            },
+            tree: Vec::new(),
+            root_owned: true,
+        };
+        let quarantine_path = parent.join(format!(".aum-{TX}")).join("quarantine-root");
+        std::fs::create_dir(&quarantine_path).unwrap();
+        std::fs::set_permissions(&quarantine_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let actual = root_owned_variant(&quarantine_path);
+        let quarantine_name = root_quarantine_name(name, actual.root);
+        let final_quarantine = parent.join(format!(".aum-{TX}")).join(&quarantine_name);
+        std::fs::rename(&quarantine_path, &final_quarantine).unwrap();
+        ledger_add(&tx, &tx_id, name, stale.clone()).unwrap();
+        ledger_add(&tx, &tx_id, name, actual.clone()).unwrap();
+        ledger_add(&tx, &tx_id, &quarantine_name, actual).unwrap();
+        let entry = ledger_read_bound(&tx, &tx_id)
+            .unwrap()
+            .unwrap()
+            .entries
+            .into_iter()
+            .find(|entry| entry.name == name)
+            .unwrap();
+        assert!(remove_recorded_entry(&tx, &tx_id, name, &entry).unwrap());
+        assert!(!final_quarantine.exists());
+        let ledger = ledger_read_bound(&tx, &tx_id).unwrap().unwrap();
+        assert!(
+            !ledger
+                .entries
+                .iter()
+                .any(|entry| entry.name == quarantine_name)
+        );
+        assert!(
+            ledger
+                .entries
+                .iter()
+                .find(|entry| entry.name == name)
+                .unwrap()
+                .variants
+                .iter()
+                .all(|variant| !variant.root_owned)
+        );
+    }
+
+    #[test]
+    fn r2_selects_named_inode_and_prunes_stale_variants() {
+        let (_temp, parent, tx, tx_id) = lightweight_transaction();
+        let name = RESTORE_BUNDLE_NAME;
+        let restore = parent.join(format!(".aum-{TX}")).join(name);
+        std::fs::create_dir(&restore).unwrap();
+        std::fs::set_permissions(&restore, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let actual = root_owned_variant(&restore);
+        let stale = Variant {
+            kind: NodeKind::Dir,
+            root: FileIdentity {
+                device: actual.root.device,
+                inode: u64::MAX - 1,
+            },
+            tree: Vec::new(),
+            root_owned: true,
+        };
+        ledger_add(&tx, &tx_id, name, stale).unwrap();
+        ledger_add(&tx, &tx_id, name, actual).unwrap();
+        let entry = ledger_read_bound(&tx, &tx_id)
+            .unwrap()
+            .unwrap()
+            .entries
+            .into_iter()
+            .find(|entry| entry.name == name)
+            .unwrap();
+        assert!(remove_recorded_entry(&tx, &tx_id, name, &entry).unwrap());
+        assert!(!restore.exists());
+        assert!(
+            ledger_read_bound(&tx, &tx_id)
+                .unwrap()
+                .unwrap()
+                .entries
+                .iter()
+                .find(|entry| entry.name == name)
+                .unwrap()
+                .variants
+                .iter()
+                .all(|variant| !variant.root_owned)
+        );
+    }
+
+    #[test]
+    fn r3_depth_limit_refuses_before_mutation_and_leaks_no_descriptors() {
+        let (_temp, parent, tx, tx_id) = lightweight_transaction();
+        let root_path = parent.join(format!(".aum-{TX}")).join(RESTORE_BUNDLE_NAME);
+        std::fs::create_dir(&root_path).unwrap();
+        std::fs::set_permissions(&root_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut path = root_path.clone();
+        for index in 0..70 {
+            path.push(format!("d{index}"));
+            std::fs::create_dir(&path).unwrap();
+        }
+        std::fs::write(path.join("keep"), b"unchanged").unwrap();
+        let variant = root_owned_variant(&root_path);
+        ledger_add(&tx, &tx_id, RESTORE_BUNDLE_NAME, variant).unwrap();
+        let entry = ledger_read_bound(&tx, &tx_id)
+            .unwrap()
+            .unwrap()
+            .entries
+            .into_iter()
+            .find(|entry| entry.name == RESTORE_BUNDLE_NAME)
+            .unwrap();
+        let root_id_before = identity(&open_private_root(&root_path).unwrap()).unwrap();
+        let descriptors_before = std::fs::read_dir("/dev/fd").unwrap().count();
+        assert!(!remove_recorded_entry(&tx, &tx_id, RESTORE_BUNDLE_NAME, &entry).unwrap());
+        let descriptors_after = std::fs::read_dir("/dev/fd").unwrap().count();
+        assert_eq!(descriptors_after, descriptors_before);
+        assert_eq!(
+            identity(&open_private_root(&root_path).unwrap()).unwrap(),
+            root_id_before
+        );
+        assert_eq!(std::fs::read(path.join("keep")).unwrap(), b"unchanged");
+    }
+
+    #[test]
+    fn r3_descriptor_chmod_clears_same_owner_read_only_directory() {
+        let (_temp, parent, tx, tx_id) = lightweight_transaction();
+        let root_path = parent.join(format!(".aum-{TX}")).join(RESTORE_BUNDLE_NAME);
+        std::fs::create_dir(&root_path).unwrap();
+        std::fs::set_permissions(&root_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let child = root_path.join("readonly");
+        std::fs::create_dir(&child).unwrap();
+        std::fs::write(child.join("payload"), b"owned").unwrap();
+        std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o555)).unwrap();
+        ledger_add(
+            &tx,
+            &tx_id,
+            RESTORE_BUNDLE_NAME,
+            root_owned_variant(&root_path),
+        )
+        .unwrap();
+        let entry = ledger_read_bound(&tx, &tx_id)
+            .unwrap()
+            .unwrap()
+            .entries
+            .into_iter()
+            .find(|entry| entry.name == RESTORE_BUNDLE_NAME)
+            .unwrap();
+        assert!(remove_recorded_entry(&tx, &tx_id, RESTORE_BUNDLE_NAME, &entry).unwrap());
+        assert!(!root_path.exists());
+    }
+
+    #[test]
+    fn r3_foreign_owner_and_immutable_roots_fail_closed() {
+        let (_temp, parent, tx, tx_id) = lightweight_transaction();
+        let root_path = parent.join(format!(".aum-{TX}")).join(RESTORE_BUNDLE_NAME);
+        std::fs::create_dir(&root_path).unwrap();
+        std::fs::set_permissions(&root_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let child = root_path.join("guarded");
+        std::fs::create_dir(&child).unwrap();
+        std::fs::write(child.join("keep"), b"outside data").unwrap();
+        let variant = root_owned_variant(&root_path);
+        ledger_add(&tx, &tx_id, RESTORE_BUNDLE_NAME, variant).unwrap();
+        let entry = ledger_read_bound(&tx, &tx_id)
+            .unwrap()
+            .unwrap()
+            .entries
+            .into_iter()
+            .find(|entry| entry.name == RESTORE_BUNDLE_NAME)
+            .unwrap();
+        let child_c = std::ffi::CString::new(child.as_os_str().as_bytes()).unwrap();
+        let owner_change = unsafe { libc::chown(child_c.as_ptr(), 65534, 65534) } == 0;
+        if owner_change {
+            assert!(!remove_recorded_entry(&tx, &tx_id, RESTORE_BUNDLE_NAME, &entry).unwrap());
+            assert_eq!(std::fs::read(child.join("keep")).unwrap(), b"outside data");
+            unsafe { libc::chown(child_c.as_ptr(), libc::geteuid(), libc::getegid()) };
+        } else {
+            eprintln!("SKIP foreign-owner subcase: chown to another uid is unavailable");
+        }
+        let flags_path = std::ffi::CString::new(child.as_os_str().as_bytes()).unwrap();
+        let immutable_set = unsafe { libc::chflags(flags_path.as_ptr(), libc::UF_IMMUTABLE) } == 0;
+        if immutable_set {
+            assert!(!remove_recorded_entry(&tx, &tx_id, RESTORE_BUNDLE_NAME, &entry).unwrap());
+            assert_eq!(std::fs::read(child.join("keep")).unwrap(), b"outside data");
+            unsafe { libc::chflags(flags_path.as_ptr(), 0) };
+        } else {
+            eprintln!("SKIP immutable subcase: setting UF_IMMUTABLE is unavailable");
+        }
+    }
+
+    #[test]
+    fn r4_write_file_uses_full_sync_for_data_and_directory() {
+        let temp = canonical_tempdir();
+        let directory = open_private_root(temp.path()).unwrap();
+        let _ = test_support::take_full_sync_kinds();
+        write_file_at(&directory, "durable", b"data").unwrap();
+        assert_eq!(test_support::take_full_sync_kinds(), vec![false, true]);
+    }
+
+    #[test]
+    fn r4_cleanup_sweeps_only_exact_safe_orphan_temps() {
+        let (_temp, parent, tx, tx_id) = lightweight_transaction();
+        let orphan = format!(".aum-tmp-{}-123", std::process::id());
+        let orphan_path = parent.join(format!(".aum-{TX}")).join(&orphan);
+        std::fs::write(&orphan_path, b"orphan").unwrap();
+        std::fs::set_permissions(&orphan_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        age_test_file(&orphan_path);
+        let hardlink = format!(".aum-tmp-{}-124", std::process::id());
+        let hardlink_path = parent.join(format!(".aum-{TX}")).join(&hardlink);
+        std::fs::write(&hardlink_path, b"linked").unwrap();
+        std::fs::set_permissions(&hardlink_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        age_test_file(&hardlink_path);
+        std::fs::hard_link(&hardlink_path, parent.join("outside-link")).unwrap();
+        let malformed = ".aum-tmp-12x-125";
+        let malformed_path = parent.join(format!(".aum-{TX}")).join(malformed);
+        std::fs::write(&malformed_path, b"keep").unwrap();
+        std::fs::set_permissions(&malformed_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        age_test_file(&malformed_path);
+        let future = format!(".aum-tmp-{}-127", std::process::id());
+        let future_path = parent.join(format!(".aum-{TX}")).join(&future);
+        std::fs::write(&future_path, b"newer than lock epoch").unwrap();
+        std::fs::set_permissions(&future_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        make_test_file_future(&future_path);
+        let foreign = format!(".aum-tmp-{}-126", std::process::id());
+        let foreign_path = parent.join(format!(".aum-{TX}")).join(&foreign);
+        std::fs::write(&foreign_path, b"foreign").unwrap();
+        std::fs::set_permissions(&foreign_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        age_test_file(&foreign_path);
+        let foreign_uid = unsafe { libc::geteuid() }.wrapping_add(1);
+        let foreign_owner = unsafe {
+            libc::chown(
+                std::ffi::CString::new(foreign_path.as_os_str().as_bytes())
+                    .unwrap()
+                    .as_ptr(),
+                foreign_uid,
+                foreign_uid,
+            )
+        } == 0;
+        if !foreign_owner {
+            eprintln!("SKIP foreign temp-owner subcase: chown to another uid is unavailable");
+            std::fs::remove_file(&foreign_path).unwrap();
+        }
+        let outcome =
+            cleanup_transaction_dir(&parent, &tx_id, None, CleanupScope::FailedStaging).unwrap();
+        assert_eq!(outcome, CleanupOutcome::Kept);
+        assert!(!parent.join(format!(".aum-{TX}")).join(&orphan).exists());
+        assert!(hardlink_path.exists());
+        assert!(parent.join(format!(".aum-{TX}")).join(malformed).exists());
+        assert!(future_path.exists());
+        if foreign_owner {
+            assert!(foreign_path.exists());
+        }
+        assert_eq!(
+            std::fs::read(parent.join("outside-link")).unwrap(),
+            b"linked"
+        );
+        drop(tx);
+    }
+
+    #[test]
+    fn r4_temp_sweep_requires_the_ledger_bound_transaction_directory() {
+        let (_temp, parent, tx, tx_id) = lightweight_transaction();
+        let orphan = format!(".aum-tmp-{}-654321", std::process::id());
+        let orphan_path = parent.join(format!(".aum-{TX}")).join(&orphan);
+        std::fs::write(&orphan_path, b"orphan").unwrap();
+        std::fs::set_permissions(&orphan_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        age_test_file(&orphan_path);
+        let mut ledger = ledger_read_bound(&tx, &tx_id).unwrap().unwrap();
+        ledger.directory.inode = ledger.directory.inode.wrapping_add(1);
+        assert_eq!(
+            sweep_orphan_temps(&tx, &ledger).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(orphan_path.exists());
+    }
+
+    #[test]
+    fn r4_orphan_only_transaction_converges_to_removed() {
+        let (_temp, parent, _tx, tx_id) = lightweight_transaction();
+        let orphan = format!(".aum-tmp-{}-987654", std::process::id());
+        let orphan_path = parent.join(format!(".aum-{TX}")).join(&orphan);
+        std::fs::write(&orphan_path, b"orphan").unwrap();
+        std::fs::set_permissions(&orphan_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        age_test_file(&orphan_path);
+        assert_eq!(
+            cleanup_transaction_dir(&parent, &tx_id, None, CleanupScope::FailedStaging).unwrap(),
+            CleanupOutcome::Removed
+        );
+        assert!(!parent.join(format!(".aum-{TX}")).exists());
+    }
+
+    #[test]
+    fn r4_active_writer_lock_prevents_temp_sweep_until_release() {
+        let (_temp, parent, tx, tx_id) = lightweight_transaction();
+        let active = format!(".aum-tmp-{}-777", std::process::id());
+        let path = parent.join(format!(".aum-{TX}")).join(&active);
+        let _writer = DirectoryWriteLock::acquire(&tx).unwrap();
+        std::fs::write(&path, b"active").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        age_test_file(&path);
+        let ledger = ledger_read_bound(&tx, &tx_id).unwrap().unwrap();
+        let tx_path = parent.join(format!(".aum-{TX}"));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let tx_worker = open_private_root(&tx_path).unwrap();
+            let result = sweep_orphan_temps(&tx_worker, &ledger).unwrap();
+            done_tx.send(result).unwrap();
+        });
+        started_rx.recv().unwrap();
+        assert!(done_rx.recv_timeout(Duration::from_millis(100)).is_err());
+        assert!(path.exists(), "active writer temp was removed");
+        drop(_writer);
+        assert!(
+            done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .contains(&active)
+        );
+        worker.join().unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn r6_ledger_bound_backup_removal_deletes_digest_only_after_bundle() {
+        let (_temp, parent, tx, tx_id) = lightweight_transaction();
+        let tx_path = parent.join(format!(".aum-{TX}"));
+        let backup_name = "backup.app";
+        let backup = tx_path.join(backup_name);
+        std::fs::create_dir(&backup).unwrap();
+        std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(backup.join("owned"), b"recorded").unwrap();
+        let digest_path = tx_path.join(BACKUP_DIGEST_FILE);
+        std::fs::write(&digest_path, b"digest").unwrap();
+        ledger_add(&tx, &tx_id, backup_name, snapshot_variant(&backup).unwrap()).unwrap();
+        ledger_register(&tx, &tx_id, &tx_path, BACKUP_DIGEST_FILE).unwrap();
+        assert!(remove_backup_with_ledger(&tx, &tx_id, backup_name).unwrap());
+        assert!(!backup.exists());
+        assert!(!digest_path.exists());
+    }
+
+    #[test]
+    fn r6_substituted_backup_is_kept_with_digest() {
+        let (_temp, parent, tx, tx_id) = lightweight_transaction();
+        let tx_path = parent.join(format!(".aum-{TX}"));
+        let backup_name = "backup.app";
+        let backup = tx_path.join(backup_name);
+        std::fs::create_dir(&backup).unwrap();
+        std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(backup.join("original"), b"recorded").unwrap();
+        let digest_path = tx_path.join(BACKUP_DIGEST_FILE);
+        std::fs::write(&digest_path, b"digest").unwrap();
+        ledger_add(&tx, &tx_id, backup_name, snapshot_variant(&backup).unwrap()).unwrap();
+        ledger_register(&tx, &tx_id, &tx_path, BACKUP_DIGEST_FILE).unwrap();
+        std::fs::rename(&backup, tx_path.join("displaced-backup")).unwrap();
+        std::fs::create_dir(&backup).unwrap();
+        std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(backup.join("foreign"), b"untouched").unwrap();
+        assert!(!remove_backup_with_ledger(&tx, &tx_id, backup_name).unwrap());
+        assert_eq!(std::fs::read(backup.join("foreign")).unwrap(), b"untouched");
+        assert_eq!(std::fs::read(digest_path).unwrap(), b"digest");
+    }
+
+    #[test]
+    fn r6_partial_backup_removal_failure_preserves_digest_and_bundle_root() {
+        let (_temp, parent, tx, tx_id) = lightweight_transaction();
+        let tx_path = parent.join(format!(".aum-{TX}"));
+        let backup_name = "backup.app";
+        let backup = tx_path.join(backup_name);
+        std::fs::create_dir(&backup).unwrap();
+        std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let locked = backup.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("keep"), b"backup evidence").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let digest_path = tx_path.join(BACKUP_DIGEST_FILE);
+        std::fs::write(&digest_path, b"digest").unwrap();
+        ledger_add(&tx, &tx_id, backup_name, snapshot_variant(&backup).unwrap()).unwrap();
+        ledger_register(&tx, &tx_id, &tx_path, BACKUP_DIGEST_FILE).unwrap();
+        let result = remove_backup_with_ledger(&tx, &tx_id, backup_name);
+        assert!(!matches!(result, Ok(true)));
+        assert!(backup.exists());
+        assert_eq!(std::fs::read(digest_path).unwrap(), b"digest");
+    }
+
     #[test]
     fn registered_root_cleanup_quarantines_same_parent_and_resumes_after_rename_crash() {
         let fx = Fixture::new();
@@ -8617,19 +9433,33 @@ mod integration_tests {
         let raced_restore = restore.clone();
         let raced_moved = moved.clone();
         let raced_substitute = substitute.clone();
+        test_support::reset_root_rename_mismatch();
         test_support::set_root_rename_hook(move || {
             std::fs::rename(&raced_restore, &raced_moved).unwrap();
             std::fs::create_dir(&raced_substitute).unwrap();
             std::fs::set_permissions(&raced_substitute, std::fs::Permissions::from_mode(0o700))
                 .unwrap();
+            std::fs::write(raced_substitute.join("marker"), b"substitute").unwrap();
             std::fs::rename(&raced_substitute, &raced_restore).unwrap();
         });
         assert!(!remove_recorded_entry(&work, &fx.tx, RESTORE_BUNDLE_NAME, &entry).unwrap());
+        assert!(test_support::root_rename_mismatch_seen());
         assert_eq!(
             identity(&open_private_root(&moved).unwrap()).unwrap(),
             original_id
         );
         assert!(restore.is_dir());
+        assert_eq!(
+            std::fs::read(restore.join("marker")).unwrap(),
+            b"substitute"
+        );
+        assert!(!remove_recorded_entry(&work, &fx.tx, RESTORE_BUNDLE_NAME, &entry).unwrap());
+        let ledger = ledger_read_bound(&work, &fx.tx).unwrap().unwrap();
+        assert!(
+            !ledger.entries.iter().any(|entry| {
+                entry.name == root_quarantine_name(RESTORE_BUNDLE_NAME, original_id)
+            })
+        );
         assert!(
             stat_at(
                 work.as_raw_fd(),
@@ -8638,6 +9468,77 @@ mod integration_tests {
             .unwrap()
             .is_none()
         );
+    }
+
+    #[test]
+    fn root_rename_back_fails_safely_when_original_name_is_retaken() {
+        let fx = Fixture::new();
+        fx.crashed_helper(4);
+        assert!(matches!(
+            scoped_recover_with_faults(
+                &fx,
+                &fx.journal(),
+                false,
+                Faults::crash_at(4),
+                AFTER_HEALTH_WINDOW,
+            ),
+            Err(TxError::Crashed)
+        ));
+        let work = open_private_root(&fx.tx_dir()).unwrap();
+        let restore = fx.tx_dir().join(RESTORE_BUNDLE_NAME);
+        let moved = fx.tx_dir().join("restore-original-moved.app");
+        let substitute = fx.tx_dir().join("restore-substitute-race.app");
+        let retaken = fx.tx_dir().join("restore-retaken.app");
+        let original_id = identity(&open_private_root(&restore).unwrap()).unwrap();
+        let entry = ledger_read_bound(&work, &fx.tx)
+            .unwrap()
+            .unwrap()
+            .entries
+            .into_iter()
+            .find(|entry| entry.name == RESTORE_BUNDLE_NAME)
+            .unwrap();
+        let restore_hook = restore.clone();
+        let moved_hook = moved.clone();
+        let substitute_hook = substitute.clone();
+        test_support::reset_root_rename_mismatch();
+        test_support::set_root_rename_hook(move || {
+            std::fs::rename(&restore_hook, &moved_hook).unwrap();
+            std::fs::create_dir(&substitute_hook).unwrap();
+            std::fs::set_permissions(&substitute_hook, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            std::fs::write(substitute_hook.join("marker"), b"quarantined substitute").unwrap();
+            std::fs::rename(&substitute_hook, &restore_hook).unwrap();
+        });
+        let restore_after_rename = restore.clone();
+        let retaken_hook = retaken.clone();
+        test_support::set_root_after_rename_hook(move || {
+            std::fs::create_dir(&retaken_hook).unwrap();
+            std::fs::set_permissions(&retaken_hook, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            std::fs::rename(&retaken_hook, &restore_after_rename).unwrap();
+        });
+        assert!(!remove_recorded_entry(&work, &fx.tx, RESTORE_BUNDLE_NAME, &entry).unwrap());
+        assert!(test_support::root_rename_mismatch_seen());
+        let quarantine = fx
+            .tx_dir()
+            .join(root_quarantine_name(RESTORE_BUNDLE_NAME, original_id));
+        assert_eq!(
+            std::fs::read(quarantine.join("marker")).unwrap(),
+            b"quarantined substitute"
+        );
+        assert!(restore.is_dir());
+        assert_eq!(std::fs::read_dir(&restore).unwrap().count(), 0);
+        assert_eq!(
+            identity(&open_private_root(&moved).unwrap()).unwrap(),
+            original_id
+        );
+        assert!(!remove_recorded_entry(&work, &fx.tx, RESTORE_BUNDLE_NAME, &entry).unwrap());
+        assert_eq!(
+            std::fs::read(quarantine.join("marker")).unwrap(),
+            b"quarantined substitute"
+        );
+        assert!(restore.is_dir());
+        assert_eq!(std::fs::read_dir(&restore).unwrap().count(), 0);
     }
 
     #[test]
