@@ -10,6 +10,7 @@
 //! replacement started. Every write of the journal is serialised by
 //! `update.lock`.
 
+use std::ops::Deref;
 use std::time::Duration;
 
 #[cfg(windows)]
@@ -182,10 +183,144 @@ pub trait EngineRuntime {
     fn lock_gate(&self, wait: Duration) -> Result<Box<dyn RuntimeLock + '_>, RuntimeError>;
     fn try_helper_lock(&self) -> Result<Option<Box<dyn RuntimeLock + '_>>, RuntimeError>;
     fn helper_alive(&self) -> Result<bool, RuntimeError>;
+    /// True when `update.lock` is this platform's only ownership gate: a
+    /// helper owns the transaction by holding that gate for its whole life and
+    /// there is no separate helper lock. The Windows runtime keeps its own
+    /// per-operation gate plus the life-long `helper.lock` (the default).
+    fn single_gate(&self) -> bool {
+        false
+    }
+    /// Helper liveness for a caller that already owns the gate. The default
+    /// is the platform's ordinary probe; a single-gate platform answers from
+    /// the ownership itself: whoever holds the gate proves no helper holds it.
+    fn helper_alive_under(&self, _gate: &OwnedGate<'_>) -> Result<bool, RuntimeError> {
+        self.helper_alive()
+    }
     fn read_private_file(&self, name: &str, max_bytes: u64) -> Result<Option<Vec<u8>>, String>;
     fn write_private_file(&self, name: &str, bytes: &[u8]) -> Result<(), String>;
     fn remove_private_file(&self, name: &str);
     fn cleanup_terminal(&self, journal: &Journal);
+}
+
+/// Typed proof that the caller owns the update gate (`update.lock`).
+///
+/// The value *is* the real OS guard: it is created only by [`acquire_gate`] from
+/// the guard the runtime returned, it records which
+/// runtime issued it, it is neither `Send` nor `Sync` (a raw pointer and a
+/// non-`Send` guard), and it cannot be cloned or copied. Operations that must
+/// run under the gate take `&OwnedGate`, so the borrow cannot outlive the
+/// guard and no operation can run "under the lock" without one. Releasing the
+/// gate (drop, error or panic) ends every borrow of it at compile time.
+pub struct OwnedGate<'a> {
+    runtime: *const (),
+    _guard: Box<dyn RuntimeLock + 'a>,
+}
+
+fn runtime_id(area: &dyn EngineRuntime) -> *const () {
+    area as *const dyn EngineRuntime as *const ()
+}
+
+impl<'a> OwnedGate<'a> {
+    /// Whether this ownership was issued by `area` (a gate of another update
+    /// area proves nothing about this one).
+    pub fn belongs_to(&self, area: &dyn EngineRuntime) -> bool {
+        self.runtime == runtime_id(area)
+    }
+}
+
+/// Takes the gate, waiting up to `wait`. The only way to obtain ownership.
+pub fn acquire_gate(
+    area: &dyn EngineRuntime,
+    wait: Duration,
+) -> Result<OwnedGate<'_>, RuntimeError> {
+    let guard = area.lock_gate(wait)?;
+    Ok(OwnedGate {
+        runtime: runtime_id(area),
+        _guard: guard,
+    })
+}
+
+/// How one external operation owns the transaction.
+///
+/// * Single-gate platforms (macOS): the session *holds* the gate for its whole
+///   life and every internal operation borrows that one ownership. A helper
+///   session is the gate holder: a second helper, a start-up recovery and the
+///   application's own journal writers cannot enter while it lives.
+/// * Per-operation platforms (Windows): the session holds only the helper's
+///   life-long lock (helper sessions) and every journal operation takes and
+///   releases the gate by itself, exactly as before.
+pub struct Session<'a> {
+    area: &'a dyn EngineRuntime,
+    held: Option<OwnedGate<'a>>,
+    _helper: Option<Box<dyn RuntimeLock + 'a>>,
+}
+
+/// Ownership for one internal operation: the session's held gate, or a gate
+/// taken just for this operation.
+pub enum GateRef<'s, 'a> {
+    Held(&'s OwnedGate<'a>),
+    Fresh(OwnedGate<'a>),
+}
+
+impl<'a> Deref for GateRef<'_, 'a> {
+    type Target = OwnedGate<'a>;
+    fn deref(&self) -> &OwnedGate<'a> {
+        match self {
+            GateRef::Held(gate) => gate,
+            GateRef::Fresh(gate) => gate,
+        }
+    }
+}
+
+impl<'a> Session<'a> {
+    /// Entry for an operation that is not the helper (prepare, hand-over,
+    /// start-up recovery).
+    pub fn transaction(area: &'a dyn EngineRuntime) -> Result<Self, TxError> {
+        let held = if area.single_gate() {
+            Some(acquire_gate(area, GATE_WAIT)?)
+        } else {
+            None
+        };
+        Ok(Session {
+            area,
+            held,
+            _helper: None,
+        })
+    }
+
+    /// Entry for the helper; `Ok(None)` when another helper owns the
+    /// transaction.
+    ///
+    /// On a single-gate platform a short-lived owner (the application's
+    /// hand-over, staging, a start-up recovery) also holds the gate, so the
+    /// helper waits for it up to [`GATE_WAIT`] with the real OS lock; only a
+    /// gate that stays owned for the whole wait (a live helper) is refused.
+    pub fn helper(area: &'a dyn EngineRuntime) -> Result<Option<Self>, TxError> {
+        if area.single_gate() {
+            return match acquire_gate(area, GATE_WAIT) {
+                Ok(gate) => Ok(Some(Session {
+                    area,
+                    held: Some(gate),
+                    _helper: None,
+                })),
+                Err(RuntimeError::Busy) => Ok(None),
+                Err(error) => Err(error.into()),
+            };
+        }
+        Ok(area.try_helper_lock()?.map(|helper| Session {
+            area,
+            held: None,
+            _helper: Some(helper),
+        }))
+    }
+
+    /// Ownership for the next internal operation.
+    pub fn gate(&self) -> Result<GateRef<'_, 'a>, TxError> {
+        match &self.held {
+            Some(gate) => Ok(GateRef::Held(gate)),
+            None => Ok(GateRef::Fresh(acquire_gate(self.area, GATE_WAIT)?)),
+        }
+    }
 }
 
 /// Production stand-ins of this build: nothing can be installed yet.
@@ -370,8 +505,21 @@ struct HealthReport {
 /// of this transaction started. Does nothing unless the journal says
 /// `Installed` for exactly this version. Returns whether a report was written.
 pub fn report_health_in(area: &dyn EngineRuntime, running_version: &str) -> Result<bool, TxError> {
-    let lock = area.lock_gate(GATE_WAIT)?;
-    let Some(journal) = area.read_journal()? else {
+    // On a single-gate platform a live helper holds the gate for its whole
+    // life, so waiting for it would only burn the timeout: take it or leave it.
+    let wait = if area.single_gate() {
+        Duration::ZERO
+    } else {
+        GATE_WAIT
+    };
+    let gate = match acquire_gate(area, wait) {
+        Ok(gate) => gate,
+        Err(RuntimeError::Busy) if area.single_gate() => {
+            return report_health_to_owner(area, running_version);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let Some(journal) = read_journal_owned(area, &gate)? else {
         return Ok(false);
     };
     if journal.phase != JournalPhase::Installed || journal.to_version != running_version {
@@ -387,16 +535,68 @@ pub fn report_health_in(area: &dyn EngineRuntime, running_version: &str) -> Resu
     // A live helper ends the transaction. When it died (killed, crashed), the
     // application that is verifiably up does it, so the update is not left
     // "installed" forever.
-    if matches!(area.helper_alive(), Ok(false)) {
+    if matches!(area.helper_alive_under(&gate), Ok(false)) {
         let mut journal = journal;
         journal.advance(JournalPhase::Healthy, unix_now())?;
-        area.write_journal(&journal)?;
-        drop(lock);
+        write_journal_owned(area, &gate, &journal)?;
+        drop(gate);
         area.cleanup_terminal(&journal);
         return Ok(true);
     }
-    drop(lock);
+    drop(gate);
     Ok(true)
+}
+
+/// Single-gate platforms only: the gate is owned by someone else (a live
+/// helper session). The report is a bounded, transaction-bound private file
+/// that the owner validates itself; the journal is read (an atomic snapshot)
+/// but never written, so the owner's transaction is not touched.
+fn report_health_to_owner(
+    area: &dyn EngineRuntime,
+    running_version: &str,
+) -> Result<bool, TxError> {
+    let Some(journal) = area.read_journal()? else {
+        return Ok(false);
+    };
+    if journal.phase != JournalPhase::Installed || journal.to_version != running_version {
+        return Ok(false);
+    }
+    let report = HealthReport {
+        tx_id: journal.tx_id.as_str().to_string(),
+        version: running_version.to_string(),
+    };
+    let bytes = serde_json::to_vec(&report).map_err(|_| TxError::Broken)?;
+    area.write_private_file(&health_file(&journal.tx_id), &bytes)
+        .map_err(TxError::Backup)?;
+    Ok(true)
+}
+
+fn ownership_error() -> TxError {
+    TxError::Lock(RuntimeError::Io(std::io::ErrorKind::PermissionDenied))
+}
+
+/// Reads the journal; the gate must have been issued by this runtime.
+fn read_journal_owned(
+    area: &dyn EngineRuntime,
+    gate: &OwnedGate<'_>,
+) -> Result<Option<Journal>, TxError> {
+    if !gate.belongs_to(area) {
+        return Err(ownership_error());
+    }
+    Ok(area.read_journal()?)
+}
+
+/// Writes the journal; the gate must have been issued by this runtime.
+fn write_journal_owned(
+    area: &dyn EngineRuntime,
+    gate: &OwnedGate<'_>,
+    journal: &Journal,
+) -> Result<(), TxError> {
+    if !gate.belongs_to(area) {
+        return Err(ownership_error());
+    }
+    area.write_journal(journal)?;
+    Ok(())
 }
 
 /// How a run ended.
@@ -419,20 +619,16 @@ pub enum Outcome {
 }
 
 impl Engine<'_> {
-    fn lock(area: &dyn EngineRuntime) -> Result<Box<dyn RuntimeLock + '_>, TxError> {
-        Ok(area.lock_gate(GATE_WAIT)?)
+    /// Reads the journal under the session's ownership of `update.lock`.
+    fn load_in(&self, session: &Session<'_>) -> Result<Option<Journal>, TxError> {
+        let gate = session.gate()?;
+        read_journal_owned(self.area, &gate)
     }
 
-    fn load(&self) -> Result<Option<Journal>, TxError> {
-        let _lock = Self::lock(self.area)?;
-        Ok(self.area.read_journal()?)
-    }
-
-    /// Writes the journal under `update.lock`.
-    pub fn save(&self, journal: &Journal) -> Result<(), TxError> {
-        let _lock = Self::lock(self.area)?;
-        self.area.write_journal(journal)?;
-        Ok(())
+    /// Writes the journal under the session's ownership of `update.lock`.
+    fn save_in(&self, session: &Session<'_>, journal: &Journal) -> Result<(), TxError> {
+        let gate = session.gate()?;
+        write_journal_owned(self.area, &gate, journal)
     }
 
     /// The installed application file is there (the installation reported success).
@@ -476,33 +672,38 @@ impl Engine<'_> {
     /// the transaction as `Failed(Prepare)` with the partial backup removed
     /// and the installed files untouched.
     pub fn prepare(&mut self) -> Result<Outcome, TxError> {
+        let session = Session::transaction(self.area)?;
         let mut journal = self
-            .load()?
+            .load_in(&session)?
             .ok_or(TxError::WrongPhase(JournalPhase::Failed))?;
         if journal.phase != JournalPhase::Verified {
             return Err(TxError::WrongPhase(journal.phase));
         }
-        match self.prepare_steps(&mut journal) {
+        match self.prepare_steps(&session, &mut journal) {
             Ok(()) => Ok(Outcome::Nothing),
             Err(TxError::Crashed) => Err(TxError::Crashed),
             Err(error) => {
                 self.remove_own_backup(&journal);
                 journal.backup = None;
                 journal.fail(FailureKind::Prepare, self.host.now_unix())?;
-                self.save(&journal)?;
+                self.save_in(&session, &journal)?;
                 let _ = error;
                 Ok(Outcome::Failed(FailureKind::Prepare))
             }
         }
     }
 
-    fn prepare_steps(&mut self, journal: &mut Journal) -> Result<(), TxError> {
+    fn prepare_steps(
+        &mut self,
+        session: &Session<'_>,
+        journal: &mut Journal,
+    ) -> Result<(), TxError> {
         self.auth.recheck().map_err(TxError::NotAuthorized)?;
         self.preflight(journal)?;
         self.ops.create_backup(journal, self.faults)?;
         journal.record_backup(true)?;
         journal.advance(JournalPhase::Prepared, self.host.now_unix())?;
-        self.save(journal)
+        self.save_in(session, journal)
     }
 
     /// Removes this transaction's own backup folder through the pinned update
@@ -513,11 +714,12 @@ impl Engine<'_> {
 
     /// AUM side, after `Prepared`: hand the transaction to the helper.
     pub fn hand_over(&mut self) -> Result<(), TxError> {
+        let session = Session::transaction(self.area)?;
         let mut journal = self
-            .load()?
+            .load_in(&session)?
             .ok_or(TxError::WrongPhase(JournalPhase::Failed))?;
         journal.advance(JournalPhase::WaitingForExit, self.host.now_unix())?;
-        self.save(&journal)
+        self.save_in(&session, &journal)
     }
 
     // ----------------------------------------------------------------- helper
@@ -525,10 +727,11 @@ impl Engine<'_> {
     /// Helper side: wait for AUM to exit, install, and roll back on failure.
     pub fn run_helper(&mut self) -> Result<Outcome, TxError> {
         // One helper at a time; the lock is released by the system if we die.
-        let _helper = self.area.try_helper_lock()?.ok_or(TxError::HelperBusy)?;
+        // On a single-gate platform the helper session *is* the gate owner.
+        let session = Session::helper(self.area)?.ok_or(TxError::HelperBusy)?;
         self.faults.point()?;
         let mut journal = self
-            .load()?
+            .load_in(&session)?
             .ok_or(TxError::WrongPhase(JournalPhase::Failed))?;
         match journal.phase {
             JournalPhase::WaitingForExit => {}
@@ -537,7 +740,7 @@ impl Engine<'_> {
                 // (and handed the recovery over) has to be gone first: the
                 // files cannot be restored under a running executable.
                 self.wait_for_exit()?;
-                let outcome = self.recover_journal(journal)?;
+                let outcome = self.recover_journal(&session, journal)?;
                 match outcome {
                     // The application was closed for this: the old version comes back.
                     Outcome::RolledBack => {
@@ -546,14 +749,14 @@ impl Engine<'_> {
                     // Installed and still inside its health window, but nobody is
                     // waiting for the report any more: start it and wait.
                     Outcome::AwaitHealth => {
-                        if let Some(mut fresh) = self.load()? {
+                        if let Some(mut fresh) = self.load_in(&session)? {
                             // The install finished before it could be recorded.
                             if fresh.phase == JournalPhase::Installing {
                                 fresh.advance(JournalPhase::Installed, self.host.now_unix())?;
-                                self.save(&fresh)?;
+                                self.save_in(&session, &fresh)?;
                             }
                             if fresh.phase == JournalPhase::Installed {
-                                return self.after_install(fresh);
+                                return self.after_install(&session, fresh);
                             }
                         }
                     }
@@ -567,16 +770,16 @@ impl Engine<'_> {
         // transition under the same lock that AUM's start gate uses.
         let started = std::time::Instant::now();
         loop {
-            match self.try_begin_installing(&mut journal) {
+            match self.try_begin_installing(&session, &mut journal) {
                 Ok(true) => break,
                 Ok(false) => {
                     if started.elapsed() >= self.host.exit_wait() {
-                        return self.fail_before_install(journal);
+                        return self.fail_before_install(&session, journal);
                     }
                     self.host.sleep(EXIT_POLL);
                 }
                 Err(TxError::Crashed) => return Err(TxError::Crashed),
-                Err(_) => return self.fail_before_install(journal),
+                Err(_) => return self.fail_before_install(&session, journal),
             }
         }
         self.faults.point()?;
@@ -596,12 +799,12 @@ impl Engine<'_> {
             && self.app_present();
         if installed_ok {
             journal.advance(JournalPhase::Installed, self.host.now_unix())?;
-            self.save(&journal)?;
-            return self.after_install(journal);
+            self.save_in(&session, &journal)?;
+            return self.after_install(&session, journal);
         }
         // A non-zero exit, a killed installer or a wrong version: the state may
         // be mixed, so the files are restored from the backup.
-        self.rollback(journal, FailureKind::Install)
+        self.rollback(&session, journal, FailureKind::Install)
     }
 
     /// Waits (bounded) until the application's single-instance mutex is gone.
@@ -618,15 +821,19 @@ impl Engine<'_> {
 
     /// The new version is installed: start it and wait (bounded) for its health
     /// report. Without one, or when it dies, the old version comes back.
-    fn after_install(&mut self, journal: Journal) -> Result<Outcome, TxError> {
+    fn after_install(
+        &mut self,
+        session: &Session<'_>,
+        journal: Journal,
+    ) -> Result<Outcome, TxError> {
         self.faults.point()?;
         if self.launcher.launch().is_err() {
-            return self.roll_back_installed(journal);
+            return self.roll_back_installed(session, journal);
         }
         for _ in 0..HEALTH_POLLS {
             self.faults.point()?;
             if self.health_reported(&journal) {
-                return self.finish_healthy(journal);
+                return self.finish_healthy(session, journal);
             }
             if !self.launcher.alive() {
                 break;
@@ -635,9 +842,9 @@ impl Engine<'_> {
         }
         // One last look: a report may have arrived with the last poll.
         if self.health_reported(&journal) {
-            return self.finish_healthy(journal);
+            return self.finish_healthy(session, journal);
         }
-        self.roll_back_installed(journal)
+        self.roll_back_installed(session, journal)
     }
 
     fn health_reported(&self, journal: &Journal) -> bool {
@@ -652,9 +859,13 @@ impl Engine<'_> {
         })
     }
 
-    fn finish_healthy(&mut self, mut journal: Journal) -> Result<Outcome, TxError> {
+    fn finish_healthy(
+        &mut self,
+        session: &Session<'_>,
+        mut journal: Journal,
+    ) -> Result<Outcome, TxError> {
         journal.advance(JournalPhase::Healthy, self.host.now_unix())?;
-        self.save(&journal)?;
+        self.save_in(session, &journal)?;
         // The backup, the marker and the counters are of no further use.
         self.remove_own_backup(&journal);
         self.area.remove_private_file(&health_file(&journal.tx_id));
@@ -665,12 +876,16 @@ impl Engine<'_> {
 
     /// The new version failed to start or to report: stop it, restore the old
     /// files, registry and shortcut, and start the old version again.
-    fn roll_back_installed(&mut self, mut journal: Journal) -> Result<Outcome, TxError> {
+    fn roll_back_installed(
+        &mut self,
+        session: &Session<'_>,
+        mut journal: Journal,
+    ) -> Result<Outcome, TxError> {
         self.launcher.stop();
         journal.fail(FailureKind::Relaunch, self.host.now_unix())?;
-        self.save(&journal)?;
+        self.save_in(session, &journal)?;
         self.faults.point()?;
-        let outcome = self.restore_phase(journal)?;
+        let outcome = self.restore_phase(session, journal)?;
         if outcome == Outcome::RolledBack {
             let _ = self.launcher.launch();
         }
@@ -680,11 +895,13 @@ impl Engine<'_> {
     /// Under `update.lock`: the mutex must be absent and the journal must still
     /// say `WaitingForExit`; then write `Installing`. Returns `Ok(false)` when
     /// the application is still running.
-    fn try_begin_installing(&mut self, journal: &mut Journal) -> Result<bool, TxError> {
-        let _lock = Self::lock(self.area)?;
-        let fresh = self
-            .area
-            .read_journal()?
+    fn try_begin_installing(
+        &mut self,
+        session: &Session<'_>,
+        journal: &mut Journal,
+    ) -> Result<bool, TxError> {
+        let gate = session.gate()?;
+        let fresh = read_journal_owned(self.area, &gate)?
             .ok_or(TxError::WrongPhase(JournalPhase::Failed))?;
         if fresh.phase != JournalPhase::WaitingForExit || fresh.tx_id != journal.tx_id {
             return Err(TxError::WrongPhase(fresh.phase));
@@ -697,21 +914,25 @@ impl Engine<'_> {
         self.preflight(&fresh)?;
         let mut next = fresh;
         next.advance(JournalPhase::Installing, self.host.now_unix())?;
-        self.area.write_journal(&next)?;
+        write_journal_owned(self.area, &gate, &next)?;
         *journal = next;
         Ok(true)
     }
 
-    fn fail_before_install(&mut self, mut journal: Journal) -> Result<Outcome, TxError> {
+    fn fail_before_install(
+        &mut self,
+        session: &Session<'_>,
+        mut journal: Journal,
+    ) -> Result<Outcome, TxError> {
         // Re-read: the phase may have moved while we waited.
-        if let Some(fresh) = self.load()?
+        if let Some(fresh) = self.load_in(session)?
             && fresh.tx_id == journal.tx_id
         {
             journal = fresh;
         }
         if journal.phase == JournalPhase::WaitingForExit {
             journal.fail(FailureKind::Prepare, self.host.now_unix())?;
-            self.save(&journal)?;
+            self.save_in(session, &journal)?;
             Ok(Outcome::Failed(FailureKind::Prepare))
         } else {
             Err(TxError::WrongPhase(journal.phase))
@@ -720,13 +941,18 @@ impl Engine<'_> {
 
     // --------------------------------------------------------------- rollback
 
-    fn rollback(&mut self, mut journal: Journal, kind: FailureKind) -> Result<Outcome, TxError> {
+    fn rollback(
+        &mut self,
+        session: &Session<'_>,
+        mut journal: Journal,
+        kind: FailureKind,
+    ) -> Result<Outcome, TxError> {
         if journal.phase != JournalPhase::RollingBack {
             journal.fail(kind, self.host.now_unix())?;
-            self.save(&journal)?;
+            self.save_in(session, &journal)?;
         }
         self.faults.point()?;
-        let outcome = self.restore_phase(journal)?;
+        let outcome = self.restore_phase(session, journal)?;
         // The application was closed for the update: the old version comes back.
         if outcome == Outcome::RolledBack {
             let _ = self.launcher.launch();
@@ -735,7 +961,11 @@ impl Engine<'_> {
     }
 
     /// Restores the backup (bounded by [`MAX_RESTORE_RUNS`]) and records `RolledBack`.
-    fn restore_phase(&mut self, mut journal: Journal) -> Result<Outcome, TxError> {
+    fn restore_phase(
+        &mut self,
+        session: &Session<'_>,
+        mut journal: Journal,
+    ) -> Result<Outcome, TxError> {
         let mut state = self.recovery_state(&journal)?;
         if state.broken {
             return Ok(Outcome::Broken);
@@ -748,7 +978,7 @@ impl Engine<'_> {
                     Ok(()) => {
                         if self.ops.matches_backup(&journal)? {
                             journal.advance(JournalPhase::RolledBack, self.host.now_unix())?;
-                            self.save(&journal)?;
+                            self.save_in(session, &journal)?;
                             return Ok(Outcome::RolledBack);
                         }
                     }
@@ -757,7 +987,7 @@ impl Engine<'_> {
                 }
             }
         }
-        self.installer_retry_or_broken(journal, state)
+        self.installer_retry_or_broken(session, journal, state)
     }
 
     /// O7: one automatic re-run of the verified installer, only after a fresh
@@ -765,6 +995,7 @@ impl Engine<'_> {
     /// `Broken`, which no later start touches again.
     fn installer_retry_or_broken(
         &mut self,
+        session: &Session<'_>,
         mut journal: Journal,
         mut state: RecoveryState,
     ) -> Result<Outcome, TxError> {
@@ -797,8 +1028,8 @@ impl Engine<'_> {
             journal.phase = JournalPhase::Installed;
             journal.failure = None;
             journal.updated_unix = self.host.now_unix();
-            self.save(&journal)?;
-            return self.after_install(journal);
+            self.save_in(session, &journal)?;
+            return self.after_install(session, journal);
         }
         state.broken = true;
         self.save_recovery_state(&state)?;
@@ -842,14 +1073,19 @@ impl Engine<'_> {
 
     /// Start-up recovery of an interrupted transaction (idempotent).
     pub fn recover_on_start(&mut self, running_is_new_version: bool) -> Result<Outcome, TxError> {
-        let Some(journal) = self.load()? else {
+        let session = Session::transaction(self.area)?;
+        let Some(journal) = self.load_in(&session)? else {
             return Ok(Outcome::Nothing);
         };
         let _ = running_is_new_version;
-        self.recover_journal(journal)
+        self.recover_journal(&session, journal)
     }
 
-    fn recover_journal(&mut self, journal: Journal) -> Result<Outcome, TxError> {
+    fn recover_journal(
+        &mut self,
+        session: &Session<'_>,
+        journal: Journal,
+    ) -> Result<Outcome, TxError> {
         if journal.phase.is_terminal() && journal.phase != JournalPhase::Healthy {
             return Ok(Outcome::Nothing);
         }
@@ -860,7 +1096,7 @@ impl Engine<'_> {
             journal.phase,
             JournalPhase::Downloading | JournalPhase::Verified
         ) {
-            return self.discard(journal);
+            return self.discard(session, journal);
         }
         let installed_matches_old = self.ops.installed_matches_old(&journal);
         let installed_matches_new = match self.installed_version() {
@@ -879,7 +1115,7 @@ impl Engine<'_> {
             RecoveryAction::Nothing => Ok(Outcome::Nothing),
             RecoveryAction::AwaitHealthReport => Ok(Outcome::AwaitHealth),
             RecoveryAction::DiscardStagingAndIdle | RecoveryAction::RequireFreshConfirmation => {
-                self.discard(journal)
+                self.discard(session, journal)
             }
             RecoveryAction::RestoreBackupAndRelaunchOld => {
                 let mut journal = journal;
@@ -890,15 +1126,15 @@ impl Engine<'_> {
                         FailureKind::Install
                     };
                     journal.fail(kind, self.host.now_unix())?;
-                    self.save(&journal)?;
+                    self.save_in(session, &journal)?;
                 }
-                self.restore_phase(journal)
+                self.restore_phase(session, journal)
             }
             RecoveryAction::CleanUpBackup => {
                 let mut journal = journal;
                 if self.ops.remove_backup_checked(&journal)? {
                     journal.backup = None;
-                    self.save(&journal)?;
+                    self.save_in(session, &journal)?;
                 }
                 Ok(Outcome::Nothing)
             }
@@ -912,29 +1148,29 @@ impl Engine<'_> {
     }
 
     /// Nothing was replaced: end the transaction without touching any file.
-    fn discard(&mut self, mut journal: Journal) -> Result<Outcome, TxError> {
+    fn discard(&mut self, session: &Session<'_>, mut journal: Journal) -> Result<Outcome, TxError> {
         let kind = match journal.phase {
             JournalPhase::Downloading => FailureKind::Download,
             JournalPhase::Installing => {
                 // The replacement never changed anything (old files intact).
                 journal.fail(FailureKind::Install, self.host.now_unix())?;
-                self.save(&journal)?;
+                self.save_in(session, &journal)?;
                 journal.advance(JournalPhase::RolledBack, self.host.now_unix())?;
-                self.save(&journal)?;
+                self.save_in(session, &journal)?;
                 return Ok(Outcome::RolledBack);
             }
             JournalPhase::Installed => {
                 journal.fail(FailureKind::Relaunch, self.host.now_unix())?;
-                self.save(&journal)?;
+                self.save_in(session, &journal)?;
                 journal.advance(JournalPhase::RolledBack, self.host.now_unix())?;
-                self.save(&journal)?;
+                self.save_in(session, &journal)?;
                 return Ok(Outcome::RolledBack);
             }
             _ => FailureKind::Prepare,
         };
         if journal.phase.permitted_failures().contains(&kind) {
             journal.fail(kind, self.host.now_unix())?;
-            self.save(&journal)?;
+            self.save_in(session, &journal)?;
         }
         Ok(Outcome::Failed(kind))
     }

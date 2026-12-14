@@ -30,13 +30,13 @@ use crate::macos_recovery::{
     RecoveryOperation, VerifiedHelperIdentity,
 };
 use crate::shared_update_engine::{
-    Authorizer, ChannelOps, EngineRuntime, Faults, RuntimeError, RuntimeLock, SetupRequest, TxError,
+    Authorizer, ChannelOps, EngineRuntime, Faults, OwnedGate, RuntimeError, RuntimeLock,
+    SetupRequest, TxError,
 };
 use crate::update_service::{Failure, OfferInfo, SignedBundle, StagingPolicy};
 
 const JOURNAL: &str = "journal.json";
 const GATE_LOCK: &str = "update.lock";
-const HELPER_LOCK: &str = "helper.lock";
 const MAX_PRIVATE_FILE: u64 = 64 * 1024;
 const RENAME_SWAP: c_uint = 0x0000_0002;
 /// macOS `renameatx_np` exclusive destination semantics. Used to detach an
@@ -580,13 +580,33 @@ impl EngineRuntime for MacUpdateRuntime {
         })
     }
 
+    /// macOS has no separate helper lock: the helper owns the transaction by
+    /// holding `update.lock`, the one ownership gate, for its whole life. The
+    /// Engine's helper entry point uses [`Session::helper`] directly; this is
+    /// the same non-blocking acquisition for any other caller.
     fn try_helper_lock(&self) -> Result<Option<Box<dyn RuntimeLock + '_>>, RuntimeError> {
-        self.lock(HELPER_LOCK, Duration::ZERO, true)
+        self.lock(GATE_LOCK, Duration::ZERO, true)
             .map(|lock| lock.map(|lock| Box::new(lock) as Box<dyn RuntimeLock>))
     }
 
+    /// Advisory probe for a caller that does *not* own the gate: true while any
+    /// owner (a live helper, or a brief writer) holds `update.lock`. A caller
+    /// that owns the gate uses [`EngineRuntime::helper_alive_under`] instead
+    /// (probing from inside would only see its own ownership).
     fn helper_alive(&self) -> Result<bool, RuntimeError> {
         Ok(self.try_helper_lock()?.is_none())
+    }
+
+    fn single_gate(&self) -> bool {
+        true
+    }
+
+    fn helper_alive_under(&self, gate: &OwnedGate<'_>) -> Result<bool, RuntimeError> {
+        if !gate.belongs_to(self) {
+            return Err(RuntimeError::Io(io::ErrorKind::PermissionDenied));
+        }
+        // Holding the single gate proves no helper session holds it.
+        Ok(false)
     }
 
     fn read_private_file(&self, name: &str, max_bytes: u64) -> Result<Option<Vec<u8>>, String> {
@@ -7681,13 +7701,21 @@ mod tests {
         );
         assert!(runtime.read_private_file("state.json", 3).is_err());
 
+        // `update.lock` is the single ownership gate: there is no separate
+        // helper lock, so a held gate also refuses a "helper" and reports one.
         let lock = runtime.lock_gate(Duration::ZERO).unwrap();
-        assert!(matches!(runtime.try_helper_lock(), Ok(Some(_))));
+        assert!(matches!(runtime.try_helper_lock(), Ok(None)));
+        assert!(runtime.helper_alive().unwrap());
         assert!(matches!(
             runtime.lock_gate(Duration::ZERO),
             Err(RuntimeError::Busy)
         ));
         drop(lock);
+        assert!(!runtime.helper_alive().unwrap());
+        assert!(
+            !temp.path().join("helper.lock").exists(),
+            "no separate helper lock file may exist"
+        );
 
         #[cfg(unix)]
         {
@@ -13421,5 +13449,612 @@ int main(void) {
             captured.contains("sh") && captured.contains("exit status: 4"),
             "{captured}"
         );
+    }
+}
+
+/// The single-gate ownership contract: `update.lock` is the only ownership
+/// gate, a helper session holds it for its whole life, and every internal
+/// Engine operation borrows that one typed ownership instead of locking again.
+/// Real flock(2) locks, real threads and real separate processes (perl) are
+/// used; only the channel operations are counted fakes.
+#[cfg(test)]
+mod gate_ownership_tests {
+    use super::test_support::{CanonicalTemp, canonical_tempdir};
+    use super::*;
+    use crate::shared_update_engine::{
+        Engine, Host, Outcome, Relauncher, Session, acquire_gate, report_health_in,
+    };
+    use agent_usage_monitor_core::update::{FailureKind, Journal, JournalPhase, TxId};
+    use std::cell::Cell;
+    use std::io::BufRead;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    const OLD: &str = "0.4.1";
+    const NEW: &str = "0.4.2";
+    const TX_ID: &str = "123e4567e89b42d3a456426614174001";
+    /// In the past: `report_health_in` stamps the journal with the real clock.
+    const NOW: i64 = 1_700_000_000;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Start {
+        WaitingForExit,
+        RollingBack,
+        Installed,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Install {
+        Succeed,
+        Fail,
+        Panic,
+    }
+
+    #[derive(Default)]
+    struct Counters {
+        installs: AtomicUsize,
+        restores: AtomicUsize,
+        inside: AtomicUsize,
+        max_inside: AtomicUsize,
+    }
+
+    struct FakeOps {
+        counters: Arc<Counters>,
+        new_installed: Arc<AtomicBool>,
+        on_install: Option<Box<dyn Fn()>>,
+        install: Install,
+        restore_hold: Duration,
+    }
+
+    impl FakeOps {
+        fn new(counters: &Arc<Counters>) -> Self {
+            FakeOps {
+                counters: counters.clone(),
+                new_installed: Arc::new(AtomicBool::new(false)),
+                on_install: None,
+                install: Install::Succeed,
+                restore_hold: Duration::ZERO,
+            }
+        }
+    }
+
+    impl ChannelOps for FakeOps {
+        fn app_present(&self) -> bool {
+            true
+        }
+        fn installed_version(&self) -> Result<Option<String>, TxError> {
+            let version = if self.new_installed.load(Ordering::SeqCst) {
+                NEW
+            } else {
+                OLD
+            };
+            Ok(Some(version.into()))
+        }
+        fn create_backup(&mut self, _: &Journal, _: &mut Faults) -> Result<(), TxError> {
+            Ok(())
+        }
+        fn remove_backup(&self, _: &Journal) {}
+        fn backup_loadable(&self, _: &Journal) -> Result<bool, TxError> {
+            Ok(true)
+        }
+        fn restore_backup(&mut self, _: &Journal, _: &mut Faults) -> Result<(), TxError> {
+            let inside = self.counters.inside.fetch_add(1, Ordering::SeqCst) + 1;
+            self.counters.max_inside.fetch_max(inside, Ordering::SeqCst);
+            std::thread::sleep(self.restore_hold);
+            self.counters.restores.fetch_add(1, Ordering::SeqCst);
+            self.new_installed.store(false, Ordering::SeqCst);
+            self.counters.inside.fetch_sub(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn matches_backup(&self, _: &Journal) -> Result<bool, TxError> {
+            Ok(true)
+        }
+        fn installed_matches_old(&self, _: &Journal) -> Fact {
+            Fact::Yes
+        }
+        fn run_install(&mut self, _: &SetupRequest, _: &mut Faults) -> Result<i32, TxError> {
+            self.counters.installs.fetch_add(1, Ordering::SeqCst);
+            if let Some(hook) = &self.on_install {
+                hook();
+            }
+            match self.install {
+                Install::Succeed => {
+                    self.new_installed.store(true, Ordering::SeqCst);
+                    Ok(0)
+                }
+                Install::Fail => Err(TxError::Broken),
+                Install::Panic => panic!("injected panic inside an owned operation"),
+            }
+        }
+    }
+
+    struct AllowAll;
+
+    impl Authorizer for AllowAll {
+        fn recheck(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct TestHost(Cell<i64>);
+
+    impl Host for TestHost {
+        fn now_unix(&self) -> i64 {
+            self.0.get()
+        }
+        fn aum_running(&self) -> bool {
+            false
+        }
+        fn sleep(&self, _: Duration) {}
+        fn staged_intact(&self) -> Fact {
+            Fact::Yes
+        }
+        fn exit_wait(&self) -> Duration {
+            Duration::ZERO
+        }
+    }
+
+    /// The new application: reports health through the real runtime from
+    /// inside the helper session (the nested-operation case).
+    struct NewApp<'a>(&'a MacUpdateRuntime);
+
+    impl Relauncher for NewApp<'_> {
+        fn launch(&mut self) -> Result<(), String> {
+            let _ = report_health_in(self.0, NEW);
+            Ok(())
+        }
+        fn alive(&mut self) -> bool {
+            true
+        }
+        fn stop(&mut self) {}
+    }
+
+    struct Lab {
+        _temp: CanonicalTemp,
+        update: PathBuf,
+    }
+
+    impl Lab {
+        fn new(start: Start) -> Self {
+            let temp = canonical_tempdir();
+            let update = temp.path().join("update");
+            let (runtime, _staging) = MacUpdateRuntime::create_update_tree(&update).unwrap();
+            let channel = if cfg!(target_arch = "aarch64") {
+                Channel::MacDmgArm64
+            } else {
+                Channel::MacDmgIntel
+            };
+            let tx = TxId::new(TX_ID).unwrap();
+            let mut journal = Journal::new(channel, OLD, NEW, tx, NOW).unwrap();
+            journal.record_staged().unwrap();
+            journal.advance(JournalPhase::Verified, NOW).unwrap();
+            journal.record_backup(true).unwrap();
+            journal.advance(JournalPhase::Prepared, NOW + 1).unwrap();
+            journal
+                .advance(JournalPhase::WaitingForExit, NOW + 2)
+                .unwrap();
+            if start != Start::WaitingForExit {
+                journal.advance(JournalPhase::Installing, NOW + 3).unwrap();
+                if start == Start::RollingBack {
+                    journal.fail(FailureKind::Install, NOW + 3).unwrap();
+                } else {
+                    journal.advance(JournalPhase::Installed, NOW + 4).unwrap();
+                }
+            }
+            runtime.write_journal(&journal).unwrap();
+            drop(runtime.lock_gate(Duration::ZERO).unwrap()); // creates the lock file
+            Lab {
+                _temp: temp,
+                update,
+            }
+        }
+
+        fn runtime(&self) -> MacUpdateRuntime {
+            MacUpdateRuntime::open(&self.update).unwrap()
+        }
+
+        fn lock_path(&self) -> PathBuf {
+            self.update.join(GATE_LOCK)
+        }
+
+        fn journal_bytes(&self) -> Vec<u8> {
+            std::fs::read(self.update.join(JOURNAL)).unwrap()
+        }
+
+        fn phase(&self) -> JournalPhase {
+            self.runtime().read_journal().unwrap().unwrap().phase
+        }
+
+        fn gate_is_free(&self) -> bool {
+            self.runtime().lock_gate(Duration::ZERO).is_ok()
+        }
+    }
+
+    fn run<R>(
+        runtime: &MacUpdateRuntime,
+        ops: FakeOps,
+        action: impl FnOnce(&mut Engine<'_>) -> R,
+    ) -> R {
+        let host = TestHost(Cell::new(NOW + 3));
+        let mut launcher = NewApp(runtime);
+        let mut auth = AllowAll;
+        let mut faults = Faults::none();
+        let mut engine = Engine {
+            area: runtime,
+            ops: Box::new(ops),
+            auth: &mut auth,
+            host: &host,
+            launcher: &mut launcher,
+            faults: &mut faults,
+        };
+        action(&mut engine)
+    }
+
+    /// A different process asks flock(2) for the gate without waiting.
+    fn busy_in_another_process(lock: &Path) -> bool {
+        let status = Command::new("/usr/bin/perl")
+            .args([
+                "-MFcntl=:flock",
+                "-e",
+                "open(my $f,'+<',$ARGV[0]) or exit 2; exit(flock($f,LOCK_EX|LOCK_NB)?0:1)",
+            ])
+            .arg(lock)
+            .status()
+            .unwrap();
+        match status.code() {
+            Some(1) => true,
+            Some(0) => false,
+            other => panic!("unexpected probe result {other:?}"),
+        }
+    }
+
+    /// A separate process that takes the gate and keeps it until killed.
+    fn spawn_gate_holder(lock: &Path) -> Child {
+        let mut child = Command::new("/usr/bin/perl")
+            .args([
+                "-MFcntl=:flock",
+                "-e",
+                "open(my $f,'+<',$ARGV[0]) or exit 2; flock($f,LOCK_EX) or exit 3; $|=1; print qq(held\\n); sleep 600",
+            ])
+            .arg(lock)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line.trim(), "held");
+        child
+    }
+
+    #[test]
+    fn nested_operations_use_one_ownership_and_never_self_deadlock() {
+        let lab = Lab::new(Start::WaitingForExit);
+        let runtime = lab.runtime();
+        let counters = Arc::new(Counters::default());
+        let mut ops = FakeOps::new(&counters);
+        let update = lab.update.clone();
+        let lock_path = lab.lock_path();
+        let probed = Arc::new(AtomicBool::new(false));
+        let probed_in_hook = probed.clone();
+        // Runs inside the helper's owned critical section.
+        ops.on_install = Some(Box::new(move || {
+            // The outer guard is active against another handle of this thread
+            // (a distinct open file description), against a third-party thread
+            // and against an independent process.
+            let other = MacUpdateRuntime::open(&update).unwrap();
+            assert!(matches!(
+                other.lock_gate(Duration::ZERO),
+                Err(RuntimeError::Busy)
+            ));
+            assert!(matches!(other.try_helper_lock(), Ok(None)));
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let theirs = MacUpdateRuntime::open(&update).unwrap();
+                        assert!(matches!(
+                            theirs.lock_gate(Duration::ZERO),
+                            Err(RuntimeError::Busy)
+                        ));
+                        assert!(theirs.helper_alive().unwrap());
+                    })
+                    .join()
+                    .unwrap();
+            });
+            assert!(busy_in_another_process(&lock_path));
+            probed_in_hook.store(true, Ordering::SeqCst);
+        }));
+        let started = Instant::now();
+        let outcome = run(&runtime, ops, |engine| engine.run_helper()).unwrap();
+        // Every nested journal read/write and the new application's health
+        // report ran under the one held gate: nothing waited for a timeout.
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(probed.load(Ordering::SeqCst));
+        assert_eq!(outcome, Outcome::Healthy);
+        assert_eq!(lab.phase(), JournalPhase::Healthy);
+        assert_eq!(counters.installs.load(Ordering::SeqCst), 1);
+        // Released when the session ended: this process and another one get it.
+        assert!(lab.gate_is_free());
+        assert!(!busy_in_another_process(&lab.lock_path()));
+        assert!(!lab.update.join("helper.lock").exists());
+    }
+
+    #[test]
+    fn ownership_is_bound_to_the_runtime_that_issued_it() {
+        let first = Lab::new(Start::WaitingForExit);
+        let second = Lab::new(Start::WaitingForExit);
+        let (a, b) = (first.runtime(), second.runtime());
+        let gate = acquire_gate(&a, Duration::ZERO).unwrap();
+        assert!(gate.belongs_to(&a));
+        assert!(!gate.belongs_to(&b));
+        assert_eq!(a.helper_alive_under(&gate), Ok(false));
+        assert_eq!(
+            b.helper_alive_under(&gate),
+            Err(RuntimeError::Io(io::ErrorKind::PermissionDenied))
+        );
+        // Holding the gate is exclusive for everybody else, and ending it
+        // (drop) is what frees it.
+        assert!(!first.gate_is_free());
+        drop(gate);
+        assert!(first.gate_is_free());
+    }
+
+    #[test]
+    fn duplicate_helper_is_refused_without_any_mutation() {
+        let lab = Lab::new(Start::WaitingForExit);
+        let runtime = lab.runtime();
+        let first = Session::helper(&runtime).unwrap().expect("first helper");
+        let before = lab.journal_bytes();
+        let counters = Arc::new(Counters::default());
+        let second_runtime = lab.runtime();
+        let started = Instant::now();
+        let result = run(&second_runtime, FakeOps::new(&counters), |engine| {
+            engine.run_helper()
+        });
+        assert!(matches!(result, Err(TxError::HelperBusy)), "{result:?}");
+        // Refused only after the bounded wait, not instantly.
+        assert!(started.elapsed() >= Duration::from_millis(2500));
+        assert_eq!(lab.journal_bytes(), before);
+        assert_eq!(counters.installs.load(Ordering::SeqCst), 0);
+        assert!(second_runtime.helper_alive().unwrap());
+        assert!(busy_in_another_process(&lab.lock_path()));
+        drop(first);
+        assert!(!second_runtime.helper_alive().unwrap());
+    }
+
+    #[test]
+    fn concurrent_recoveries_serialize_and_restore_once() {
+        let lab = Lab::new(Start::RollingBack);
+        let counters = Arc::new(Counters::default());
+        let barrier = Barrier::new(2);
+        let outcomes: Vec<Outcome> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let runtime = lab.runtime();
+                        let mut ops = FakeOps::new(&counters);
+                        ops.restore_hold = Duration::from_millis(300);
+                        barrier.wait();
+                        run(&runtime, ops, |engine| engine.recover_on_start(false)).unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        // One recovery owned the transaction and restored; the other waited for
+        // the gate, then found the terminal state and did nothing.
+        assert_eq!(counters.max_inside.load(Ordering::SeqCst), 1);
+        assert_eq!(counters.restores.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|outcome| **outcome == Outcome::RolledBack)
+                .count(),
+            1,
+            "{outcomes:?}"
+        );
+        assert!(outcomes.contains(&Outcome::Nothing), "{outcomes:?}");
+        assert_eq!(lab.phase(), JournalPhase::RolledBack);
+        assert!(lab.gate_is_free());
+    }
+
+    #[test]
+    fn lock_timeout_by_an_independent_process_mutates_nothing() {
+        let lab = Lab::new(Start::RollingBack);
+        let mut holder = spawn_gate_holder(&lab.lock_path());
+        let before = lab.journal_bytes();
+        let counters = Arc::new(Counters::default());
+        let runtime = lab.runtime();
+        let started = Instant::now();
+        let hand_over = run(&runtime, FakeOps::new(&counters), |e| e.hand_over());
+        assert!(
+            matches!(hand_over, Err(TxError::Lock(RuntimeError::Busy))),
+            "{hand_over:?}"
+        );
+        assert!(started.elapsed() >= Duration::from_secs(2));
+        let recover = run(&runtime, FakeOps::new(&counters), |e| {
+            e.recover_on_start(false)
+        });
+        assert!(
+            matches!(recover, Err(TxError::Lock(RuntimeError::Busy))),
+            "{recover:?}"
+        );
+        let helper = run(&runtime, FakeOps::new(&counters), |e| e.run_helper());
+        assert!(matches!(helper, Err(TxError::HelperBusy)), "{helper:?}");
+        assert_eq!(lab.journal_bytes(), before);
+        assert_eq!(counters.restores.load(Ordering::SeqCst), 0);
+        assert_eq!(counters.installs.load(Ordering::SeqCst), 0);
+        assert!(
+            !runtime
+                .read_private_file("recovery-123e4567e89b42d3a456426614174001.json", 1024)
+                .unwrap()
+                .is_some()
+        );
+        holder.kill().unwrap();
+        holder.wait().unwrap();
+    }
+
+    #[test]
+    fn crashed_helper_releases_the_gate_and_a_new_helper_takes_over() {
+        let lab = Lab::new(Start::WaitingForExit);
+        let mut crashed = spawn_gate_holder(&lab.lock_path());
+        let runtime = lab.runtime();
+        assert!(Session::helper(&runtime).unwrap().is_none());
+        assert!(runtime.helper_alive().unwrap());
+        // SIGKILL: no destructor, no cleanup; only the kernel releases the lock.
+        crashed.kill().unwrap();
+        crashed.wait().unwrap();
+        assert!(!runtime.helper_alive().unwrap());
+        let counters = Arc::new(Counters::default());
+        let outcome = run(&runtime, FakeOps::new(&counters), |e| e.run_helper()).unwrap();
+        assert_eq!(outcome, Outcome::Healthy);
+        assert_eq!(lab.phase(), JournalPhase::Healthy);
+        assert!(lab.gate_is_free());
+    }
+
+    #[test]
+    fn gate_is_released_after_an_error_and_after_a_panic() {
+        // Error inside the owned critical section.
+        let lab = Lab::new(Start::WaitingForExit);
+        let runtime = lab.runtime();
+        let counters = Arc::new(Counters::default());
+        let mut ops = FakeOps::new(&counters);
+        ops.install = Install::Fail;
+        let result = run(&runtime, ops, |e| e.run_helper());
+        assert!(matches!(result, Err(TxError::Broken)), "{result:?}");
+        assert!(lab.gate_is_free());
+        assert!(!busy_in_another_process(&lab.lock_path()));
+
+        // Panic inside the owned critical section: unwinding drops the guard.
+        let lab = Lab::new(Start::WaitingForExit);
+        let runtime = lab.runtime();
+        let mut ops = FakeOps::new(&counters);
+        ops.install = Install::Panic;
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            let _ = run(&runtime, ops, |e| e.run_helper());
+        }));
+        assert!(unwound.is_err());
+        assert!(lab.gate_is_free());
+        assert!(!busy_in_another_process(&lab.lock_path()));
+        // The write made before the panic is intact; nothing after it ran.
+        assert_eq!(lab.phase(), JournalPhase::Installing);
+    }
+
+    /// A separate process that holds the gate for `hold` seconds, then exits.
+    fn spawn_short_gate_holder(lock: &Path, hold: &str) -> Child {
+        let mut child = Command::new("/usr/bin/perl")
+            .args([
+                "-MFcntl=:flock",
+                "-e",
+                "open(my $f,'+<',$ARGV[0]) or exit 2; flock($f,LOCK_EX) or exit 3; $|=1; print qq(held\\n); select(undef,undef,undef,$ARGV[1]);",
+            ])
+            .arg(lock)
+            .arg(hold)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line.trim(), "held");
+        child
+    }
+
+    #[test]
+    fn helper_waits_for_a_short_lived_owner_and_then_owns_the_gate() {
+        let lab = Lab::new(Start::WaitingForExit);
+        let mut brief = spawn_short_gate_holder(&lab.lock_path(), "0.2");
+        let runtime = lab.runtime();
+        let started = Instant::now();
+        let session = Session::helper(&runtime)
+            .unwrap()
+            .expect("the helper waits for the brief owner instead of being refused");
+        let waited = started.elapsed();
+        assert!(waited >= Duration::from_millis(100), "{waited:?}");
+        assert!(waited < Duration::from_secs(2), "{waited:?}");
+        // It now owns the real OS lock: nobody else (another process, another
+        // handle) can take it.
+        assert!(busy_in_another_process(&lab.lock_path()));
+        assert!(matches!(
+            lab.runtime().lock_gate(Duration::ZERO),
+            Err(RuntimeError::Busy)
+        ));
+        drop(session);
+        assert!(lab.gate_is_free());
+        brief.wait().unwrap();
+
+        // The same through the Engine: the whole run completes.
+        let lab = Lab::new(Start::WaitingForExit);
+        let mut brief = spawn_short_gate_holder(&lab.lock_path(), "0.2");
+        let runtime = lab.runtime();
+        let counters = Arc::new(Counters::default());
+        let outcome = run(&runtime, FakeOps::new(&counters), |e| e.run_helper()).unwrap();
+        assert_eq!(outcome, Outcome::Healthy);
+        assert_eq!(counters.installs.load(Ordering::SeqCst), 1);
+        brief.wait().unwrap();
+    }
+
+    #[test]
+    fn helper_is_refused_only_after_the_wait_and_changes_nothing() {
+        let lab = Lab::new(Start::WaitingForExit);
+        let mut long = spawn_gate_holder(&lab.lock_path());
+        let before = lab.journal_bytes();
+        let runtime = lab.runtime();
+        let counters = Arc::new(Counters::default());
+        let started = Instant::now();
+        let result = run(&runtime, FakeOps::new(&counters), |e| e.run_helper());
+        let waited = started.elapsed();
+        assert!(matches!(result, Err(TxError::HelperBusy)), "{result:?}");
+        assert!(waited >= Duration::from_millis(2500), "{waited:?}");
+        assert!(waited < Duration::from_secs(6), "{waited:?}");
+        assert_eq!(lab.journal_bytes(), before);
+        assert_eq!(lab.phase(), JournalPhase::WaitingForExit);
+        assert_eq!(counters.installs.load(Ordering::SeqCst), 0);
+        assert_eq!(counters.restores.load(Ordering::SeqCst), 0);
+        assert!(
+            runtime
+                .read_private_file("recovery-123e4567e89b42d3a456426614174001.json", 1024)
+                .unwrap()
+                .is_none()
+        );
+        // The long owner is untouched and still owns the gate.
+        assert!(busy_in_another_process(&lab.lock_path()));
+        long.kill().unwrap();
+        long.wait().unwrap();
+        assert!(lab.gate_is_free());
+    }
+
+    #[test]
+    fn health_report_finalizes_only_without_a_live_helper() {
+        // No helper: the application that is verifiably up ends the update.
+        let lab = Lab::new(Start::Installed);
+        let runtime = lab.runtime();
+        assert!(report_health_in(&runtime, NEW).unwrap());
+        assert_eq!(lab.phase(), JournalPhase::Healthy);
+
+        // A live helper owns the gate: the report is recorded for it, the
+        // journal is left to its owner, and the reporter does not wait.
+        let lab = Lab::new(Start::Installed);
+        let runtime = lab.runtime();
+        let helper = Session::helper(&runtime).unwrap().expect("helper");
+        let started = Instant::now();
+        assert!(report_health_in(&lab.runtime(), NEW).unwrap());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(lab.phase(), JournalPhase::Installed);
+        assert!(
+            lab.runtime()
+                .read_private_file("health-123e4567e89b42d3a456426614174001.json", 4096)
+                .unwrap()
+                .is_some()
+        );
+        drop(helper);
     }
 }
