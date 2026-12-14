@@ -8710,7 +8710,8 @@ mod integration_tests {
         /// A new process: fresh runtime, fresh `for_recovery` operations.
         fn recovery_ops(&self) -> Box<dyn ChannelOps> {
             let journal = self.journal();
-            if journal.phase == JournalPhase::Verified
+            if (journal.phase == JournalPhase::Healthy && !self.tx_dir().exists())
+                || journal.phase == JournalPhase::Verified
                 || (journal.phase.is_terminal() && journal.phase != JournalPhase::Healthy)
             {
                 return Box::new(InertRecoveryOps);
@@ -9020,7 +9021,7 @@ mod integration_tests {
             &record.old_helper.cdhash,
         );
         let scoped = MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir()).unwrap();
-        let outcome = fx.run(Box::new(scoped), Faults::none(), NOW + 2, |engine| {
+        let outcome = fx.run_recovery(Box::new(scoped), Faults::none(), NOW + 2, |engine| {
             engine.recover_on_start(false)
         });
         assert_eq!(outcome.unwrap(), Outcome::Failed(FailureKind::Prepare));
@@ -9046,7 +9047,7 @@ mod integration_tests {
             &record.old_helper.cdhash,
         );
         let scoped = MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir()).unwrap();
-        let outcome = fx.run(Box::new(scoped), Faults::none(), NOW + 2, |engine| {
+        let outcome = fx.run_recovery(Box::new(scoped), Faults::none(), NOW + 2, |engine| {
             engine.recover_on_start(false)
         });
         assert_eq!(outcome.unwrap(), Outcome::RolledBack);
@@ -10236,6 +10237,10 @@ mod integration_tests {
 
     #[test]
     fn r3_depth_limit_refuses_before_mutation_and_leaks_no_descriptors() {
+        // `/dev/fd` is process-wide. Other native fixtures open several
+        // descriptors while running ditto/hdiutil, so serialize this exact
+        // no-leak assertion with those fixtures.
+        let _native = serialize_native_tools();
         let (_temp, parent, tx, tx_id) = lightweight_transaction();
         let root_path = parent.join(format!(".aum-{TX}")).join(RESTORE_BUNDLE_NAME);
         std::fs::create_dir(&root_path).unwrap();
@@ -11622,7 +11627,7 @@ mod integration_tests {
             &record.new_helper.cdhash,
         );
         let scoped = MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir()).unwrap();
-        let outcome = fx.run(Box::new(scoped), Faults::none(), NOW + 20, |engine| {
+        let outcome = fx.run_recovery(Box::new(scoped), Faults::none(), NOW + 20, |engine| {
             engine.recover_on_start(true)
         });
         assert_eq!(outcome.unwrap(), Outcome::Nothing);
@@ -11635,7 +11640,7 @@ mod integration_tests {
         // Reconstruct from the legitimate Engine post-cleanup state and run
         // recovery again; Healthy/backup=None is a no-op, then cleanup repeats.
         let scoped = MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir()).unwrap();
-        let again = fx.run(Box::new(scoped), Faults::none(), NOW + 21, |engine| {
+        let again = fx.run_recovery(Box::new(scoped), Faults::none(), NOW + 21, |engine| {
             engine.recover_on_start(true)
         });
         assert_eq!(again.unwrap(), Outcome::Nothing);
@@ -11658,7 +11663,7 @@ mod integration_tests {
         let ops =
             MacChannelOps::for_recovery(&journal, fx.identity.clone(), fx.authorizer()).unwrap();
         assert_eq!(
-            fx.run(Box::new(ops), Faults::none(), NOW + 40, |engine| {
+            fx.run_recovery(Box::new(ops), Faults::none(), NOW + 40, |engine| {
                 engine.recover_on_start(true)
             })
             .unwrap(),
@@ -11673,7 +11678,7 @@ mod integration_tests {
         let ops =
             MacChannelOps::for_recovery(&cleaned, fx.identity.clone(), fx.authorizer()).unwrap();
         assert_eq!(
-            fx.run(Box::new(ops), Faults::none(), NOW + 41, |engine| {
+            fx.run_recovery(Box::new(ops), Faults::none(), NOW + 41, |engine| {
                 engine.recover_on_start(true)
             })
             .unwrap(),
@@ -11733,7 +11738,7 @@ mod integration_tests {
                 "unverified cleanup must be deferred"
             );
             assert_eq!(
-                fx.run(Box::new(ops), Faults::none(), NOW + 40, |engine| {
+                fx.run_recovery(Box::new(ops), Faults::none(), NOW + 40, |engine| {
                     engine.recover_on_start(true)
                 })
                 .unwrap(),
