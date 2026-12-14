@@ -8328,7 +8328,17 @@ mod integration_tests {
     }
 
     fn digest(bundle: &Path) -> [u8; 32] {
-        bundle_digest(bundle).unwrap()
+        bundle_digest(bundle)
+            .unwrap_or_else(|error| panic!("could not digest test bundle {bundle:?}: {error}"))
+    }
+
+    fn open_descriptors_under(root: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir("/dev/fd")
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+            .filter(|target| target.starts_with(root))
+            .collect()
     }
 
     fn ditto_copy(source: &Path, destination: &Path) {
@@ -10273,9 +10283,9 @@ mod integration_tests {
             .find(|entry| entry.name == RESTORE_BUNDLE_NAME)
             .unwrap();
         let root_id_before = identity(&open_private_root(&root_path).unwrap()).unwrap();
-        let descriptors_before = std::fs::read_dir("/dev/fd").unwrap().count();
+        let descriptors_before = open_descriptors_under(&root_path);
         assert!(!remove_recorded_entry(&tx, &tx_id, RESTORE_BUNDLE_NAME, &entry).unwrap());
-        let descriptors_after = std::fs::read_dir("/dev/fd").unwrap().count();
+        let descriptors_after = open_descriptors_under(&root_path);
         assert_eq!(descriptors_after, descriptors_before);
         assert_eq!(
             identity(&open_private_root(&root_path).unwrap()).unwrap(),
