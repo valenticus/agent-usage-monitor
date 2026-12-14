@@ -1455,22 +1455,12 @@ impl MacOps {
             let source_quarantine = quarantine_xattr(&source_bundle)?;
             let stage_name = "Agent Usage Monitor.app";
             let stage_path = transaction_path(target_parent_path, &transaction_name, stage_name);
-            if std::fs::symlink_metadata(&stage_path).is_ok() {
-                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
-            }
-            let copied = run_bounded_command(
-                std::process::Command::new("/usr/bin/ditto")
-                    .args(["--rsrc", "--extattr", "--acl", "--qtn"])
-                    .arg(&source_bundle)
-                    .arg(&stage_path),
-            );
-            // Whatever the tool created at the (previously absent) destination is
-            // recorded at once, even after a failure, so a partial copy remains
-            // removable as this transaction's own.
-            if std::fs::symlink_metadata(&stage_path).is_ok() {
-                ledger_register(&transaction, &metadata.tx_id, &tx_path, stage_name)?;
-            }
-            copied?;
+            copy_bundle_to_registered_root(
+                &transaction,
+                &metadata.tx_id,
+                stage_name,
+                &source_bundle,
+            )?;
             verify_bundle_contents(&stage_path, install_identity, metadata)?;
             if quarantine_xattr(&stage_path)? != source_quarantine
                 || bundle_digest(&stage_path)? != source_digest
@@ -2357,6 +2347,7 @@ fn remove_recorded_entry(
                 return Ok(false);
             }
             if variant.root_owned {
+                fence_orphan_copiers(&directory, id)?;
                 // Refuse a bounded/ownership/immutable violation before the
                 // same-parent rename changes even the root's transaction name.
                 if !preflight_registered_root(&directory, id, id.device, 0, unsafe {
@@ -2593,10 +2584,63 @@ fn resume_root_quarantine(
 const MAX_REGISTERED_ROOT_DEPTH: usize = 64;
 
 fn clear_registered_root(directory: &File, root: FileIdentity) -> io::Result<bool> {
+    fence_orphan_copiers(directory, root).map_err(|error| {
+        io::Error::new(error.kind(), format!("orphan copier fence failed: {error}"))
+    })?;
     if !preflight_registered_root(directory, root, root.device, 0, unsafe { libc::geteuid() })? {
         return Ok(false);
     }
     clear_registered_root_inner(directory, root)
+}
+
+fn copy_bundle_to_registered_root(
+    transaction: &File,
+    tx_id: &TxId,
+    destination_name: &str,
+    source: &Path,
+) -> io::Result<()> {
+    let destination_dir = create_private_dir_exclusive_at(transaction, destination_name)?;
+    let destination_id = identity(&destination_dir)?;
+    ledger_register_root_marker(transaction, tx_id, destination_name, &destination_dir)?;
+    let tx_path = fd_path(transaction)?;
+    let tx_path = tx_path
+        .to_str()
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+    let destination_path = Path::new(tx_path).join(destination_name);
+    copy_bundle_descriptor_bound(source, &destination_path, &destination_dir, destination_id)?;
+    Ok(())
+}
+
+fn copy_bundle_descriptor_bound(
+    source: &Path,
+    destination_path: &Path,
+    destination_dir: &File,
+    expected_root: FileIdentity,
+) -> io::Result<()> {
+    let source_dir = open_directory_no_follow(source)?;
+    let source_id = identity(&source_dir)?;
+    if identity(destination_dir)? != expected_root {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
+    run_ditto_into_directory(source, destination_path, destination_dir)?;
+    if unsafe {
+        libc::fcopyfile(
+            source_dir.as_raw_fd(),
+            destination_dir.as_raw_fd(),
+            std::ptr::null_mut(),
+            libc::COPYFILE_METADATA,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if identity(destination_dir)? != expected_root
+        || identity(&open_directory_no_follow(source)?)? != source_id
+        || identity(&open_private_root(destination_path)?)? != expected_root
+    {
+        return Err(io::Error::from(io::ErrorKind::Interrupted));
+    }
+    Ok(())
 }
 
 fn preflight_registered_root(
@@ -3447,15 +3491,12 @@ fn run_hdiutil(args: &[&str]) -> io::Result<()> {
     run_bounded_command(std::process::Command::new("/usr/bin/hdiutil").args(args))
 }
 
-/// Identifies one unreaped child and its isolated process group. The launch
-/// nonce and start instant are diagnostic generation data; the unreaped
+/// Identifies one unreaped child and its isolated process group. The unreaped
 /// `Child` handle pins the PID until all group signals have been sent.
 #[derive(Debug, Clone)]
 struct ChildProcessIdentity {
     pid: u32,
     process_group: libc::pid_t,
-    launched_at: Instant,
-    generation: u128,
     cleanup_state: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
 
@@ -3468,8 +3509,6 @@ fn spawn_isolated_child(
     let identity = ChildProcessIdentity {
         pid,
         process_group: pid as libc::pid_t,
-        launched_at: Instant::now(),
-        generation: monotonic_nonce(),
         cleanup_state: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
     };
     let actual_group = unsafe { libc::getpgid(pid as libc::pid_t) };
@@ -3563,8 +3602,6 @@ fn terminate_child_group(
         if cleanup_succeeded { 1 } else { 2 },
         std::sync::atomic::Ordering::Release,
     );
-    let _elapsed = identity.launched_at.elapsed();
-    let _generation = identity.generation;
     cleanup?;
     Ok(status)
 }
@@ -3583,6 +3620,205 @@ fn signal_live_group(identity: &ChildProcessIdentity, signal: libc::c_int) -> io
         return Ok(());
     }
     Err(error)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct OrphanCopier {
+    pid: libc::pid_t,
+    process_group: libc::pid_t,
+    start_seconds: u64,
+    start_microseconds: u64,
+}
+
+/// Stops only same-user `/usr/bin/ditto` processes whose cwd is the registered
+/// root. Any other same-user process with that cwd makes cleanup fail closed.
+fn fd_path(directory: &File) -> io::Result<std::ffi::CString> {
+    const F_GETPATH: libc::c_int = 50;
+    let mut path = [0i8; 1024];
+    if unsafe { libc::fcntl(directory.as_raw_fd(), F_GETPATH, path.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let path = unsafe { std::ffi::CStr::from_ptr(path.as_ptr()) };
+    Ok(path.to_owned())
+}
+
+fn fence_orphan_copiers(directory: &File, root: FileIdentity) -> io::Result<()> {
+    const DEADLINE: Duration = Duration::from_secs(3);
+    let deadline = Instant::now() + DEADLINE;
+    let root_path = fd_path(directory)?;
+    let matches = scan_registered_root_processes(root, &root_path)?;
+    if matches.is_empty() {
+        return Ok(());
+    }
+    for copier in matches {
+        let current = scan_registered_root_processes(root, &root_path)?;
+        if !current.contains(&copier) {
+            continue;
+        }
+        if unsafe { libc::kill(-copier.process_group, libc::SIGTERM) } != 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
+            }
+        }
+    }
+    let grace = (Instant::now() + Duration::from_millis(100)).min(deadline);
+    while Instant::now() < grace {
+        if scan_registered_root_processes(root, &root_path)?.is_empty() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    for copier in scan_registered_root_processes(root, &root_path)? {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "orphan copier remained after termination grace period",
+            ));
+        }
+        if unsafe { libc::kill(-copier.process_group, libc::SIGKILL) } != 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
+            }
+        }
+    }
+    while Instant::now() < deadline {
+        if scan_registered_root_processes(root, &root_path)?.is_empty() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "orphan copier remained in the process table",
+    ))
+}
+
+fn scan_registered_root_processes(
+    root: FileIdentity,
+    root_path: &std::ffi::CStr,
+) -> io::Result<Vec<OrphanCopier>> {
+    const MAX_PIDS: usize = 1_048_576;
+    let current_uid = unsafe { libc::geteuid() };
+    let mut capacity = 256usize;
+    let pids = loop {
+        let mut pids = vec![0 as libc::pid_t; capacity];
+        let bytes = unsafe {
+            libc::proc_listpids(
+                4, // PROC_UID_ONLY
+                current_uid,
+                pids.as_mut_ptr().cast(),
+                std::mem::size_of_val(pids.as_slice()) as libc::c_int,
+            )
+        };
+        if bytes < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let count = bytes as usize / std::mem::size_of::<libc::pid_t>();
+        if count < capacity {
+            pids.truncate(count);
+            break pids;
+        }
+        if capacity >= MAX_PIDS {
+            return Err(io::Error::other("process list reached its safety bound"));
+        }
+        capacity = (capacity * 2).min(MAX_PIDS);
+    };
+    let mut matches = Vec::new();
+    for pid in pids.into_iter().filter(|pid| *pid > 0) {
+        let mut bsd = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+        let bsd_len = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                bsd.as_mut_ptr().cast(),
+                std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int,
+            )
+        };
+        if bsd_len == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                continue;
+            }
+            return Err(io::Error::new(
+                error.kind(),
+                format!("cannot inspect PID {pid} during copier fence: {error}"),
+            ));
+        }
+        if bsd_len != std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int {
+            return Err(io::Error::other(
+                "incomplete process identity during copier scan",
+            ));
+        }
+        let bsd = unsafe { bsd.assume_init() };
+        if bsd.pbi_uid != current_uid || bsd.pbi_status == libc::SZOMB {
+            continue;
+        }
+        let mut vnode = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
+        let vnode_len = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDVNODEPATHINFO,
+                0,
+                vnode.as_mut_ptr().cast(),
+                std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int,
+            )
+        };
+        if vnode_len == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                continue;
+            }
+            return Err(error);
+        }
+        if vnode_len != std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int {
+            return Err(io::Error::other(
+                "incomplete process cwd during copier scan",
+            ));
+        }
+        let vnode = unsafe { vnode.assume_init() };
+        let cwd = &vnode.pvi_cdir.vip_vi.vi_stat;
+        if cwd.vst_dev as u64 != root.device {
+            continue;
+        }
+        let cwd_path = unsafe { std::ffi::CStr::from_ptr(vnode.pvi_cdir.vip_path.as_ptr().cast()) };
+        let root_path_bytes = root_path.to_bytes();
+        let cwd_path_bytes = cwd_path.to_bytes();
+        let cwd_is_root = cwd.vst_ino == root.inode;
+        let cwd_is_descendant = cwd_path_bytes.starts_with(root_path_bytes)
+            && cwd_path_bytes.get(root_path_bytes.len()) == Some(&b'/');
+        if !cwd_is_root && !cwd_is_descendant {
+            continue;
+        }
+        let mut path = vec![0i8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        let path_len =
+            unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+        if path_len <= 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                continue;
+            }
+            return Err(error);
+        }
+        let executable = unsafe { std::ffi::CStr::from_ptr(path.as_ptr()) }.to_bytes();
+        if executable != b"/usr/bin/ditto" {
+            return Err(io::Error::other(
+                "unrelated same-user process has the registered root as cwd",
+            ));
+        }
+        if bsd.pbi_pgid as libc::pid_t != pid || bsd.pbi_pid as libc::pid_t != pid {
+            return Err(io::Error::other("invalid orphan copier process group"));
+        }
+        matches.push(OrphanCopier {
+            pid,
+            process_group: bsd.pbi_pgid as libc::pid_t,
+            start_seconds: bsd.pbi_start_tvsec,
+            start_microseconds: bsd.pbi_start_tvusec,
+        });
+    }
+    Ok(matches)
 }
 
 /// Returns live processes in a private group. `proc_listpgrppids` includes
@@ -5460,32 +5696,14 @@ impl MacChannelOps {
     }
 
     fn copy_bundle(&self, source: &Path, destination: &Path) -> io::Result<()> {
-        let source_dir = open_private_root(source)?;
-        let before = identity(&source_dir)?;
-        if std::fs::symlink_metadata(destination).is_ok() {
-            return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+        if destination.parent() != Some(self.transaction_dir.as_path()) {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
-        let copied = run_bounded_command(
-            std::process::Command::new("/usr/bin/ditto")
-                .args(["--rsrc", "--extattr", "--acl", "--qtn"])
-                .arg(source)
-                .arg(destination),
-        );
-        // The destination did not exist before: record what the tool created,
-        // also after a failure, so a partial copy stays removable.
-        if destination.parent() == Some(self.transaction_dir.as_path())
-            && std::fs::symlink_metadata(destination).is_ok()
-        {
-            if let Some(name) = destination.file_name().and_then(|name| name.to_str()) {
-                ledger_register(&self.work, &self.tx_id, &self.transaction_dir, name)?;
-            }
-        }
-        copied?;
-        let after = open_private_root(source)?;
-        if identity(&after)? != before {
-            return Err(io::Error::from(io::ErrorKind::Interrupted));
-        }
-        Ok(())
+        let name = destination
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        copy_bundle_to_registered_root(&self.work, &self.tx_id, name, source)
     }
 
     fn copy_bundle_into_registered_root(
@@ -5494,33 +5712,11 @@ impl MacChannelOps {
         destination: &Path,
         expected_root: FileIdentity,
     ) -> io::Result<()> {
-        let source_dir = open_private_root(source)?;
-        let source_id = identity(&source_dir)?;
         let destination_dir = open_private_root(destination)?;
         if identity(&destination_dir)? != expected_root {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
-        run_ditto_into_directory(source, destination, &destination_dir)?;
-        // ditto copies entries into the pre-existing directory. Copy root
-        // metadata through pinned descriptors without replacing its inode.
-        if unsafe {
-            libc::fcopyfile(
-                source_dir.as_raw_fd(),
-                destination_dir.as_raw_fd(),
-                std::ptr::null_mut(),
-                libc::COPYFILE_METADATA,
-            )
-        } != 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        if identity(&destination_dir)? != expected_root
-            || identity(&open_private_root(source)?)? != source_id
-            || identity(&open_private_root(destination)?)? != expected_root
-        {
-            return Err(io::Error::from(io::ErrorKind::Interrupted));
-        }
-        Ok(())
+        copy_bundle_descriptor_bound(source, destination, &destination_dir, expected_root)
     }
 }
 
@@ -8928,6 +9124,290 @@ mod integration_tests {
         }
     }
 
+    fn test_ditto_source(path: &Path) {
+        std::fs::create_dir_all(path.join("Contents/Resources")).unwrap();
+        for index in 0..96 {
+            std::fs::write(
+                path.join(format!("Contents/Resources/payload-{index:03}")),
+                vec![index as u8; 256 * 1024],
+            )
+            .unwrap();
+        }
+    }
+
+    #[allow(clippy::zombie_processes)] // The fixture intentionally abandons the child to exercise recovery.
+    fn spawn_abandoned_test_ditto(source: &Path, destination: &File) -> libc::pid_t {
+        use std::os::unix::process::CommandExt;
+        let destination_fd = destination.as_raw_fd();
+        let mut command = std::process::Command::new("/usr/bin/ditto");
+        command
+            .args(["--rsrc", "--extattr", "--acl", "--qtn"])
+            .arg(source)
+            .arg(".");
+        // Mutation: removing this descriptor-bound chdir means the process
+        // scanner won't attribute the writer to the registered root.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fchdir(destination_fd) == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::last_os_error())
+                }
+            });
+        }
+        command.process_group(0);
+        let child = command.spawn().unwrap();
+        child.id() as libc::pid_t
+    }
+
+    fn wait_for_root_copier(directory: &File, root: FileIdentity) -> OrphanCopier {
+        let path = fd_path(directory).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let matches = scan_registered_root_processes(root, &path).unwrap();
+            if let Some(copier) = matches.first() {
+                return *copier;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "ditto did not enter the registered root"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn d1_abandoned_ditto_is_fenced_before_registered_root_clear() {
+        let _native = test_support::serialize_native_tools();
+        let temp = canonical_tempdir();
+        let source = temp.path().join("source.app");
+        test_ditto_source(&source);
+        let root_path = temp.path().join("registered.app");
+        std::fs::create_dir(&root_path).unwrap();
+        std::fs::set_permissions(&root_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let root = open_private_root(&root_path).unwrap();
+        let root_id = identity(&root).unwrap();
+        let pid = spawn_abandoned_test_ditto(&source, &root);
+        let observed = wait_for_root_copier(&root, root_id);
+        assert_eq!(observed.pid, pid);
+        drop(root);
+        let root_again = open_private_root(&root_path).unwrap();
+        assert!(clear_registered_root(&root_again, root_id).unwrap());
+        assert!(std::fs::read_dir(&root_path).unwrap().next().is_none());
+        assert!(
+            scan_registered_root_processes(root_id, &fd_path(&root_again).unwrap())
+                .unwrap()
+                .is_empty()
+        );
+        // The parent test process adopts/reaps this helper-less child after the
+        // fence sends its process group signals.
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+    }
+
+    #[test]
+    fn d1_stopped_abandoned_ditto_is_killed_and_rescanned() {
+        let _native = test_support::serialize_native_tools();
+        let temp = canonical_tempdir();
+        let source = temp.path().join("source.app");
+        test_ditto_source(&source);
+        let root_path = temp.path().join("registered.app");
+        std::fs::create_dir(&root_path).unwrap();
+        std::fs::set_permissions(&root_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let root = open_private_root(&root_path).unwrap();
+        let root_id = identity(&root).unwrap();
+        let pid = spawn_abandoned_test_ditto(&source, &root);
+        let observed = wait_for_root_copier(&root, root_id);
+        assert_eq!(observed.pid, pid);
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+        drop(root);
+        let root_again = open_private_root(&root_path).unwrap();
+        let cleared = clear_registered_root(&root_again, root_id)
+            .unwrap_or_else(|error| panic!("stopped orphan clear failed: {error:?}"));
+        let remaining =
+            scan_registered_root_processes(root_id, &fd_path(&root_again).unwrap()).unwrap();
+        if !remaining.is_empty() {
+            // Mutation-test cleanup: don't leak a deliberately unfenced
+            // SIGSTOP'd process after the expected assertion.
+            fence_orphan_copiers(&root_again, root_id).unwrap();
+        }
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert!(
+            cleared && remaining.is_empty(),
+            "stopped orphan escaped fence"
+        );
+    }
+
+    #[test]
+    fn d1_fence_preserves_unrelated_process_and_refuses_other_writer() {
+        use std::os::unix::process::CommandExt;
+        let temp = canonical_tempdir();
+        let root_path = temp.path().join("registered.app");
+        std::fs::create_dir(&root_path).unwrap();
+        std::fs::set_permissions(&root_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let root = open_private_root(&root_path).unwrap();
+        let root_id = identity(&root).unwrap();
+        let mut unrelated =
+            spawn_isolated_child(std::process::Command::new("/bin/sleep").arg("60")).unwrap();
+        fence_orphan_copiers(&root, root_id).unwrap();
+        assert!(unsafe { libc::kill(unrelated.0.id() as libc::pid_t, 0) } == 0);
+        terminate_child_group(&mut unrelated.0, &unrelated.1).unwrap();
+
+        let nested = root_path.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let nested_dir = open_private_root(&nested).unwrap();
+        let root_fd = nested_dir.as_raw_fd();
+        let mut writer = std::process::Command::new("/bin/sleep");
+        writer.arg("60");
+        unsafe {
+            writer.pre_exec(move || {
+                if libc::fchdir(root_fd) == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::last_os_error())
+                }
+            });
+        }
+        let mut writer = writer.spawn().unwrap();
+        let refused = clear_registered_root(&root, root_id);
+        assert!(refused.is_err());
+        assert!(unsafe { libc::kill(writer.id() as libc::pid_t, 0) } == 0);
+        writer.kill().unwrap();
+        writer.wait().unwrap();
+        assert!(root_path.join("nested").is_dir());
+    }
+
+    #[test]
+    fn d3_staging_and_backup_destinations_are_exclusive_and_fd_bound() {
+        let _native = test_support::serialize_native_tools();
+        let (_temp, parent, tx, tx_id) = lightweight_transaction();
+        let tx_path = parent.join(format!(".aum-{TX}"));
+        let source = parent.join("source.app");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(source.join("payload"), b"same bytes").unwrap();
+        let outside = parent.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("sentinel"), b"unchanged").unwrap();
+        std::os::unix::fs::symlink(&outside, tx_path.join("stage.app")).unwrap();
+        // Mutation: replacing exclusive mkdir with the permissive helper would
+        // adopt this planted directory and the assertion below would fail.
+        assert!(copy_bundle_to_registered_root(&tx, &tx_id, "stage.app", &source).is_err());
+        assert_eq!(
+            std::fs::read(outside.join("sentinel")).unwrap(),
+            b"unchanged"
+        );
+        std::fs::create_dir(tx_path.join("backup.app")).unwrap();
+        std::fs::set_permissions(
+            tx_path.join("backup.app"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        assert!(copy_bundle_to_registered_root(&tx, &tx_id, "backup.app", &source).is_err());
+        assert!(
+            std::fs::read_dir(tx_path.join("backup.app"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        copy_bundle_to_registered_root(&tx, &tx_id, "backup-ok.app", &source).unwrap();
+        assert_eq!(
+            std::fs::read(tx_path.join("backup-ok.app/payload")).unwrap(),
+            b"same bytes"
+        );
+        let ledger = ledger_read_bound(&tx, &tx_id).unwrap().unwrap();
+        assert!(ledger.entries.iter().any(|entry| {
+            entry.name == "backup-ok.app" && entry.variants.iter().any(|variant| variant.root_owned)
+        }));
+
+        let partial_source = parent.join("partial-source.app");
+        std::fs::create_dir_all(partial_source.join("Contents/Resources")).unwrap();
+        for index in 0..4 {
+            std::fs::write(
+                partial_source.join(format!("Contents/Resources/aum-copy-{index}")),
+                vec![index as u8; 2 * 1024 * 1024],
+            )
+            .unwrap();
+        }
+        let partial_destination = tx_path.join("partial.app");
+        let guard = script_fault("ditto", 0, FaultMode::InterruptDittoChild, false);
+        let interrupted =
+            copy_bundle_to_registered_root(&tx, &tx_id, "partial.app", &partial_source);
+        drop(guard);
+        assert!(interrupted.is_err());
+        let partial_entry = ledger_read_bound(&tx, &tx_id)
+            .unwrap()
+            .unwrap()
+            .entries
+            .into_iter()
+            .find(|entry| entry.name == "partial.app")
+            .unwrap();
+        assert!(
+            partial_entry
+                .variants
+                .iter()
+                .any(|variant| variant.root_owned)
+        );
+        assert!(remove_recorded_entry(&tx, &tx_id, "partial.app", &partial_entry).unwrap());
+        assert!(!partial_destination.exists());
+    }
+
+    #[test]
+    fn d4_descriptor_copy_preserves_root_mode_and_extended_attributes() {
+        let (_temp, parent, tx, tx_id) = lightweight_transaction();
+        let source = parent.join("metadata-source.app");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o750)).unwrap();
+        std::fs::write(source.join("payload"), b"metadata copy").unwrap();
+        let source_c = CString::new(source.as_os_str().as_bytes()).unwrap();
+        let attribute = c"com.example.aum.batch2";
+        let value = b"root metadata";
+        assert_eq!(
+            unsafe {
+                libc::setxattr(
+                    source_c.as_ptr(),
+                    attribute.as_ptr(),
+                    value.as_ptr().cast(),
+                    value.len(),
+                    0,
+                    0,
+                )
+            },
+            0
+        );
+        let username = std::process::Command::new("/usr/bin/id")
+            .arg("-un")
+            .output()
+            .unwrap();
+        assert!(username.status.success());
+        let username = String::from_utf8(username.stdout).unwrap();
+        let acl = format!(
+            "{} allow read,write,readattr,writeattr,readextattr,writeextattr,readsecurity",
+            username.trim()
+        );
+        let acl_status = std::process::Command::new("/bin/chmod")
+            .arg("+a")
+            .arg(acl)
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(
+            acl_status.success(),
+            "could not set test ACL on APFS fixture"
+        );
+        copy_bundle_to_registered_root(&tx, &tx_id, "metadata-copy.app", &source).unwrap();
+        let destination = parent.join(format!(".aum-{TX}/metadata-copy.app"));
+        assert_eq!(
+            bundle_digest(&destination).unwrap(),
+            bundle_digest(&source).unwrap()
+        );
+        assert_eq!(
+            std::fs::metadata(&destination).unwrap().mode() & 0o777,
+            0o750
+        );
+    }
+
     fn age_test_file(path: &Path) {
         let earlier = SystemTime::now() - Duration::from_secs(5);
         let since_epoch = earlier.duration_since(std::time::UNIX_EPOCH).unwrap();
@@ -9681,7 +10161,7 @@ mod integration_tests {
         assert!(displaced.join("Contents").exists());
         assert!(
             !outside.join("Contents").exists(),
-            "substituted destination received writes"
+            "substituted destination received writes (mutation: removing production fchdir must fail this control)"
         );
         assert_eq!(
             std::fs::read(outside.join("sentinel")).unwrap(),
