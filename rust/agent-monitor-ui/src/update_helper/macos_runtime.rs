@@ -682,16 +682,14 @@ impl EngineRuntime for MacUpdateRuntime {
         let transaction_dir = parent.join(format!(".aum-{}", journal.tx_id.as_str()));
         match std::fs::symlink_metadata(&transaction_dir) {
             Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-                let Ok(operations) = MacChannelOps::for_recovery_scoped(journal, &transaction_dir)
-                else {
-                    return;
-                };
-                if operations.cleanup_finished(journal).is_err() {
-                    return;
+                if let Ok(operations) =
+                    MacChannelOps::for_recovery_scoped(journal, &transaction_dir)
+                {
+                    let _ = operations.cleanup_finished(journal);
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            _ => return,
+            _ => {}
         }
     }
 }
@@ -8411,18 +8409,22 @@ mod integration_tests {
             .unwrap();
             let profile = temp.path().join("profile");
             std::fs::create_dir(&profile).unwrap();
-            let mut profile_settings = crate::settings::AppSettings::default();
-            profile_settings.language = crate::settings::Language::Polish;
-            profile_settings.macos_appearance = Some(crate::settings::MacosAppearance::Dark);
-            profile_settings.alerts_enabled = false;
-            profile_settings.codex_enabled = false;
-            profile_settings.claude_enabled = true;
-            profile_settings.launch_at_startup = true;
-            profile_settings.exe_claude_bridge_enabled = Some(true);
-            profile_settings.claude_bridge_listener_enabled = false;
-            profile_settings.macos_claude_bridge_enabled = true;
-            profile_settings.macos_update_management_consent =
-                Some(MacUpdateManagementConsent::record(identity.clone(), true));
+            let profile_settings = crate::settings::AppSettings {
+                language: crate::settings::Language::Polish,
+                macos_appearance: Some(crate::settings::MacosAppearance::Dark),
+                alerts_enabled: false,
+                codex_enabled: false,
+                claude_enabled: true,
+                launch_at_startup: true,
+                exe_claude_bridge_enabled: Some(true),
+                claude_bridge_listener_enabled: false,
+                macos_claude_bridge_enabled: true,
+                macos_update_management_consent: Some(MacUpdateManagementConsent::record(
+                    identity.clone(),
+                    true,
+                )),
+                ..crate::settings::AppSettings::default()
+            };
             let profile_settings_path = profile.join("settings.json");
             let profile_settings_bytes = serde_json::to_vec(&profile_settings).unwrap();
             std::fs::write(&profile_settings_path, &profile_settings_bytes).unwrap();
