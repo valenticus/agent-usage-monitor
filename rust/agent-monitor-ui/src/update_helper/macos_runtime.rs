@@ -11143,6 +11143,108 @@ mod integration_tests {
         fx.assert_original("clear Homebrew probe");
     }
 
+    /// Delegates to the real operations, but flips a fact immediately before
+    /// the install step: after every earlier check of the transaction passed.
+    struct ChangeBeforeInstall {
+        inner: SharedOps,
+        change: Box<dyn Fn()>,
+        /// (calls, fault points the install step itself consumed, result)
+        seen: Rc<RefCell<(u32, u32, Option<i32>)>>,
+    }
+
+    impl ChannelOps for ChangeBeforeInstall {
+        fn app_present(&self) -> bool {
+            self.inner.app_present()
+        }
+        fn installed_version(&self) -> Result<Option<String>, TxError> {
+            self.inner.installed_version()
+        }
+        fn create_backup(&mut self, journal: &Journal, faults: &mut Faults) -> Result<(), TxError> {
+            self.inner.create_backup(journal, faults)
+        }
+        fn remove_backup(&self, journal: &Journal) {
+            self.inner.remove_backup(journal)
+        }
+        fn remove_backup_checked(&self, journal: &Journal) -> Result<bool, TxError> {
+            self.inner.remove_backup_checked(journal)
+        }
+        fn backup_loadable(&self, journal: &Journal) -> Result<bool, TxError> {
+            self.inner.backup_loadable(journal)
+        }
+        fn restore_backup(
+            &mut self,
+            journal: &Journal,
+            faults: &mut Faults,
+        ) -> Result<(), TxError> {
+            self.inner.restore_backup(journal, faults)
+        }
+        fn matches_backup(&self, journal: &Journal) -> Result<bool, TxError> {
+            self.inner.matches_backup(journal)
+        }
+        fn installed_matches_old(&self, journal: &Journal) -> Fact {
+            self.inner.installed_matches_old(journal)
+        }
+        fn run_install(
+            &mut self,
+            request: &SetupRequest,
+            faults: &mut Faults,
+        ) -> Result<i32, TxError> {
+            (self.change)();
+            let before = faults.points_seen();
+            let result = self.inner.run_install(request, faults);
+            let mut seen = self.seen.borrow_mut();
+            seen.0 += 1;
+            seen.1 += faults.points_seen() - before;
+            seen.2 = result.as_ref().ok().copied();
+            result
+        }
+        fn install_retry_allowed(&self) -> bool {
+            self.inner.install_retry_allowed()
+        }
+    }
+
+    /// ME: the install step re-checks Homebrew itself, before it reaches any
+    /// mutation point. Everything before it passes (consent, identity,
+    /// Homebrew clear, backup made and verified, helper started); the fact
+    /// changes immediately before `run_install`. The step must refuse before
+    /// its first fault point (the swap boundary is never entered), and the
+    /// bundle and the journaled backup stay byte-identical.
+    #[test]
+    fn homebrew_taking_over_immediately_before_run_install_blocks_the_install_step() {
+        for fact in [Fact::Yes, Fact::Unknown] {
+            let fx = Fixture::new();
+            let ops = fx.waiting_for_exit();
+            assert_eq!(digest(&fx.target), fx.original_digest);
+            let target_before = digest(&fx.target);
+            let backup_before = digest(&fx.backup());
+            let seen = Rc::new(RefCell::new((0, 0, None)));
+            let probe = fx.homebrew.clone();
+            let value = if fact == Fact::Yes { 1 } else { 2 };
+            let wrapped = ChangeBeforeInstall {
+                inner: ops,
+                change: Box::new(move || probe.store(value, Ordering::SeqCst)),
+                seen: Rc::clone(&seen),
+            };
+            let outcome = fx.run(Box::new(wrapped), Faults::none(), INSTALL_AT, |engine| {
+                engine.run_helper()
+            });
+            let (calls, points, result) = *seen.borrow();
+            assert_eq!(calls, 1, "{fact:?}: the install step was reached once");
+            assert_eq!(result, Some(1), "{fact:?}: the install step refused");
+            assert_eq!(
+                points, 0,
+                "{fact:?}: refused before any fault point of the install step"
+            );
+            assert!(
+                matches!(outcome, Ok(Outcome::RolledBack) | Ok(Outcome::Broken)),
+                "{fact:?}: {outcome:?}"
+            );
+            assert_eq!(digest(&fx.target), target_before, "{fact:?}: bundle");
+            assert_eq!(digest(&fx.backup()), backup_before, "{fact:?}: backup");
+            fx.assert_original("Homebrew took over right before the install step");
+        }
+    }
+
     /// Environments that make the production probe answer `Yes` / `Unknown`.
     fn homebrew_environments(base: &Path) -> Vec<(Fact, Vec<PathBuf>, Option<PathBuf>)> {
         let caskroom = base.join("Caskroom");
