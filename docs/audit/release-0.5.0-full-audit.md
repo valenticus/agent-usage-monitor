@@ -593,6 +593,19 @@ The same native recovery test process retains the OS parent relationship so it c
 
 CI on baseline `28400c434f6153bf7301f70a1e9ed6752c8b9100` passed: Rust CI runs [49238011857](https://github.com/valenticus/agent-usage-monitor/actions/runs/49238011857) and [49238009384](https://github.com/valenticus/agent-usage-monitor/actions/runs/49238009384), macOS DMG run [49238011947](https://github.com/valenticus/agent-usage-monitor/actions/runs/49238011947), and Homebrew Cask run [49238011980](https://github.com/valenticus/agent-usage-monitor/actions/runs/49238011980). All four were successful. They validate the baseline commit, not the later final-hardening commit.
 
+### F2-F4 implementation addendum (2026-12-14, awaiting independent audit)
+
+| Item | Status | Evidence |
+|---|---|---|
+| M3 (F1 acceptance matrix) | IMPLEMENTED; native Intel pass, CI on ARM64 for the existing scoped fixtures | exhaustive phase x caller x operation test `authorization_is_exhaustive_over_phase_caller_and_operation` (3 mutations killed); existing scoped fixtures ran natively on Intel and ARM64 CI at `3a2ab96` |
+| F2 handoff | IMPLEMENTED, awaiting audit | `macos_handoff.rs`; 26 handoff tests; mutation table in the state document |
+| F3 independent lifecycle | IMPLEMENTED, awaiting audit | real SIGKILLed helper process, session independence, duplicate helper and lock contention tests |
+| F4 Homebrew precedence and authorization matrix | IMPLEMENTED, awaiting audit | production-constructor wiring tests; matrix in the state document |
+| Ownership findings F-2..F-9 | **OPEN** | F-2 and F-4 gate F5; F-3 gates F6; F-5..F-9 per the state document; terminal cleanup of handoff files is F6 |
+| Production activation | NOT DONE | no production caller of the handoff, flags off, `PRODUCTION_PUBLISHERS` empty, version 0.4.1, PR #33 Draft |
+
+Homebrew ARM64 remains a mandatory acceptance gate; the run was cancelled four times by GitHub runner capacity ("job was not acquired by Runner of type hosted"), without executing a step.
+
 ## 17. Implementation sequence
 
 | Step | Content | Gate to leave the step |
