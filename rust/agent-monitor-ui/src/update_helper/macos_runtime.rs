@@ -657,6 +657,12 @@ impl EngineRuntime for MacUpdateRuntime {
         if !gate.belongs_to(self) || !journal.phase.is_terminal() {
             return;
         }
+        // These files are transaction-bound private records. Their safe cleanup
+        // does not depend on the current executable being resolvable inside an
+        // app bundle (for example during recovery tests or a damaged install).
+        self.remove_private_file(&format!("health-{}.json", journal.tx_id.as_str()));
+        self.remove_private_file(&format!("handoff-app-{}.json", journal.tx_id.as_str()));
+        self.remove_private_file(&format!("handoff-ready-{}.json", journal.tx_id.as_str()));
         let bundle = std::env::current_exe()
             .ok()
             .and_then(|executable| std::fs::canonicalize(executable).ok())
@@ -687,9 +693,6 @@ impl EngineRuntime for MacUpdateRuntime {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             _ => return,
         }
-        self.remove_private_file(&format!("health-{}.json", journal.tx_id.as_str()));
-        self.remove_private_file(&format!("handoff-app-{}.json", journal.tx_id.as_str()));
-        self.remove_private_file(&format!("handoff-ready-{}.json", journal.tx_id.as_str()));
     }
 }
 
@@ -8349,6 +8352,10 @@ mod integration_tests {
         apps: PathBuf,
         target: PathBuf,
         update: PathBuf,
+        profile_settings: PathBuf,
+        profile_settings_bytes: Vec<u8>,
+        profile_provider_state: PathBuf,
+        profile_provider_state_bytes: Vec<u8>,
         staging: PathBuf,
         channel: Channel,
         arch: Arch,
@@ -8402,6 +8409,27 @@ mod integration_tests {
                 TEAM_ID.into(),
             )
             .unwrap();
+            let profile = temp.path().join("profile");
+            std::fs::create_dir(&profile).unwrap();
+            let mut profile_settings = crate::settings::AppSettings::default();
+            profile_settings.language = crate::settings::Language::Polish;
+            profile_settings.macos_appearance = Some(crate::settings::MacosAppearance::Dark);
+            profile_settings.alerts_enabled = false;
+            profile_settings.codex_enabled = false;
+            profile_settings.claude_enabled = true;
+            profile_settings.launch_at_startup = true;
+            profile_settings.exe_claude_bridge_enabled = Some(true);
+            profile_settings.claude_bridge_listener_enabled = false;
+            profile_settings.macos_claude_bridge_enabled = true;
+            profile_settings.macos_update_management_consent =
+                Some(MacUpdateManagementConsent::record(identity.clone(), true));
+            let profile_settings_path = profile.join("settings.json");
+            let profile_settings_bytes = serde_json::to_vec(&profile_settings).unwrap();
+            std::fs::write(&profile_settings_path, &profile_settings_bytes).unwrap();
+            let profile_provider_state = profile.join("provider-cache.json");
+            let profile_provider_state_bytes =
+                br#"{"account":"local-user-state","revision":7}"#.to_vec();
+            std::fs::write(&profile_provider_state, &profile_provider_state_bytes).unwrap();
             let original_digest = digest(&target);
             Self {
                 _trust: trust,
@@ -8410,6 +8438,10 @@ mod integration_tests {
                 apps,
                 target,
                 update,
+                profile_settings: profile_settings_path,
+                profile_settings_bytes,
+                profile_provider_state,
+                profile_provider_state_bytes,
                 staging,
                 channel,
                 arch,
@@ -8439,6 +8471,47 @@ mod integration_tests {
                 Fact::Unknown => 2,
             };
             self.homebrew.store(value, Ordering::SeqCst);
+        }
+
+        fn assert_profile_unchanged(&self, label: &str) {
+            let bytes = std::fs::read(&self.profile_settings).unwrap();
+            assert_eq!(
+                bytes, self.profile_settings_bytes,
+                "{label}: settings bytes"
+            );
+            let settings: crate::settings::AppSettings = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                settings.language,
+                crate::settings::Language::Polish,
+                "{label}: saved language"
+            );
+            assert_eq!(
+                settings.macos_appearance,
+                Some(crate::settings::MacosAppearance::Dark),
+                "{label}: saved appearance"
+            );
+            assert!(!settings.alerts_enabled, "{label}: alert preference");
+            assert!(!settings.codex_enabled, "{label}: Codex choice");
+            assert!(settings.claude_enabled, "{label}: Claude choice");
+            assert!(settings.launch_at_startup, "{label}: login item preference");
+            assert_eq!(
+                settings.exe_claude_bridge_enabled,
+                Some(true),
+                "{label}: EXE bridge choice"
+            );
+            assert!(
+                !settings.claude_bridge_listener_enabled,
+                "{label}: Store bridge choice"
+            );
+            assert!(
+                settings.macos_claude_bridge_enabled,
+                "{label}: Claude Bridge opt-in"
+            );
+            assert_eq!(
+                std::fs::read(&self.profile_provider_state).unwrap(),
+                self.profile_provider_state_bytes,
+                "{label}: unrelated per-user file"
+            );
         }
 
         fn root(&self) -> &Path {
@@ -12273,6 +12346,7 @@ mod integration_tests {
         assert!(!fx.tx_dir().exists());
         assert_eq!(names(&fx.apps), ["Agent Usage Monitor.app"]);
         fx.assert_new_installed("after cleanup");
+        fx.assert_profile_unchanged("healthy install and terminal cleanup");
         assert!(matches!(
             ops.0.borrow().cleanup_finished(&journal),
             Ok(CleanupOutcome::NotPresent)
@@ -12610,6 +12684,7 @@ mod integration_tests {
         let outcome = fx.helper(&ops, Faults::none());
         assert!(matches!(outcome, Ok(Outcome::RolledBack)), "{outcome:?}");
         fx.assert_original("revoked consent");
+        fx.assert_profile_unchanged("revoked-consent rollback");
         assert_eq!(digest(&fx.slot()), slot);
         assert_eq!(marker(&fx.slot()), "new");
     }
@@ -14665,9 +14740,30 @@ mod gate_ownership_tests {
                 .is_some()
         );
         drop(helper);
+        for name in [
+            "handoff-app-123e4567e89b42d3a456426614174001.json",
+            "handoff-ready-123e4567e89b42d3a456426614174001.json",
+        ] {
+            lab.runtime()
+                .write_private_file(name, b"transaction-bound")
+                .unwrap();
+        }
         assert_eq!(
             crate::shared_update_engine::report_health_result_in(&lab.runtime(), NEW).unwrap(),
             crate::shared_update_engine::HealthReportResult::Finalized
         );
+        for name in [
+            "health-123e4567e89b42d3a456426614174001.json",
+            "handoff-app-123e4567e89b42d3a456426614174001.json",
+            "handoff-ready-123e4567e89b42d3a456426614174001.json",
+        ] {
+            assert!(
+                lab.runtime()
+                    .read_private_file(name, 4096)
+                    .unwrap()
+                    .is_none(),
+                "terminal health acceptance removes {name} while holding the gate"
+            );
+        }
     }
 }
