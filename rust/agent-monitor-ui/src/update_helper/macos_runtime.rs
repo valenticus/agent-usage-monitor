@@ -6769,6 +6769,12 @@ impl ChannelOps for MacChannelOps {
         Ok(0)
     }
 
+    fn cleanup_finished(&self, journal: &Journal) -> Result<(), TxError> {
+        MacChannelOps::cleanup_finished(self, journal)
+            .map(|_| ())
+            .map_err(|error| TxError::Backup(error.to_string()))
+    }
+
     fn install_retry_allowed(&self) -> bool {
         false
     }
@@ -8137,6 +8143,13 @@ mod integration_tests {
         }
         fn remove_backup_checked(&self, journal: &Journal) -> Result<bool, TxError> {
             self.0.borrow().remove_backup_checked(journal)
+        }
+        fn cleanup_finished(&self, journal: &Journal) -> Result<(), TxError> {
+            self.0
+                .borrow()
+                .cleanup_finished(journal)
+                .map(|_| ())
+                .map_err(|error| TxError::Backup(error.to_string()))
         }
         fn backup_loadable(&self, journal: &Journal) -> Result<bool, TxError> {
             self.0.borrow().backup_loadable(journal)

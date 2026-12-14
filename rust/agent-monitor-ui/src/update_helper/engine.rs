@@ -437,6 +437,13 @@ pub trait ChannelOps {
         self.remove_backup(journal);
         Ok(true)
     }
+    /// Performs channel-owned, identity-bound cleanup after an authoritative
+    /// terminal journal state. Channels without transaction artifacts may
+    /// keep the default; macOS uses the live operation context and its M4
+    /// ledger instead of trying to rediscover the target from `current_exe`.
+    fn cleanup_finished(&self, _journal: &Journal) -> Result<(), TxError> {
+        Ok(())
+    }
     /// The backup of this transaction can be loaded and is intact.
     fn backup_loadable(&self, journal: &Journal) -> Result<bool, TxError>;
     /// One idempotent restore attempt.
@@ -671,6 +678,7 @@ impl Engine<'_> {
 
     fn cleanup_terminal_in(&self, session: &Session<'_>, journal: &Journal) -> Result<(), TxError> {
         if journal.phase.is_terminal() && self.area.single_gate() {
+            self.ops.cleanup_finished(journal)?;
             let gate = session.gate()?;
             self.area.cleanup_terminal(journal, &gate);
         }

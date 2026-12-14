@@ -1867,10 +1867,10 @@ mod tests {
             &counters,
             Duration::from_secs(1),
         );
-        assert!(matches!(
-            result,
-            Err(TxError::WrongPhase(JournalPhase::Failed))
-        ));
+        assert!(
+            matches!(result, Err(TxError::WrongPhase(JournalPhase::Failed))),
+            "unexpected helper result after terminal journal: {result:?}"
+        );
         assert_eq!(counters.installs.load(Ordering::SeqCst), 0);
         assert_eq!(lab.journal_bytes(), ended);
         kill(second_app);
