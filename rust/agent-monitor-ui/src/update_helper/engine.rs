@@ -157,6 +157,14 @@ pub trait Host {
     fn exit_wait(&self) -> Duration {
         EXIT_WAIT
     }
+    /// Called once by a helper that owns the transaction and found it in
+    /// `WaitingForExit`, before it starts waiting for the application: the
+    /// readiness acknowledgement of the handoff. It runs under the helper's
+    /// ownership and must not wait for the application. The default does
+    /// nothing (the Windows hosts have no acknowledgement).
+    fn helper_ready(&self, _tx_id: &TxId) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Minimal transaction-runtime port used by the transaction driver. The Windows
@@ -722,6 +730,29 @@ impl Engine<'_> {
         self.save_in(&session, &journal)
     }
 
+    /// AUM side, when the helper could not be started or never acknowledged
+    /// the handoff: ends the transaction as `Failed(Prepare)`, but only while
+    /// the authoritative journal (read under a fresh ownership) still says
+    /// `WaitingForExit` for exactly `tx_id`. A helper that already moved the
+    /// transaction on (`Installing` and later) is never overruled, and nothing
+    /// of the installation is touched. When a live helper owns the gate the
+    /// call times out with a lock error and changes nothing.
+    pub fn abort_handoff(&mut self, tx_id: &TxId) -> Result<Outcome, TxError> {
+        let session = Session::transaction(self.area)?;
+        let mut journal = self
+            .load_in(&session)?
+            .ok_or(TxError::WrongPhase(JournalPhase::Failed))?;
+        if journal.tx_id != *tx_id {
+            return Err(TxError::WrongPhase(journal.phase));
+        }
+        if journal.phase != JournalPhase::WaitingForExit {
+            return Err(TxError::WrongPhase(journal.phase));
+        }
+        journal.fail(FailureKind::Prepare, self.host.now_unix())?;
+        self.save_in(&session, &journal)?;
+        Ok(Outcome::Failed(FailureKind::Prepare))
+    }
+
     // ----------------------------------------------------------------- helper
 
     /// Helper side: wait for AUM to exit, install, and roll back on failure.
@@ -734,7 +765,13 @@ impl Engine<'_> {
             .load_in(&session)?
             .ok_or(TxError::WrongPhase(JournalPhase::Failed))?;
         match journal.phase {
-            JournalPhase::WaitingForExit => {}
+            JournalPhase::WaitingForExit => {
+                // The journal was just read under this session's ownership:
+                // acknowledge the handoff for exactly this transaction.
+                self.host
+                    .helper_ready(&journal.tx_id)
+                    .map_err(TxError::Backup)?;
+            }
             JournalPhase::Installing | JournalPhase::Installed | JournalPhase::RollingBack => {
                 // A previous helper died. The application that noticed it
                 // (and handed the recovery over) has to be gone first: the

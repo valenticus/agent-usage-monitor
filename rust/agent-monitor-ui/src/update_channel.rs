@@ -398,6 +398,11 @@ pub fn parse_install_marker(text: &str) -> InstallMarker {
     }
 }
 
+/// The Caskroom folders the Homebrew evidence is read from.
+pub fn default_caskroom_roots() -> Vec<PathBuf> {
+    DEFAULT_CASKROOM_ROOTS.iter().map(PathBuf::from).collect()
+}
+
 pub fn read_install_marker(dir: Option<&Path>) -> InstallMarker {
     let Some(dir) = dir else {
         return InstallMarker::Absent;

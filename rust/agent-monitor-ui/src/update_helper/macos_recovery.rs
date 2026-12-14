@@ -621,6 +621,167 @@ mod tests {
         );
     }
 
+    /// M3: the authorization decision for EVERY journal phase x caller
+    /// (old/new helper) x operation, against an independently written table.
+    /// A phase that cannot be authorized at all (no recovery operations, or an
+    /// unusable journal) is refused for every caller and operation.
+    #[test]
+    fn authorization_is_exhaustive_over_phase_caller_and_operation() {
+        use agent_usage_monitor_core::update::{FailureKind, JournalPhase as P};
+        let base = journal(); // WaitingForExit
+        let install = install();
+        let mut old = helper("0.4.1");
+        old.inode = 3;
+        old.sha256 = [8; 32];
+        old.cdhash = vec![8; 20];
+        let new = helper("0.4.2");
+        let context = RecoveryContext::reconstruct_for_transaction(
+            &base,
+            4,
+            9,
+            install.clone(),
+            new.clone(),
+            old.to_persisted(),
+            new.to_persisted(),
+            swap_fingerprint(),
+            "0.4.2".into(),
+            FileIdentity {
+                device: 1,
+                inode: 2,
+            },
+        )
+        .unwrap();
+        let advance = |journal: &Journal, phase| {
+            let mut next = journal.clone();
+            next.advance(phase, next.updated_unix + 1).unwrap();
+            next
+        };
+        let installing = advance(&base, P::Installing);
+        let installed = advance(&installing, P::Installed);
+        let healthy = advance(&installed, P::Healthy);
+        let mut rolling_back = installing.clone();
+        rolling_back
+            .fail(FailureKind::Install, rolling_back.updated_unix + 1)
+            .unwrap();
+        let rolled_back = advance(&rolling_back, P::RolledBack);
+        let mut failed = base.clone();
+        failed
+            .fail(FailureKind::Prepare, failed.updated_unix + 1)
+            .unwrap();
+        let phases = [
+            (
+                P::Downloading,
+                Journal {
+                    phase: P::Downloading,
+                    ..base.clone()
+                },
+            ),
+            (
+                P::Verified,
+                Journal {
+                    phase: P::Verified,
+                    ..base.clone()
+                },
+            ),
+            (
+                P::Prepared,
+                Journal {
+                    phase: P::Prepared,
+                    ..base.clone()
+                },
+            ),
+            (P::WaitingForExit, base.clone()),
+            (P::Installing, installing),
+            (P::Installed, installed),
+            (P::Healthy, healthy),
+            (P::RollingBack, rolling_back),
+            (P::RolledBack, rolled_back),
+            (P::Failed, failed),
+        ];
+        // (phase, operation, old caller allowed, new caller allowed)
+        let allowed = |phase: P, operation: RecoveryOperation, new_caller: bool| match operation {
+            RecoveryOperation::Inspect => matches!(
+                phase,
+                P::WaitingForExit
+                    | P::Prepared
+                    | P::Installing
+                    | P::Installed
+                    | P::RollingBack
+                    | P::Healthy
+            ),
+            RecoveryOperation::Restore => match phase {
+                P::Installing | P::RollingBack => true,
+                P::Installed => new_caller,
+                _ => false,
+            },
+            RecoveryOperation::RemoveBackup => phase == P::Healthy,
+            RecoveryOperation::Cleanup => matches!(phase, P::Healthy | P::RolledBack | P::Failed),
+        };
+        let mut checked = 0;
+        for (phase, journal) in &phases {
+            for (caller, version, is_new) in [(&old, "0.4.1", false), (&new, "0.4.2", true)] {
+                for operation in [
+                    RecoveryOperation::Inspect,
+                    RecoveryOperation::Restore,
+                    RecoveryOperation::RemoveBackup,
+                    RecoveryOperation::Cleanup,
+                ] {
+                    let result = context.authorize_operation(
+                        journal,
+                        4,
+                        9,
+                        &install,
+                        caller,
+                        version,
+                        operation,
+                        swap_fingerprint(),
+                    );
+                    let expected = allowed(*phase, operation, is_new);
+                    // Downloading and Verified never reach recovery: the
+                    // journal does not match the bound backup.
+                    if matches!(phase, P::Downloading | P::Verified) {
+                        assert!(result.is_err(), "{phase:?} {version} {operation:?}");
+                    } else if expected {
+                        assert_eq!(result, Ok(()), "{phase:?} {version} {operation:?}");
+                    } else {
+                        assert_eq!(
+                            result,
+                            Err(ContextError::OperationDenied),
+                            "{phase:?} {version} {operation:?}"
+                        );
+                    }
+                    checked += 1;
+                }
+            }
+            // A caller that is neither the recorded old nor new version is
+            // never authorized for any operation.
+            let stranger = helper("0.9.9");
+            for operation in [
+                RecoveryOperation::Inspect,
+                RecoveryOperation::Restore,
+                RecoveryOperation::RemoveBackup,
+                RecoveryOperation::Cleanup,
+            ] {
+                assert!(
+                    context
+                        .authorize_operation(
+                            journal,
+                            4,
+                            9,
+                            &install,
+                            &stranger,
+                            "0.9.9",
+                            operation,
+                            swap_fingerprint(),
+                        )
+                        .is_err(),
+                    "{phase:?} stranger {operation:?}"
+                );
+            }
+        }
+        assert_eq!(checked, 10 * 2 * 4);
+    }
+
     #[test]
     fn terminal_resume_allows_cleanup_construction_but_never_restore() {
         use agent_usage_monitor_core::update::{FailureKind, JournalPhase};

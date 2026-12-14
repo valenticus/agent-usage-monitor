@@ -57,6 +57,9 @@ pub mod update_orchestration;
 #[path = "update_helper/macos_recovery.rs"]
 mod macos_recovery;
 #[cfg(target_os = "macos")]
+#[path = "update_helper/macos_handoff.rs"]
+pub mod macos_update_handoff;
+#[cfg(target_os = "macos")]
 #[path = "update_helper/macos_runtime.rs"]
 pub mod macos_update_runtime;
 #[cfg(not(windows))]

@@ -695,6 +695,8 @@ impl MacDmgStaging {
         identity: MacInstallIdentity,
         authorization: MacBoundaryAuthorizer,
     ) -> io::Result<MacChannelOps> {
+        // Forward staging writes next to the installation: Homebrew wins.
+        homebrew_allows_aum_write(&authorization.homebrew).map_err(denied)?;
         let metadata = self
             .verified_dmg()
             .ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))?;
@@ -1018,6 +1020,7 @@ impl PreparedBundle {
             quarantine,
             tx_id,
         } = self;
+        let homebrew = authorization.homebrew.clone();
         let ops = MacOps::from_pinned(target_parent, staged_parent, target_name, staged_name)?;
         let work = open_private_transaction_root(&transaction_dir)?;
         Ok(MacChannelOps {
@@ -1034,6 +1037,7 @@ impl PreparedBundle {
             authorization: Some(authorization),
             recovery_context: None,
             recovery_journal: None,
+            homebrew,
         })
     }
 }
@@ -1676,6 +1680,62 @@ impl MacOps {
     }
 }
 
+/// A fresh reading of the Homebrew ownership evidence for this installation
+/// (`update_channel::homebrew_evidence`). Positive or unreadable evidence
+/// always wins over any AUM write: only `Fact::No` lets a mutation continue.
+pub type HomebrewProbe = std::sync::Arc<dyn Fn() -> Fact + Send + Sync>;
+
+fn homebrew_allows_aum_write(probe: &HomebrewProbe) -> Result<(), String> {
+    match probe() {
+        Fact::No => Ok(()),
+        Fact::Yes => Err("Homebrew owns this installation".into()),
+        Fact::Unknown => Err("Homebrew ownership cannot be ruled out".into()),
+    }
+}
+
+/// Where Homebrew evidence is read from: the Caskroom folders and the
+/// settings folder that holds the install marker.
+pub(crate) struct HomebrewEnvironment {
+    pub roots: Vec<PathBuf>,
+    pub marker_dir: Option<PathBuf>,
+}
+
+/// The production environment: the default Caskroom roots and the real
+/// settings folder.
+pub(crate) fn production_homebrew_environment() -> HomebrewEnvironment {
+    HomebrewEnvironment {
+        roots: crate::update_channel::default_caskroom_roots(),
+        marker_dir: crate::settings::settings_directory(),
+    }
+}
+
+/// A probe over `environment`, read afresh on every call. Without a settings
+/// folder the marker cannot be read, which counts as unreadable (`Unknown`
+/// unless a Caskroom shows Homebrew), never as "absent".
+pub(crate) fn homebrew_probe_for(environment: HomebrewEnvironment) -> HomebrewProbe {
+    std::sync::Arc::new(move || {
+        let marker = match environment.marker_dir.as_deref() {
+            Some(dir) => crate::update_channel::read_install_marker(Some(dir)),
+            None => crate::update_channel::InstallMarker::Unreadable,
+        };
+        crate::update_channel::homebrew_evidence(&environment.roots, &marker)
+    })
+}
+
+/// What every production constructor installs. There is no way to build the
+/// forward authorizer or the channel operations without a probe. Test builds
+/// read a per-thread environment (never the developer's machine).
+fn default_homebrew_probe() -> HomebrewProbe {
+    #[cfg(test)]
+    {
+        homebrew_probe_for(test_support::homebrew_environment())
+    }
+    #[cfg(not(test))]
+    {
+        homebrew_probe_for(production_homebrew_environment())
+    }
+}
+
 /// Binds the shared Engine authorization port to a fresh settings consent read
 /// and Security.framework identity validation at the exact filesystem boundary.
 pub struct MacBoundaryAuthorizer {
@@ -1687,9 +1747,20 @@ pub struct MacBoundaryAuthorizer {
     /// identity); only tests replace it, because a Developer ID signed test
     /// process cannot exist in CI.
     identity_source: fn(&MacUpdateManagementConsent) -> Result<MacInstallIdentity, String>,
+    /// Forward authority: Homebrew evidence is read again at every boundary
+    /// and wins over consent. Always present (see [`default_homebrew_probe`]).
+    homebrew: HomebrewProbe,
 }
 
 impl MacBoundaryAuthorizer {
+    /// Replaces the probe. Production code never calls this: the constructor
+    /// already reads the real evidence.
+    #[cfg(test)]
+    pub fn with_homebrew_probe(mut self, probe: HomebrewProbe) -> Self {
+        self.homebrew = probe;
+        self
+    }
+
     pub fn new(
         read_consent: Box<dyn Fn() -> Result<MacUpdateManagementConsent, String> + Send + Sync>,
         release_authorizer: Box<dyn Authorizer>,
@@ -1700,10 +1771,12 @@ impl MacBoundaryAuthorizer {
             release_authorizer,
             expected_identity,
             identity_source: MacOps::fresh_consented_identity,
+            homebrew: default_homebrew_probe(),
         }
     }
 
     pub fn recheck(&mut self) -> Result<(), String> {
+        homebrew_allows_aum_write(&self.homebrew)?;
         let consent = (self.read_consent)()?;
         let current = (self.identity_source)(&consent)?;
         if current != self.expected_identity {
@@ -5031,6 +5104,11 @@ pub struct MacChannelOps {
     authorization: Option<MacBoundaryAuthorizer>,
     recovery_context: Option<RecoveryContext>,
     recovery_journal: Option<Journal>,
+    /// Positive or unreadable Homebrew evidence forbids every AUM write over
+    /// the installation: staging, backup, swap and restore (no mutation; the
+    /// Engine reports `Broken` for a restore and the evidence is kept).
+    /// Always present (see [`default_homebrew_probe`]).
+    homebrew: HomebrewProbe,
 }
 
 const BACKUP_DIGEST_FILE: &str = "backup.sha256";
@@ -5595,6 +5673,10 @@ impl MacChannelOps {
         {
             return Err(error);
         }
+        let authorization_homebrew = authorization
+            .as_ref()
+            .map(|authorization| authorization.homebrew.clone())
+            .unwrap_or_else(default_homebrew_probe);
         let staged_parent = work.try_clone()?;
         let ops = MacOps::from_pinned(
             open_private_root(target_parent)?,
@@ -5616,6 +5698,7 @@ impl MacChannelOps {
             authorization,
             recovery_context: None,
             recovery_journal: Some(journal.clone()),
+            homebrew: authorization_homebrew,
         })
     }
 
@@ -5860,6 +5943,15 @@ fn run_ditto_into_directory(
 }
 
 impl MacChannelOps {
+    /// Reads the Homebrew evidence before every restore mutation (see
+    /// [`HomebrewProbe`]). Rollback needs no forward consent, but it must
+    /// never overwrite an installation Homebrew now owns.
+    #[cfg(test)]
+    pub fn with_homebrew_probe(mut self, probe: HomebrewProbe) -> Self {
+        self.homebrew = probe;
+        self
+    }
+
     /// True only while the target and the staged slot still hold the objects
     /// recorded before the swap (installed old bundle, verified new bundle).
     fn pair_is_unswapped(&self) -> bool {
@@ -5917,6 +6009,7 @@ impl ChannelOps for MacChannelOps {
 
     fn create_backup(&mut self, journal: &Journal, faults: &mut Faults) -> Result<(), TxError> {
         faults.point()?;
+        homebrew_allows_aum_write(&self.homebrew).map_err(TxError::NotAuthorized)?;
         let backup = self.backup_path(journal)?;
         let staged_name = c_name("Agent Usage Monitor.app")
             .map_err(|error| TxError::Backup(error.to_string()))?;
@@ -6252,6 +6345,8 @@ impl ChannelOps for MacChannelOps {
         if self.matches_backup(journal)? {
             return Ok(());
         }
+        // The restore is about to write: Homebrew ownership wins, no mutation.
+        homebrew_allows_aum_write(&self.homebrew).map_err(TxError::Backup)?;
         if !self.backup_loadable(journal)? {
             return Err(TxError::Backup(
                 "macOS bundle backup is not loadable".into(),
@@ -6602,6 +6697,9 @@ impl ChannelOps for MacChannelOps {
         // A helper restarted after the exchange pins the already reversed pair;
         // only the recorded pre-swap pair may ever be exchanged (no retry swap).
         if !self.pair_is_unswapped() {
+            return Ok(1);
+        }
+        if homebrew_allows_aum_write(&self.homebrew).is_err() {
             return Ok(1);
         }
         let Some(authorization) = &mut self.authorization else {
@@ -7112,6 +7210,32 @@ mod test_support {
         fn drop(&mut self) {
             NATIVE_HELD.with(|held| held.set(held.get() - 1));
         }
+    }
+
+    thread_local! {
+        static HOMEBREW_ENVIRONMENT: std::cell::RefCell<Option<(Vec<PathBuf>, Option<PathBuf>)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// The Homebrew environment production constructors read in test builds:
+    /// by default empty Caskroom roots and a settings folder without a marker
+    /// (no evidence), never the developer's real machine.
+    pub(super) fn homebrew_environment() -> super::HomebrewEnvironment {
+        HOMEBREW_ENVIRONMENT.with(|slot| match slot.borrow().as_ref() {
+            Some((roots, marker_dir)) => super::HomebrewEnvironment {
+                roots: roots.clone(),
+                marker_dir: marker_dir.clone(),
+            },
+            None => super::HomebrewEnvironment {
+                roots: Vec::new(),
+                marker_dir: Some(PathBuf::from("/nonexistent-aum-test-settings")),
+            },
+        })
+    }
+
+    /// Sets this thread's environment for constructors built afterwards.
+    pub(super) fn set_homebrew_environment(roots: Vec<PathBuf>, marker_dir: Option<PathBuf>) {
+        HOMEBREW_ENVIRONMENT.with(|slot| *slot.borrow_mut() = Some((roots, marker_dir)));
     }
 
     pub(super) fn canonical_tempdir() -> CanonicalTemp {
@@ -8200,6 +8324,8 @@ mod integration_tests {
         consent: Arc<AtomicBool>,
         authorizer_available: Arc<AtomicBool>,
         consent_corrupted: Arc<AtomicBool>,
+        /// Homebrew evidence the probes read: 0 = No, 1 = Yes, 2 = Unknown.
+        homebrew: Arc<std::sync::atomic::AtomicU8>,
         // Declared last: released after the temp tree and mounts are gone.
         _serial: NativeToolsLock,
     }
@@ -8259,7 +8385,26 @@ mod integration_tests {
                 consent: Arc::new(AtomicBool::new(true)),
                 authorizer_available: Arc::new(AtomicBool::new(true)),
                 consent_corrupted: Arc::new(AtomicBool::new(false)),
+                homebrew: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             }
+        }
+
+        fn homebrew_probe(&self) -> HomebrewProbe {
+            let evidence = self.homebrew.clone();
+            std::sync::Arc::new(move || match evidence.load(Ordering::SeqCst) {
+                0 => Fact::No,
+                1 => Fact::Yes,
+                _ => Fact::Unknown,
+            })
+        }
+
+        fn set_homebrew(&self, fact: Fact) {
+            let value = match fact {
+                Fact::No => 0,
+                Fact::Yes => 1,
+                Fact::Unknown => 2,
+            };
+            self.homebrew.store(value, Ordering::SeqCst);
         }
 
         fn root(&self) -> &Path {
@@ -8303,7 +8448,14 @@ mod integration_tests {
             }
         }
 
+        /// The authorizer with the probe of the production constructor.
         fn authorizer(&self) -> MacBoundaryAuthorizer {
+            self.authorizer_base()
+                .with_homebrew_probe(self.homebrew_probe())
+        }
+
+        /// Exactly what production builds: no probe override.
+        fn authorizer_base(&self) -> MacBoundaryAuthorizer {
             let consent = self.consent.clone();
             let available = self.authorizer_available.clone();
             let corrupted = self.consent_corrupted.clone();
@@ -8347,6 +8499,24 @@ mod integration_tests {
                 self.authorizer(),
             )?;
             Ok(SharedOps(Rc::new(RefCell::new(ops))))
+        }
+
+        fn stage_with_production_authorizer(&self) -> SharedOps {
+            let prepared = MacOps::stage_verified_dmg(
+                &self.metadata(),
+                &self.staged_path(),
+                &self.target,
+                &self.identity,
+            )
+            .unwrap();
+            let ops = MacChannelOps::from_prepared(
+                prepared,
+                OLD_VERSION.into(),
+                self.identity.clone(),
+                self.authorizer_base(),
+            )
+            .unwrap();
+            SharedOps(Rc::new(RefCell::new(ops)))
         }
 
         fn stage(&self) -> SharedOps {
@@ -10865,6 +11035,303 @@ mod integration_tests {
             Outcome::Nothing
         );
         assert_eq!(fx.journal(), rolled_back);
+    }
+
+    fn scoped_recover_with_homebrew(
+        fx: &Fixture,
+        journal: &Journal,
+        now: i64,
+    ) -> Result<Outcome, TxError> {
+        let work = open_private_root(&fx.tx_dir()).unwrap();
+        let record = read_recovery_identity(&work, journal).unwrap();
+        let running = RunningIdentityEvidence::set(
+            BUNDLE_ID,
+            TEAM_ID,
+            DESIGNATED_REQUIREMENT,
+            &record.new_helper.cdhash,
+        );
+        let scoped = MacChannelOps::for_recovery_scoped(journal, &fx.tx_dir())
+            .unwrap()
+            .with_homebrew_probe(fx.homebrew_probe());
+        let outcome = fx.run_recovery(Box::new(scoped), Faults::none(), now, |engine| {
+            engine.recover_on_start(true)
+        });
+        drop(running);
+        outcome
+    }
+
+    /// F4: positive (or unreadable) Homebrew evidence wins over a valid
+    /// consent at every forward re-check, and each fact change between two
+    /// boundaries is seen by the next one.
+    #[test]
+    fn homebrew_evidence_wins_over_consent_at_every_forward_recheck() {
+        let fx = Fixture::new();
+        let mut authorizer = fx.authorizer();
+        assert!(authorizer.recheck().is_ok(), "consent valid, no Homebrew");
+        for (fact, wording) in [
+            (Fact::Yes, "Homebrew owns"),
+            (Fact::Unknown, "cannot be ruled out"),
+        ] {
+            fx.set_homebrew(fact);
+            let error = authorizer.recheck().unwrap_err();
+            assert!(error.contains(wording), "{error}");
+            // Consent is still perfectly valid; Homebrew alone refuses.
+            assert!(fx.consent.load(Ordering::SeqCst));
+            fx.set_homebrew(Fact::No);
+            assert!(authorizer.recheck().is_ok(), "the next edge reads afresh");
+        }
+        // The opposite order: consent revoked while Homebrew is clear.
+        fx.consent.store(false, Ordering::SeqCst);
+        assert!(authorizer.recheck().unwrap_err().contains("consent"));
+    }
+
+    /// F4: Homebrew takes over between the handoff and the swap. The commit's
+    /// own pre-swap authorization refuses, nothing is exchanged and the old
+    /// bytes stay exactly as they were.
+    #[test]
+    fn homebrew_takeover_before_the_swap_never_replaces_the_bundle() {
+        let fx = Fixture::new();
+        let waiting = fx.waiting_for_exit();
+        fx.set_homebrew(Fact::Yes);
+        let outcome = fx.helper(&waiting, Faults::none()).unwrap();
+        assert_eq!(outcome, Outcome::RolledBack);
+        fx.assert_original("Homebrew took over before the swap");
+        assert_eq!(digest(&fx.target), fx.original_digest);
+        assert_eq!(fx.journal().phase, JournalPhase::RolledBack);
+    }
+
+    /// F4: Homebrew takes over while a rollback is due. The restore must not
+    /// write over the installation Homebrew now owns: no mutation, `Broken`,
+    /// the journaled backup is kept as evidence.
+    #[test]
+    fn homebrew_takeover_stops_rollback_without_mutating_live_data() {
+        for fact in [Fact::Yes, Fact::Unknown] {
+            let fx = Fixture::new();
+            let waiting = fx.waiting_for_exit();
+            assert!(matches!(
+                fx.helper(&waiting, Faults::crash_at(4)),
+                Err(TxError::Crashed)
+            ));
+            fx.assert_new_installed("helper killed after the swap");
+            let target_before = digest(&fx.target);
+            let backup_before = digest(&fx.backup());
+            fx.set_homebrew(fact);
+            let journal = fx.journal();
+            let outcome = scoped_recover_with_homebrew(&fx, &journal, AFTER_HEALTH_WINDOW);
+            assert_eq!(outcome.unwrap(), Outcome::Broken, "{fact:?}");
+            assert_eq!(digest(&fx.target), target_before, "{fact:?}: live data");
+            assert_eq!(digest(&fx.backup()), backup_before, "{fact:?}: backup kept");
+            fx.assert_new_installed("nothing was restored over Homebrew's installation");
+            assert_ne!(fx.journal().phase, JournalPhase::RolledBack);
+        }
+    }
+
+    /// F4: the same crash with Homebrew absent restores the exact backup:
+    /// the guard only blocks, it never changes what a clear rollback does.
+    #[test]
+    fn rollback_with_a_clear_homebrew_probe_still_restores_the_exact_backup() {
+        let fx = Fixture::new();
+        let waiting = fx.waiting_for_exit();
+        assert!(matches!(
+            fx.helper(&waiting, Faults::crash_at(4)),
+            Err(TxError::Crashed)
+        ));
+        let journal = fx.journal();
+        fx.consent.store(false, Ordering::SeqCst); // forward consent is not rollback authority
+        let outcome = scoped_recover_with_homebrew(&fx, &journal, AFTER_HEALTH_WINDOW);
+        assert_eq!(outcome.unwrap(), Outcome::RolledBack);
+        fx.assert_original("clear Homebrew probe");
+    }
+
+    /// Environments that make the production probe answer `Yes` / `Unknown`.
+    fn homebrew_environments(base: &Path) -> Vec<(Fact, Vec<PathBuf>, Option<PathBuf>)> {
+        let caskroom = base.join("Caskroom");
+        std::fs::create_dir_all(caskroom.join("agent-usage-monitor")).unwrap();
+        let unreadable_marker = base.join("settings-with-unreadable-marker");
+        std::fs::create_dir_all(unreadable_marker.join(crate::update_channel::INSTALL_MARKER_FILE))
+            .unwrap();
+        vec![
+            // A cask folder for this app exists.
+            (Fact::Yes, vec![caskroom], None),
+            // Nothing found, but the marker cannot be read.
+            (Fact::Unknown, vec![], Some(unreadable_marker)),
+            // Nothing found and no settings folder to read the marker from.
+            (Fact::Unknown, vec![], None),
+        ]
+    }
+
+    /// Wiring: the production environment is the real Caskroom roots and the
+    /// real settings folder, and an absent settings folder is never "no
+    /// Homebrew".
+    #[test]
+    fn the_production_probe_reads_the_default_caskroom_roots_and_the_settings_marker() {
+        let environment = production_homebrew_environment();
+        assert_eq!(
+            environment.roots,
+            [
+                PathBuf::from("/opt/homebrew/Caskroom"),
+                PathBuf::from("/usr/local/Caskroom")
+            ]
+        );
+        assert_eq!(
+            environment.marker_dir,
+            crate::settings::settings_directory()
+        );
+        let missing = homebrew_probe_for(HomebrewEnvironment {
+            roots: vec![],
+            marker_dir: None,
+        });
+        assert_eq!(missing(), Fact::Unknown);
+        let clear = homebrew_probe_for(HomebrewEnvironment {
+            roots: vec![],
+            marker_dir: Some(PathBuf::from("/nonexistent-aum-test-settings")),
+        });
+        assert_eq!(clear(), Fact::No);
+    }
+
+    /// Wiring regression: only the production constructors are used (no
+    /// probe override anywhere). Every forward entry point refuses on
+    /// Homebrew `Yes` or `Unknown` and nothing of the installation changes.
+    #[test]
+    fn production_constructors_refuse_forward_writes_on_homebrew_evidence() {
+        let scratch = canonical_tempdir();
+        for (fact, roots, marker_dir) in homebrew_environments(scratch.path()) {
+            let fx = Fixture::new();
+            super::test_support::set_homebrew_environment(roots, marker_dir);
+            // The authorizer built by the production constructor.
+            let mut authorizer = fx.authorizer_base();
+            assert!(authorizer.recheck().is_err(), "{fact:?}: recheck");
+            // Staging entry point.
+            let staging = MacDmgStaging::create(&fx.update, fx.channel).unwrap();
+            let error = staging
+                .channel_ops(fx.identity.clone(), fx.authorizer_base())
+                .err()
+                .expect("staging must refuse");
+            assert!(error.to_string().contains("Homebrew"), "{fact:?}: {error}");
+            // Backup/prepare through the production-built operations.
+            let ops = fx.stage_with_production_authorizer();
+            assert_eq!(
+                fx.prepare(&ops, Faults::none()).unwrap(),
+                Outcome::Failed(FailureKind::Prepare),
+                "{fact:?}"
+            );
+            assert!(!fx.backup().exists(), "{fact:?}: no backup was written");
+            fx.assert_original("production constructors under Homebrew evidence");
+        }
+        // Control: the same production path with no Homebrew evidence prepares.
+        let fx = Fixture::new();
+        super::test_support::set_homebrew_environment(
+            vec![],
+            Some(PathBuf::from("/nonexistent-aum-test-settings")),
+        );
+        let ops = fx.stage_with_production_authorizer();
+        assert_eq!(fx.prepare(&ops, Faults::none()).unwrap(), Outcome::Nothing);
+    }
+
+    /// Wiring regression for recovery: `for_recovery_scoped` has no
+    /// authorizer at all and still reads the production probe.
+    #[test]
+    fn production_scoped_recovery_refuses_to_restore_over_homebrew() {
+        let scratch = canonical_tempdir();
+        for (fact, roots, marker_dir) in homebrew_environments(scratch.path()) {
+            let fx = Fixture::new();
+            let waiting = fx.waiting_for_exit();
+            assert!(matches!(
+                fx.helper(&waiting, Faults::crash_at(4)),
+                Err(TxError::Crashed)
+            ));
+            let target_before = digest(&fx.target);
+            let backup_before = digest(&fx.backup());
+            super::test_support::set_homebrew_environment(roots, marker_dir);
+            let journal = fx.journal();
+            let work = open_private_root(&fx.tx_dir()).unwrap();
+            let record = read_recovery_identity(&work, &journal).unwrap();
+            let _running = RunningIdentityEvidence::set(
+                BUNDLE_ID,
+                TEAM_ID,
+                DESIGNATED_REQUIREMENT,
+                &record.new_helper.cdhash,
+            );
+            // No `with_homebrew_probe`: the constructor wires the probe itself.
+            let scoped = MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir()).unwrap();
+            let outcome = fx.run_recovery(
+                Box::new(scoped),
+                Faults::none(),
+                AFTER_HEALTH_WINDOW,
+                |engine| engine.recover_on_start(true),
+            );
+            assert_eq!(outcome.unwrap(), Outcome::Broken, "{fact:?}");
+            assert_eq!(digest(&fx.target), target_before, "{fact:?}: live data");
+            assert_eq!(digest(&fx.backup()), backup_before, "{fact:?}: backup kept");
+        }
+    }
+
+    /// F4 matrix: a changed installation identity (bundle path, Team ID,
+    /// requirement or id) at a forward boundary is refused even though the
+    /// consent is valid.
+    #[test]
+    fn forward_authorizer_refuses_a_substituted_installation_identity() {
+        let fx = Fixture::new();
+        let mut authorizer = fx.authorizer();
+        assert!(authorizer.recheck().is_ok());
+        let other = MacInstallIdentity::new(
+            "123e4567-e89b-42d3-a456-426614174000".into(),
+            BUNDLE_ID.into(),
+            fx.root()
+                .join("elsewhere/Agent Usage Monitor.app")
+                .to_string_lossy()
+                .into_owned(),
+            DESIGNATED_REQUIREMENT.into(),
+            TEAM_ID.into(),
+        )
+        .unwrap();
+        let mut moved = fx.authorizer();
+        moved.expected_identity = other;
+        let error = moved.recheck().unwrap_err();
+        assert!(error.contains("differs from the staged target"), "{error}");
+    }
+
+    /// F4 matrix: the journaled backup is replaced by a different, validly
+    /// built bundle. Rollback proves the backup against the journaled digest,
+    /// refuses, and never writes it over the live installation.
+    #[test]
+    fn a_substituted_journaled_backup_is_never_restored_over_live_data() {
+        let fx = Fixture::new();
+        let waiting = fx.waiting_for_exit();
+        assert!(matches!(
+            fx.helper(&waiting, Faults::crash_at(4)),
+            Err(TxError::Crashed)
+        ));
+        fx.assert_new_installed("helper killed after the swap");
+        let target_before = digest(&fx.target);
+        let backup = fx.backup();
+        std::fs::remove_dir_all(&backup).unwrap();
+        build_test_app(&backup, OLD_VERSION, "foreign");
+        let journal = fx.journal();
+        let work = open_private_root(&fx.tx_dir()).unwrap();
+        let record = read_recovery_identity(&work, &journal).unwrap();
+        let _running = RunningIdentityEvidence::set(
+            BUNDLE_ID,
+            TEAM_ID,
+            DESIGNATED_REQUIREMENT,
+            &record.new_helper.cdhash,
+        );
+        // Recovery is refused either when its context is rebuilt (the backup
+        // no longer is the object the journal recorded) or by the restore.
+        if let Ok(scoped) = MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir()) {
+            let outcome = fx.run_recovery(
+                Box::new(scoped),
+                Faults::none(),
+                AFTER_HEALTH_WINDOW,
+                |engine| engine.recover_on_start(true),
+            );
+            assert!(
+                !matches!(outcome, Ok(Outcome::RolledBack)),
+                "a foreign backup must not be restored: {outcome:?}"
+            );
+        }
+        assert_eq!(digest(&fx.target), target_before, "live data is untouched");
+        assert_ne!(marker(&fx.target), "foreign");
     }
 
     #[test]
