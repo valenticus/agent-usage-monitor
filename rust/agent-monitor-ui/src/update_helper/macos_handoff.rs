@@ -778,8 +778,12 @@ mod tests {
             self.runtime().read_journal().unwrap().unwrap().phase
         }
 
+        /// Whether the gate can be taken. It waits briefly: a test running in
+        /// parallel in this process can hold a copy of the lock descriptor for
+        /// the instant between its `fork` and `exec`. A gate that is really still
+        /// held stays held and fails after the wait.
         fn gate_is_free(&self) -> bool {
-            self.runtime().lock_gate(Duration::ZERO).is_ok()
+            self.runtime().lock_gate(Duration::from_secs(5)).is_ok()
         }
 
         fn bundle(&self) -> PathBuf {
