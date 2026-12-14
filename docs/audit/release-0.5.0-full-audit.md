@@ -284,8 +284,8 @@ Derived from the code and the plan, not from speculation. Each future finding mu
 | INV-5 | The cleanup ledger is read only when its transaction id and directory identity match the caller's authority | `ledger_read_bound` (R1) |
 | INV-6 | Removal is limited to ledger-recorded objects with matching kind and inode; a `root_owned` root may be cleared only through a descriptor pinned to the recorded inode, never following links, never crossing devices, refusing special files | `remove_recorded_entry`, `clear_registered_root`, `unlink_matching`, `remove_recorded_children` |
 | INV-7 | Root quarantine: ledger entry persisted before the rename; `RENAME_EXCL` same-parent; identity re-checked after; a substituted object is restored and never deleted; interrupted quarantine resumes by inode | `remove_recorded_entry`, `resume_root_quarantine` |
-| INV-8 | Restore root crash safety: exclusive create, marker durable before the copier runs, unregistered roots never adopted or deleted, verified copy replaces the marker with a full snapshot | `restore_backup`, `ledger_register_root_marker` |
-| INV-9 | Copier containment: destination bound by `fchdir` to the pinned descriptor, absolute source, own process group terminated with the leader unreaped, post-copy root identity, signature and digest checks | `run_ditto_into_directory`, `spawn_isolated_child`, `terminate_child_group`, `copy_bundle_into_registered_root` |
+| INV-8 | Copy-root crash safety: stage, backup and restore roots are exclusive; a root marker is durable before ditto; a crash before the marker leaves an unowned root that is never adopted; verified copy replaces the marker with a full snapshot | `copy_bundle_to_registered_root`, `restore_backup`, `ledger_register_root_marker` |
+| INV-9 | Copier containment: every copy uses a pinned destination descriptor and `fchdir` to `.`, source validation is specific to mounted-stage versus private backup/restore roots, recovery fences same-user `/usr/bin/ditto` processes before clearing a registered root, and post-copy root identity/signature/digest checks remain required | `run_ditto_into_directory`, `copy_bundle_to_registered_root`, `copy_private_bundle_into_registered_root`, `fence_orphan_copiers`, `terminate_child_group` |
 | INV-10 | Healthy cleanup: the journal clears `backup` only after cleanup is proven (macOS) or best-effort (Windows default); deferral is diagnosed and leaves state intact | `remove_backup_checked`, `engine.rs` |
 | INV-11 | Ledger writes are crash-consistent and leave no unreclaimable debris | `write_file_at` (**open: R4**) |
 | INV-12 | Cleanup uses bounded resources on hostile or deep trees | `clear_registered_root` (**open: R3**) |
@@ -565,16 +565,33 @@ Status legend: IMPL = implemented, native execution pending; OPEN = not implemen
 | R4 | INV-11 | OPEN | orphan temp swept (`Removed`); unsafe temp kept; every write issues `F_FULLFSYNC` | 1 | mandatory |
 | R6 | INV-6 | OPEN | ledger-bound removal; substitute untouched; digest kept when removal fails | 1 (completed in 2) | mandatory |
 | T3 | INV-7 | OPEN | repeat cleanup stable; ledger consistent; retaken-name variant | 1 | mandatory |
-| D1 | INV-9 | PARTIAL | abandoned real `ditto` fenced before clear; stopped orphan also; unrelated processes untouched | 2 | mandatory |
-| D3 | INV-9 | OPEN | planted destination refused; one shared fd-bound routine; digests equal; old tests unchanged | 2 | mandatory |
-| D2 | INV-9 | IMPL (control test exists) | pathname-only control writes outside, fd-bound does not | 2 (verify) | mandatory |
-| D4 | INV-8 | IMPL | `fcopyfile` on directory descriptors preserves mode, ACL, xattr on APFS | 2 (verify) | mandatory |
-| T1 | INV-9 | IMPL | fails when `fchdir` is removed (mutation recorded) | 2 (verify) | mandatory |
-| T2 | INV-8/9 | IMPL | real child killed mid-copy, then clear, recopy, verify, rollback | 2 (verify) | mandatory |
-| RA-5 | INV-9 | OPEN (low) | unused fields used or removed | 2 | mandatory (compile on both) |
+| D1 | INV-9 | DONE (Intel native; CI on baseline) | production ditto abandoned with partial output; recovery fences before clear/reuse, stopped orphan is killed, rescan is empty, unrelated process preserved, non-ditto cwd refused with exact reason | 2 | native Intel pass; ARM64 native CI on baseline |
+| D3 | INV-8/9 | DONE (Intel native; CI on baseline) | shared descriptor-bound routine; planted destinations refused; stage/backup crash before marker leaves unowned roots; partial-copy marker enables cleanup; digests match | 2 | native Intel pass; ARM64 native CI on baseline |
+| D2 | INV-9 | DONE (Intel native; CI on baseline) | pathname-only control writes outside; production fd-bound copy does not | 2 (verify) | native Intel pass; ARM64 native CI on baseline |
+| D4 | INV-8 | DONE (Intel native; CI on baseline) | descriptor `fcopyfile` preserves root mode, ACL and xattr on APFS | 2 (verify) | native Intel pass; ARM64 native CI on baseline |
+| T1 | INV-9 | DONE (Intel native; CI on baseline) | fd-bound test fails when production `fchdir` is removed (mutation observed) | 2 (verify) | native Intel pass; ARM64 native CI on baseline |
+| T2 | INV-8/9 | DONE (Intel native; CI on baseline) | real production ditto abandoned/stopped mid-copy; recovery fences, clears, recopies, verifies, and rolls back | 2 (verify) | native Intel pass; ARM64 native CI on baseline |
+| RA-5 | INV-9 | DONE (Intel compile/test; CI on baseline) | unused `launched_at` and `generation` fields removed; unreaped `Child` still pins process-group leader identity | 2 | native Intel pass; ARM64 native CI on baseline |
 | M3 and plan items N-H1..L3, NF-1..4, R3-x, R4-x, R5-x | INV-1..4,8,10 | IMPL | per plan | verification | mandatory |
 | RB-1 | scope | **REOPENED** | F2-F8 and G implemented and accepted | F2-F8, G | mandatory |
-| RB-2 | - | OPEN | owner commit, four required jobs green on the commit | baseline | mandatory (CI) |
+| RB-2 | - | BASELINE DONE; final-hardening CI pending | baseline SHA `28400c4` has four-platform Rust CI plus DMG and Homebrew Cask green; current final-hardening commits still require their post-push CI | baseline | mandatory (CI) |
+
+### Batch 2 final audit hardening addendum (2026-12-14)
+
+The following independent-audit follow-ups were completed after the original Batch 2 commit `28400c434f6153bf7301f70a1e9ed6752c8b9100`:
+
+| Finding | Status | Evidence |
+|---|---|---|
+| L-1 | DONE | Backup and restore source descriptors again use `open_private_root`; staging retains no-follow mounted-source validation. Regression tests reject group/other-writable sources for both backup and restore. |
+| M-1 | DONE | Recovery integration uses the production ditto launcher, abandons a stopped real child after partial output, then observes fencing, root cleanup, recopy, verification, and rollback. |
+| D3(e) | DONE | Stage and backup crash seams stop after exclusive `mkdirat` and before marker write; both roots remain unmarked and retry refuses the existing inode. |
+| L-3 | DONE | Process cwd device and registered-root device are compared after conversion to `u32`; high-bit regression covers the intended narrowing. |
+| L-5 | DONE | D1(a), D1(c), D3(b), D4, and T2 mutations were run; each corresponding test failed under the mutation and passed after restoration. |
+| Comment placement / D1(c) diagnostic / D4 serialization / sleep fixture cleanup | DONE | Corrected the child-reap comment, asserted the exact fail-closed diagnostic, serialized D4 native tool use, and added kill-and-reap-on-drop for the `/bin/sleep 60` process. |
+
+The same native recovery test process retains the OS parent relationship so it can `waitpid` and reap the deliberately abandoned child; this does not emulate launchd reparenting after an actual updater-helper process exits. Process-table inspection is a snapshot of current-UID visibility; unsupported or incomplete inspection fails closed, and a same-UID decoy `ditto` can still cause denial of service. These are recorded residual limitations, not acceptance failures.
+
+CI on baseline `28400c434f6153bf7301f70a1e9ed6752c8b9100` passed: Rust CI runs [49238011857](https://github.com/valenticus/agent-usage-monitor/actions/runs/49238011857) and [49238009384](https://github.com/valenticus/agent-usage-monitor/actions/runs/49238009384), macOS DMG run [49238011947](https://github.com/valenticus/agent-usage-monitor/actions/runs/49238011947), and Homebrew Cask run [49238011980](https://github.com/valenticus/agent-usage-monitor/actions/runs/49238011980). All four were successful. They validate the baseline commit, not the later final-hardening commit.
 
 ## 17. Implementation sequence
 
