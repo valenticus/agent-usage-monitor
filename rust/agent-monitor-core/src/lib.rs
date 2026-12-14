@@ -28,7 +28,7 @@ pub use claude_socket::{run_claude_status_socket, send_claude_status_snapshot};
 pub use claude_status_line::ClaudeStatusLineSnapshot;
 pub use claude_usage::{
     ClaudeCliOutputError, ClaudeUsageSnapshot, ClaudeUsageSource, ClaudeUsageWindow,
-    parse_claude_cli_usage, parse_claude_cli_usage_diagnostic,
+    claude_cli_usage_has_reset_text, parse_claude_cli_usage, parse_claude_cli_usage_diagnostic,
 };
 pub use codex::{CodexAppServerClient, CodexClientConfig, CodexRateLimitProvider};
 pub use models::{

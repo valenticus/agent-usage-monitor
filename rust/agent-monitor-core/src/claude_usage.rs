@@ -164,8 +164,7 @@ pub fn parse_claude_cli_usage_diagnostic(
         if !used_percent.is_finite() || !(0.0..=100.0).contains(&used_percent) {
             continue;
         }
-        let reset_text = reset_text.trim().trim_start_matches('·').trim();
-        let resets_at = parse_reset(reset_text, observed_at);
+        let resets_at = reset_segment(reset_text).and_then(|text| parse_reset(text, observed_at));
         *slot = Some(ClaudeUsageWindow {
             used_percent: Some(used_percent),
             resets_at,
@@ -182,6 +181,28 @@ pub fn parse_claude_cli_usage_diagnostic(
     Ok(result)
 }
 
+/// Returns the `resets ...` segment of the text that follows `% used`.
+/// Segments are separated by `·`; the CLI may put others (such as
+/// `14m of 5h`) in front of it.
+fn reset_segment(after_used: &str) -> Option<&str> {
+    after_used
+        .split('·')
+        .map(str::trim)
+        .find(|segment| segment.starts_with("resets "))
+}
+
+/// Reports whether a `/usage` line for `label` (for example
+/// `Current session:`) carries a `resets` segment, using the same segment
+/// rules as the parser. Intended for diagnostics that must never log the text.
+pub fn claude_cli_usage_has_reset_text(input: &str, label: &str) -> bool {
+    input.lines().any(|line| {
+        line.trim()
+            .strip_prefix(label)
+            .and_then(|rest| rest.split_once("% used"))
+            .is_some_and(|(_, after)| reset_segment(after).is_some())
+    })
+}
+
 fn parse_reset(text: &str, observed_at: i64) -> Option<i64> {
     let (date_and_time, zone) = text.rsplit_once('(')?;
     let zone = zone.trim_end_matches(')').trim().parse::<Tz>().ok()?;
@@ -191,7 +212,11 @@ fn parse_reset(text: &str, observed_at: i64) -> Option<i64> {
         .single()?
         .with_timezone(&zone);
     let mut candidate = None;
-    let (month_day, time_text) = date_and_time.split_once(", ")?;
+    // Older CLIs print `Jul 13, 3:29pm`; current ones print `Dec 15 at 1:30am`.
+    let (month_day, time_text) = date_and_time
+        .split_once(", ")
+        .or_else(|| date_and_time.split_once(" at "))?;
+    let (month_day, time_text) = (month_day.trim(), time_text.trim());
     for year in [base.year(), base.year().saturating_add(1)] {
         let date_text = format!("{month_day} {year}");
         let date = NaiveDate::parse_from_str(&date_text, "%b %d %Y")
@@ -427,5 +452,89 @@ mod tests {
         assert_eq!(local.hour(), 17);
         assert_eq!(local.minute(), 0);
         assert_eq!(local.day(), 22);
+    }
+
+    const OBSERVED_2026_12_14: i64 = 1_797_277_500; // 2026-12-14 19:45 UTC
+
+    fn resets(input: &str, observed: i64) -> (Option<i64>, Option<i64>) {
+        let parsed = parse_claude_cli_usage(input, observed);
+        (
+            parsed.five_hour.and_then(|window| window.resets_at),
+            parsed.weekly.and_then(|window| window.resets_at),
+        )
+    }
+
+    #[test]
+    fn parses_current_cli_lines_with_intermediate_segment_and_at_separator() {
+        let input = "You are currently using your subscription\n\nCurrent session: 5% used · 14m of 5h · resets Dec 15 at 1:30am (Europe/Warsaw)\nCurrent week (all models): 29% used · day 4 of 7 · resets Dec 18 at 8pm (Europe/Warsaw)\n";
+        let parsed = parse_claude_cli_usage(input, OBSERVED_2026_12_14);
+        assert_eq!(parsed.five_hour.as_ref().unwrap().used_percent, Some(5.0));
+        assert_eq!(parsed.weekly.as_ref().unwrap().used_percent, Some(29.0));
+        // 2026-12-15 01:30 and 2026-12-18 20:00 in Europe/Warsaw (UTC+1).
+        assert_eq!(
+            resets(input, OBSERVED_2026_12_14),
+            (Some(1_797_294_600), Some(1_797_620_400))
+        );
+    }
+
+    #[test]
+    fn old_format_without_intermediate_segment_still_parses() {
+        let input = "Current session: 8% used · resets Dec 15, 1:30am (Europe/Warsaw)\nCurrent week (all models): 29% used · resets Dec 18, 8pm (Europe/Warsaw)";
+        assert_eq!(
+            resets(input, OBSERVED_2026_12_14),
+            (Some(1_797_294_600), Some(1_797_620_400))
+        );
+    }
+
+    #[test]
+    fn intermediate_segment_without_resets_leaves_reset_unavailable() {
+        let input = "Current session: 5% used · 14m of 5h\nCurrent week (all models): 29% used · day 4 of 7 · reset soon Dec 18 at 8pm (Europe/Warsaw)";
+        let parsed = parse_claude_cli_usage(input, OBSERVED_2026_12_14);
+        assert_eq!(parsed.five_hour.as_ref().unwrap().used_percent, Some(5.0));
+        assert_eq!(parsed.weekly.as_ref().unwrap().used_percent, Some(29.0));
+        assert_eq!(resets(input, OBSERVED_2026_12_14), (None, None));
+        assert!(!claude_cli_usage_has_reset_text(input, "Current session:"));
+        assert!(!claude_cli_usage_has_reset_text(
+            input,
+            "Current week (all models):"
+        ));
+    }
+
+    #[test]
+    fn diagnostic_helper_agrees_with_the_parser_on_the_current_format() {
+        let input =
+            "Current session: 5% used · 14m of 5h · resets Dec 15 at 1:30am (Europe/Warsaw)";
+        assert!(claude_cli_usage_has_reset_text(input, "Current session:"));
+        assert!(!claude_cli_usage_has_reset_text(
+            input,
+            "Current week (all models):"
+        ));
+    }
+
+    #[test]
+    fn at_format_handles_unknown_zone_dst_gap_and_year_rollover() {
+        assert_eq!(
+            resets(
+                "Current session: 5% used · 1h of 5h · resets Dec 15 at 1:30am (Unknown/Zone)",
+                OBSERVED_2026_12_14
+            ),
+            (None, None)
+        );
+        // 2026-03-29 02:30 does not exist in Europe/Warsaw (spring forward).
+        assert_eq!(
+            resets(
+                "Current session: 5% used · 1h of 5h · resets Mar 29 at 2:30am (Europe/Warsaw)",
+                1_774_699_200
+            ),
+            (None, None)
+        );
+        // Observed 2026-12-30 22:00 UTC; reset resolves into 2027.
+        assert_eq!(
+            resets(
+                "Current session: 5% used · 1h of 5h · resets Jan 2 at 9am (Europe/Warsaw)",
+                1_798_668_000
+            ),
+            (Some(1_798_876_800), None)
+        );
     }
 }
