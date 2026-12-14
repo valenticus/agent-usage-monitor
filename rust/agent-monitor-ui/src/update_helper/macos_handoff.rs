@@ -794,7 +794,7 @@ mod tests {
         fn app(&self) -> (Proc, AppProcess) {
             let exe = self.app_executable();
             if !exe.exists() {
-                signed_copy("/bin/sleep", &exe);
+                signed_copy(&stand_in(), &exe);
             }
             let child = Proc::new(Command::new(&exe).arg("120").spawn().unwrap());
             let app = AppProcess::of(child.id() as i32).unwrap();
@@ -1203,6 +1203,43 @@ mod tests {
         );
     }
 
+    /// An idle stand-in executable for an application or helper process.
+    ///
+    /// System tools such as `/bin/sleep` are arm64e platform binaries on Apple
+    /// Silicon: a re-signed copy of one is killed by the kernel at launch, so the
+    /// tests build one tiny plain executable once per test run and copy that.
+    fn stand_in() -> String {
+        use std::sync::OnceLock;
+        static BUILT: OnceLock<PathBuf> = OnceLock::new();
+        BUILT
+            .get_or_init(|| {
+                let dir = std::env::temp_dir().join(format!("aum-stand-in-{}", std::process::id()));
+                std::fs::create_dir_all(&dir).unwrap();
+                let source = dir.join("idle.c");
+                std::fs::write(
+                    &source,
+                    "#include <unistd.h>\nint main(void){for(;;)sleep(120);}\n",
+                )
+                .unwrap();
+                let binary = dir.join("idle");
+                let output = Command::new("/usr/bin/cc")
+                    .arg(&source)
+                    .arg("-o")
+                    .arg(&binary)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                binary
+            })
+            .to_str()
+            .unwrap()
+            .to_string()
+    }
+
     fn signed_copy(source: &str, destination: &Path) {
         std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
         std::fs::copy(source, destination).unwrap();
@@ -1223,9 +1260,9 @@ mod tests {
     fn processes_executing_from_the_target_bundle_are_found_and_others_are_not() {
         let lab = Lab::new();
         let exe = lab.bundle().join("Contents/MacOS/AgentUsageMonitor");
-        signed_copy("/bin/sleep", &exe);
+        signed_copy(&stand_in(), &exe);
         let outside = lab.root.join("outside/sleep");
-        signed_copy("/bin/sleep", &outside);
+        signed_copy(&stand_in(), &outside);
         let inside_child = Proc::new(Command::new(&exe).arg("120").spawn().unwrap());
         let outside_child = Proc::new(Command::new(&outside).arg("120").spawn().unwrap());
         let inside_pid = inside_child.id() as i32;
@@ -1981,7 +2018,7 @@ mod tests {
 
     fn pinned_yes_in(lab: &Lab, app: &str) -> (PathBuf, HelperPin) {
         let path = lab.root.join(app).join("Contents/MacOS/helper");
-        signed_copy("/usr/bin/yes", &path);
+        signed_copy(&stand_in(), &path);
         let pin = HelperPin::capture(&path).unwrap();
         (path, pin)
     }
@@ -2015,7 +2052,7 @@ mod tests {
         // Replaced by a different file at the same path (another inode).
         let (path, pin) = pinned_yes_in(&lab, "Case1.app");
         let replacement = lab.root.join("replacement");
-        signed_copy("/usr/bin/yes", &replacement);
+        signed_copy(&stand_in(), &replacement);
         std::fs::rename(&replacement, &path).unwrap();
         assert!(spawn_is_refused(&ProcessSpawner::new(pin)));
         // Same object, different bytes.
