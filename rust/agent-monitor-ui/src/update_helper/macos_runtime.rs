@@ -1460,6 +1460,7 @@ impl MacOps {
                 &metadata.tx_id,
                 stage_name,
                 &source_bundle,
+                CopySourceValidation::MountedDirectory,
             )?;
             verify_bundle_contents(&stage_path, install_identity, metadata)?;
             if quarantine_xattr(&stage_path)? != source_quarantine
@@ -2593,32 +2594,61 @@ fn clear_registered_root(directory: &File, root: FileIdentity) -> io::Result<boo
     clear_registered_root_inner(directory, root)
 }
 
+#[derive(Clone, Copy)]
+enum CopySourceValidation {
+    MountedDirectory,
+    PrivateRoot,
+}
+
+fn open_copy_source(source: &Path, validation: CopySourceValidation) -> io::Result<File> {
+    match validation {
+        CopySourceValidation::MountedDirectory => open_directory_no_follow(source),
+        CopySourceValidation::PrivateRoot => open_private_root(source),
+    }
+}
+
 fn copy_bundle_to_registered_root(
     transaction: &File,
     tx_id: &TxId,
     destination_name: &str,
     source: &Path,
+    source_validation: CopySourceValidation,
 ) -> io::Result<()> {
+    let source_dir = open_copy_source(source, source_validation)?;
     let destination_dir = create_private_dir_exclusive_at(transaction, destination_name)?;
     let destination_id = identity(&destination_dir)?;
+    #[cfg(test)]
+    if test_support::take_copy_root_marker_crash(destination_name) {
+        return Err(io::Error::other(
+            "injected crash after destination mkdirat before root_owned marker",
+        ));
+    }
     ledger_register_root_marker(transaction, tx_id, destination_name, &destination_dir)?;
     let tx_path = fd_path(transaction)?;
     let tx_path = tx_path
         .to_str()
         .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
     let destination_path = Path::new(tx_path).join(destination_name);
-    copy_bundle_descriptor_bound(source, &destination_path, &destination_dir, destination_id)?;
+    copy_bundle_descriptor_bound(
+        source,
+        &source_dir,
+        source_validation,
+        &destination_path,
+        &destination_dir,
+        destination_id,
+    )?;
     Ok(())
 }
 
 fn copy_bundle_descriptor_bound(
     source: &Path,
+    source_dir: &File,
+    source_validation: CopySourceValidation,
     destination_path: &Path,
     destination_dir: &File,
     expected_root: FileIdentity,
 ) -> io::Result<()> {
-    let source_dir = open_directory_no_follow(source)?;
-    let source_id = identity(&source_dir)?;
+    let source_id = identity(source_dir)?;
     if identity(destination_dir)? != expected_root {
         return Err(io::Error::from(io::ErrorKind::PermissionDenied));
     }
@@ -2635,12 +2665,32 @@ fn copy_bundle_descriptor_bound(
         return Err(io::Error::last_os_error());
     }
     if identity(destination_dir)? != expected_root
-        || identity(&open_directory_no_follow(source)?)? != source_id
+        || identity(&open_copy_source(source, source_validation)?)? != source_id
         || identity(&open_private_root(destination_path)?)? != expected_root
     {
         return Err(io::Error::from(io::ErrorKind::Interrupted));
     }
     Ok(())
+}
+
+fn copy_private_bundle_into_registered_root(
+    source: &Path,
+    destination: &Path,
+    expected_root: FileIdentity,
+) -> io::Result<()> {
+    let destination_dir = open_private_root(destination)?;
+    if identity(&destination_dir)? != expected_root {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
+    let source_dir = open_private_root(source)?;
+    copy_bundle_descriptor_bound(
+        source,
+        &source_dir,
+        CopySourceValidation::PrivateRoot,
+        destination,
+        &destination_dir,
+        expected_root,
+    )
 }
 
 fn preflight_registered_root(
@@ -3780,7 +3830,7 @@ fn scan_registered_root_processes(
         }
         let vnode = unsafe { vnode.assume_init() };
         let cwd = &vnode.pvi_cdir.vip_vi.vi_stat;
-        if cwd.vst_dev as u64 != root.device {
+        if !vnode_device_matches_root(cwd.vst_dev as u64, root.device) {
             continue;
         }
         let cwd_path = unsafe { std::ffi::CStr::from_ptr(vnode.pvi_cdir.vip_path.as_ptr().cast()) };
@@ -3819,6 +3869,10 @@ fn scan_registered_root_processes(
         });
     }
     Ok(matches)
+}
+
+fn vnode_device_matches_root(vnode_device: u64, root_device: u64) -> bool {
+    vnode_device as u32 == root_device as u32
 }
 
 /// Returns live processes in a private group. `proc_listpgrppids` includes
@@ -3949,7 +4003,10 @@ fn run_bounded_command(command: &mut std::process::Command) -> io::Result<()> {
             }
             Some(test_support::FaultMode::Panic) => panic!("injected {key} interruption"),
             Some(test_support::FaultMode::InterruptDittoChild) => {
-                return run_ditto_child_and_interrupt(command);
+                return run_ditto_child_with_fault(command, false);
+            }
+            Some(test_support::FaultMode::AbandonDittoChild) => {
+                return run_ditto_child_with_fault(command, true);
             }
             None => {}
         }
@@ -3958,7 +4015,11 @@ fn run_bounded_command(command: &mut std::process::Command) -> io::Result<()> {
 }
 
 #[cfg(test)]
-fn run_ditto_child_and_interrupt(command: &mut std::process::Command) -> io::Result<()> {
+#[allow(clippy::zombie_processes)] // The abandon mode deliberately drops the Child handle.
+fn run_ditto_child_with_fault(
+    command: &mut std::process::Command,
+    abandon: bool,
+) -> io::Result<()> {
     use std::process::Stdio;
 
     let (destination, expected_payload_files) = test_support::ditto_watch_destination()
@@ -4000,6 +4061,19 @@ fn run_ditto_child_and_interrupt(command: &mut std::process::Command) -> io::Res
                 .any(|entry| entry.file_name().to_string_lossy().starts_with("Contents"));
         }
         if observed_copy {
+            if abandon {
+                let pid = child.id() as libc::pid_t;
+                if unsafe { libc::kill(pid, libc::SIGSTOP) } != 0 {
+                    let error = io::Error::last_os_error();
+                    let _ = terminate_child_group(&mut child, &identity);
+                    return Err(error);
+                }
+                test_support::record_abandoned_ditto_pid(pid);
+                // Keep the real production-launched copier alive and stopped
+                // after this call returns. Recovery must discover and fence it.
+                drop(child);
+                return Err(io::Error::other("injected abandonment of real ditto child"));
+            }
             terminate_child_group(&mut child, &identity)?;
             return Err(io::Error::other("injected termination of real ditto child"));
         }
@@ -5703,7 +5777,13 @@ impl MacChannelOps {
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-        copy_bundle_to_registered_root(&self.work, &self.tx_id, name, source)
+        copy_bundle_to_registered_root(
+            &self.work,
+            &self.tx_id,
+            name,
+            source,
+            CopySourceValidation::PrivateRoot,
+        )
     }
 
     fn copy_bundle_into_registered_root(
@@ -5712,11 +5792,7 @@ impl MacChannelOps {
         destination: &Path,
         expected_root: FileIdentity,
     ) -> io::Result<()> {
-        let destination_dir = open_private_root(destination)?;
-        if identity(&destination_dir)? != expected_root {
-            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
-        }
-        copy_bundle_descriptor_bound(source, destination, &destination_dir, expected_root)
+        copy_private_bundle_into_registered_root(source, destination, expected_root)
     }
 }
 
@@ -7033,6 +7109,42 @@ mod test_support {
         static ROOT_AFTER_RENAME_HOOK: RefCell<Option<Box<dyn FnOnce() + Send>>> = const { RefCell::new(None) };
         static ROOT_RENAME_MISMATCH_SEEN: Cell<bool> = const { Cell::new(false) };
         static DITTO_WATCH_DESTINATION: RefCell<Option<(PathBuf, usize)>> = const { RefCell::new(None) };
+        static COPY_ROOT_MARKER_CRASH: Cell<Option<&'static str>> = const { Cell::new(None) };
+        static ABANDONED_DITTO_PID: Cell<Option<libc::pid_t>> = const { Cell::new(None) };
+    }
+
+    pub(super) struct CopyRootMarkerCrashGuard;
+
+    impl CopyRootMarkerCrashGuard {
+        pub(super) fn set(destination_name: &'static str) -> Self {
+            COPY_ROOT_MARKER_CRASH.with(|slot| slot.set(Some(destination_name)));
+            Self
+        }
+    }
+
+    impl Drop for CopyRootMarkerCrashGuard {
+        fn drop(&mut self) {
+            COPY_ROOT_MARKER_CRASH.with(|slot| slot.set(None));
+        }
+    }
+
+    pub(super) fn take_copy_root_marker_crash(destination_name: &str) -> bool {
+        COPY_ROOT_MARKER_CRASH.with(|slot| {
+            if slot.get() == Some(destination_name) {
+                slot.set(None);
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    pub(super) fn record_abandoned_ditto_pid(pid: libc::pid_t) {
+        ABANDONED_DITTO_PID.with(|slot| slot.set(Some(pid)));
+    }
+
+    pub(super) fn take_abandoned_ditto_pid() -> Option<libc::pid_t> {
+        ABANDONED_DITTO_PID.with(|slot| slot.take())
     }
 
     pub(super) struct DittoWatchDestination(Option<(PathBuf, usize)>);
@@ -7197,6 +7309,9 @@ mod test_support {
         /// Starts the real ditto executable and kills the child after output
         /// appears in its descriptor-bound destination directory.
         InterruptDittoChild,
+        /// Starts production ditto and leaves it stopped with partial output,
+        /// simulating a copier abandoned by a process that lost its handle.
+        AbandonDittoChild,
     }
 
     struct Scripted {
@@ -8924,6 +9039,7 @@ mod integration_tests {
 
     #[test]
     fn scoped_recovery_rejects_unregistered_restore_root_and_resumes_real_partial_ditto() {
+        let _native = test_support::serialize_native_tools();
         // B: the directory exists but the ledger marker was not committed.
         let fx = Fixture::new();
         fx.crashed_helper(4);
@@ -8975,13 +9091,14 @@ mod integration_tests {
             before_journal
         );
 
-        // D: fault inside the ditto boundary leaves an actual partial file
-        // below a root whose stable identity is already in artifacts.ledger.
+        // D/M-1: the real production-launched ditto is deliberately abandoned
+        // after partial output; recovery must fence it, clear its root, recopy,
+        // verify, and complete rollback.
         let mut fx = Fixture::new();
         add_interruption_payload(&fx.target);
         fx.original_digest = digest(&fx.target);
         fx.crashed_helper(4);
-        let guard = script_fault("ditto", 0, FaultMode::InterruptDittoChild, false);
+        let guard = script_fault("ditto", 0, FaultMode::AbandonDittoChild, false);
         let rolling = fx.journal();
         let work = open_private_root(&fx.tx_dir()).unwrap();
         let record = read_recovery_identity(&work, &rolling).unwrap();
@@ -9004,13 +9121,14 @@ mod integration_tests {
             |engine| engine.recover_on_start(false),
         );
         drop(guard);
+        let mut abandoned = AbandonedCopierGuard(test_support::take_abandoned_ditto_pid());
         assert!(
             matches!(interrupted, Err(TxError::Crashed)),
             "partial ditto interruption: {interrupted:?}"
         );
         assert_eq!(
             restore_errors.borrow().as_slice(),
-            &["Backup(\"injected termination of real ditto child\")".to_owned()]
+            &["Backup(\"injected abandonment of real ditto child\")".to_owned()]
         );
         let rolling = fx.journal();
         assert_eq!(rolling.phase, JournalPhase::RollingBack);
@@ -9019,6 +9137,21 @@ mod integration_tests {
         let restore_dir =
             open_dir_at(work.as_raw_fd(), &c_name(RESTORE_BUNDLE_NAME).unwrap()).unwrap();
         let restore_id = identity(&restore_dir).unwrap();
+        let root_path = fd_path(&restore_dir).unwrap();
+        // T2 mutation: replacing the real child interruption with a synthetic
+        // error must fail because there is no real partial payload/process.
+        let orphan = scan_registered_root_processes(restore_id, &root_path)
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("abandoned production ditto must still use the registered root");
+        let orphan_pid = orphan.pid;
+        assert_eq!(abandoned.0, Some(orphan_pid));
+        let cleanup_sentinel = fx
+            .tx_dir()
+            .join(RESTORE_BUNDLE_NAME)
+            .join("Contents/Resources/aum-m1-cleanup-sentinel");
+        std::fs::write(&cleanup_sentinel, b"must be removed before recopy").unwrap();
         let partial_items = std::fs::read_dir(
             fx.tx_dir()
                 .join(RESTORE_BUNDLE_NAME)
@@ -9068,6 +9201,22 @@ mod integration_tests {
             Outcome::RolledBack
         );
         assert_eq!(fx.journal().phase, JournalPhase::RolledBack);
+        assert!(
+            !cleanup_sentinel.exists(),
+            "partial root was not cleared before recopy"
+        );
+        assert!(
+            scan_registered_root_processes(restore_id, &root_path)
+                .unwrap()
+                .is_empty(),
+            "recovery did not fence the abandoned production ditto"
+        );
+        let orphan_status = abandoned.reap();
+        assert!(libc::WIFSIGNALED(orphan_status));
+        assert!(matches!(
+            libc::WTERMSIG(orphan_status),
+            libc::SIGTERM | libc::SIGKILL
+        ));
         fx.assert_original("resume after partial ditto");
         let target_id = identity(&open_directory_no_follow(&fx.target).unwrap()).unwrap();
         let restore_id = identity(
@@ -9124,6 +9273,38 @@ mod integration_tests {
         }
     }
 
+    struct KillAndReapOnDrop(std::process::Child);
+
+    impl Drop for KillAndReapOnDrop {
+        fn drop(&mut self) {
+            if !matches!(self.0.try_wait(), Ok(Some(_))) {
+                let _ = self.0.kill();
+            }
+            let _ = self.0.wait();
+        }
+    }
+
+    struct AbandonedCopierGuard(Option<libc::pid_t>);
+
+    impl AbandonedCopierGuard {
+        fn reap(&mut self) -> libc::c_int {
+            let pid = self.0.take().expect("copier guard already disarmed");
+            let mut status = 0;
+            assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+            status
+        }
+    }
+
+    impl Drop for AbandonedCopierGuard {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0.take() {
+                unsafe { libc::kill(-pid, libc::SIGKILL) };
+                let mut status = 0;
+                unsafe { libc::waitpid(pid, &mut status, 0) };
+            }
+        }
+    }
+
     fn test_ditto_source(path: &Path) {
         std::fs::create_dir_all(path.join("Contents/Resources")).unwrap();
         for index in 0..96 {
@@ -9144,8 +9325,8 @@ mod integration_tests {
             .args(["--rsrc", "--extattr", "--acl", "--qtn"])
             .arg(source)
             .arg(".");
-        // Mutation: removing this descriptor-bound chdir means the process
-        // scanner won't attribute the writer to the registered root.
+        // D1(a) mutation: removing this descriptor-bound chdir means the
+        // process scanner will not attribute this writer to the registered root.
         unsafe {
             command.pre_exec(move || {
                 if libc::fchdir(destination_fd) == 0 {
@@ -9199,8 +9380,8 @@ mod integration_tests {
                 .unwrap()
                 .is_empty()
         );
-        // The parent test process adopts/reaps this helper-less child after the
-        // fence sends its process group signals.
+        // The test remains the process parent after dropping the Child handle;
+        // waitpid reaps it after the fence signals its isolated process group.
         let mut status = 0;
         assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
     }
@@ -9242,6 +9423,7 @@ mod integration_tests {
     #[test]
     fn d1_fence_preserves_unrelated_process_and_refuses_other_writer() {
         use std::os::unix::process::CommandExt;
+        let _native = test_support::serialize_native_tools();
         let temp = canonical_tempdir();
         let root_path = temp.path().join("registered.app");
         std::fs::create_dir(&root_path).unwrap();
@@ -9250,9 +9432,16 @@ mod integration_tests {
         let root_id = identity(&root).unwrap();
         let mut unrelated =
             spawn_isolated_child(std::process::Command::new("/bin/sleep").arg("60")).unwrap();
-        fence_orphan_copiers(&root, root_id).unwrap();
-        assert!(unsafe { libc::kill(unrelated.0.id() as libc::pid_t, 0) } == 0);
-        terminate_child_group(&mut unrelated.0, &unrelated.1).unwrap();
+        let unrelated_pid = unrelated.0.id() as libc::pid_t;
+        let unrelated_fence = fence_orphan_copiers(&root, root_id);
+        let unrelated_alive = unsafe { libc::kill(unrelated_pid, 0) } == 0;
+        let unrelated_reaped = terminate_child_group(&mut unrelated.0, &unrelated.1).is_ok();
+        assert!(unrelated_fence.is_ok());
+        assert!(unrelated_alive, "fence signaled an unrelated process");
+        assert!(
+            unrelated_reaped,
+            "test cleanup failed to reap unrelated process"
+        );
 
         let nested = root_path.join("nested");
         std::fs::create_dir(&nested).unwrap();
@@ -9269,13 +9458,29 @@ mod integration_tests {
                 }
             });
         }
-        let mut writer = writer.spawn().unwrap();
+        let writer = KillAndReapOnDrop(writer.spawn().unwrap());
         let refused = clear_registered_root(&root, root_id);
-        assert!(refused.is_err());
-        assert!(unsafe { libc::kill(writer.id() as libc::pid_t, 0) } == 0);
-        writer.kill().unwrap();
-        writer.wait().unwrap();
+        let writer_alive = unsafe { libc::kill(writer.0.id() as libc::pid_t, 0) } == 0;
+        let refusal_reason = refused.unwrap_err().to_string();
+        assert!(
+            writer_alive,
+            "refusal unexpectedly signaled the unrelated writer"
+        );
+        // D1(c) mutation: accepting this non-ditto writer or changing the
+        // fail-closed reason must make this exact diagnostic assertion fail.
+        assert_eq!(
+            refusal_reason,
+            "orphan copier fence failed: unrelated same-user process has the registered root as cwd"
+        );
         assert!(root_path.join("nested").is_dir());
+    }
+
+    #[test]
+    fn l3_vnode_device_comparison_uses_u32_on_both_values() {
+        let vnode_device = 0x42u64;
+        let root_device = 0x1_0000_0042u64;
+        assert!(vnode_device_matches_root(vnode_device, root_device));
+        assert!(!vnode_device_matches_root(0x43u64, root_device));
     }
 
     #[test]
@@ -9293,7 +9498,16 @@ mod integration_tests {
         std::os::unix::fs::symlink(&outside, tx_path.join("stage.app")).unwrap();
         // Mutation: replacing exclusive mkdir with the permissive helper would
         // adopt this planted directory and the assertion below would fail.
-        assert!(copy_bundle_to_registered_root(&tx, &tx_id, "stage.app", &source).is_err());
+        assert!(
+            copy_bundle_to_registered_root(
+                &tx,
+                &tx_id,
+                "stage.app",
+                &source,
+                CopySourceValidation::MountedDirectory,
+            )
+            .is_err()
+        );
         assert_eq!(
             std::fs::read(outside.join("sentinel")).unwrap(),
             b"unchanged"
@@ -9304,14 +9518,30 @@ mod integration_tests {
             std::fs::Permissions::from_mode(0o700),
         )
         .unwrap();
-        assert!(copy_bundle_to_registered_root(&tx, &tx_id, "backup.app", &source).is_err());
+        assert!(
+            copy_bundle_to_registered_root(
+                &tx,
+                &tx_id,
+                "backup.app",
+                &source,
+                CopySourceValidation::PrivateRoot,
+            )
+            .is_err()
+        );
         assert!(
             std::fs::read_dir(tx_path.join("backup.app"))
                 .unwrap()
                 .next()
                 .is_none()
         );
-        copy_bundle_to_registered_root(&tx, &tx_id, "backup-ok.app", &source).unwrap();
+        copy_bundle_to_registered_root(
+            &tx,
+            &tx_id,
+            "backup-ok.app",
+            &source,
+            CopySourceValidation::PrivateRoot,
+        )
+        .unwrap();
         assert_eq!(
             std::fs::read(tx_path.join("backup-ok.app/payload")).unwrap(),
             b"same bytes"
@@ -9332,8 +9562,13 @@ mod integration_tests {
         }
         let partial_destination = tx_path.join("partial.app");
         let guard = script_fault("ditto", 0, FaultMode::InterruptDittoChild, false);
-        let interrupted =
-            copy_bundle_to_registered_root(&tx, &tx_id, "partial.app", &partial_source);
+        let interrupted = copy_bundle_to_registered_root(
+            &tx,
+            &tx_id,
+            "partial.app",
+            &partial_source,
+            CopySourceValidation::PrivateRoot,
+        );
         drop(guard);
         assert!(interrupted.is_err());
         let partial_entry = ledger_read_bound(&tx, &tx_id)
@@ -9349,12 +9584,105 @@ mod integration_tests {
                 .iter()
                 .any(|variant| variant.root_owned)
         );
+        // D3(b) mutation: omitting the pre-copy marker leaves this interrupted
+        // root absent from the ledger, so this lookup and cleanup must fail.
         assert!(remove_recorded_entry(&tx, &tx_id, "partial.app", &partial_entry).unwrap());
         assert!(!partial_destination.exists());
     }
 
     #[test]
+    fn d3_stage_and_backup_mkdir_crashes_leave_unmarked_roots_unadopted() {
+        let _native = test_support::serialize_native_tools();
+        let (_temp, parent, tx, tx_id) = lightweight_transaction();
+        let source = parent.join("source.app");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(source.join("payload"), b"source").unwrap();
+
+        for (name, source_validation) in [
+            ("stage-crash.app", CopySourceValidation::MountedDirectory),
+            ("backup-crash.app", CopySourceValidation::PrivateRoot),
+        ] {
+            let crash = test_support::CopyRootMarkerCrashGuard::set(name);
+            let interrupted =
+                copy_bundle_to_registered_root(&tx, &tx_id, name, &source, source_validation);
+            drop(crash);
+            assert_eq!(
+                interrupted.unwrap_err().to_string(),
+                "injected crash after destination mkdirat before root_owned marker"
+            );
+
+            let root_path = parent.join(format!(".aum-{TX}")).join(name);
+            let root = open_private_root(&root_path).unwrap();
+            let root_id = identity(&root).unwrap();
+            let ledger = ledger_read_bound(&tx, &tx_id).unwrap().unwrap();
+            assert!(!ledger.entries.iter().any(|entry| {
+                entry.name == name
+                    && entry
+                        .variants
+                        .iter()
+                        .any(|variant| variant.root == root_id && variant.root_owned)
+            }));
+            assert!(std::fs::read_dir(&root_path).unwrap().next().is_none());
+
+            // Mutation: moving root_owned registration before the crash seam
+            // adopts this root; removing mkdirat exclusivity reuses it on retry.
+            let retry =
+                copy_bundle_to_registered_root(&tx, &tx_id, name, &source, source_validation);
+            assert_eq!(retry.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+            assert!(std::fs::read_dir(&root_path).unwrap().next().is_none());
+        }
+    }
+
+    #[test]
+    fn backup_and_restore_copy_sources_require_private_root_validation() {
+        let _native = test_support::serialize_native_tools();
+        let (_temp, parent, tx, tx_id) = lightweight_transaction();
+        let source = parent.join("writable-source.app");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::fs::write(source.join("payload"), b"must not be copied").unwrap();
+
+        // Backup path: reject before creating or registering its destination.
+        let backup = copy_bundle_to_registered_root(
+            &tx,
+            &tx_id,
+            "invalid-backup.app",
+            &source,
+            CopySourceValidation::PrivateRoot,
+        )
+        .unwrap_err();
+        assert_eq!(backup.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            !parent
+                .join(format!(".aum-{TX}"))
+                .join("invalid-backup.app")
+                .exists()
+        );
+
+        // Restore path: the pre-registered destination remains unchanged when
+        // the backup source violates open_private_root's owner/mode rule.
+        let destination_path = parent.join(format!(".aum-{TX}/restore.app"));
+        std::fs::create_dir(&destination_path).unwrap();
+        std::fs::set_permissions(&destination_path, std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        let destination = open_private_root(&destination_path).unwrap();
+        let destination_id = identity(&destination).unwrap();
+        let restore =
+            copy_private_bundle_into_registered_root(&source, &destination_path, destination_id)
+                .unwrap_err();
+        assert_eq!(restore.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            std::fs::read_dir(&destination_path)
+                .unwrap()
+                .next()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn d4_descriptor_copy_preserves_root_mode_and_extended_attributes() {
+        let _native = test_support::serialize_native_tools();
         let (_temp, parent, tx, tx_id) = lightweight_transaction();
         let source = parent.join("metadata-source.app");
         std::fs::create_dir(&source).unwrap();
@@ -9396,7 +9724,14 @@ mod integration_tests {
             acl_status.success(),
             "could not set test ACL on APFS fixture"
         );
-        copy_bundle_to_registered_root(&tx, &tx_id, "metadata-copy.app", &source).unwrap();
+        copy_bundle_to_registered_root(
+            &tx,
+            &tx_id,
+            "metadata-copy.app",
+            &source,
+            CopySourceValidation::MountedDirectory,
+        )
+        .unwrap();
         let destination = parent.join(format!(".aum-{TX}/metadata-copy.app"));
         assert_eq!(
             bundle_digest(&destination).unwrap(),
@@ -9406,6 +9741,38 @@ mod integration_tests {
             std::fs::metadata(&destination).unwrap().mode() & 0o777,
             0o750
         );
+        let destination_root = open_directory_no_follow(&destination).unwrap();
+        let mut copied_xattr = vec![0u8; value.len()];
+        let copied_size = unsafe {
+            libc::fgetxattr(
+                destination_root.as_raw_fd(),
+                attribute.as_ptr(),
+                copied_xattr.as_mut_ptr().cast(),
+                copied_xattr.len(),
+                0,
+                0,
+            )
+        };
+        // D4 mutation: dropping COPYFILE_METADATA loses this root xattr and
+        // the ACL/mode checks below, so this native regression must fail.
+        assert_eq!(copied_size, value.len() as isize);
+        assert_eq!(copied_xattr, value);
+        let acl_entries = |path: &Path| {
+            let output = std::process::Command::new("/bin/ls")
+                .args(["-lde"])
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .skip(1)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert!(!acl_entries(&source).is_empty());
+        assert_eq!(acl_entries(&destination), acl_entries(&source));
     }
 
     fn age_test_file(path: &Path) {
