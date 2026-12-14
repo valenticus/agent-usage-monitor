@@ -9222,6 +9222,17 @@ mod integration_tests {
             let record = read_recovery_identity(&work, &rolling_back).unwrap();
             let target_before_resume =
                 identity(&open_directory_no_follow(&fx.target).unwrap()).unwrap();
+            assert!(
+                fx.backup().exists(),
+                "restore fault {point}: backup vanished before resume; phase={:?}, backup={:?}, tx entries={:?}",
+                rolling_back.phase,
+                rolling_back.backup,
+                std::fs::read_dir(fx.tx_dir())
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.file_name())
+                    .collect::<Vec<_>>(),
+            );
             let backup_before_resume =
                 identity(&open_directory_no_follow(&fx.backup()).unwrap()).unwrap();
             let backup_digest_before_resume = bundle_digest(&fx.backup()).unwrap();
