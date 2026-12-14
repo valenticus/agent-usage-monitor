@@ -8996,9 +8996,10 @@ mod integration_tests {
         // terminal cleanup under a newly reconstructed scoped context.
         let failed = fx.journal();
         let terminal = MacChannelOps::for_recovery_scoped(&failed, &fx.tx_dir()).unwrap();
-        let terminal_outcome = fx.run(Box::new(terminal), Faults::none(), NOW + 3, |engine| {
-            engine.recover_on_start(false)
-        });
+        let terminal_outcome =
+            fx.run_recovery(Box::new(terminal), Faults::none(), NOW + 3, |engine| {
+                engine.recover_on_start(false)
+            });
         assert_eq!(terminal_outcome.unwrap(), Outcome::Nothing);
         let terminal = MacChannelOps::for_recovery_scoped(&failed, &fx.tx_dir()).unwrap();
         assert_eq!(
@@ -11960,7 +11961,7 @@ mod integration_tests {
         let first =
             MacChannelOps::for_recovery(&journal, fx.identity.clone(), fx.authorizer()).unwrap();
         assert_eq!(
-            fx.run(Box::new(first), Faults::none(), NOW + 40, |engine| {
+            fx.run_recovery(Box::new(first), Faults::none(), NOW + 40, |engine| {
                 engine.recover_on_start(false)
             })
             .unwrap(),
@@ -11977,7 +11978,7 @@ mod integration_tests {
         let retry =
             MacChannelOps::for_recovery(&journal, fx.identity.clone(), fx.authorizer()).unwrap();
         assert_eq!(
-            fx.run(Box::new(retry), Faults::none(), NOW + 41, |engine| {
+            fx.run_recovery(Box::new(retry), Faults::none(), NOW + 41, |engine| {
                 engine.recover_on_start(false)
             })
             .unwrap(),
