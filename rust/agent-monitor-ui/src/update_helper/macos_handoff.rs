@@ -208,14 +208,26 @@ pub fn processes_executing_from(bundle: &Path, ignore: &[i32]) -> io::Result<Vec
         if ignore.contains(&pid) {
             continue;
         }
-        let Some(identity) = look_at(pid, |pid| match inspect_process(pid)? {
-            ProcessState::Running(identity) => Ok(Some(identity)),
-            ProcessState::Zombie | ProcessState::Gone => Ok(None),
+        // PID enumeration, process identity and executable lookup are separate
+        // kernel calls. A process can exit (or its PID can be reused) between
+        // any two of them. Bind the path to the same start-time identity on
+        // both sides of proc_pidpath; transient churn is retried by `look_at`,
+        // while a still-live process that cannot be inspected remains an error.
+        let Some((identity, path)) = look_at(pid, |pid| {
+            let identity = match inspect_process(pid)? {
+                ProcessState::Running(identity) => identity,
+                ProcessState::Zombie | ProcessState::Gone => return Ok(None),
+            };
+            let Some(path) = executable_path(pid)? else {
+                return Ok(None);
+            };
+            match inspect_process(pid)? {
+                ProcessState::Running(after) if after == identity => Ok(Some((identity, path))),
+                ProcessState::Gone | ProcessState::Zombie => Ok(None),
+                ProcessState::Running(_) => Err(io::Error::from(io::ErrorKind::Interrupted)),
+            }
         })?
         else {
-            continue;
-        };
-        let Some(Some(path)) = look_at(pid, |pid| executable_path(pid).map(Some))? else {
             continue;
         };
         if path.starts_with(bundle) {
