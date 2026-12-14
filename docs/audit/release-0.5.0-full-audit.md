@@ -606,6 +606,10 @@ CI on baseline `28400c434f6153bf7301f70a1e9ed6752c8b9100` passed: Rust CI runs [
 
 Homebrew ARM64 remains a mandatory acceptance gate; the run was cancelled four times by GitHub runner capacity ("job was not acquired by Runner of type hosted"), without executing a step.
 
+### F2-F4 targeted acceptance remediation (2026-12-14, after verdict FAIL)
+
+Three blocking questions answered in `docs/state/feat-v0.5.0-updater.md` ("F2-F4 targeted acceptance remediation"): (1) F-3: entry-point ownership table; no unprotected wired path; the open items are wiring that does not exist yet (helper entry, start-up gate, launch, terminal cleanup) and the F-4 typed-gate part, which stay gates before F6; (2) M3: the existing 80-decision test already uses an independent oracle table, kept as is, plan wording aligned; (3) ME: new regression test `homebrew_taking_over_immediately_before_run_install_blocks_the_install_step`, ME now killed. F-2..F-9 remain open with their gates. No head commit has a recorded green four-job Rust CI yet.
+
 ## 17. Implementation sequence
 
 | Step | Content | Gate to leave the step |
