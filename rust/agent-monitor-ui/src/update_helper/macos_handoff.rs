@@ -1868,8 +1868,8 @@ mod tests {
             Duration::from_secs(1),
         );
         assert!(
-            matches!(result, Err(TxError::WrongPhase(JournalPhase::Failed))),
-            "unexpected helper result after terminal journal: {result:?}"
+            matches!(&result, Err(TxError::Backup(message)) if message == "StaleTransaction"),
+            "a helper without a live handoff record must refuse: {result:?}"
         );
         assert_eq!(counters.installs.load(Ordering::SeqCst), 0);
         assert_eq!(lab.journal_bytes(), ended);

@@ -8126,7 +8126,13 @@ mod integration_tests {
     /// Shares one `MacChannelOps` between the prepare, hand-over and helper
     /// engines of a single (simulated) process, like the F9.6-F adapter will.
     #[derive(Clone)]
-    struct SharedOps(Rc<RefCell<MacChannelOps>>);
+    struct SharedOps(Rc<RefCell<MacChannelOps>>, bool);
+
+    impl SharedOps {
+        fn with_terminal_cleanup(self) -> Self {
+            Self(self.0, true)
+        }
+    }
 
     impl ChannelOps for SharedOps {
         fn app_present(&self) -> bool {
@@ -8145,6 +8151,9 @@ mod integration_tests {
             self.0.borrow().remove_backup_checked(journal)
         }
         fn cleanup_finished(&self, journal: &Journal) -> Result<(), TxError> {
+            if !self.1 {
+                return Ok(());
+            }
             self.0
                 .borrow()
                 .cleanup_finished(journal)
@@ -8620,7 +8629,7 @@ mod integration_tests {
                 self.identity.clone(),
                 self.authorizer(),
             )?;
-            Ok(SharedOps(Rc::new(RefCell::new(ops))))
+            Ok(SharedOps(Rc::new(RefCell::new(ops)), false))
         }
 
         fn stage_with_production_authorizer(&self) -> SharedOps {
@@ -8638,7 +8647,7 @@ mod integration_tests {
                 self.authorizer_base(),
             )
             .unwrap();
-            SharedOps(Rc::new(RefCell::new(ops)))
+            SharedOps(Rc::new(RefCell::new(ops)), false)
         }
 
         fn stage(&self) -> SharedOps {
@@ -8711,10 +8720,13 @@ mod integration_tests {
 
         fn trusted_recovery_ops(&self) -> SharedOps {
             let journal = self.journal();
-            SharedOps(Rc::new(RefCell::new(
-                MacChannelOps::for_recovery(&journal, self.identity.clone(), self.authorizer())
-                    .expect("recovery operations"),
-            )))
+            SharedOps(
+                Rc::new(RefCell::new(
+                    MacChannelOps::for_recovery(&journal, self.identity.clone(), self.authorizer())
+                        .expect("recovery operations"),
+                )),
+                false,
+            )
         }
 
         fn recover(&self, faults: Faults, now: i64) -> Result<Outcome, TxError> {
@@ -12330,7 +12342,7 @@ mod integration_tests {
     #[test]
     fn native_ops_install_through_the_engine_and_report_healthy() {
         let fx = Fixture::new();
-        let ops = fx.waiting_for_exit();
+        let ops = fx.waiting_for_exit().with_terminal_cleanup();
         assert_eq!(digest(&fx.target), fx.original_digest);
         // The verified backup, its digest and the swap state exist and match.
         assert_eq!(digest(&fx.backup()), fx.original_digest);
@@ -12342,21 +12354,18 @@ mod integration_tests {
         assert!(matches!(outcome, Ok(Outcome::Healthy)), "{outcome:?}");
         fx.assert_new_installed("after the install");
         assert_eq!(fx.journal().phase, JournalPhase::Healthy);
-        // The old bundle stays in the exchanged slot; only the backup copy is
-        // removed once the new version reported health.
-        assert_eq!(marker(&fx.slot()), "old");
+        // F6 terminal cleanup runs through the already validated ChannelOps
+        // context while the Engine still owns the gate.
         assert!(!fx.backup().exists());
+        assert!(!fx.tx_dir().exists());
         assert!(matches!(
             fx.recover(Faults::none(), NOW + 50),
             Ok(Outcome::Nothing)
         ));
-
-        // M4: once terminal, the transaction directory (old bundle slot, DMG
-        // copy, mountpoint, state files) is removed and the install is intact.
         let journal = fx.journal();
         assert!(matches!(
             ops.0.borrow().cleanup_finished(&journal),
-            Ok(CleanupOutcome::Removed)
+            Ok(CleanupOutcome::NotPresent)
         ));
         assert!(!fx.tx_dir().exists());
         assert_eq!(names(&fx.apps), ["Agent Usage Monitor.app"]);
