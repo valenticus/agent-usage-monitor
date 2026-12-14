@@ -245,7 +245,13 @@ impl EngineRuntime for UpdateArea {
         }
     }
 
-    fn cleanup_terminal(&self, journal: &Journal) {
+    fn cleanup_terminal(&self, journal: &Journal, gate: &super::engine::OwnedGate<'_>) {
+        if gate.belongs_to(self) && self.single_gate() {
+            super::staging::cleanup_transaction(self.root(), journal);
+        }
+    }
+
+    fn cleanup_terminal_after_release(&self, journal: &Journal) {
         super::staging::cleanup_transaction(self.root(), journal);
     }
 }

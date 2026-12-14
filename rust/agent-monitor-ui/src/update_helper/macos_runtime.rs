@@ -31,7 +31,7 @@ use crate::macos_recovery::{
 };
 use crate::shared_update_engine::{
     Authorizer, ChannelOps, EngineRuntime, Faults, OwnedGate, RuntimeError, RuntimeLock,
-    SetupRequest, TxError,
+    SetupRequest, TxError, acquire_gate,
 };
 use crate::update_service::{Failure, OfferInfo, SignedBundle, StagingPolicy};
 
@@ -436,6 +436,27 @@ impl MacUpdateRuntime {
     }
 }
 
+/// Reports health from the relaunched app and retries while the independent
+/// helper still owns the single flock gate. The Engine remains the only code
+/// that accepts health or advances the journal.
+pub fn report_health_after_start(update_dir: &Path, version: &str) {
+    use crate::shared_update_engine::{HealthReportResult, report_health_result_in};
+
+    let Ok(runtime) = MacUpdateRuntime::open(update_dir) else {
+        return;
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match report_health_result_in(&runtime, version) {
+            Ok(HealthReportResult::Recorded) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(200));
+            }
+            Ok(HealthReportResult::Finalized | HealthReportResult::Deferred) | Err(_) => return,
+            Ok(HealthReportResult::Recorded) => return,
+        }
+    }
+}
+
 fn read_file_at(directory: &File, name: &str, max_bytes: u64) -> io::Result<Option<Vec<u8>>> {
     let name = c_name(name)?;
     let fd = unsafe {
@@ -628,7 +649,48 @@ impl EngineRuntime for MacUpdateRuntime {
         }
     }
 
-    fn cleanup_terminal(&self, _journal: &Journal) {}
+    fn cleanup_terminal(
+        &self,
+        journal: &Journal,
+        gate: &crate::shared_update_engine::OwnedGate<'_>,
+    ) {
+        if !gate.belongs_to(self) || !journal.phase.is_terminal() {
+            return;
+        }
+        let bundle = std::env::current_exe()
+            .ok()
+            .and_then(|executable| std::fs::canonicalize(executable).ok())
+            .and_then(|executable| {
+                executable
+                    .ancestors()
+                    .find(|path| {
+                        path.extension().is_some_and(|ext| ext == "app")
+                            && path.join("Contents").is_dir()
+                    })
+                    .map(Path::to_path_buf)
+            });
+        let Some(bundle) = bundle else { return };
+        let Some(parent) = bundle.parent() else {
+            return;
+        };
+        let transaction_dir = parent.join(format!(".aum-{}", journal.tx_id.as_str()));
+        match std::fs::symlink_metadata(&transaction_dir) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                let Ok(operations) = MacChannelOps::for_recovery_scoped(journal, &transaction_dir)
+                else {
+                    return;
+                };
+                if operations.cleanup_finished(journal).is_err() {
+                    return;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            _ => return,
+        }
+        self.remove_private_file(&format!("health-{}.json", journal.tx_id.as_str()));
+        self.remove_private_file(&format!("handoff-app-{}.json", journal.tx_id.as_str()));
+        self.remove_private_file(&format!("handoff-ready-{}.json", journal.tx_id.as_str()));
+    }
 }
 
 /// F9.3/Core staging seam for macOS DMGs. It records the shared journal and
@@ -640,9 +702,6 @@ pub struct MacDmgStaging {
     channel: Channel,
     current: Mutex<Option<Journal>>,
     package: Mutex<Option<VerifiedDmgMetadata>>,
-    /// The previous terminal transaction whose directory still has to be
-    /// cleaned (retried until it succeeds or the process ends).
-    finished: Mutex<Option<Journal>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -670,7 +729,6 @@ impl MacDmgStaging {
             channel,
             current: Mutex::new(None),
             package: Mutex::new(None),
-            finished: Mutex::new(None),
         })
     }
 
@@ -711,7 +769,6 @@ impl MacDmgStaging {
         let dmg_path = self
             .staged_path()
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-        self.clean_previous_transaction(Path::new(identity.canonical_bundle_path()));
         let prepared = MacOps::stage_verified_dmg(
             &metadata,
             &dmg_path,
@@ -719,20 +776,6 @@ impl MacDmgStaging {
             &identity,
         )?;
         MacChannelOps::from_prepared(prepared, journal.from_version, identity, authorization)
-    }
-
-    /// Best-effort, retried on every later call until it succeeds: a cleanup
-    /// failure never blocks the next update.
-    fn clean_previous_transaction(&self, target_bundle: &Path) {
-        let Ok(mut finished) = self.finished.lock() else {
-            return;
-        };
-        let Some(previous) = finished.as_ref() else {
-            return;
-        };
-        if cleanup_finished_transaction(target_bundle, previous).is_ok() {
-            *finished = None;
-        }
     }
 
     fn current_journal(&self) -> Option<Journal> {
@@ -752,9 +795,7 @@ impl MacDmgStaging {
 
 impl StagingPolicy for MacDmgStaging {
     fn begin(&self, offer: &OfferInfo, installed: &str) -> Result<TxName, Failure> {
-        let _lock = self
-            .runtime
-            .lock_gate(Duration::from_secs(3))
+        let _lock = acquire_gate(self.runtime.as_ref(), Duration::from_secs(3))
             .map_err(|_| Failure::Busy)?;
         let previous = self.runtime.read_journal().map_err(|_| Failure::Storage)?;
         let journal = Journal::begin(
@@ -774,11 +815,6 @@ impl StagingPolicy for MacDmgStaging {
             .map_err(|_| Failure::Storage)?;
         if let Some(previous) = previous.filter(|journal| journal.phase.is_terminal()) {
             self.cleanup_staged(&previous);
-            // Its transaction directory lives next to the installed bundle,
-            // which only `channel_ops` knows; it is cleaned there.
-            if let Ok(mut finished) = self.finished.lock() {
-                *finished = Some(previous);
-            }
         }
         self.runtime
             .write_journal(&journal)
@@ -852,9 +888,7 @@ impl StagingPolicy for MacDmgStaging {
             )
             .map_err(|_| Failure::Storage)?;
         }
-        let _lock = self
-            .runtime
-            .lock_gate(Duration::from_secs(3))
+        let _lock = acquire_gate(self.runtime.as_ref(), Duration::from_secs(3))
             .map_err(|_| Failure::Busy)?;
         let Some(current) = self.runtime.read_journal().map_err(|_| Failure::Storage)? else {
             return Err(Failure::Storage);
@@ -879,7 +913,7 @@ impl StagingPolicy for MacDmgStaging {
         let Some(mut journal) = self.current.lock().ok().and_then(|mut slot| slot.take()) else {
             return;
         };
-        let Ok(_lock) = self.runtime.lock_gate(Duration::from_secs(3)) else {
+        let Ok(_lock) = acquire_gate(self.runtime.as_ref(), Duration::from_secs(3)) else {
             return;
         };
         let Ok(Some(current)) = self.runtime.read_journal() else {
@@ -14606,7 +14640,10 @@ mod gate_ownership_tests {
         // No helper: the application that is verifiably up ends the update.
         let lab = Lab::new(Start::Installed);
         let runtime = lab.runtime();
-        assert!(report_health_in(&runtime, NEW).unwrap());
+        assert_eq!(
+            crate::shared_update_engine::report_health_result_in(&runtime, NEW).unwrap(),
+            crate::shared_update_engine::HealthReportResult::Finalized
+        );
         assert_eq!(lab.phase(), JournalPhase::Healthy);
 
         // A live helper owns the gate: the report is recorded for it, the
@@ -14615,7 +14652,10 @@ mod gate_ownership_tests {
         let runtime = lab.runtime();
         let helper = Session::helper(&runtime).unwrap().expect("helper");
         let started = Instant::now();
-        assert!(report_health_in(&lab.runtime(), NEW).unwrap());
+        assert_eq!(
+            crate::shared_update_engine::report_health_result_in(&lab.runtime(), NEW).unwrap(),
+            crate::shared_update_engine::HealthReportResult::Recorded
+        );
         assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(lab.phase(), JournalPhase::Installed);
         assert!(
@@ -14625,5 +14665,9 @@ mod gate_ownership_tests {
                 .is_some()
         );
         drop(helper);
+        assert_eq!(
+            crate::shared_update_engine::report_health_result_in(&lab.runtime(), NEW).unwrap(),
+            crate::shared_update_engine::HealthReportResult::Finalized
+        );
     }
 }

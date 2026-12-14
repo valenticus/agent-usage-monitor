@@ -3484,6 +3484,18 @@ fn main() -> Result<(), slint::PlatformError> {
     slint::Timer::single_shot(Duration::from_secs(5), move || {
         update_helper::report_health_if_pending(qa_isolated)
     });
+    #[cfg(target_os = "macos")]
+    if !qa_isolated && packaged::is_confirmed_unpackaged() {
+        if let Some(root) = settings::settings_directory() {
+            let update_dir = root.join("update");
+            thread::spawn(move || {
+                macos_update_runtime::report_health_after_start(
+                    &update_dir,
+                    env!("CARGO_PKG_VERSION"),
+                );
+            });
+        }
+    }
 
     let result = slint::run_event_loop_until_quit();
     #[cfg(windows)]

@@ -207,7 +207,10 @@ pub trait EngineRuntime {
     fn read_private_file(&self, name: &str, max_bytes: u64) -> Result<Option<Vec<u8>>, String>;
     fn write_private_file(&self, name: &str, bytes: &[u8]) -> Result<(), String>;
     fn remove_private_file(&self, name: &str);
-    fn cleanup_terminal(&self, journal: &Journal);
+    fn cleanup_terminal(&self, journal: &Journal, gate: &OwnedGate<'_>);
+    /// Cleanup for multi-lock platforms that historically release ownership
+    /// before best-effort filesystem cleanup.
+    fn cleanup_terminal_after_release(&self, _journal: &Journal) {}
 }
 
 /// Typed proof that the caller owns the update gate (`update.lock`).
@@ -512,7 +515,20 @@ struct HealthReport {
 /// Called by the **new** application once it is up: records that this version
 /// of this transaction started. Does nothing unless the journal says
 /// `Installed` for exactly this version. Returns whether a report was written.
-pub fn report_health_in(area: &dyn EngineRuntime, running_version: &str) -> Result<bool, TxError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HealthReportResult {
+    /// The Engine validated and committed `Healthy` under the ownership gate.
+    Finalized,
+    /// A transaction-bound report was persisted for its live helper to consume.
+    Recorded,
+    /// No matching installed transaction currently accepts this report.
+    Deferred,
+}
+
+pub fn report_health_result_in(
+    area: &dyn EngineRuntime,
+    running_version: &str,
+) -> Result<HealthReportResult, TxError> {
     // On a single-gate platform a live helper holds the gate for its whole
     // life, so waiting for it would only burn the timeout: take it or leave it.
     let wait = if area.single_gate() {
@@ -528,10 +544,10 @@ pub fn report_health_in(area: &dyn EngineRuntime, running_version: &str) -> Resu
         Err(error) => return Err(error.into()),
     };
     let Some(journal) = read_journal_owned(area, &gate)? else {
-        return Ok(false);
+        return Ok(HealthReportResult::Deferred);
     };
     if journal.phase != JournalPhase::Installed || journal.to_version != running_version {
-        return Ok(false);
+        return Ok(HealthReportResult::Deferred);
     }
     let report = HealthReport {
         tx_id: journal.tx_id.as_str().to_string(),
@@ -547,12 +563,26 @@ pub fn report_health_in(area: &dyn EngineRuntime, running_version: &str) -> Resu
         let mut journal = journal;
         journal.advance(JournalPhase::Healthy, unix_now())?;
         write_journal_owned(area, &gate, &journal)?;
+        if area.single_gate() {
+            area.cleanup_terminal(&journal, &gate);
+        } else {
+            drop(gate);
+            area.cleanup_terminal_after_release(&journal);
+            return Ok(HealthReportResult::Finalized);
+        }
         drop(gate);
-        area.cleanup_terminal(&journal);
-        return Ok(true);
+        return Ok(HealthReportResult::Finalized);
     }
     drop(gate);
-    Ok(true)
+    Ok(HealthReportResult::Recorded)
+}
+
+/// Compatibility wrapper for platform adapters that only need to know whether
+/// a matching transaction accepted a report. Lifecycle owners should use the
+/// typed result so `Recorded` is never mistaken for final health acceptance.
+pub fn report_health_in(area: &dyn EngineRuntime, running_version: &str) -> Result<bool, TxError> {
+    report_health_result_in(area, running_version)
+        .map(|result| !matches!(result, HealthReportResult::Deferred))
 }
 
 /// Single-gate platforms only: the gate is owned by someone else (a live
@@ -562,12 +592,12 @@ pub fn report_health_in(area: &dyn EngineRuntime, running_version: &str) -> Resu
 fn report_health_to_owner(
     area: &dyn EngineRuntime,
     running_version: &str,
-) -> Result<bool, TxError> {
+) -> Result<HealthReportResult, TxError> {
     let Some(journal) = area.read_journal()? else {
-        return Ok(false);
+        return Ok(HealthReportResult::Deferred);
     };
     if journal.phase != JournalPhase::Installed || journal.to_version != running_version {
-        return Ok(false);
+        return Ok(HealthReportResult::Deferred);
     }
     let report = HealthReport {
         tx_id: journal.tx_id.as_str().to_string(),
@@ -576,7 +606,7 @@ fn report_health_to_owner(
     let bytes = serde_json::to_vec(&report).map_err(|_| TxError::Broken)?;
     area.write_private_file(&health_file(&journal.tx_id), &bytes)
         .map_err(TxError::Backup)?;
-    Ok(true)
+    Ok(HealthReportResult::Recorded)
 }
 
 fn ownership_error() -> TxError {
@@ -637,6 +667,14 @@ impl Engine<'_> {
     fn save_in(&self, session: &Session<'_>, journal: &Journal) -> Result<(), TxError> {
         let gate = session.gate()?;
         write_journal_owned(self.area, &gate, journal)
+    }
+
+    fn cleanup_terminal_in(&self, session: &Session<'_>, journal: &Journal) -> Result<(), TxError> {
+        if journal.phase.is_terminal() && self.area.single_gate() {
+            let gate = session.gate()?;
+            self.area.cleanup_terminal(journal, &gate);
+        }
+        Ok(())
     }
 
     /// The installed application file is there (the installation reported success).
@@ -750,6 +788,7 @@ impl Engine<'_> {
         }
         journal.fail(FailureKind::Prepare, self.host.now_unix())?;
         self.save_in(&session, &journal)?;
+        self.cleanup_terminal_in(&session, &journal)?;
         Ok(Outcome::Failed(FailureKind::Prepare))
     }
 
@@ -903,11 +942,17 @@ impl Engine<'_> {
     ) -> Result<Outcome, TxError> {
         journal.advance(JournalPhase::Healthy, self.host.now_unix())?;
         self.save_in(session, &journal)?;
-        // The backup, the marker and the counters are of no further use.
-        self.remove_own_backup(&journal);
-        self.area.remove_private_file(&health_file(&journal.tx_id));
-        self.area
-            .remove_private_file(&recovery_file(&journal.tx_id));
+        if self.area.single_gate() {
+            // macOS cleanup revalidates the journal-bound recovery context and
+            // M4 ledger before removing the transaction directory.
+            self.cleanup_terminal_in(session, &journal)?;
+        } else {
+            // Preserve the established Windows cleanup order and behavior.
+            self.remove_own_backup(&journal);
+            self.area.remove_private_file(&health_file(&journal.tx_id));
+            self.area
+                .remove_private_file(&recovery_file(&journal.tx_id));
+        }
         Ok(Outcome::Healthy)
     }
 
@@ -1124,6 +1169,7 @@ impl Engine<'_> {
         journal: Journal,
     ) -> Result<Outcome, TxError> {
         if journal.phase.is_terminal() && journal.phase != JournalPhase::Healthy {
+            self.cleanup_terminal_in(session, &journal)?;
             return Ok(Outcome::Nothing);
         }
         // Before the backup exists nothing of the installation has been touched
@@ -1173,6 +1219,7 @@ impl Engine<'_> {
                     journal.backup = None;
                     self.save_in(session, &journal)?;
                 }
+                self.cleanup_terminal_in(session, &journal)?;
                 Ok(Outcome::Nothing)
             }
             RecoveryAction::ReportBrokenInstall => {
@@ -1194,6 +1241,7 @@ impl Engine<'_> {
                 self.save_in(session, &journal)?;
                 journal.advance(JournalPhase::RolledBack, self.host.now_unix())?;
                 self.save_in(session, &journal)?;
+                self.cleanup_terminal_in(session, &journal)?;
                 return Ok(Outcome::RolledBack);
             }
             JournalPhase::Installed => {
