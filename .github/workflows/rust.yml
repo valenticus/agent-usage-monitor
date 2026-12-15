@@ -223,6 +223,13 @@ jobs:
         run: cargo test --workspace --locked
         working-directory: rust
 
+      # F9.6: isolated native end-to-end transaction using the existing
+      # test-only DMG, MacChannelOps and shared Engine fixtures. This explicit
+      # gate makes the macOS update path visible in both native job logs.
+      - name: Run isolated macOS updater transaction harness
+        run: cargo test --locked -p agent-usage-monitor-ui f9_6_isolated_full_transaction_harness -- --nocapture
+        working-directory: rust
+
       - name: Run packaging tests
         run: python3 -m unittest discover -s tests -v
 
@@ -279,6 +286,13 @@ jobs:
 
       - name: Run tests
         run: cargo test --workspace --locked
+        working-directory: rust
+
+      # F9.6: isolated native end-to-end transaction using the existing
+      # test-only DMG, MacChannelOps and shared Engine fixtures. This explicit
+      # gate makes the macOS update path visible in both native job logs.
+      - name: Run isolated macOS updater transaction harness
+        run: cargo test --locked -p agent-usage-monitor-ui f9_6_isolated_full_transaction_harness -- --nocapture
         working-directory: rust
 
       - name: Run packaging tests

@@ -1,5 +1,14 @@
 # Updater branch state
 
+## F9.6 native transaction harness (2026-12-15; in progress)
+
+- Reconciled the stale F9.6 status in `docs/f9-6-macos-plan.md` against Git history and the F5–F8 completion record below. F1–F8 implementation and prior audits are not being repeated.
+- The existing isolated native integration test already exercises the test-only ad-hoc DMG through real `MacChannelOps`/macOS staging and the shared Engine: prepare/handoff, helper install, health acceptance, terminal cleanup, idempotent recovery, and profile preservation. Renamed it `f9_6_isolated_full_transaction_harness`; no updater implementation or production path was added.
+- Added a named focused test step to both `macos-intel` and `macos-arm64` in `.github/workflows/rust.yml`. Required evidence is PASS for that step on both native runners and green required Rust CI. The previous green CI (run `49494009184` at `ef5fba8`) predates this explicit step and does not satisfy this final harness gate. Current runs on `e62379c` are documentation-only and likewise do not include these local edits.
+- Physical Apple Silicon GUI/runtime, downloaded-app Gatekeeper/quarantine, visible banner/click and logout/login remain **NOT RUN**; unavailable hardware/account prevents these checks. Live Claude CLI statistics/reset comparison remains **NOT RUN** and is not an updater gate. Windows and Intel physical QA are complete; do not repeat.
+- Current local changes are limited to the F9.6 plan/state, the test name, and the two native CI steps. Production flags, anchors, publisher policy, version, merge and release remain unchanged.
+- Next: review the diff and workflow syntax, then obtain the focused Intel/ARM64 GitHub Actions results for the changed tree. F9.6 is not marked accepted until both focused native harness steps and required CI gates pass. Afterward proceed to F9.7–F9.8 as specified in the approved architecture plan.
+
 ## Mac pre-handoff cleanup (2026-12-15)
 
 - On `feat/v0.5.0-updater`, HEAD `db133f9f71d63a47bf4d90b81029edece29aac77` matched `origin/feat/v0.5.0-updater` after fetch; the working tree was clean before this state update.

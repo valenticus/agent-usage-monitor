@@ -13277,7 +13277,10 @@ mod integration_tests {
     }
 
     #[test]
-    fn native_ops_install_through_the_engine_and_report_healthy() {
+    /// CI acceptance harness: one disposable transaction from a verified test
+    /// DMG through the shared Engine, real macOS channel operations, health,
+    /// terminal cleanup and restart recovery.
+    fn f9_6_isolated_full_transaction_harness() {
         let fx = Fixture::new();
         let ops = fx.waiting_for_exit().with_terminal_cleanup();
         assert_eq!(digest(&fx.target), fx.original_digest);
