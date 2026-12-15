@@ -11788,11 +11788,12 @@ mod integration_tests {
         let guard = script_fault("ditto", 0, FaultMode::InterruptDittoChild, false);
         let result = run_ditto_into_directory(&source, &displaced, &pinned);
         drop(guard);
+        let error = result.expect_err("the fault injector must interrupt the real ditto child");
         assert!(
-            result
-                .unwrap_err()
+            error
                 .to_string()
-                .contains("injected termination of real ditto child")
+                .contains("injected termination of real ditto child"),
+            "unexpected ditto interruption error: {error}"
         );
         assert!(displaced.join("Contents").exists());
         assert!(
