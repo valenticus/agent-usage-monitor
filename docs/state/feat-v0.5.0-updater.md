@@ -1097,3 +1097,10 @@ Evidence that the remaining paths are unwired (grep of non-test code, head cd3f3
 - Assisted lifecycle coverage now exercises both Cancelled and Timeout while `Verified`; both preserve the journal and staged bytes. Added explicit phase-classification assertions for the F8 startup gate.
 - Current edits pass `cargo fmt --all -- --check` and `git diff --check`; native compilation/tests are still needed. The macOS CI for the previous commit did not execute tests because `cargo check` failed.
 - **Git state:** branch `feat/v0.5.0-updater`; current pushed HEAD `889c3c2`; uncommitted follow-up changes in this state file and `rust/agent-monitor-ui/src/update_helper/macos_runtime.rs`. No version, release flag, publisher policy, Claude integration, merge, or release changed.
+
+### Forward helper staged-artifact reconstruction (2026-12-15)
+
+- Fixed the `WaitingForExit` production helper path: after the app has staged the verified DMG into the transaction directory and recorded the bundle pair/ledger, the helper now validates and reopens those exact artifacts. It no longer calls `stage_verified_dmg` a second time or risks replacing transaction-owned recovery evidence after handoff.
+- Added `forward_helper_reuses_the_app_staged_bundle_and_dmg`, which exercises the app-to-helper boundary and asserts the staged bundle and verified DMG bytes remain unchanged while the reconstructed adapter retains forward authorization and metadata.
+- This is macOS-only code/test; do not claim native validation until both Intel and Apple Silicon CI complete. Existing CI for `634480a` is run `49486400424`; it began before this correction and does not cover it. The correction will be pushed separately for fresh four-target validation.
+- Current branch state: implementation and test are in the worktree; state document and source pass formatting and whitespace checks. F5–F8 remain open pending native CI diagnostics, final four-target validation, and completion of the F8 matrix.

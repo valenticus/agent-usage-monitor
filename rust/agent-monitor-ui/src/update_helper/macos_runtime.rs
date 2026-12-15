@@ -2474,18 +2474,6 @@ pub fn run_macos_helper(args: &[String]) -> i32 {
             else {
                 return EXIT_NOT_PREPARED;
             };
-            let dmg_path = update_dir
-                .join("staging")
-                .join(metadata.staged_name.as_str());
-            let prepared = match MacOps::stage_verified_dmg(
-                &metadata,
-                &dmg_path,
-                Path::new(identity.canonical_bundle_path()),
-                &identity,
-            ) {
-                Ok(prepared) => prepared,
-                Err(_) => return EXIT_NOT_PREPARED,
-            };
             let Ok((engine_identity, engine_authorization)) =
                 make_forward_authorizer(&update_dir, &journal, &metadata)
             else {
@@ -2494,8 +2482,14 @@ pub fn run_macos_helper(args: &[String]) -> i32 {
             if engine_identity != identity {
                 return EXIT_NOT_PREPARED;
             }
-            let ops = match prepared.into_channel_ops(
-                journal.from_version.clone(),
+            // The app staged the signed bundle and its recovery ledger before
+            // entering WaitingForExit. Rebuild the forward adapter around
+            // those exact artifacts; staging the DMG again would overwrite
+            // transaction-owned evidence after the handoff.
+            let ops = match MacChannelOps::for_forward_handoff(
+                &journal,
+                &transaction_dir,
+                metadata,
                 identity.clone(),
                 ops_authorization,
             ) {
@@ -6487,6 +6481,44 @@ impl MacChannelOps {
         prepared.into_channel_ops(old_version, identity, authorization)
     }
 
+    /// Reconstructs the forward adapter after the app has staged the verified
+    /// bundle and durable recovery ledger and handed the transaction to its
+    /// helper. This validates the owned artifacts in place and never stages
+    /// or replaces them a second time.
+    fn for_forward_handoff(
+        journal: &Journal,
+        transaction_dir: &Path,
+        metadata: VerifiedDmgMetadata,
+        identity: MacInstallIdentity,
+        authorization: MacBoundaryAuthorizer,
+    ) -> io::Result<Self> {
+        if journal.phase != JournalPhase::WaitingForExit
+            || journal.tx_id != metadata.tx_id
+            || journal.channel != metadata.channel
+            || journal.to_version != metadata.version
+            || authorization.expected_identity != identity
+        {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        let expected_dir = Path::new(identity.canonical_bundle_path())
+            .parent()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?
+            .join(format!(".aum-{}", journal.tx_id.as_str()));
+        if transaction_dir != expected_dir {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        let staged = transaction_dir.join("Agent Usage Monitor.app");
+        let dmg = transaction_dir.join("verified.dmg");
+        verify_bundle_contents(&staged, &identity, &metadata)?;
+        verify_staged_dmg(&dmg, &metadata)?;
+        let quarantine = quarantine_xattr(&staged)?;
+        let mut operations = Self::build_for_recovery(journal, identity, Some(authorization))?;
+        operations.metadata = Some(metadata);
+        operations.quarantine = quarantine;
+        operations.recovery_journal = Some(journal.clone());
+        Ok(operations)
+    }
+
     /// Reconstructs the channel operations around an interrupted journal so
     /// the shared Engine's existing `recover_on_start` policy can decide
     /// whether to discard, restore or mark the transaction broken.
@@ -9683,6 +9715,31 @@ mod integration_tests {
         now: i64,
     ) -> Result<Outcome, TxError> {
         scoped_recover_with_faults(fx, journal, caller_is_new, Faults::none(), now)
+    }
+
+    #[test]
+    fn forward_helper_reuses_the_app_staged_bundle_and_dmg() {
+        let fx = Fixture::new();
+        let _app_ops = fx.waiting_for_exit();
+        let journal = fx.journal();
+        let staged = fx.slot();
+        let dmg = fx.tx_dir().join("verified.dmg");
+        let staged_before = digest(&staged);
+        let dmg_before = std::fs::read(&dmg).unwrap();
+
+        let operations = MacChannelOps::for_forward_handoff(
+            &journal,
+            &fx.tx_dir(),
+            fx.metadata(),
+            fx.identity.clone(),
+            fx.authorizer(),
+        )
+        .expect("helper should reopen the app's prepared artifacts");
+
+        assert_eq!(operations.metadata.as_ref(), Some(&fx.metadata()));
+        assert!(operations.recovery_context.is_none());
+        assert_eq!(digest(&staged), staged_before);
+        assert_eq!(std::fs::read(&dmg).unwrap(), dmg_before);
     }
 
     fn scoped_recover_with_faults(
