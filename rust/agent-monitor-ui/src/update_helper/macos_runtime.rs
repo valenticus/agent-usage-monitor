@@ -1048,6 +1048,15 @@ impl MacDmgStaging {
             Helper(crate::macos_update_handoff::HandoffError),
         }
 
+        impl std::fmt::Display for CoordinatorError {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                match self {
+                    Self::Engine(error) => write!(formatter, "Engine handoff failed: {error:?}"),
+                    Self::Helper(error) => write!(formatter, "helper launch failed: {error:?}"),
+                }
+            }
+        }
+
         struct Coordinator<'a, 'e, 'r> {
             engine: &'a mut Engine<'e>,
             runtime: &'r MacUpdateRuntime,
