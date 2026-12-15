@@ -749,6 +749,59 @@ fn f9_4c_a_helper_that_cannot_be_started_ends_the_transaction_with_the_old_versi
 }
 
 #[test]
+fn a_corrupt_journal_is_reportable_and_startup_leaves_it_untouched() {
+    let lab = Lab::new();
+    let path = lab.area.journal_path();
+    let corrupt = b"{not a journal";
+    std::fs::write(&path, corrupt).unwrap();
+
+    assert!(startup::journal_present(&lab.area));
+    assert!(startup::journal_corrupt(&lab.area));
+    assert_eq!(
+        startup::recover_at_start(&lab.env(), true, OLD),
+        Startup::Continue
+    );
+    assert_eq!(std::fs::read(path).unwrap(), corrupt);
+}
+
+#[test]
+fn abandon_does_not_clean_up_when_the_terminal_journal_write_fails() {
+    let lab = Lab::new();
+    let tx = lab.stage();
+    let journal_path = lab.area.journal_path();
+    let blocked_temp = journal_path.with_extension("json.tmp");
+    let mut env = lab.env();
+    env.spawn_helper = Box::new(move |_| {
+        // Create the obstruction only after handoff has written WaitingForExit,
+        // so this fails specifically when abandon writes its terminal journal.
+        std::fs::create_dir(&blocked_temp).unwrap();
+        Err("injected helper spawn failure".to_string())
+    });
+    let adapter = WindowsInstallerAdapter::with_ready(env, true);
+    let result = adapter.install(&offer(), &mut |_| {});
+
+    assert_eq!(result, Err(InstallError::Reverted));
+    let journal = lab.journal();
+    assert_eq!(journal.tx_id, tx);
+    assert_eq!(journal.phase, JournalPhase::WaitingForExit);
+    let staged = expected_staged_name(journal.channel, &journal.to_version, &tx).unwrap();
+    assert!(
+        lab.update_dir()
+            .join(STAGING_DIR)
+            .join(staged.as_str())
+            .exists()
+    );
+    let backup = agent_usage_monitor_core::update::expected_backup_name(
+        journal.channel,
+        &journal.from_version,
+        &tx,
+    )
+    .unwrap();
+    assert!(lab.update_dir().join(backup.as_str()).exists());
+    lab.assert_old();
+}
+
+#[test]
 fn f9_4c_a_missing_or_foreign_transaction_is_refused_without_side_effects() {
     let lab = Lab::new();
     // No transaction at all.

@@ -31,6 +31,7 @@ pub struct UpdateTexts {
     pub not_ready: &'static str,
     pub install_reverted: &'static str,
     pub install_unconfirmed: &'static str,
+    pub corrupt_journal: &'static str,
     pub homebrew_hint: &'static str,
     pub release_hint: &'static str,
     pub invitation_title: &'static str,
@@ -75,6 +76,7 @@ static UK: UpdateTexts = UpdateTexts {
     not_ready: "Встановлення ще недоступне для цієї збірки.",
     install_reverted: "Не вдалося встановити оновлення. Встановлену версію відновлено, вона не змінилась.",
     install_unconfirmed: "Встановлення не завершилось. Стан встановленої версії не підтверджено: перезапустіть програму й перевірте версію в цьому розділі.",
+    corrupt_journal: "Запис оновлення пошкоджений. Автоматичне відновлення зупинено; файл не змінено.",
     homebrew_hint: "Оновіть через Homebrew: brew upgrade --cask agent-usage-monitor",
     release_hint: "Завантажте її зі сторінки релізів.",
     invitation_title: "Перевіряти оновлення автоматично?",
@@ -110,6 +112,7 @@ static EN: UpdateTexts = UpdateTexts {
     not_ready: "Installing is not available for this build yet.",
     install_reverted: "The update could not be installed. The previous version was restored and is unchanged.",
     install_unconfirmed: "The installation did not finish. The installed version could not be confirmed: restart the app and check the version in this section.",
+    corrupt_journal: "The update record is corrupted. Automatic recovery stopped; the file was left unchanged.",
     homebrew_hint: "Update with Homebrew: brew upgrade --cask agent-usage-monitor",
     release_hint: "Download it from the releases page.",
     invitation_title: "Check for updates automatically?",
@@ -145,6 +148,7 @@ static PL: UpdateTexts = UpdateTexts {
     not_ready: "Instalowanie nie jest jeszcze dostępne dla tej wersji.",
     install_reverted: "Nie udało się zainstalować aktualizacji. Poprzednią wersję przywrócono, jest bez zmian.",
     install_unconfirmed: "Instalacja nie została ukończona. Nie potwierdzono zainstalowanej wersji: uruchom aplikację ponownie i sprawdź wersję w tej sekcji.",
+    corrupt_journal: "Dziennik aktualizacji jest uszkodzony. Automatyczne odzyskiwanie zatrzymano; plik pozostawiono bez zmian.",
     homebrew_hint: "Zaktualizuj przez Homebrew: brew upgrade --cask agent-usage-monitor",
     release_hint: "Pobierz ją ze strony wydań.",
     invitation_title: "Sprawdzać aktualizacje automatycznie?",
@@ -180,6 +184,7 @@ static RU: UpdateTexts = UpdateTexts {
     not_ready: "Установка для этой сборки пока недоступна.",
     install_reverted: "Не удалось установить обновление. Прежняя версия восстановлена и не изменилась.",
     install_unconfirmed: "Установка не завершилась. Состояние установленной версии не подтверждено: перезапустите приложение и проверьте версию в этом разделе.",
+    corrupt_journal: "Журнал обновления повреждён. Автоматическое восстановление остановлено; файл оставлен без изменений.",
     homebrew_hint: "Обновите через Homebrew: brew upgrade --cask agent-usage-monitor",
     release_hint: "Скачайте её со страницы релизов.",
     invitation_title: "Проверять обновления автоматически?",
@@ -270,6 +275,7 @@ fn failure_text(locale: Locale, failure: Failure) -> String {
         Failure::NotReady => own.not_ready.to_string(),
         Failure::Reverted => own.install_reverted.to_string(),
         Failure::Unconfirmed => own.install_unconfirmed.to_string(),
+        Failure::CorruptJournal => own.corrupt_journal.to_string(),
     }
 }
 
@@ -532,6 +538,7 @@ mod tests {
                 Failure::NotReady,
                 Failure::Reverted,
                 Failure::Unconfirmed,
+                Failure::CorruptJournal,
             ] {
                 phases.push(Phase::Failed { stage, failure });
             }
@@ -563,6 +570,7 @@ mod tests {
                 t.not_ready,
                 t.install_reverted,
                 t.install_unconfirmed,
+                t.corrupt_journal,
                 t.homebrew_hint,
                 t.release_hint,
                 t.invitation_title,
@@ -591,6 +599,23 @@ mod tests {
             assert!(texts(locale).tray_item.contains("{version}"));
             assert!(toast_body(locale, "0.5.1").contains("0.5.1"));
             assert!(!tray_item(locale, "0.5.1").contains('{'));
+        }
+    }
+
+    #[test]
+    fn corrupt_journal_failure_uses_its_localized_message() {
+        for locale in LOCALES {
+            let vm = view(
+                locale,
+                checks(),
+                &Phase::Failed {
+                    stage: Stage::Install,
+                    failure: Failure::CorruptJournal,
+                },
+                true,
+                "0.4.1",
+            );
+            assert_eq!(vm.status, texts(locale).corrupt_journal);
         }
     }
 

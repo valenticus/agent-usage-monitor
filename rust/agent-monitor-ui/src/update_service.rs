@@ -74,6 +74,8 @@ pub enum Failure {
     Reverted,
     /// The installation failed and the installed version could not be confirmed.
     Unconfirmed,
+    /// The persisted update journal is corrupt; automatic recovery stopped.
+    CorruptJournal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

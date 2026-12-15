@@ -17,7 +17,7 @@
 //!
 //! Without a journal nothing is touched (and nothing is created).
 
-use agent_usage_monitor_core::update::{Journal, JournalPhase, TxId};
+use agent_usage_monitor_core::update::{Journal, JournalError, JournalPhase, TxId};
 
 use super::adapter::{AdapterEnv, with_ops};
 use super::backup::Faults;
@@ -41,6 +41,28 @@ pub fn journal_present(area: &UpdateArea) -> bool {
     PinnedDir::open(area.root())
         .and_then(|root| root.exists(JOURNAL_FILE))
         .unwrap_or(false)
+}
+
+/// Distinguishes a structurally corrupt journal from a missing journal or a
+/// transient I/O/lock failure. The file is never modified here.
+pub fn journal_corrupt(area: &UpdateArea) -> bool {
+    if !journal_present(area) {
+        return false;
+    }
+    let Ok(_lock) = area.lock_gate(GATE_WAIT) else {
+        return false;
+    };
+    matches!(
+        Journal::read(&area.journal_path()),
+        Err(JournalError::TooLarge
+            | JournalError::Malformed
+            | JournalError::UnsupportedSchema(_)
+            | JournalError::Invalid(_)
+            | JournalError::BadPhaseOrder { .. }
+            | JournalError::WrongFailureKind { .. }
+            | JournalError::Path(_)
+            | JournalError::ChannelMismatch)
+    )
 }
 
 /// The journal, only when the update folder and the file exist (nothing is created).

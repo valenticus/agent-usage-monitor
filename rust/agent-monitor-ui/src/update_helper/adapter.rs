@@ -244,19 +244,28 @@ impl WindowsInstallerAdapter {
         if journal.tx_id != *tx {
             return;
         }
+        if journal.phase.is_terminal() {
+            self.cleanup(&journal);
+            return;
+        }
         let may_fail = matches!(
             journal.phase,
             JournalPhase::Verified | JournalPhase::Prepared | JournalPhase::WaitingForExit
         );
-        if may_fail
-            && journal
+        if !may_fail
+            || journal
                 .fail(
                     agent_usage_monitor_core::update::FailureKind::Prepare,
                     super::host::unix_now(),
                 )
-                .is_ok()
+                .is_err()
         {
-            let _ = journal.write_atomic(&self.env.area.journal_path());
+            return;
+        }
+        // The gate is still held, and the successful atomic write makes this
+        // exact terminal journal authoritative for cleanup.
+        if journal.write_atomic(&self.env.area.journal_path()).is_err() {
+            return;
         }
         self.cleanup(&journal);
     }

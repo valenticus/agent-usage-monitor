@@ -50,7 +50,41 @@ pub fn report_health_if_pending(qa_isolated: bool) {
         return;
     };
     let area = lock::UpdateArea::new(root.join(lock::UPDATE_DIR));
-    let _ = engine::report_health_in(&area, env!("CARGO_PKG_VERSION"));
+    if !startup::journal_present(&area) {
+        return;
+    }
+    std::thread::spawn(move || {
+        retry_health_report(
+            || engine::report_health_result_in(&area, env!("CARGO_PKG_VERSION")),
+            std::thread::sleep,
+        );
+    });
+}
+
+const HEALTH_REPORT_RETRY_ATTEMPTS: usize = 5;
+const HEALTH_REPORT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
+
+fn retry_health_report(
+    mut report: impl FnMut() -> Result<engine::HealthReportResult, engine::TxError>,
+    mut pause: impl FnMut(std::time::Duration),
+) {
+    for attempt in 0..HEALTH_REPORT_RETRY_ATTEMPTS {
+        match report() {
+            Ok(engine::HealthReportResult::Recorded | engine::HealthReportResult::Finalized) => {
+                return;
+            }
+            Ok(engine::HealthReportResult::Deferred)
+            | Err(
+                engine::TxError::Lock(_)
+                | engine::TxError::Journal(agent_usage_monitor_core::update::JournalError::Io(_))
+                | engine::TxError::Backup(_),
+            ) => {}
+            Err(_) => return,
+        }
+        if attempt + 1 < HEALTH_REPORT_RETRY_ATTEMPTS {
+            pause(HEALTH_REPORT_RETRY_DELAY);
+        }
+    }
 }
 
 /// Wires the Windows installer channel into the update engine: the package is
@@ -135,9 +169,11 @@ pub fn recover_at_start(qa_isolated: bool, needs_recovery: bool) -> bool {
 pub fn take_unreported_outcome() -> Option<Failure> {
     let root = crate::settings::settings_directory()?;
     let area = lock::UpdateArea::new(root.join(lock::UPDATE_DIR));
-    let (tx, failure) = startup::unreported_outcome(&area)?;
-    startup::mark_reported(&area, &tx);
-    Some(failure)
+    if let Some((tx, failure)) = startup::unreported_outcome(&area) {
+        startup::mark_reported(&area, &tx);
+        return Some(failure);
+    }
+    startup::journal_corrupt(&area).then_some(Failure::CorruptJournal)
 }
 
 /// The result of the application's start gate (see [`lock`]).
@@ -202,5 +238,71 @@ pub fn start_gate(qa_isolated: bool) -> StartGate {
             needs_recovery: false,
             guard: None,
         },
+    }
+}
+
+#[cfg(test)]
+mod p2_tests {
+    use super::*;
+
+    #[test]
+    fn health_report_retries_deferred_and_temporary_errors_then_stops_after_recording() {
+        use engine::HealthReportResult::{Deferred, Recorded};
+
+        let mut results = [
+            Err(engine::TxError::Lock(engine::RuntimeError::Busy)),
+            Ok(Deferred),
+            Ok(Recorded),
+        ]
+        .into_iter();
+        let mut attempts = 0;
+        let mut pauses = Vec::new();
+        retry_health_report(
+            || {
+                attempts += 1;
+                results.next().unwrap()
+            },
+            |duration| pauses.push(duration),
+        );
+
+        assert_eq!(attempts, 3);
+        assert_eq!(
+            pauses,
+            [HEALTH_REPORT_RETRY_DELAY, HEALTH_REPORT_RETRY_DELAY]
+        );
+
+        let mut permanent_attempts = 0;
+        retry_health_report(
+            || {
+                permanent_attempts += 1;
+                Err(engine::TxError::Broken)
+            },
+            |_| panic!("permanent errors are not retried"),
+        );
+        assert_eq!(permanent_attempts, 1);
+    }
+
+    #[test]
+    fn health_report_retries_are_bounded_below_the_helper_timeout() {
+        let mut attempts = 0;
+        let mut elapsed = std::time::Duration::ZERO;
+        retry_health_report(
+            || {
+                attempts += 1;
+                Ok(engine::HealthReportResult::Deferred)
+            },
+            |duration| elapsed += duration,
+        );
+
+        assert_eq!(attempts, HEALTH_REPORT_RETRY_ATTEMPTS);
+        assert_eq!(
+            elapsed,
+            HEALTH_REPORT_RETRY_DELAY * (HEALTH_REPORT_RETRY_ATTEMPTS - 1) as u32
+        );
+        let worst_case = std::time::Duration::from_secs(5)
+            + engine::GATE_WAIT * HEALTH_REPORT_RETRY_ATTEMPTS as u32
+            + elapsed;
+        assert_eq!(worst_case, std::time::Duration::from_millis(20_800));
+        assert!(worst_case < std::time::Duration::from_secs(engine::HEALTH_SECONDS as u64));
     }
 }
