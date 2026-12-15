@@ -9066,6 +9066,7 @@ mod integration_tests {
         inner: Box<dyn ChannelOps>,
         restore_errors: Rc<RefCell<Vec<String>>>,
         stop_after_restore_error: bool,
+        forward_terminal_cleanup: bool,
     }
 
     impl ChannelOps for RecoveryDiagnosticOps {
@@ -9085,7 +9086,11 @@ mod integration_tests {
             self.inner.remove_backup_checked(journal)
         }
         fn cleanup_finished(&self, journal: &Journal) -> Result<(), TxError> {
-            self.inner.cleanup_finished(journal)
+            if self.forward_terminal_cleanup {
+                self.inner.cleanup_finished(journal)
+            } else {
+                Ok(())
+            }
         }
         fn backup_loadable(&self, journal: &Journal) -> Result<bool, TxError> {
             self.inner.backup_loadable(journal)
@@ -9627,11 +9632,23 @@ mod integration_tests {
             now: i64,
             action: impl FnOnce(&mut Engine<'_>) -> Result<Outcome, TxError>,
         ) -> Result<Outcome, TxError> {
+            self.run_recovery_with_cleanup(ops, faults, now, false, action)
+        }
+
+        fn run_recovery_with_cleanup(
+            &self,
+            ops: Box<dyn ChannelOps>,
+            faults: Faults,
+            now: i64,
+            forward_terminal_cleanup: bool,
+            action: impl FnOnce(&mut Engine<'_>) -> Result<Outcome, TxError>,
+        ) -> Result<Outcome, TxError> {
             let restore_errors = Rc::new(RefCell::new(Vec::new()));
             let diagnostic_ops = Box::new(RecoveryDiagnosticOps {
                 inner: ops,
                 restore_errors: Rc::clone(&restore_errors),
                 stop_after_restore_error: false,
+                forward_terminal_cleanup,
             });
             let outcome = self.run(diagnostic_ops, faults, now, action);
             if matches!(&outcome, Ok(Outcome::Broken) | Err(_)) {
@@ -9727,6 +9744,33 @@ mod integration_tests {
         now: i64,
     ) -> Result<Outcome, TxError> {
         scoped_recover_with_faults(fx, journal, caller_is_new, Faults::none(), now)
+    }
+
+    fn scoped_recover_with_terminal_cleanup(
+        fx: &Fixture,
+        journal: &Journal,
+        caller_is_new: bool,
+        now: i64,
+    ) -> Result<Outcome, TxError> {
+        let work = open_private_root(&fx.tx_dir()).unwrap();
+        let record = read_recovery_identity(&work, journal).unwrap();
+        let running = RunningIdentityEvidence::set(
+            BUNDLE_ID,
+            TEAM_ID,
+            DESIGNATED_REQUIREMENT,
+            if caller_is_new {
+                &record.new_helper.cdhash
+            } else {
+                &record.old_helper.cdhash
+            },
+        );
+        let scoped = MacChannelOps::for_recovery_scoped(journal, &fx.tx_dir()).unwrap();
+        let outcome =
+            fx.run_recovery_with_cleanup(Box::new(scoped), Faults::none(), now, true, |engine| {
+                engine.recover_on_start(caller_is_new)
+            });
+        drop(running);
+        outcome
     }
 
     #[test]
@@ -10206,7 +10250,12 @@ mod integration_tests {
                 assert!(completed.matches_backup(&rolling_back).unwrap());
             }
 
-            let resumed = scoped_recover(&fx, &rolling_back, false, AFTER_HEALTH_WINDOW + 1);
+            let resumed = scoped_recover_with_terminal_cleanup(
+                &fx,
+                &rolling_back,
+                false,
+                AFTER_HEALTH_WINDOW + 1,
+            );
             assert_eq!(
                 resumed.unwrap(),
                 Outcome::RolledBack,
@@ -10337,6 +10386,7 @@ mod integration_tests {
                 inner: Box::new(scoped),
                 restore_errors: Rc::clone(&restore_errors),
                 stop_after_restore_error: true,
+                forward_terminal_cleanup: false,
             }),
             Faults::none(),
             AFTER_HEALTH_WINDOW,
