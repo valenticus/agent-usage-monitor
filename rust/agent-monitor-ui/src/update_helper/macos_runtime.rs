@@ -1012,6 +1012,173 @@ impl MacDmgStaging {
     }
 }
 
+/// Production application-side preparation and helper launch. A successful
+/// return means the child acknowledged readiness; the caller must then exit so
+/// the helper can prove the exact parent process has gone before any swap.
+impl MacDmgStaging {
+    pub fn prepare_and_handoff(
+        &self,
+        identity: MacInstallIdentity,
+    ) -> Result<crate::macos_update_handoff::ReadyHelper, String> {
+        use crate::macos_update_handoff::{
+            AppHandoff, AppProcess, HelperPin, ProcessSpawner, ReadyHelper,
+        };
+        use crate::shared_update_engine::{Engine, Faults, Host, Outcome};
+        use crate::update_orchestration::{HandoffEngine, HandoffError};
+
+        struct AppHost;
+        impl Host for AppHost {
+            fn now_unix(&self) -> i64 {
+                unix_now()
+            }
+            fn aum_running(&self) -> bool {
+                false
+            }
+            fn sleep(&self, duration: Duration) {
+                thread::sleep(duration);
+            }
+            fn staged_intact(&self) -> Fact {
+                Fact::Yes
+            }
+        }
+
+        #[derive(Debug)]
+        enum CoordinatorError {
+            Engine(TxError),
+            Helper(crate::macos_update_handoff::HandoffError),
+        }
+
+        struct Coordinator<'a, 'e, 'r> {
+            engine: &'a mut Engine<'e>,
+            runtime: &'r MacUpdateRuntime,
+            spawner: &'r dyn crate::macos_update_handoff::HelperSpawner,
+            helper_authorizer: &'a mut dyn Authorizer,
+            app: AppProcess,
+            tx_id: TxId,
+            ready: Option<ReadyHelper>,
+        }
+
+        impl HandoffEngine for Coordinator<'_, '_, '_> {
+            type Outcome = Outcome;
+            type Error = CoordinatorError;
+
+            fn prepare(&mut self) -> Result<Self::Outcome, Self::Error> {
+                self.engine.prepare().map_err(CoordinatorError::Engine)
+            }
+
+            fn prepared_outcome(&self) -> Self::Outcome {
+                Outcome::Nothing
+            }
+
+            fn hand_over(&mut self) -> Result<(), Self::Error> {
+                self.engine.hand_over().map_err(CoordinatorError::Engine)?;
+                let mut handoff = AppHandoff {
+                    area: self.runtime,
+                    spawner: self.spawner,
+                    auth: self.helper_authorizer,
+                    ready_wait: Duration::from_secs(10),
+                };
+                self.ready = Some(
+                    handoff
+                        .launch_and_await_ready(&self.tx_id, &self.app)
+                        .map_err(CoordinatorError::Helper)?,
+                );
+                Ok(())
+            }
+        }
+
+        let stage_gate = acquire_gate(self.runtime.as_ref(), Duration::from_secs(3))
+            .map_err(|error| format!("macOS update gate unavailable: {error:?}"))?;
+        let journal = self
+            .runtime
+            .read_journal()
+            .map_err(|error| format!("macOS update journal unavailable: {error:?}"))?
+            .ok_or_else(|| "macOS update journal is missing".to_string())?;
+        if journal.phase != JournalPhase::Verified || journal.channel != self.channel {
+            return Err("macOS update is not at its Verified staging boundary".into());
+        }
+        let metadata = MacDmgStaging::reauthorize_staged(self.runtime.path(), &journal)
+            .map_err(|error| error.to_string())?;
+        if self.verified_dmg().as_ref() != Some(&metadata) {
+            return Err("the in-memory package no longer matches retained staged evidence".into());
+        }
+        let (ops_identity, mut ops_authorization) =
+            make_forward_authorizer(self.runtime.path(), &journal, &metadata)
+                .map_err(|error| error.to_string())?;
+        if ops_identity != identity {
+            return Err("the staged installation identity changed".into());
+        }
+        ops_authorization.recheck()?;
+        let ops = self
+            .channel_ops(identity.clone(), ops_authorization)
+            .map_err(|error| error.to_string())?;
+        drop(stage_gate);
+
+        let (engine_identity, engine_authorization) =
+            make_forward_authorizer(self.runtime.path(), &journal, &metadata)
+                .map_err(|error| error.to_string())?;
+        let (helper_identity, helper_authorization) =
+            make_forward_authorizer(self.runtime.path(), &journal, &metadata)
+                .map_err(|error| error.to_string())?;
+        if engine_identity != identity || helper_identity != identity {
+            return Err("the installation identity changed before helper handoff".into());
+        }
+        let executable = std::env::current_exe()
+            .and_then(std::fs::canonicalize)
+            .map_err(|error| error.to_string())?;
+        let app = AppProcess::of(std::process::id() as i32).map_err(|error| error.to_string())?;
+        if app.executable != executable {
+            return Err("the current process executable changed during handoff setup".into());
+        }
+        let pin = HelperPin::capture(&executable).map_err(|error| error.to_string())?;
+        let spawner = ProcessSpawner::new(pin);
+        let host = AppHost;
+        let mut engine_authorization = engine_authorization;
+        let mut launcher = crate::macos_update_handoff::MacRelauncher::new(
+            self.runtime.as_ref(),
+            journal.tx_id.clone(),
+            PathBuf::from(identity.canonical_bundle_path()),
+        );
+        let mut faults = Faults::none();
+        let mut engine = Engine {
+            area: self.runtime.as_ref(),
+            ops: Box::new(ops),
+            auth: &mut engine_authorization,
+            host: &host,
+            launcher: &mut launcher,
+            faults: &mut faults,
+        };
+        let mut helper_authorization = helper_authorization;
+        let mut coordinator = Coordinator {
+            engine: &mut engine,
+            runtime: self.runtime.as_ref(),
+            spawner: &spawner,
+            helper_authorizer: &mut helper_authorization,
+            app,
+            tx_id: journal.tx_id.clone(),
+            ready: None,
+        };
+        let result = crate::update_orchestration::prepare_and_hand_over(&mut coordinator);
+        let ready = coordinator.ready.take();
+        drop(coordinator);
+        match result {
+            Ok(()) => {
+                ready.ok_or_else(|| "helper handoff completed without readiness proof".into())
+            }
+            Err(HandoffError::Prepare(error)) => {
+                Err(format!("update preparation failed: {error:?}"))
+            }
+            Err(HandoffError::UnexpectedOutcome(outcome)) => Err(format!(
+                "unexpected update preparation outcome: {outcome:?}"
+            )),
+            Err(HandoffError::Handoff(error)) => {
+                let _ = engine.abort_handoff(&journal.tx_id);
+                Err(format!("update helper handoff failed: {error:?}"))
+            }
+        }
+    }
+}
+
 impl StagingPolicy for MacDmgStaging {
     fn begin(&self, offer: &OfferInfo, installed: &str) -> Result<TxName, Failure> {
         let _lock = acquire_gate(self.runtime.as_ref(), Duration::from_secs(3))
@@ -2297,7 +2464,7 @@ pub fn run_macos_helper(args: &[String]) -> i32 {
         return EXIT_NOT_PREPARED;
     };
 
-    let (ops, authorization, staged) = match journal.phase {
+    let (ops, mut authorization, staged) = match journal.phase {
         JournalPhase::WaitingForExit => {
             let Ok(metadata) = MacDmgStaging::reauthorize_staged(&update_dir, &journal) else {
                 return EXIT_NOT_PREPARED;
