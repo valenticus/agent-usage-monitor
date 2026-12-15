@@ -2055,6 +2055,49 @@ struct StartupRecoveryAuthorizer {
     tx_id: TxId,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupRecoveryAction {
+    Proceed,
+    KeepStaged,
+    CleanupTerminal,
+    ReportHealth,
+    Handoff,
+    Block,
+}
+
+fn startup_recovery_action(
+    journal: Option<&Journal>,
+    running_version: &str,
+) -> StartupRecoveryAction {
+    let Some(journal) = journal else {
+        return StartupRecoveryAction::Proceed;
+    };
+    if journal.phase.is_terminal() {
+        StartupRecoveryAction::CleanupTerminal
+    } else if matches!(
+        journal.phase,
+        JournalPhase::Downloading | JournalPhase::Verified
+    ) {
+        // The application may start, but the unfinished journal continues to
+        // block offers/new transactions. In particular, Verified belongs to
+        // Assisted Update and cancellation must preserve its staged evidence.
+        StartupRecoveryAction::KeepStaged
+    } else if journal.phase == JournalPhase::Installed && journal.to_version == running_version {
+        StartupRecoveryAction::ReportHealth
+    } else if matches!(
+        journal.phase,
+        JournalPhase::Prepared
+            | JournalPhase::WaitingForExit
+            | JournalPhase::Installing
+            | JournalPhase::Installed
+            | JournalPhase::RollingBack
+    ) {
+        StartupRecoveryAction::Handoff
+    } else {
+        StartupRecoveryAction::Block
+    }
+}
+
 impl Authorizer for StartupRecoveryAuthorizer {
     fn recheck(&mut self) -> Result<(), String> {
         let _gate = self
@@ -2069,7 +2112,8 @@ impl Authorizer for StartupRecoveryAuthorizer {
         if journal.tx_id != self.tx_id
             || !matches!(
                 journal.phase,
-                JournalPhase::WaitingForExit
+                JournalPhase::Prepared
+                    | JournalPhase::WaitingForExit
                     | JournalPhase::Installing
                     | JournalPhase::Installed
                     | JournalPhase::RollingBack
@@ -2105,6 +2149,13 @@ pub fn macos_startup_recovery_gate(update_dir: &Path, running_version: &str) -> 
             Err(_) => return false,
         }
     };
+    match startup_recovery_action(journal.as_ref(), running_version) {
+        StartupRecoveryAction::Proceed
+        | StartupRecoveryAction::KeepStaged
+        | StartupRecoveryAction::ReportHealth => return true,
+        StartupRecoveryAction::Block => return false,
+        StartupRecoveryAction::CleanupTerminal | StartupRecoveryAction::Handoff => {}
+    }
     let Some(journal) = journal else { return true };
     if journal.phase.is_terminal() {
         let Ok(_gate) = runtime.lock_gate(Duration::from_secs(3)) else {
@@ -2149,12 +2200,10 @@ pub fn macos_startup_recovery_gate(update_dir: &Path, running_version: &str) -> 
         }
         return true;
     }
-    if journal.phase == JournalPhase::Installed && journal.to_version == running_version {
-        return true;
-    }
     if !matches!(
         journal.phase,
-        JournalPhase::WaitingForExit
+        JournalPhase::Prepared
+            | JournalPhase::WaitingForExit
             | JournalPhase::Installing
             | JournalPhase::Installed
             | JournalPhase::RollingBack
@@ -2242,7 +2291,7 @@ pub fn run_macos_helper(args: &[String]) -> i32 {
         return EXIT_NOT_PREPARED;
     };
 
-    let (ops, mut authorization, staged) = match journal.phase {
+    let (ops, authorization, staged) = match journal.phase {
         JournalPhase::WaitingForExit => {
             let Ok(metadata) = MacDmgStaging::reauthorize_staged(&update_dir, &journal) else {
                 return EXIT_NOT_PREPARED;
@@ -2282,9 +2331,16 @@ pub fn run_macos_helper(args: &[String]) -> i32 {
             };
             // Both the Engine and the channel adapter reauthorize independently
             // at their existing forward boundaries.
-            (ops, Box::new(engine_authorization) as Box<dyn Authorizer>, Fact::Yes)
+            (
+                ops,
+                Box::new(engine_authorization) as Box<dyn Authorizer>,
+                Fact::Yes,
+            )
         }
-        JournalPhase::Installing | JournalPhase::Installed | JournalPhase::RollingBack => {
+        JournalPhase::Prepared
+        | JournalPhase::Installing
+        | JournalPhase::Installed
+        | JournalPhase::RollingBack => {
             let Ok(ops) = MacChannelOps::for_recovery_scoped(&journal, &transaction_dir) else {
                 return EXIT_BROKEN;
             };
@@ -2318,7 +2374,19 @@ pub fn run_macos_helper(args: &[String]) -> i32 {
         launcher: &mut launcher,
         faults: &mut faults,
     };
-    match engine.run_helper() {
+    let outcome = if journal.phase == JournalPhase::Prepared {
+        let started = Instant::now();
+        while host.aum_running() {
+            if started.elapsed() >= Duration::from_secs(30) {
+                return EXIT_OTHER;
+            }
+            host.sleep(Duration::from_millis(100));
+        }
+        engine.recover_on_start(false)
+    } else {
+        engine.run_helper()
+    };
+    match outcome {
         Ok(Outcome::Healthy) => EXIT_HEALTHY,
         Ok(Outcome::RolledBack) => EXIT_ROLLED_BACK,
         Ok(Outcome::Broken) => EXIT_BROKEN,
@@ -15474,6 +15542,56 @@ mod gate_ownership_tests {
             )
             .unwrap(),
             before
+        );
+    }
+
+    #[test]
+    fn startup_recovery_gate_matches_the_f8_phase_matrix() {
+        assert_eq!(
+            startup_recovery_action(None, "0.5.0"),
+            StartupRecoveryAction::Proceed
+        );
+        let mut journal = Journal::new(
+            channel(),
+            "0.4.1",
+            "0.5.0",
+            TxId::new("123e4567e89b42d3a456426614174002").unwrap(),
+            1_800_000_000,
+        )
+        .unwrap();
+        for (phase, expected) in [
+            (JournalPhase::Downloading, StartupRecoveryAction::KeepStaged),
+            (JournalPhase::Verified, StartupRecoveryAction::KeepStaged),
+            (JournalPhase::Prepared, StartupRecoveryAction::Handoff),
+            (JournalPhase::WaitingForExit, StartupRecoveryAction::Handoff),
+            (JournalPhase::Installing, StartupRecoveryAction::Handoff),
+            (JournalPhase::Installed, StartupRecoveryAction::ReportHealth),
+            (JournalPhase::RollingBack, StartupRecoveryAction::Handoff),
+            (
+                JournalPhase::Healthy,
+                StartupRecoveryAction::CleanupTerminal,
+            ),
+            (
+                JournalPhase::RolledBack,
+                StartupRecoveryAction::CleanupTerminal,
+            ),
+            (JournalPhase::Failed, StartupRecoveryAction::CleanupTerminal),
+        ] {
+            journal.phase = phase;
+            assert_eq!(
+                startup_recovery_action(Some(&journal), "0.5.0"),
+                expected,
+                "{phase:?}"
+            );
+        }
+        journal.phase = JournalPhase::Installed;
+        assert_eq!(
+            startup_recovery_action(Some(&journal), "0.5.0"),
+            StartupRecoveryAction::ReportHealth
+        );
+        assert_eq!(
+            startup_recovery_action(Some(&journal), "0.4.1"),
+            StartupRecoveryAction::Handoff
         );
     }
 
