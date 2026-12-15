@@ -207,6 +207,16 @@ pub trait EngineRuntime {
     fn read_private_file(&self, name: &str, max_bytes: u64) -> Result<Option<Vec<u8>>, String>;
     fn write_private_file(&self, name: &str, bytes: &[u8]) -> Result<(), String>;
     fn remove_private_file(&self, name: &str);
+    /// Validate process evidence attached to a health report. Windows retains
+    /// its existing transaction/version-only contract; macOS overrides this
+    /// with the exact child process and signed bundle identity it launched.
+    fn health_process_valid(
+        &self,
+        _journal: &Journal,
+        evidence: Option<&HealthProcessEvidence>,
+    ) -> bool {
+        evidence.is_none()
+    }
     fn cleanup_terminal(&self, journal: &Journal, gate: &OwnedGate<'_>);
     /// Cleanup for multi-lock platforms that historically release ownership
     /// before best-effort filesystem cleanup.
@@ -514,9 +524,27 @@ pub(super) fn unix_now() -> i64 {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct HealthReport {
     tx_id: String,
     version: String,
+    #[serde(default)]
+    process: Option<HealthProcessEvidence>,
+}
+
+/// Kernel and signed-bundle evidence for the exact application process that
+/// reported health. The macOS runtime compares it with its helper launch
+/// record and rechecks the live PID/start-time/executable identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HealthProcessEvidence {
+    pub pid: i32,
+    pub start_sec: u64,
+    pub start_usec: u64,
+    pub executable: std::path::PathBuf,
+    pub bundle_id: String,
+    pub team_id: String,
+    pub designated_requirement: String,
 }
 
 /// Called by the **new** application once it is up: records that this version
@@ -536,6 +564,14 @@ pub fn report_health_result_in(
     area: &dyn EngineRuntime,
     running_version: &str,
 ) -> Result<HealthReportResult, TxError> {
+    report_health_result_with_process_in(area, running_version, None)
+}
+
+pub fn report_health_result_with_process_in(
+    area: &dyn EngineRuntime,
+    running_version: &str,
+    process: Option<HealthProcessEvidence>,
+) -> Result<HealthReportResult, TxError> {
     // On a single-gate platform a live helper holds the gate for its whole
     // life, so waiting for it would only burn the timeout: take it or leave it.
     let wait = if area.single_gate() {
@@ -546,7 +582,7 @@ pub fn report_health_result_in(
     let gate = match acquire_gate(area, wait) {
         Ok(gate) => gate,
         Err(RuntimeError::Busy) if area.single_gate() => {
-            return report_health_to_owner(area, running_version);
+            return report_health_to_owner(area, running_version, process.as_ref());
         }
         Err(error) => return Err(error.into()),
     };
@@ -556,9 +592,13 @@ pub fn report_health_result_in(
     if journal.phase != JournalPhase::Installed || journal.to_version != running_version {
         return Ok(HealthReportResult::Deferred);
     }
+    if !area.health_process_valid(&journal, process.as_ref()) {
+        return Ok(HealthReportResult::Deferred);
+    }
     let report = HealthReport {
         tx_id: journal.tx_id.as_str().to_string(),
         version: running_version.to_string(),
+        process,
     };
     let bytes = serde_json::to_vec(&report).map_err(|_| TxError::Broken)?;
     area.write_private_file(&health_file(&journal.tx_id), &bytes)
@@ -599,6 +639,7 @@ pub fn report_health_in(area: &dyn EngineRuntime, running_version: &str) -> Resu
 fn report_health_to_owner(
     area: &dyn EngineRuntime,
     running_version: &str,
+    process: Option<&HealthProcessEvidence>,
 ) -> Result<HealthReportResult, TxError> {
     let Some(journal) = area.read_journal()? else {
         return Ok(HealthReportResult::Deferred);
@@ -606,9 +647,13 @@ fn report_health_to_owner(
     if journal.phase != JournalPhase::Installed || journal.to_version != running_version {
         return Ok(HealthReportResult::Deferred);
     }
+    if !area.health_process_valid(&journal, process) {
+        return Ok(HealthReportResult::Deferred);
+    }
     let report = HealthReport {
         tx_id: journal.tx_id.as_str().to_string(),
         version: running_version.to_string(),
+        process: process.cloned(),
     };
     let bytes = serde_json::to_vec(&report).map_err(|_| TxError::Broken)?;
     area.write_private_file(&health_file(&journal.tx_id), &bytes)
@@ -939,7 +984,11 @@ impl Engine<'_> {
             return false;
         };
         serde_json::from_slice::<HealthReport>(&bytes).is_ok_and(|report| {
-            report.tx_id == journal.tx_id.as_str() && report.version == journal.to_version
+            report.tx_id == journal.tx_id.as_str()
+                && report.version == journal.to_version
+                && self
+                    .area
+                    .health_process_valid(journal, report.process.as_ref())
         })
     }
 
@@ -1069,6 +1118,7 @@ impl Engine<'_> {
                         if self.ops.matches_backup(&journal)? {
                             journal.advance(JournalPhase::RolledBack, self.host.now_unix())?;
                             self.save_in(session, &journal)?;
+                            self.cleanup_terminal_in(session, &journal)?;
                             return Ok(Outcome::RolledBack);
                         }
                     }
@@ -1257,6 +1307,7 @@ impl Engine<'_> {
                 self.save_in(session, &journal)?;
                 journal.advance(JournalPhase::RolledBack, self.host.now_unix())?;
                 self.save_in(session, &journal)?;
+                self.cleanup_terminal_in(session, &journal)?;
                 return Ok(Outcome::RolledBack);
             }
             _ => FailureKind::Prepare,
@@ -1264,6 +1315,7 @@ impl Engine<'_> {
         if journal.phase.permitted_failures().contains(&kind) {
             journal.fail(kind, self.host.now_unix())?;
             self.save_in(session, &journal)?;
+            self.cleanup_terminal_in(session, &journal)?;
         }
         Ok(Outcome::Failed(kind))
     }
@@ -2341,6 +2393,28 @@ mod tests {
             .unwrap();
             assert!(!fx.engine().health_reported(&journal), "{tx} {version}");
         }
+        let report = HealthReport {
+            tx_id: journal.tx_id.as_str().to_string(),
+            version: NEW.to_string(),
+            process: Some(HealthProcessEvidence {
+                pid: 1234,
+                start_sec: 1,
+                start_usec: 2,
+                executable: std::path::PathBuf::from("C:/unrelated/aum.exe"),
+                bundle_id: "com.valenticus.agent-usage-monitor".into(),
+                team_id: "TEAM".into(),
+                designated_requirement: "identifier \"com.valenticus.agent-usage-monitor\"".into(),
+            }),
+        };
+        std::fs::write(
+            fx.layout.update_dir.join(health_file(&journal.tx_id)),
+            serde_json::to_vec(&report).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            !fx.engine().health_reported(&journal),
+            "a process-bound report is rejected unless this runtime validates its launch"
+        );
         std::fs::write(
             fx.layout.update_dir.join(health_file(&journal.tx_id)),
             vec![b'x'; 10_000],

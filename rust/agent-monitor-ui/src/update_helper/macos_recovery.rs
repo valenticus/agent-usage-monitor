@@ -218,6 +218,11 @@ fn journal_binding_fingerprint(journal: &Journal) -> Result<[u8; 32], ContextErr
 }
 
 impl RecoveryContext {
+    #[cfg(target_os = "macos")]
+    pub(super) fn swap_fingerprint(&self) -> [u8; 32] {
+        self.swap_fingerprint
+    }
+
     #[cfg(test)]
     pub(super) fn reconstruct(
         journal: &Journal,
@@ -357,12 +362,14 @@ impl RecoveryContext {
         journal
             .validate()
             .map_err(|_| ContextError::InvalidJournal)?;
+        let terminal_cleanup =
+            operation == RecoveryOperation::Cleanup && journal.phase.is_terminal();
         if journal.tx_id != self.tx_id
             || journal.channel != self.channel
             || journal.from_version != self.from_version
             || journal.to_version != self.to_version
             || journal_binding_fingerprint(journal)? != self.journal_fingerprint
-            || swap_fingerprint != self.swap_fingerprint
+            || (swap_fingerprint != self.swap_fingerprint && !terminal_cleanup)
             || (journal.backup != self.backup
                 && !(journal.phase == JournalPhase::Healthy && journal.backup.is_none()))
         {
@@ -618,6 +625,49 @@ mod tests {
         assert_eq!(
             authorize(&journal, &new, "0.4.2", RecoveryOperation::RemoveBackup),
             Err(ContextError::OperationDenied)
+        );
+    }
+
+    #[test]
+    fn terminal_cleanup_accepts_the_post_restore_swap_fingerprint_only() {
+        use agent_usage_monitor_core::update::{FailureKind, JournalPhase};
+        let (mut journal, install, helper, context) = context();
+        journal
+            .advance(JournalPhase::Installing, journal.updated_unix + 1)
+            .unwrap();
+        journal
+            .fail(FailureKind::Install, journal.updated_unix + 1)
+            .unwrap();
+        journal
+            .advance(JournalPhase::RolledBack, journal.updated_unix + 1)
+            .unwrap();
+
+        assert!(
+            context
+                .authorize_operation(
+                    &journal,
+                    4,
+                    9,
+                    &install,
+                    &helper,
+                    "0.4.2",
+                    RecoveryOperation::Cleanup,
+                    [10; 32],
+                )
+                .is_ok()
+        );
+        assert_eq!(
+            context.authorize_operation(
+                &journal,
+                4,
+                9,
+                &install,
+                &helper,
+                "0.4.2",
+                RecoveryOperation::Restore,
+                [10; 32],
+            ),
+            Err(ContextError::JournalChanged)
         );
     }
 

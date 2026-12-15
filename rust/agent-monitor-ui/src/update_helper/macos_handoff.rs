@@ -38,7 +38,9 @@ use agent_usage_monitor_core::update::{Fact, JournalPhase, TxId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::shared_update_engine::{Authorizer, EngineRuntime, Host};
+use crate::shared_update_engine::{
+    Authorizer, EngineRuntime, HealthProcessEvidence, Host, Relauncher,
+};
 
 /// The only protocol version this build speaks.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -122,12 +124,25 @@ impl AppProcess {
     /// The live process `pid`: its identity and executable as the kernel
     /// reports them now.
     pub fn of(pid: i32) -> io::Result<Self> {
-        let identity = match inspect_process(pid)? {
-            ProcessState::Running(identity) => identity,
-            _ => return Err(io::Error::other("process is not running")),
+        let Some((identity, executable)) = look_at(pid, |pid| {
+            let identity = match inspect_process(pid)? {
+                ProcessState::Running(identity) => identity,
+                ProcessState::Zombie | ProcessState::Gone => return Ok(None),
+            };
+            let Some(executable) = executable_path(pid)? else {
+                return Ok(None);
+            };
+            match inspect_process(pid)? {
+                ProcessState::Running(after) if after == identity => {
+                    Ok(Some((identity, executable)))
+                }
+                ProcessState::Zombie | ProcessState::Gone => Ok(None),
+                ProcessState::Running(_) => Err(io::Error::from(io::ErrorKind::Interrupted)),
+            }
+        })?
+        else {
+            return Err(io::Error::other("process is not stably inspectable"));
         };
-        let executable = executable_path(pid)?
-            .ok_or_else(|| io::Error::other("process has no executable path"))?;
         Ok(AppProcess {
             identity,
             executable,
@@ -435,6 +450,7 @@ impl SpawnedHelper for ChildHelper {
 /// own session so the application's exit cannot signal it.
 pub struct ProcessSpawner {
     pin: HelperPin,
+    home: Option<PathBuf>,
     #[cfg(test)]
     test_prefix: Vec<String>,
 }
@@ -443,6 +459,7 @@ impl ProcessSpawner {
     pub fn new(pin: HelperPin) -> Self {
         ProcessSpawner {
             pin,
+            home: std::env::home_dir(),
             #[cfg(test)]
             test_prefix: Vec::new(),
         }
@@ -458,6 +475,7 @@ impl HelperSpawner for ProcessSpawner {
         command
             .args(args)
             .env_clear()
+            .envs(self.home.iter().map(|home| ("HOME", home)))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -510,7 +528,14 @@ impl AppHandoff<'_> {
     fn waiting_for_exit(&self, tx_id: &TxId) -> Result<(), HandoffError> {
         match self.area.read_journal() {
             Ok(Some(journal))
-                if journal.tx_id == *tx_id && journal.phase == JournalPhase::WaitingForExit =>
+                if journal.tx_id == *tx_id
+                    && matches!(
+                        journal.phase,
+                        JournalPhase::WaitingForExit
+                            | JournalPhase::Installing
+                            | JournalPhase::Installed
+                            | JournalPhase::RollingBack
+                    ) =>
             {
                 Ok(())
             }
@@ -695,6 +720,106 @@ impl Host for MacHost<'_> {
         };
         let bytes = serde_json::to_vec(&ack).map_err(|e| e.to_string())?;
         self.area.write_private_file(&ready_file(tx_id), &bytes)
+    }
+}
+
+/// Relaunches the exact app executable from the installed bundle and records
+/// its PID/start-time and signed identity for transaction-bound health checks.
+pub struct MacRelauncher<'a> {
+    area: &'a dyn EngineRuntime,
+    tx_id: TxId,
+    bundle: PathBuf,
+    child: Option<std::process::Child>,
+}
+
+impl<'a> MacRelauncher<'a> {
+    pub fn new(area: &'a dyn EngineRuntime, tx_id: TxId, bundle: PathBuf) -> Self {
+        Self {
+            area,
+            tx_id,
+            bundle,
+            child: None,
+        }
+    }
+}
+
+impl Relauncher for MacRelauncher<'_> {
+    fn launch(&mut self) -> Result<(), String> {
+        self.stop();
+        let (bundle_id, team_id, designated_requirement) =
+            crate::macos_update_runtime::MacOps::trusted_self_identity()
+                .map_err(|error| error.to_string())?;
+        crate::macos_update_runtime::MacOps::verify_bundle_identity(
+            &self.bundle,
+            &bundle_id,
+            &team_id,
+            &designated_requirement,
+        )
+        .map_err(|error| error.to_string())?;
+        let executable = std::fs::canonicalize(
+            self.bundle
+                .join(crate::macos_recovery::VerifiedHelperIdentity::RELATIVE_PATH),
+        )
+        .map_err(|error| error.to_string())?;
+        let mut child = Command::new(&executable)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| error.to_string())?;
+        let evidence = (|| -> Result<HealthProcessEvidence, String> {
+            let app = AppProcess::of(child.id() as i32).map_err(|error| error.to_string())?;
+            if app.executable != executable {
+                return Err("relaunched process does not execute the pinned bundle binary".into());
+            }
+            let health = HealthProcessEvidence {
+                pid: app.identity.pid,
+                start_sec: app.identity.start_sec,
+                start_usec: app.identity.start_usec,
+                executable: app.executable.clone(),
+                bundle_id,
+                team_id,
+                designated_requirement,
+            };
+            Ok(health)
+        })();
+        let health = match evidence {
+            Ok(evidence) => evidence,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
+        let name = format!("health-launch-{}.json", self.tx_id.as_str());
+        let bytes = match serde_json::to_vec(&health) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error.to_string());
+            }
+        };
+        if let Err(error) = self.area.write_private_file(&name, &bytes) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+        self.child = Some(child);
+        Ok(())
+    }
+
+    fn alive(&mut self) -> bool {
+        self.child
+            .as_mut()
+            .is_some_and(|child| child.try_wait().is_ok_and(|status| status.is_none()))
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 

@@ -22,7 +22,7 @@
 //!
 //! Nothing here extracts, starts or installs a package.
 
-use std::io::{Seek, Write};
+use std::io::{Read, Seek, Write};
 use std::time::Duration;
 
 use super::attempt::{AttemptLedger, Reservation, ReserveError};
@@ -46,6 +46,134 @@ use super::trust::{
     MAX_SIGNATURE_FILE_BYTES, MAX_STATUS_BYTES, TrustAnchors, TrustError, VerifiedKeyStatus,
     verify_key_status, verify_manifest,
 };
+
+/// The signed release documents retained beside a staged package. A helper
+/// re-reads these bytes and obtains a fresh `VerifiedPackage`; it never trusts
+/// the application's in-memory capability across the process boundary.
+#[derive(Debug, Clone, Copy)]
+pub struct StagedReleaseDocuments<'a> {
+    pub status: &'a [u8],
+    pub status_signature: &'a [u8],
+    pub manifest: &'a [u8],
+    pub manifest_signature: &'a [u8],
+}
+
+/// A failure while re-authorizing a package already present in private
+/// staging. The same typed trust and package verifiers used by online updates
+/// remain the only path to a `VerifiedPackage`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StagedPackageError {
+    Check(CheckError),
+    Authorization(AuthorizationError),
+    Package(PackageError),
+}
+
+impl std::fmt::Display for StagedPackageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "staged package re-authorization failed: {self:?}")
+    }
+}
+
+impl std::error::Error for StagedPackageError {}
+
+/// Re-authorizes a private staged package after a process restart.
+///
+/// This follows the check/download chain without network access: verify the
+/// retained status against the store (or strictly recover a lost store),
+/// persist status and offer high-water marks, authorize the requested channel
+/// and installed version, then hash the staged bytes into a fresh
+/// `VerifiedPackage`. Callers must still run `VerifiedPackage::ensure_current`
+/// immediately before the filesystem mutation boundary.
+pub fn reauthorize_staged_package<R: Read>(
+    store: &TrustStore,
+    clock: &dyn Clock,
+    anchors: &TrustAnchors,
+    channel: Channel,
+    installed: &str,
+    documents: StagedReleaseDocuments<'_>,
+    package: R,
+) -> Result<VerifiedPackage, StagedPackageError> {
+    if documents.status.len() > MAX_STATUS_BYTES
+        || documents.status_signature.len() > MAX_SIGNATURE_FILE_BYTES
+        || documents.manifest.len() > super::manifest::MAX_MANIFEST_BYTES
+        || documents.manifest_signature.len() > MAX_SIGNATURE_FILE_BYTES
+    {
+        return Err(StagedPackageError::Check(CheckError::Trust(
+            TrustError::Oversized,
+        )));
+    }
+
+    let before = match store.current(clock, channel) {
+        Ok(current) => Some(current),
+        Err(StoreError::Lost { .. }) => None,
+        Err(error) => return Err(StagedPackageError::Check(CheckError::Store(error))),
+    };
+    let now = clock.now_unix();
+    let status = match before.as_ref() {
+        Some(before) => {
+            let status = verify_key_status(
+                documents.status,
+                documents.status_signature,
+                anchors,
+                now,
+                before.state(),
+            )
+            .map_err(|error| StagedPackageError::Check(CheckError::Trust(error)))?;
+            store
+                .accept_status(before, &status)
+                .map_err(|error| StagedPackageError::Check(CheckError::Store(error)))?;
+            status
+        }
+        None => {
+            let floor = store
+                .recovery_floor()
+                .map_err(|error| StagedPackageError::Check(CheckError::Store(error)))?;
+            let status = verify_key_status(
+                documents.status,
+                documents.status_signature,
+                anchors,
+                now,
+                &floor.state,
+            )
+            .map_err(|error| StagedPackageError::Check(CheckError::Trust(error)))?;
+            store
+                .recover(&status, now)
+                .map_err(|error| StagedPackageError::Check(CheckError::Store(error)))?;
+            status
+        }
+    };
+
+    let manifest = verify_manifest(
+        documents.manifest,
+        documents.manifest_signature,
+        &status,
+        anchors,
+        clock.now_unix(),
+    )
+    .map_err(|error| StagedPackageError::Check(CheckError::Trust(error)))?;
+    let current = store
+        .current(clock, channel)
+        .map_err(|error| StagedPackageError::Check(CheckError::Store(error)))?;
+    let offer = evaluate_offer(OfferInputs {
+        current: installed,
+        channel,
+        manifest: Some(&manifest),
+        status: Some(&status),
+        state: current.state(),
+        now_unix: clock.now_unix(),
+    })
+    .map_err(|error| StagedPackageError::Check(CheckError::Offer(error)))?;
+    store
+        .record_offer(&current, &offer)
+        .map_err(|error| StagedPackageError::Check(CheckError::Store(error)))?;
+    let current = store
+        .current(clock, channel)
+        .map_err(|error| StagedPackageError::Check(CheckError::Store(error)))?;
+    let artifact = offer
+        .authorize_artifact(&current)
+        .map_err(StagedPackageError::Authorization)?;
+    verify_reader(&artifact, &current, package).map_err(StagedPackageError::Package)
+}
 
 /// The four signed documents together must arrive within this budget.
 pub const METADATA_BUDGET: Duration = Duration::from_secs(20);
@@ -1238,6 +1366,85 @@ mod tests {
         let offer = offer_for_release(f, 5);
         let current = f.store.current(f.clock.as_ref(), WIN).unwrap();
         offer.authorize_artifact(&current).unwrap()
+    }
+
+    fn signed_macos_documents() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+        let (status, status_signature) = signed_status(&status_value());
+        let (manifest, manifest_signature) = signed_manifest(&manifest_value());
+        (status, status_signature, manifest, manifest_signature)
+    }
+
+    #[test]
+    fn staged_reauthorization_issues_a_fresh_typed_package_for_its_channel() {
+        let f = fixture();
+        let (status, status_signature, manifest, manifest_signature) = signed_macos_documents();
+        let package = reauthorize_staged_package(
+            &f.store,
+            f.clock.as_ref(),
+            &f.anchors,
+            WIN,
+            "0.5.0",
+            StagedReleaseDocuments {
+                status: &status,
+                status_signature: &status_signature,
+                manifest: &manifest,
+                manifest_signature: &manifest_signature,
+            },
+            PACKAGE,
+        )
+        .unwrap();
+        assert_eq!(package.channel(), WIN);
+        assert_eq!(package.target().to_string(), "0.5.1");
+        assert_eq!(package.artifact().name.as_str(), "AUM-Setup-0.5.1.exe");
+    }
+
+    #[test]
+    fn staged_reauthorization_rejects_replaced_package_bytes() {
+        let f = fixture();
+        let (status, status_signature, manifest, manifest_signature) = signed_macos_documents();
+        let error = reauthorize_staged_package(
+            &f.store,
+            f.clock.as_ref(),
+            &f.anchors,
+            WIN,
+            "0.5.0",
+            StagedReleaseDocuments {
+                status: &status,
+                status_signature: &status_signature,
+                manifest: &manifest,
+                manifest_signature: &manifest_signature,
+            },
+            b"replaced bytes".as_slice(),
+        )
+        .unwrap_err();
+        assert!(matches!(error, StagedPackageError::Package(_)));
+    }
+
+    #[test]
+    fn staged_macos_reauthorization_stays_behind_the_existing_release_flag() {
+        let f = fixture();
+        let (status, status_signature, manifest, manifest_signature) = signed_macos_documents();
+        let error = reauthorize_staged_package(
+            &f.store,
+            f.clock.as_ref(),
+            &f.anchors,
+            Channel::MacDmgIntel,
+            "0.5.0",
+            StagedReleaseDocuments {
+                status: &status,
+                status_signature: &status_signature,
+                manifest: &manifest,
+                manifest_signature: &manifest_signature,
+            },
+            PACKAGE,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            StagedPackageError::Authorization(AuthorizationError::Select(
+                super::super::artifact::SelectError::NativeMacosDisabled
+            ))
+        ));
     }
 
     fn download(

@@ -1681,6 +1681,13 @@ fn main() -> Result<(), slint::PlatformError> {
     if args.iter().any(|arg| arg == "--apply-update") {
         std::process::exit(update_helper::run_apply_update(&args));
     }
+    #[cfg(target_os = "macos")]
+    if args
+        .iter()
+        .any(|arg| arg == macos_update_handoff::HELPER_FLAG)
+    {
+        std::process::exit(macos_update_runtime::run_macos_helper(&args[1..]));
+    }
     // The start gate and the single-instance mutex are taken under one lock, so
     // an installer transaction and a starting application cannot both win.
     #[cfg(windows)]
@@ -1769,6 +1776,18 @@ fn main() -> Result<(), slint::PlatformError> {
             return Ok(());
         }
     };
+    #[cfg(target_os = "macos")]
+    if !qa_isolated {
+        let update_dir = settings::settings_directory().map(|directory| directory.join("update"));
+        if let Some(update_dir) = update_dir
+            && !macos_update_runtime::macos_startup_recovery_gate(
+                &update_dir,
+                env!("CARGO_PKG_VERSION"),
+            )
+        {
+            return Ok(());
+        }
+    }
     #[cfg(target_os = "macos")]
     if !qa_isolated {
         let mtm = objc2_foundation::MainThreadMarker::new()

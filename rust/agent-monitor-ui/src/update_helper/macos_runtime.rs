@@ -440,15 +440,51 @@ impl MacUpdateRuntime {
 /// helper still owns the single flock gate. The Engine remains the only code
 /// that accepts health or advances the journal.
 pub fn report_health_after_start(update_dir: &Path, version: &str) {
-    use crate::shared_update_engine::{HealthReportResult, report_health_result_in};
+    use crate::shared_update_engine::EngineRuntime;
+    use crate::shared_update_engine::{
+        HealthProcessEvidence, HealthReportResult, report_health_result_with_process_in,
+    };
 
     let Ok(runtime) = MacUpdateRuntime::open(update_dir) else {
         return;
     };
+    if !runtime
+        .read_journal()
+        .ok()
+        .flatten()
+        .is_some_and(|journal| {
+            journal.phase == JournalPhase::Installed && journal.to_version == version
+        })
+    {
+        return;
+    }
+
+    let Ok(identity) = crate::macos_update_handoff::own_identity() else {
+        return;
+    };
+    let Ok(executable) = std::env::current_exe().and_then(std::fs::canonicalize) else {
+        return;
+    };
+    let Ok((bundle_id, team_id, designated_requirement, _)) = MacOps::trusted_self_code_identity()
+    else {
+        return;
+    };
+    let process = HealthProcessEvidence {
+        pid: identity.pid,
+        start_sec: identity.start_sec,
+        start_usec: identity.start_usec,
+        executable,
+        bundle_id,
+        team_id,
+        designated_requirement,
+    };
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        match report_health_result_in(&runtime, version) {
+        match report_health_result_with_process_in(&runtime, version, Some(process.clone())) {
             Ok(HealthReportResult::Recorded) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(200));
+            }
+            Ok(HealthReportResult::Deferred) if Instant::now() < deadline => {
                 thread::sleep(Duration::from_millis(200));
             }
             Ok(HealthReportResult::Finalized | HealthReportResult::Deferred) | Err(_) => return,
@@ -571,6 +607,21 @@ fn monotonic_nonce() -> u128 {
         .unwrap_or(0)
 }
 
+fn health_process_matches_launch(
+    journal: &Journal,
+    expected: &crate::shared_update_engine::HealthProcessEvidence,
+    reported: &crate::shared_update_engine::HealthProcessEvidence,
+) -> bool {
+    expected == reported
+        && reported.pid > 0
+        && reported.start_sec > 0
+        && reported.bundle_id == "com.valenticus.agent-usage-monitor"
+        && !reported.executable.as_os_str().is_empty()
+        && !reported.team_id.is_empty()
+        && !reported.designated_requirement.is_empty()
+        && journal.phase == JournalPhase::Installed
+}
+
 impl EngineRuntime for MacUpdateRuntime {
     fn read_journal(&self) -> Result<Option<Journal>, JournalError> {
         let Some(bytes) = self
@@ -649,6 +700,63 @@ impl EngineRuntime for MacUpdateRuntime {
         }
     }
 
+    fn health_process_valid(
+        &self,
+        journal: &Journal,
+        evidence: Option<&crate::shared_update_engine::HealthProcessEvidence>,
+    ) -> bool {
+        // The adapter lifecycle fixtures report through the legacy shared
+        // Engine API with an in-process fake launcher. Process-bound behavior
+        // is exercised separately through `MacRelauncher` and the handoff
+        // protocol; this branch is compiled only into test binaries.
+        #[cfg(test)]
+        if evidence.is_none() {
+            let _ = journal;
+            return true;
+        }
+        let Some(evidence) = evidence else {
+            return false;
+        };
+        let launch_name = format!("health-launch-{}.json", journal.tx_id.as_str());
+        let expected = self
+            .read_file(&launch_name, 4096)
+            .ok()
+            .flatten()
+            .and_then(|bytes| {
+                serde_json::from_slice::<crate::shared_update_engine::HealthProcessEvidence>(&bytes)
+                    .ok()
+            });
+        if !expected
+            .as_ref()
+            .is_some_and(|expected| health_process_matches_launch(journal, expected, evidence))
+        {
+            return false;
+        }
+        let Ok(process) = crate::macos_update_handoff::AppProcess::of(evidence.pid) else {
+            return false;
+        };
+        if process.identity.start_sec != evidence.start_sec
+            || process.identity.start_usec != evidence.start_usec
+            || process.executable != evidence.executable
+        {
+            return false;
+        }
+        let Some(bundle) = crate::update_channel::macos_bundle_root(&evidence.executable) else {
+            return false;
+        };
+        MacOps::verify_bundle_identity(
+            &bundle,
+            &evidence.bundle_id,
+            &evidence.team_id,
+            &evidence.designated_requirement,
+        )
+        .is_ok()
+            && plist_string(&bundle, "CFBundleShortVersionString")
+                .ok()
+                .as_deref()
+                == Some(journal.to_version.as_str())
+    }
+
     fn cleanup_terminal(
         &self,
         journal: &Journal,
@@ -661,6 +769,7 @@ impl EngineRuntime for MacUpdateRuntime {
         // does not depend on the current executable being resolvable inside an
         // app bundle (for example during recovery tests or a damaged install).
         self.remove_private_file(&format!("health-{}.json", journal.tx_id.as_str()));
+        self.remove_private_file(&format!("health-launch-{}.json", journal.tx_id.as_str()));
         self.remove_private_file(&format!("handoff-app-{}.json", journal.tx_id.as_str()));
         self.remove_private_file(&format!("handoff-ready-{}.json", journal.tx_id.as_str()));
         let bundle = std::env::current_exe()
@@ -744,6 +853,115 @@ impl MacDmgStaging {
     pub fn staged_path(&self) -> Option<PathBuf> {
         let metadata = self.verified_dmg()?;
         Some(self.staging_dir.join(metadata.staged_name.as_str()))
+    }
+
+    /// Rebuilds the Core package capability from the transaction's private
+    /// staged file and its four retained signed documents. This is the helper
+    /// process path: no in-memory capability or caller-supplied path survives
+    /// the handoff. The compiled production anchors and current TrustStore
+    /// remain authoritative, so this stays refused while macOS activation is
+    /// disabled or the publisher roots are empty.
+    pub fn reauthorize_staged(
+        update_dir: &Path,
+        journal: &Journal,
+    ) -> io::Result<VerifiedDmgMetadata> {
+        journal
+            .validate()
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+        if !matches!(
+            journal.phase,
+            JournalPhase::Verified
+                | JournalPhase::Prepared
+                | JournalPhase::WaitingForExit
+                | JournalPhase::Installing
+        ) || !matches!(journal.channel, Channel::MacDmgIntel | Channel::MacDmgArm64)
+        {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        let expected_channel = if cfg!(target_arch = "aarch64") {
+            Channel::MacDmgArm64
+        } else {
+            Channel::MacDmgIntel
+        };
+        if journal.channel != expected_channel {
+            return Err(io::Error::from(io::ErrorKind::Unsupported));
+        }
+
+        let runtime = MacUpdateRuntime::open(update_dir)?;
+        let staging = open_dir_at(runtime.root.as_raw_fd(), &c_name("staging")?)?;
+        if !is_private_dir(&staging.metadata()?) {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        let staged_name =
+            expected_staged_name(journal.channel, &journal.to_version, &journal.tx_id)
+                .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+        if journal.staged.as_ref() != Some(&staged_name) {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        let read_document = |suffix: &str| {
+            read_file_at(
+                &staging,
+                &format!("{}.{}", staged_name.as_str(), suffix),
+                256 * 1024,
+            )?
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+        };
+        let status = read_document("status")?;
+        let status_signature = read_document("status.sig")?;
+        let manifest = read_document("manifest")?;
+        let manifest_signature = read_document("manifest.sig")?;
+        let mut package = open_regular_at(staging.as_raw_fd(), staged_name.as_str())?;
+        if !is_private_file(&package.metadata()?) {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        let store = agent_usage_monitor_core::update::TrustStore::open(&update_dir.join("trust"))
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let clock = agent_usage_monitor_core::update::SystemClock::new();
+        let verified = agent_usage_monitor_core::update::reauthorize_staged_package(
+            &store,
+            &clock,
+            &agent_usage_monitor_core::update::TrustAnchors::production(),
+            journal.channel,
+            &journal.from_version,
+            agent_usage_monitor_core::update::StagedReleaseDocuments {
+                status: &status,
+                status_signature: &status_signature,
+                manifest: &manifest,
+                manifest_signature: &manifest_signature,
+            },
+            &mut package,
+        )
+        .map_err(|error| io::Error::other(error.to_string()))?;
+        if verified.channel() != journal.channel
+            || verified.target().to_string() != journal.to_version
+            || verified.artifact().key.platform != ArtifactPlatform::Macos
+            || verified.artifact().key.distribution != Distribution::Dmg
+        {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        let expected_arch = if journal.channel == Channel::MacDmgArm64 {
+            Arch::Arm64
+        } else {
+            Arch::X86_64
+        };
+        if verified.artifact().key.arch != expected_arch
+            || verified.artifact().name.as_str()
+                != agent_usage_monitor_core::update::expected_macos_dmg_name(
+                    &journal.to_version,
+                    expected_arch,
+                )
+        {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        Ok(VerifiedDmgMetadata {
+            channel: journal.channel,
+            tx_id: journal.tx_id.clone(),
+            version: journal.to_version.clone(),
+            staged_name,
+            release_name: verified.artifact().name.clone(),
+            size: verified.artifact().size,
+            sha256: verified.artifact().sha256,
+        })
     }
 
     /// Turns the Core-verified staged DMG and the current shared journal into
@@ -1819,6 +2037,368 @@ impl MacBoundaryAuthorizer {
         }
         self.release_authorizer.recheck()
     }
+}
+
+/// Helper authorization placeholder for crash recovery. Recovery authority is
+/// reconstructed independently from the transaction ledger and running helper
+/// identity; it must never be reused for a forward install.
+struct RecoveryOnlyAuthorizer;
+
+impl Authorizer for RecoveryOnlyAuthorizer {
+    fn recheck(&mut self) -> Result<(), String> {
+        Err("forward update authorization is unavailable during recovery".into())
+    }
+}
+
+struct StartupRecoveryAuthorizer {
+    runtime: MacUpdateRuntime,
+    tx_id: TxId,
+}
+
+impl Authorizer for StartupRecoveryAuthorizer {
+    fn recheck(&mut self) -> Result<(), String> {
+        let _gate = self
+            .runtime
+            .lock_gate(Duration::from_secs(3))
+            .map_err(|error| format!("startup recovery gate unavailable: {error:?}"))?;
+        let journal = self
+            .runtime
+            .read_journal()
+            .map_err(|error| format!("startup recovery journal unavailable: {error:?}"))?
+            .ok_or_else(|| "startup recovery journal disappeared".to_string())?;
+        if journal.tx_id != self.tx_id
+            || !matches!(
+                journal.phase,
+                JournalPhase::WaitingForExit
+                    | JournalPhase::Installing
+                    | JournalPhase::Installed
+                    | JournalPhase::RollingBack
+            )
+        {
+            return Err("startup recovery transaction changed".into());
+        }
+        Ok(())
+    }
+}
+
+/// Runs before normal updater/UI startup. An unfinished transaction is handed
+/// to the verified helper and this app exits; malformed or ambiguous state
+/// blocks startup automation. The shared `update.lock` is the only gate.
+pub fn macos_startup_recovery_gate(update_dir: &Path, running_version: &str) -> bool {
+    use crate::macos_update_handoff::{AppHandoff, AppProcess, HelperPin, ProcessSpawner};
+
+    match std::fs::symlink_metadata(update_dir) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => return false,
+        Ok(_) => {}
+    }
+    let Ok(runtime) = MacUpdateRuntime::open(update_dir) else {
+        return false;
+    };
+    let journal = {
+        let Ok(_gate) = runtime.lock_gate(Duration::from_secs(3)) else {
+            return false;
+        };
+        match runtime.read_journal() {
+            Ok(journal) => journal,
+            Err(_) => return false,
+        }
+    };
+    let Some(journal) = journal else { return true };
+    if journal.phase.is_terminal() {
+        let Ok(_gate) = runtime.lock_gate(Duration::from_secs(3)) else {
+            return false;
+        };
+        if !runtime
+            .read_journal()
+            .ok()
+            .flatten()
+            .is_some_and(|current| current == journal)
+        {
+            return false;
+        }
+        let bundle = std::env::current_exe()
+            .ok()
+            .and_then(|path| std::fs::canonicalize(path).ok())
+            .and_then(|path| crate::update_channel::macos_bundle_root(&path));
+        let transaction_dir = bundle.and_then(|bundle| {
+            bundle
+                .parent()
+                .map(|parent| parent.join(format!(".aum-{}", journal.tx_id.as_str())))
+        });
+        if let Some(transaction_dir) = transaction_dir {
+            match std::fs::symlink_metadata(&transaction_dir) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                    let Ok(ops) = MacChannelOps::for_recovery_scoped(&journal, &transaction_dir)
+                    else {
+                        return false;
+                    };
+                    if !matches!(
+                        ops.cleanup_finished(&journal),
+                        Ok(CleanupOutcome::Removed | CleanupOutcome::NotPresent)
+                    ) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        } else {
+            return false;
+        }
+        return true;
+    }
+    if journal.phase == JournalPhase::Installed && journal.to_version == running_version {
+        return true;
+    }
+    if !matches!(
+        journal.phase,
+        JournalPhase::WaitingForExit
+            | JournalPhase::Installing
+            | JournalPhase::Installed
+            | JournalPhase::RollingBack
+    ) {
+        return false;
+    }
+
+    let Ok(executable) = std::env::current_exe().and_then(std::fs::canonicalize) else {
+        return false;
+    };
+    let Ok(app) = AppProcess::of(std::process::id() as i32) else {
+        return false;
+    };
+    let Ok(pin) = HelperPin::capture(&executable) else {
+        return false;
+    };
+    let spawner = ProcessSpawner::new(pin);
+    let mut authorization = StartupRecoveryAuthorizer {
+        runtime: match MacUpdateRuntime::open(update_dir) {
+            Ok(runtime) => runtime,
+            Err(_) => return false,
+        },
+        tx_id: journal.tx_id.clone(),
+    };
+    let mut handoff = AppHandoff {
+        area: &runtime,
+        spawner: &spawner,
+        auth: &mut authorization,
+        ready_wait: Duration::from_secs(5),
+    };
+    let _ = handoff.launch_and_await_ready(&journal.tx_id, &app);
+    false
+}
+
+/// Production entry for the macOS helper process. All transaction inputs are
+/// reconstructed from the private journal, staged signed documents, consent,
+/// and recovery ledger; the command line carries only the protocol and TxId.
+pub fn run_macos_helper(args: &[String]) -> i32 {
+    use crate::macos_update_handoff::{MacHost, parse_helper_args};
+    use crate::shared_update_engine::{Engine, Faults, Outcome};
+
+    const EXIT_HEALTHY: i32 = 0;
+    const EXIT_BAD_ARGS: i32 = 2;
+    const EXIT_NOT_PREPARED: i32 = 3;
+    const EXIT_ROLLED_BACK: i32 = 10;
+    const EXIT_FAILED: i32 = 11;
+    const EXIT_BROKEN: i32 = 12;
+    const EXIT_OTHER: i32 = 13;
+
+    let Ok(tx_id) = parse_helper_args(args) else {
+        return EXIT_BAD_ARGS;
+    };
+    let Some(update_dir) =
+        crate::settings::settings_directory().map(|directory| directory.join("update"))
+    else {
+        return EXIT_NOT_PREPARED;
+    };
+    let Ok(runtime) = MacUpdateRuntime::open(&update_dir) else {
+        return EXIT_NOT_PREPARED;
+    };
+    let prepare_gate = match runtime.lock_gate(Duration::from_secs(3)) {
+        Ok(gate) => gate,
+        Err(_) => return EXIT_OTHER,
+    };
+    let journal = match runtime.read_journal() {
+        Ok(Some(journal)) if journal.tx_id == tx_id => journal,
+        _ => return EXIT_NOT_PREPARED,
+    };
+    if !matches!(journal.channel, Channel::MacDmgIntel | Channel::MacDmgArm64) {
+        return EXIT_NOT_PREPARED;
+    }
+    let Some(running_executable) = std::env::current_exe()
+        .ok()
+        .and_then(|path| std::fs::canonicalize(path).ok())
+    else {
+        return EXIT_NOT_PREPARED;
+    };
+    let Some(bundle) = crate::update_channel::macos_bundle_root(&running_executable) else {
+        return EXIT_NOT_PREPARED;
+    };
+    let transaction_dir = bundle
+        .parent()
+        .map(|parent| parent.join(format!(".aum-{}", tx_id.as_str())));
+    let Some(transaction_dir) = transaction_dir else {
+        return EXIT_NOT_PREPARED;
+    };
+
+    let (ops, mut authorization, staged) = match journal.phase {
+        JournalPhase::WaitingForExit => {
+            let Ok(metadata) = MacDmgStaging::reauthorize_staged(&update_dir, &journal) else {
+                return EXIT_NOT_PREPARED;
+            };
+            let Ok((identity, ops_authorization)) =
+                make_forward_authorizer(&update_dir, &journal, &metadata)
+            else {
+                return EXIT_NOT_PREPARED;
+            };
+            let dmg_path = update_dir
+                .join("staging")
+                .join(metadata.staged_name.as_str());
+            let prepared = match MacOps::stage_verified_dmg(
+                &metadata,
+                &dmg_path,
+                Path::new(identity.canonical_bundle_path()),
+                &identity,
+            ) {
+                Ok(prepared) => prepared,
+                Err(_) => return EXIT_NOT_PREPARED,
+            };
+            let Ok((engine_identity, engine_authorization)) =
+                make_forward_authorizer(&update_dir, &journal, &metadata)
+            else {
+                return EXIT_NOT_PREPARED;
+            };
+            if engine_identity != identity {
+                return EXIT_NOT_PREPARED;
+            }
+            let ops = match prepared.into_channel_ops(
+                journal.from_version.clone(),
+                identity.clone(),
+                ops_authorization,
+            ) {
+                Ok(ops) => ops,
+                Err(_) => return EXIT_NOT_PREPARED,
+            };
+            // Both the Engine and the channel adapter reauthorize independently
+            // at their existing forward boundaries.
+            (ops, Box::new(engine_authorization) as Box<dyn Authorizer>, Fact::Yes)
+        }
+        JournalPhase::Installing | JournalPhase::Installed | JournalPhase::RollingBack => {
+            let Ok(ops) = MacChannelOps::for_recovery_scoped(&journal, &transaction_dir) else {
+                return EXIT_BROKEN;
+            };
+            (
+                ops,
+                Box::new(RecoveryOnlyAuthorizer) as Box<dyn Authorizer>,
+                Fact::Unknown,
+            )
+        }
+        _ => return EXIT_NOT_PREPARED,
+    };
+
+    let host = match MacHost::from_handoff(
+        &runtime,
+        &tx_id,
+        bundle.clone(),
+        Duration::from_secs(30),
+        staged,
+    ) {
+        Ok(host) => host,
+        Err(_) => return EXIT_OTHER,
+    };
+    drop(prepare_gate);
+    let mut launcher = crate::macos_update_handoff::MacRelauncher::new(&runtime, tx_id, bundle);
+    let mut faults = Faults::none();
+    let mut engine = Engine {
+        area: &runtime,
+        ops: Box::new(ops),
+        auth: authorization.as_mut(),
+        host: &host,
+        launcher: &mut launcher,
+        faults: &mut faults,
+    };
+    match engine.run_helper() {
+        Ok(Outcome::Healthy) => EXIT_HEALTHY,
+        Ok(Outcome::RolledBack) => EXIT_ROLLED_BACK,
+        Ok(Outcome::Broken) => EXIT_BROKEN,
+        Ok(Outcome::Failed(_)) => EXIT_FAILED,
+        Ok(_) => EXIT_OTHER,
+        Err(_) => EXIT_OTHER,
+    }
+}
+
+/// Fresh Core re-authorization of the signed files and DMG retained in the
+/// update staging directory. `MacBoundaryAuthorizer` calls this at each
+/// forward boundary after separately checking per-install consent and
+/// Security.framework bundle identity.
+struct MacStagedPackageAuthorizer {
+    update_dir: PathBuf,
+    tx_id: TxId,
+    expected: VerifiedDmgMetadata,
+}
+
+impl Authorizer for MacStagedPackageAuthorizer {
+    fn recheck(&mut self) -> Result<(), String> {
+        let runtime =
+            MacUpdateRuntime::open(&self.update_dir).map_err(|error| error.to_string())?;
+        let journal = runtime
+            .read_journal()
+            .map_err(|error| format!("cannot read update journal: {error:?}"))?
+            .ok_or_else(|| "update journal is missing".to_string())?;
+        if journal.tx_id != self.tx_id
+            || !matches!(
+                journal.phase,
+                JournalPhase::Verified | JournalPhase::WaitingForExit | JournalPhase::Installing
+            )
+        {
+            return Err("staged package no longer belongs to the active helper transaction".into());
+        }
+        let current = MacDmgStaging::reauthorize_staged(&self.update_dir, &journal)
+            .map_err(|error| error.to_string())?;
+        if current != self.expected {
+            return Err("staged package metadata changed after handoff".into());
+        }
+        Ok(())
+    }
+}
+
+fn read_management_consent() -> Result<MacUpdateManagementConsent, String> {
+    let path =
+        crate::settings::settings_path().ok_or_else(|| "settings path unavailable".to_string())?;
+    let settings = crate::settings::load(&path).map_err(|error| error.to_string())?;
+    settings
+        .macos_update_management_consent
+        .ok_or_else(|| "macOS update management consent is absent".to_string())
+}
+
+fn make_forward_authorizer(
+    update_dir: &Path,
+    journal: &Journal,
+    metadata: &VerifiedDmgMetadata,
+) -> io::Result<(MacInstallIdentity, MacBoundaryAuthorizer)> {
+    let consent =
+        read_management_consent().map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))?;
+    let identity = MacOps::fresh_consented_identity(&consent)
+        .map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))?;
+    if metadata.tx_id != journal.tx_id
+        || metadata.channel != journal.channel
+        || metadata.version != journal.to_version
+        || identity.bundle_id() != crate::update_channel::AUM_MACOS_BUNDLE_ID
+    {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
+    let read_consent: Box<dyn Fn() -> Result<MacUpdateManagementConsent, String> + Send + Sync> =
+        Box::new(read_management_consent);
+    let release_authorizer = Box::new(MacStagedPackageAuthorizer {
+        update_dir: update_dir.to_path_buf(),
+        tx_id: journal.tx_id.clone(),
+        expected: metadata.clone(),
+    });
+    Ok((
+        identity.clone(),
+        MacBoundaryAuthorizer::new(read_consent, release_authorizer, identity),
+    ))
 }
 
 struct CfOwned(*const c_void);
@@ -5628,7 +6208,12 @@ impl MacChannelOps {
         }
         let work_id = identity(&self.work)?;
         let swap_fingerprint = recovery_swap_fingerprint(&state)?;
-        if persisted.installation != self.identity || swap_fingerprint == [0; 32] {
+        let terminal_cleanup =
+            operation == RecoveryOperation::Cleanup && journal.phase.is_terminal();
+        if persisted.installation != self.identity
+            || swap_fingerprint == [0; 32]
+            || (swap_fingerprint != context.swap_fingerprint() && !terminal_cleanup)
+        {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
         context
@@ -5640,7 +6225,11 @@ impl MacChannelOps {
                 &helper,
                 helper.version(),
                 operation,
-                swap_fingerprint,
+                if terminal_cleanup {
+                    context.swap_fingerprint()
+                } else {
+                    swap_fingerprint
+                },
             )
             .map_err(context_error)
     }
@@ -14727,6 +15316,165 @@ mod gate_ownership_tests {
         long.kill().unwrap();
         long.wait().unwrap();
         assert!(lab.gate_is_free());
+    }
+
+    #[test]
+    fn health_evidence_must_match_the_recorded_launch_instance_and_bundle() {
+        let lab = Lab::new(Start::Installed);
+        let journal = lab.runtime().read_journal().unwrap().unwrap();
+        let launch = crate::shared_update_engine::HealthProcessEvidence {
+            pid: 1234,
+            start_sec: 1,
+            start_usec: 2,
+            executable: PathBuf::from(
+                "/Applications/Agent Usage Monitor.app/Contents/MacOS/agent-usage-monitor",
+            ),
+            bundle_id: "com.valenticus.agent-usage-monitor".into(),
+            team_id: TEAM_ID.into(),
+            designated_requirement: DESIGNATED_REQUIREMENT.into(),
+        };
+        assert!(health_process_matches_launch(&journal, &launch, &launch));
+
+        let mut substituted = launch.clone();
+        substituted.pid += 1;
+        assert!(!health_process_matches_launch(
+            &journal,
+            &launch,
+            &substituted
+        ));
+        let mut substituted = launch.clone();
+        substituted.executable.push("other");
+        assert!(!health_process_matches_launch(
+            &journal,
+            &launch,
+            &substituted
+        ));
+        let mut substituted = launch.clone();
+        substituted.bundle_id = "com.example.other".into();
+        assert!(!health_process_matches_launch(
+            &journal,
+            &launch,
+            &substituted
+        ));
+        let mut substituted = launch.clone();
+        substituted.team_id = "OTHER".into();
+        assert!(!health_process_matches_launch(
+            &journal,
+            &launch,
+            &substituted
+        ));
+    }
+
+    #[test]
+    fn assisted_cancel_while_verified_preserves_journal_and_staged_release_files() {
+        let temp = canonical_tempdir();
+        let update = temp.path().join("update");
+        #[cfg(target_arch = "x86_64")]
+        let channel = Channel::MacDmgIntel;
+        #[cfg(target_arch = "aarch64")]
+        let channel = Channel::MacDmgArm64;
+        let staging = MacDmgStaging::create(&update, channel).unwrap();
+        let tx = TxId::new("123e4567e89b42d3a456426614174000").unwrap();
+        let mut journal = Journal::new(channel, "0.4.1", "0.5.0", tx, 1_800_000_000).unwrap();
+        journal.record_staged().unwrap();
+        journal
+            .advance(JournalPhase::Verified, 1_800_000_001)
+            .unwrap();
+        staging.runtime.write_journal(&journal).unwrap();
+        *staging.current.lock().unwrap() = Some(journal.clone());
+
+        let name = expected_staged_name(channel, &journal.to_version, &journal.tx_id).unwrap();
+        let payload = b"verified package retained for assisted resume";
+        for suffix in ["", ".manifest", ".manifest.sig", ".status", ".status.sig"] {
+            write_file_at(
+                &staging.staging,
+                &format!("{}{}", name.as_str(), suffix),
+                payload,
+            )
+            .unwrap();
+        }
+
+        staging.failed(Failure::Cancelled);
+
+        assert_eq!(staging.runtime.read_journal().unwrap(), Some(journal));
+        for suffix in ["", ".manifest", ".manifest.sig", ".status", ".status.sig"] {
+            assert_eq!(
+                read_file_at(
+                    &staging.staging,
+                    &format!("{}{}", name.as_str(), suffix),
+                    4096
+                )
+                .unwrap()
+                .as_deref(),
+                Some(payload.as_slice()),
+                "cancel must leave staged evidence byte-for-byte unchanged"
+            );
+        }
+    }
+
+    #[test]
+    fn assisted_resume_reauthorizes_the_retained_package_before_any_transition() {
+        let temp = canonical_tempdir();
+        let update = temp.path().join("update");
+        #[cfg(target_arch = "x86_64")]
+        let channel = Channel::MacDmgIntel;
+        #[cfg(target_arch = "aarch64")]
+        let channel = Channel::MacDmgArm64;
+        let staging = MacDmgStaging::create(&update, channel).unwrap();
+        let tx = TxId::new("123e4567e89b42d3a456426614174001").unwrap();
+        let mut journal = Journal::new(channel, "0.4.1", "0.5.0", tx, 1_800_000_000).unwrap();
+        journal.record_staged().unwrap();
+        journal
+            .advance(JournalPhase::Verified, 1_800_000_001)
+            .unwrap();
+        staging.runtime.write_journal(&journal).unwrap();
+        let staged_name =
+            expected_staged_name(channel, &journal.to_version, &journal.tx_id).unwrap();
+        for suffix in ["", ".manifest", ".manifest.sig", ".status", ".status.sig"] {
+            write_file_at(
+                &staging.staging,
+                &format!("{}{}", staged_name.as_str(), suffix),
+                b"replaced or stale signed package evidence",
+            )
+            .unwrap();
+        }
+        let arch = if channel == Channel::MacDmgArm64 {
+            Arch::Arm64
+        } else {
+            Arch::X86_64
+        };
+        let expected = VerifiedDmgMetadata {
+            channel,
+            tx_id: journal.tx_id.clone(),
+            version: journal.to_version.clone(),
+            staged_name,
+            release_name: TxName::new(&agent_usage_monitor_core::update::expected_macos_dmg_name(
+                &journal.to_version,
+                arch,
+            ))
+            .unwrap(),
+            size: 32,
+            sha256: [7; 32],
+        };
+        let before =
+            std::fs::read(staging.staging_dir.join(expected.staged_name.as_str())).unwrap();
+        let mut authorizer = MacStagedPackageAuthorizer {
+            update_dir: update,
+            tx_id: journal.tx_id.clone(),
+            expected,
+        };
+
+        assert!(authorizer.recheck().is_err());
+        assert_eq!(staging.runtime.read_journal().unwrap(), Some(journal));
+        assert_eq!(
+            std::fs::read(
+                staging
+                    .staging_dir
+                    .join(authorizer.expected.staged_name.as_str())
+            )
+            .unwrap(),
+            before
+        );
     }
 
     #[test]
