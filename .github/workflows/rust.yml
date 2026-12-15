@@ -227,7 +227,17 @@ jobs:
       # test-only DMG, MacChannelOps and shared Engine fixtures. This explicit
       # gate makes the macOS update path visible in both native job logs.
       - name: Run isolated macOS updater transaction harness
-        run: cargo test --locked -p agent-usage-monitor-ui f9_6_isolated_full_transaction_harness -- --nocapture
+        run: |
+          set -e -o pipefail
+          log="$RUNNER_TEMP/f9-6-transaction-harness.log"
+          cargo test --locked -p agent-usage-monitor-ui \
+            macos_update_runtime::integration_tests::f9_6_isolated_full_transaction_harness \
+            -- --exact --nocapture 2>&1 | tee "$log"
+          passed=$(grep -Ec '^test macos_update_runtime::integration_tests::f9_6_isolated_full_transaction_harness \.\.\. ok$' "$log" || true)
+          if [ "$passed" -ne 1 ]; then
+            echo "Expected exactly one passing F9.6 transaction test; observed $passed."
+            exit 1
+          fi
         working-directory: rust
 
       - name: Run packaging tests
@@ -292,7 +302,17 @@ jobs:
       # test-only DMG, MacChannelOps and shared Engine fixtures. This explicit
       # gate makes the macOS update path visible in both native job logs.
       - name: Run isolated macOS updater transaction harness
-        run: cargo test --locked -p agent-usage-monitor-ui f9_6_isolated_full_transaction_harness -- --nocapture
+        run: |
+          set -e -o pipefail
+          log="$RUNNER_TEMP/f9-6-transaction-harness.log"
+          cargo test --locked -p agent-usage-monitor-ui \
+            macos_update_runtime::integration_tests::f9_6_isolated_full_transaction_harness \
+            -- --exact --nocapture 2>&1 | tee "$log"
+          passed=$(grep -Ec '^test macos_update_runtime::integration_tests::f9_6_isolated_full_transaction_harness \.\.\. ok$' "$log" || true)
+          if [ "$passed" -ne 1 ]; then
+            echo "Expected exactly one passing F9.6 transaction test; observed $passed."
+            exit 1
+          fi
         working-directory: rust
 
       - name: Run packaging tests

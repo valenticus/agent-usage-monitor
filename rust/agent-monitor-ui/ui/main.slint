@@ -1719,6 +1719,7 @@ export component SettingsWindow inherits Window {
     in property <string> update-check-label: "";
     in property <string> update-release-label: "";
     in property <string> update-distribution-label: "";
+    in property <bool> update-distribution-visible: true;
     in property <bool> update-available: false;
     // A warning on its own line under the status (a revoked installed version).
     in property <string> update-warning: "";
@@ -1760,11 +1761,11 @@ export component SettingsWindow inherits Window {
     out property <length> about-page-window-required-height: about-page.preferred-height;
     out property <length> agents-page-required-height: agents-page.preferred-height;
     out property <length> updates-page-required-height: root.updates-ui-visible ? updates-page.preferred-height : 0px;
+    out property <length> about-update-button-gap: update-actions.absolute-position.y
+        - update-distribution-row.absolute-position.y
+        - update-distribution-row.height;
     in property <string> agents-label: "Agents";
     in property <string> updates-label: "Updates";
-    out property <length> about-update-button-gap: update-actions.absolute-position.y
-        - update-distribution-label.absolute-position.y
-        - update-distribution-label.height;
     out property <length> update-status-slot-height: update-status-container.height;
     out property <length> update-status-text-height: update-status-label.preferred-height;
     out property <length> settings-content-width: content.width;
@@ -1790,7 +1791,7 @@ export component SettingsWindow inherits Window {
     out property <length> settings-about-feature-agents-overflow: about-feature-agents.text-overflow;
     out property <length> settings-about-feature-local-height: about-feature-local.preferred-height;
     out property <length> settings-about-feature-agents-height: about-feature-agents.preferred-height;
-    out property <length> settings-about-distribution-height: update-distribution-label.preferred-height;
+    out property <length> settings-about-distribution-height: update-distribution-row.preferred-height;
     out property <length> settings-about-status-text-height: update-status-label.preferred-height;
     out property <length> settings-about-links-height: about-links.height;
     out property <length> settings-about-legal-note-height: legal-note-label.preferred-height;
@@ -2358,12 +2359,15 @@ export component SettingsWindow inherits Window {
 
             VerticalLayout {
                 spacing: 0px;
-                Rectangle { height: 10px; }
-                update-distribution-label := Text {
-                    text: root.update-distribution-label;
-                    font-size: Typography.caption;
-                    color: Theme.text-muted;
-                    wrap: word-wrap;
+                if root.update-distribution-visible: Rectangle { height: 10px; }
+                update-distribution-row := VerticalLayout {
+                    spacing: 0px;
+                    if root.update-distribution-visible: update-distribution-label := Text {
+                        text: root.update-distribution-label;
+                        font-size: Typography.caption;
+                        color: Theme.text-muted;
+                        wrap: word-wrap;
+                    }
                 }
                 // Spacing before the update actions; none while they are hidden.
                 Rectangle { height: root.updates-ui-visible ? 12px : 0px; }
@@ -2578,9 +2582,9 @@ export component SettingsWindow inherits Window {
                         }
                     }
                 }
-                // Without the updater UI (production) the channel is still named here.
-                Rectangle { height: root.updates-ui-visible ? 0px : 16px; }
-                if !root.updates-ui-visible: Text {
+                // With updater controls hidden, show a distribution label only when meaningful.
+                Rectangle { height: root.updates-ui-visible || !root.update-distribution-visible ? 0px : 16px; }
+                if !root.updates-ui-visible && root.update-distribution-visible: Text {
                     text: root.update-distribution-label;
                     font-size: Typography.caption;
                     color: Theme.text-muted;

@@ -50,6 +50,7 @@ mod update_channel;
 mod update_checker;
 #[cfg(windows)]
 mod update_helper;
+
 pub mod update_orchestration;
 // Compile the same transaction Engine on non-Windows targets so the shared
 // policy cannot silently acquire a Windows-only dependency.
@@ -101,6 +102,7 @@ use tokio_util::sync::CancellationToken;
 use update_checker::Distribution;
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const UPDATE_DISTRIBUTION_VISIBLE: bool = !cfg!(target_os = "macos");
 /// Delay after a Windows resume before the background refresh, so networking
 /// is usually back; repeated resume notifications restart (coalesce) it.
 #[cfg(windows)]
@@ -2520,6 +2522,7 @@ fn main() -> Result<(), slint::PlatformError> {
         update_checker::distribution_label(update_display_distribution, lock_locale(&locale))
             .into(),
     );
+    settings_window.set_update_distribution_visible(UPDATE_DISTRIBUTION_VISIBLE);
     let labels = lock_locale(&locale).settings();
     settings_window.set_update_auto_label(labels.update_auto.into());
     settings_window
@@ -5333,6 +5336,7 @@ fn update_settings_window(
     window.set_update_distribution_label(
         update_checker::distribution_label(distribution, locale).into(),
     );
+    window.set_update_distribution_visible(UPDATE_DISTRIBUTION_VISIBLE);
     #[cfg(debug_assertions)]
     let update_inputs = match preview {
         Some(preview) => {
@@ -7592,7 +7596,7 @@ mod tests {
         assert!(MAIN.contains(
             "settings_window.set_updates_ui_visible(update_checker::APP_UPDATES_ENABLED);"
         ));
-        // Version and distribution stay visible.
+        // The version stays visible; the distribution caption is platform-gated.
         assert!(UI.contains("text: root.app-version;"));
         assert!(UI.contains("text: root.update-distribution-label;"));
     }
@@ -7639,8 +7643,12 @@ mod tests {
                     );
                 }
             }
-            // The distribution caption itself stays.
-            assert!(window.get_settings_about_distribution_height() > 0.0);
+            // The distribution caption remains on Windows; macOS hides the
+            // Windows-specific classification label.
+            assert_eq!(
+                window.get_settings_about_distribution_height() > 0.0,
+                !cfg!(target_os = "macos")
+            );
         }
     }
 
@@ -9235,7 +9243,7 @@ mod tests {
                     let context = format!("{locale:?}/theme {theme_kind}/{}", status.name());
                     let row = ElementHandle::find_by_element_id(
                         &window,
-                        "SettingsWindow::update-distribution-label",
+                        "SettingsWindow::update-actions",
                     )
                     .next()
                     .map(|label| label.size().width)

@@ -1,23 +1,40 @@
-# F-9 Phase 1: update discovery
+# Update behavior
 
-AUM 0.3.0 can check public GitHub Release metadata and report a newer stable version in Settings → About. Checking is metadata-only: it never downloads a release asset, installer, or portable archive and never replaces or installs files.
+## Current behavior in this branch
 
-## Network access and privacy
+Application update checks and self-update are disabled in production. The
+master switch `APP_UPDATES_ENABLED` is `false`; consequently startup, scheduled,
+and manual checks do not run, and the update controls are hidden. The application
+does not request GitHub release metadata or download update artifacts.
 
-The checker requests `https://api.github.com/repos/valenticus/agent-usage-monitor/releases/latest` over HTTPS through Windows WinHTTP. The request uses the OS proxy configuration, one User-Agent, no redirects, a 20-second overall deadline, and a 1 MiB response limit. No credentials, tokens, CLI data, or personal settings are sent. GitHub will receive the request IP and standard HTTP metadata. A successful check date and the user's automatic-check opt-in are stored in the existing AUM settings JSON. Automatic checks are **off by default**; the user can enable them on About. Manual checks are always explicit.
+The saved automatic-check preference is dormant while this switch is off. A
+fresh profile currently stores that preference as enabled; this does not start
+network activity. Existing saved choices are preserved. No future default is
+implied by this implementation.
 
-## Scheduling and distributions
+The Windows Installer and Portable updater adapters are implemented but not
+ready for production (`WINDOWS_ADAPTER_READY` and
+`PORTABLE_ADAPTER_READY` are `false`). macOS self-update is disabled and the
+production update UI is hidden. Microsoft Store and Homebrew installations are
+updated through their respective distribution channels; AUM does not install
+updates for them. Direct-download macOS installs require a manual release
+update while AUM self-update remains disabled.
 
-For Installer and Portable, an enabled automatic check runs shortly after startup if the 24-hour interval is due, then the tray process checks periodically and runs once the persisted interval has elapsed. Both last-success and last-automatic-attempt timestamps are persisted. A failed automatic request waits 24 hours before retrying, avoiding repeated requests while offline and after restarts. Manual checks bypass the automatic schedule; a successful manual check also advances the success time. A single in-flight request prevents duplicates.
+## Planned activation
 
-MSIX is identified at runtime by package identity and never queries GitHub; About explains that Microsoft Store manages its updates. A package-identity error is treated as Unknown and fails closed, with GitHub checking unavailable. For confirmed unpackaged processes, the adjacent Inno `unins000.exe` identifies Installer; without it the app is classified as Portable. No compile-time distribution flags or second binary are used.
+The verified updater architecture is implemented behind the production gates.
+See the [F-9 updater architecture](f9-updater-architecture.md) for its design
+and release gates.
+Activating it requires a separate owner-approved release decision and security
+QA, including production trust metadata and signing preparation. This document
+does not activate those paths or set a future automatic-check default. Until
+that decision and gate are complete, users must obtain application updates
+through the distribution's published/manual process.
 
-The checker compares SemVer precedence (build metadata is ignored), rejects prerelease version tags even if GitHub's prerelease boolean is inconsistent, excludes drafts and prereleases, constructs the release URL from the validated SemVer tag, and shows distinct offline, HTTP, timeout, and invalid-data states.
+## Privacy
 
-## Limitations
-
-Phase 1 provides discovery and a release-page link only. It does not validate or download assets, check checksums/signatures, launch an installer, self-replace, or call Store update APIs. The automatic opt-in and check timestamps use existing settings storage and follow the app's distribution-specific data folder. A manual check may be repeated by the user; automatic requests remain limited by the persisted 24-hour schedule.
-
-## Phase 2 plan
-
-The audit of this module and the architecture of the one-click updater (target v0.5.0) are in [F-9 Phase 2: audit and architecture](f9-updater-architecture.md). This Phase 1 checker stays disabled (`APP_UPDATES_ENABLED = false`) and is to be replaced, not activated.
+Because application update checks are disabled, the current production build
+makes no update-check network request and sends no update-check metadata to
+GitHub. If checks are activated in a future release, update transport, data
+handling, and the default preference must be documented against that release's
+approved behavior.
