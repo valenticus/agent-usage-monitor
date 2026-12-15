@@ -1,13 +1,18 @@
 # Updater branch state
 
-## F9.6 native transaction harness (2026-12-15; in progress)
+## Stage status (2026-12-15; current)
 
-- Reconciled the stale F9.6 status in `docs/f9-6-macos-plan.md` against Git history and the F5–F8 completion record below. F1–F8 implementation and prior audits are not being repeated.
-- The existing isolated native integration test already exercises the test-only ad-hoc DMG through real `MacChannelOps`/macOS staging and the shared Engine: prepare/handoff, helper install, health acceptance, terminal cleanup, idempotent recovery, and profile preservation. Renamed it `f9_6_isolated_full_transaction_harness`; no updater implementation or production path was added.
-- Added a named focused test step to both `macos-intel` and `macos-arm64` in `.github/workflows/rust.yml`. Required evidence is PASS for that step on both native runners and green required Rust CI. The previous green CI (run `49494009184` at `ef5fba8`) predates this explicit step and does not satisfy this final harness gate. Current runs on `e62379c` are documentation-only and likewise do not include these local edits.
-- Physical Apple Silicon GUI/runtime, downloaded-app Gatekeeper/quarantine, visible banner/click and logout/login remain **NOT RUN**; unavailable hardware/account prevents these checks. Live Claude CLI statistics/reset comparison remains **NOT RUN** and is not an updater gate. Windows and Intel physical QA are complete; do not repeat.
-- Current local changes are limited to the F9.6 plan/state, the test name, and the two native CI steps. Production flags, anchors, publisher policy, version, merge and release remain unchanged.
-- Next: review the diff and workflow syntax, then obtain the focused Intel/ARM64 GitHub Actions results for the changed tree. F9.6 is not marked accepted until both focused native harness steps and required CI gates pass. Afterward proceed to F9.7–F9.8 as specified in the approved architecture plan.
+- **F9.6 CLOSED / ACCEPTED** at `119254ab00c792888662b0ac627414ff41353d03`. Rust CI [49584746407, attempt 2](https://github.com/valenticus/agent-usage-monitor/actions/runs/49584746407) passed all required jobs: macOS Intel, macOS ARM64, Windows x64, Windows packaging. Both native macOS jobs executed `f9_6_isolated_full_transaction_harness` (1 passed each) and full workspace tests (642 passed, 0 failed, 2 ignored each). The harness exercised the existing test-only DMG, `MacChannelOps`, helper and shared Engine through prepare/handoff, install, health acceptance, terminal cleanup, recovery and profile preservation. No parallel updater was implemented.
+- **F9.7 CLOSED for automated and Store-runtime criteria.** Existing tests cover Store/Homebrew notice-only behavior and block self-install; Homebrew messaging is present in UA/EN/PL/RU. Homebrew native validation passed both architectures in [run 49584760382](https://github.com/valenticus/agent-usage-monitor/actions/runs/49584760382). Windows Store smoke is recorded PASS below. Physical Homebrew installed-app takeover/uninstall behavior remains **NOT RUN**.
+- **F9.8 ACTIVE.** Required four-platform Rust CI is green at the commit above. Native Intel/ARM64 DMG packaging passed in [run 49584761110](https://github.com/valenticus/agent-usage-monitor/actions/runs/49584761110), and Homebrew validation passed both architectures in [run 49584760382](https://github.com/valenticus/agent-usage-monitor/actions/runs/49584760382). Remaining release-preparation items: localized README/privacy and release-note/bootstrap documentation; third-party notices; release-manifest pipeline dry run; version bump. The version bump is prohibited by the current owner instruction. Production signing keys/signing tooling are not present, and no paid Apple Developer account/notarization is available; production trust activation and notarized runtime checks remain unavailable. These are not claims of completion.
+- **Explicit NOT RUN:** physical Apple Silicon GUI/runtime and updater lifecycle; downloaded-app Gatekeeper/Quarantine launch; owner-signed/notarized artifact install; visible banners/clicks; logout/login persistence; physical Homebrew installed-app takeover/uninstall; live Claude CLI statistics/reset comparison. No Apple Silicon physical device, paid Apple Developer account or notarization is available. Intel and Windows physical QA are complete; do not repeat.
+- No production flags, trust anchors, publisher policy or version changed. No merge or release performed. F1–F8 implementation and audits remain closed; use the statuses here and at the top of `docs/f9-6-macos-plan.md` instead of reopening historic status entries below.
+- The dated Intel/Windows handoff entries below remain evidence of what was physically checked then. Their earlier note that a test-only transaction fixture was missing is superseded by the F9.6 harness and native CI result above; the physical NOT RUN items remain unchanged.
+
+## F9.6 harness implementation evidence
+
+- The existing isolated native integration test exercises the test-only ad-hoc signed DMG through real `MacChannelOps`/macOS staging and the shared Engine: prepare/handoff, helper install, health acceptance, terminal cleanup, idempotent recovery, and profile preservation. Renamed it `f9_6_isolated_full_transaction_harness`; no updater implementation or production path was added.
+- Added a named focused test step to both native macOS jobs in `.github/workflows/rust.yml`; the run above confirms actual execution and PASS on both architectures. Windows x64 and packaging remained green in the same full CI run.
 
 ## Mac pre-handoff cleanup (2026-12-15)
 
@@ -82,16 +87,16 @@
 
 ## Blockers and limitations
 
-- Physical QA limitations after the 2026-12-15 Windows run: Microsoft Store launch/UI smoke is verified PASS as recorded above; installed DMG launch and successful downloaded-app Gatekeeper cannot be validated with CI's ad-hoc artifacts; production-style banner/click, macOS logout/login, and full updater install/restart/health/rollback/recovery are blocked by missing test-only transaction fixtures and stay off production path.
+- Physical QA limitations after the 2026-12-15 Windows run: Microsoft Store launch/UI smoke is verified PASS as recorded above. The full isolated updater transaction is now verified by native Intel/ARM64 CI; physical Apple Silicon GUI/runtime, installed DMG launch with production trust, downloaded-app Gatekeeper, production-style banner/click, and macOS logout/login remain **NOT RUN**.
 - Physical Apple Silicon QA remains outstanding: native ARM64 GUI/runtime, banner/click, update lifecycle and logout/login; native Homebrew custom-prefix behavior. Intel results and CI do not establish these.
 - Production signing/notarization and production activation remain out of scope. The four ignored UI tests require live external transport or interactive WindowServer and were not enabled.
 - No source blocker known. A failed platform CI check must be diagnosed and fixed; do not weaken safety checks or skip a required job.
 
 ## Next actions
 
-1. Intel MacBook physical QA was completed on 2026-12-15 as recorded above. Preserve the stale filter-path finding if the QA guide is next revised.
-2. Perform the physical Apple Silicon checks listed above when that hardware is available.
-3. Any production activation or signing decision is a separate owner-approved scope. Do not merge or release.
+1. Continue F9.8 release preparation: reconcile localized README/privacy and release-note/bootstrap content with the actual disabled production updater, prepare the required third-party notices, and determine whether the existing repo tooling can support a test-key-only manifest pipeline dry run. Do not represent a draft or test-key run as a production release.
+2. Record unavailable physical checks as **NOT RUN**; do not repeat completed Windows or Intel physical QA. Physical Apple Silicon and production Gatekeeper/signature checks remain unavailable with current hardware/account constraints.
+3. Keep the version at `0.4.1`, production flags/anchors/publisher unchanged, and do not merge or release. The planned `0.5.0` version bump is explicitly out of scope under the current owner instruction; production key ceremony/tooling and notarization require separate owner-controlled release preparation.
 
 ## Git handoff capture
 
