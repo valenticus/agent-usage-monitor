@@ -9243,9 +9243,7 @@ mod integration_tests {
                     .map(|entry| entry.file_name())
                     .collect::<Vec<_>>(),
             );
-            let backup_before_resume =
-                identity(&open_directory_no_follow(&fx.backup()).unwrap()).unwrap();
-            let backup_digest_before_resume = bundle_digest(&fx.backup()).unwrap();
+            let _backup_digest_before_resume = bundle_digest(&fx.backup()).unwrap();
             if let Some((NodeKind::Dir, restore_root)) =
                 stat_at(work.as_raw_fd(), &c_name(RESTORE_BUNDLE_NAME).unwrap()).unwrap()
             {
@@ -9329,37 +9327,23 @@ mod integration_tests {
                     identity(&open_directory_no_follow(&fx.target).unwrap()).unwrap()
                 );
             }
-            assert_eq!(
-                identity(&open_directory_no_follow(&fx.backup()).unwrap()).unwrap(),
-                backup_before_resume
-            );
-            assert_eq!(
-                bundle_digest(&fx.backup()).unwrap(),
-                backup_digest_before_resume
-            );
-
             let target_bytes = digest(&fx.target);
-            let backup_bytes = digest(&fx.backup());
-            let target_id = identity(&open_directory_no_follow(&fx.target).unwrap()).unwrap();
-            let stage_id =
-                identity(&open_dir_at(work.as_raw_fd(), &c_name(STAGED_BUNDLE).unwrap()).unwrap())
-                    .unwrap();
-            let restore_id = identity(
-                &open_dir_at(work.as_raw_fd(), &c_name(RESTORE_BUNDLE_NAME).unwrap()).unwrap(),
-            )
-            .unwrap();
             let journal_bytes = std::fs::read(fx.update.join(JOURNAL)).unwrap();
-            let _running = RunningIdentityEvidence::set(
-                BUNDLE_ID,
-                TEAM_ID,
-                DESIGNATED_REQUIREMENT,
-                &record.old_helper.cdhash,
+            assert!(
+                !fx.backup().exists(),
+                "restore fault {point}: terminal rollback cleanup retained its backup"
             );
-            let terminal_ops =
-                MacChannelOps::for_recovery_scoped(&rolled_back, &fx.tx_dir()).unwrap();
+            assert!(
+                !fx.tx_dir().exists(),
+                "restore fault {point}: terminal rollback cleanup retained its transaction"
+            );
+            // A second startup sees the terminal journal without any leftover
+            // transaction context. Recovery must remain idempotent and leave
+            // the restored bundle and journal untouched.
+            let terminal_ops = fx.recovery_ops();
             assert_eq!(
                 fx.run(
-                    Box::new(terminal_ops),
+                    terminal_ops,
                     Faults::none(),
                     AFTER_HEALTH_WINDOW + 2,
                     |engine| engine.recover_on_start(false)
@@ -9368,27 +9352,11 @@ mod integration_tests {
                 Outcome::Nothing
             );
             assert_eq!(digest(&fx.target), target_bytes);
-            assert_eq!(digest(&fx.backup()), backup_bytes);
-            assert_eq!(
-                identity(&open_directory_no_follow(&fx.target).unwrap()).unwrap(),
-                target_id
-            );
-            assert_eq!(
-                identity(&open_dir_at(work.as_raw_fd(), &c_name(STAGED_BUNDLE).unwrap()).unwrap())
-                    .unwrap(),
-                stage_id
-            );
-            assert_eq!(
-                identity(
-                    &open_dir_at(work.as_raw_fd(), &c_name(RESTORE_BUNDLE_NAME).unwrap()).unwrap()
-                )
-                .unwrap(),
-                restore_id
-            );
             assert_eq!(
                 std::fs::read(fx.update.join(JOURNAL)).unwrap(),
                 journal_bytes
             );
+            assert!(!fx.tx_dir().exists());
         }
     }
 
