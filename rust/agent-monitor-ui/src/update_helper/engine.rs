@@ -2365,6 +2365,21 @@ mod tests {
     }
 
     #[test]
+    fn health_report_compatibility_fixture_is_strict() {
+        const HEALTH_REPORT_V1: &str =
+            r#"{"tx_id":"00000000000000000000000000000001","version":"0.5.1"}"#;
+
+        let report: HealthReport = serde_json::from_str(HEALTH_REPORT_V1).unwrap();
+        assert_eq!(report.tx_id, "00000000000000000000000000000001");
+        assert_eq!(report.version, "0.5.1");
+        assert!(report.process.is_none());
+
+        const UNKNOWN_FIELD: &str =
+            r#"{"tx_id":"00000000000000000000000000000001","version":"0.5.1","future":true}"#;
+        assert!(serde_json::from_str::<HealthReport>(UNKNOWN_FIELD).is_err());
+    }
+
+    #[test]
     fn a_forged_or_foreign_health_report_does_not_count() {
         let mut fx = Fx::new(vec![Act::Install]);
         fx.launcher.mode = Health::Never;

@@ -659,6 +659,17 @@ mod tests {
     }
 
     #[test]
+    fn schema_1_compatibility_fixture_remains_readable() {
+        const JOURNAL_SCHEMA_1: &str = r#"{"schema_version":1,"channel":"windows_installer","tx_id":"00000000000000000000000000000001","from_version":"0.5.0","to_version":"0.5.1","phase":"downloading","attempt":1,"started_unix":1000,"updated_unix":1000,"staged":null,"backup":null,"failure":null}"#;
+
+        let journal = Journal::parse(JOURNAL_SCHEMA_1.as_bytes()).unwrap();
+        assert_eq!(journal.schema_version, JOURNAL_SCHEMA);
+        assert_eq!(journal.channel, Channel::WindowsInstaller);
+        assert_eq!(journal.phase, JournalPhase::Downloading);
+        assert_eq!(journal.to_version, "0.5.1");
+    }
+
+    #[test]
     fn corrupt_or_hostile_journals_are_rejected() {
         let good = happy_path();
         let bytes = good.to_bytes().unwrap();

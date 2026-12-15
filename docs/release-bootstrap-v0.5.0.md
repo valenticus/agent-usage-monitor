@@ -133,3 +133,7 @@ fixtures не являются production-артефактами.
 На macOS выберите DMG нужной архитектуры, сверьте SHA-256, перетащите приложение
 в Applications и следуйте инструкции Gatekeeper из README. Не отключайте
 Gatekeeper и не удаляйте quarantine.
+
+## Internal notes
+
+- Manifest compatibility: preserve the strict signed `release-manifest.json` v1 contract and parser for v0.5.0. Manifest v2 is deferred to v0.6.0 and must use the existing trust verification mechanism with separate signature context `AUM-UPDATE-MANIFEST-v2`.
