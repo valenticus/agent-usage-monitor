@@ -98,6 +98,13 @@ if (-not $icon) { throw 'aum-app.ico not found in the release build output' }
 New-Item -ItemType Directory -Force $stage | Out-Null
 Copy-Item $appExe, $bridgeExe $stage
 Copy-Item (Join-Path $repo 'LICENSE'), (Join-Path $repo 'README.md') $stage
+Copy-Item (Join-Path $repo 'THIRD-PARTY-NOTICES.md') $stage
+# The Portable ZIP has a deliberately closed entry list and its existing
+# updater transaction replaces README.md. Keep the notices inside that managed
+# document for Portable while the installer also ships the standalone file.
+$readme = Join-Path $stage 'README.md'
+$notices = [IO.File]::ReadAllText((Join-Path $stage 'THIRD-PARTY-NOTICES.md'))
+[IO.File]::WriteAllText($readme, [IO.File]::ReadAllText($readme) + "`r`n`r`n---`r`n`r`n" + $notices, (New-Object Text.UTF8Encoding $false))
 Copy-Item $icon.FullName (Join-Path $stage 'aum.ico')
 
 # Guard: provider marks live only inside the EXE; no loose third-party

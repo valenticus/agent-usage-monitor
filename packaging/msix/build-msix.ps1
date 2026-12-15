@@ -6,7 +6,7 @@
   1. Reads the version from rust/agent-monitor-ui/Cargo.toml (x.y.z -> x.y.z.0).
   2. Builds the release binaries (unless -SkipBuild), the same command as the
      Inno Setup script: cargo build --release --target x86_64-pc-windows-msvc.
-  3. Stages the two EXEs, LICENSE, the manifest and the visual assets, which
+  3. Stages the two EXEs, LICENSE, third-party notices, the manifest and visual assets, which
      are resized from the official app icon (assets/icon.png).
   4. Indexes resources with makepri and packs with makeappx (Windows SDK).
 
@@ -108,7 +108,7 @@ try {
             Copy-Item $file $stage
         }
     }
-    Copy-Item (Join-Path $repo 'LICENSE') $stage
+    Copy-Item (Join-Path $repo 'LICENSE'), (Join-Path $repo 'THIRD-PARTY-NOTICES.md') $stage
 
     # --- Manifest ----------------------------------------------------------
     $manifest = (Get-Content -Raw (Join-Path $PSScriptRoot 'AppxManifest.xml')).Replace('__VERSION__', $version)
@@ -185,6 +185,20 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "makepri new failed ($LASTEXITCODE)" }
     & $makeappx pack /d $stage /p $package /h SHA256 /o
     if ($LASTEXITCODE -ne 0) { throw "makeappx pack failed ($LASTEXITCODE)" }
+
+    # Inspect the actual package payload instead of trusting the staging tree.
+    $unpacked = Join-Path $out 'package-check'
+    & $makeappx unpack /p $package /d $unpacked /o | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "makeappx unpack validation failed ($LASTEXITCODE)" }
+    $packedNotices = Join-Path $unpacked 'THIRD-PARTY-NOTICES.md'
+    $sourceNoticesHash = (Get-FileHash -LiteralPath (Join-Path $repo 'THIRD-PARTY-NOTICES.md') -Algorithm SHA256).Hash
+    $packageNoticesHash = if (Test-Path -LiteralPath $packedNotices -PathType Leaf) {
+        (Get-FileHash -LiteralPath $packedNotices -Algorithm SHA256).Hash
+    } else { '' }
+    if ($packageNoticesHash -cne $sourceNoticesHash) {
+        throw 'THIRD-PARTY-NOTICES.md is missing or changed in the generated MSIX package.'
+    }
+    Write-Host 'Generated MSIX payload contains the exact THIRD-PARTY-NOTICES.md.'
 
     # Package family name as Windows derives it: Crockford base32 of the first
     # 8 bytes of SHA-256 over the UTF-16LE Publisher. Checked against the

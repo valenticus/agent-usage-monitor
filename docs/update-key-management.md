@@ -91,3 +91,24 @@ The production entrypoint has no anchor argument and uses only `TrustAnchors::pr
 - The checker prints the authenticated expected size and SHA-256 for each DMG. Run it against the exact files in a private release staging directory immediately before publication. At the upload boundary, compute SHA-256 again and compare it with the checker output; upload those same staged files. Re-download the published assets and compare hashes. Any mismatch means stop publication/use and rerun verification. This narrows but cannot eliminate same-user mutation between checking and upload; the checker is not an atomic publisher.
 - Offline verification starts with an empty `TrustState`: it validates signatures, freshness and the exact status/manifest binding, but cannot detect replay against earlier releases it has not been given. Before signing/publishing, compare `statement_id`, manifest `sequence`, `version_ceiling`, and version with the last published signed pair per the release ceremony. Client-side anti-rollback remains enforced by the updater's persistent F9.2 trust store.
 - CI coverage: `.github/workflows/rust.yml` runs the normal Rust suite and ad-hoc app validation on native Intel and Apple Silicon. `.github/workflows/macos-dmg.yml` separately builds both native bundle variants and assembles/verifies both DMGs; its focused DMG-binding fixture test runs on the final macOS packaging job. CI checks app structure, helper, architecture slices, bundle signature validity (ad-hoc), DMG layout and checksum. Since production anchors are empty and CI has no signing credentials, CI does not validate a production-signed status/manifest pair or production publisher signatures. Physical Gatekeeper, quarantine, user interaction, and release publication remain outside CI.
+
+### Offline test-channel release-manifest rehearsal
+
+The F9.8 dry run uses the existing `cfg(test)` test kit and the signed macOS
+release-asset fixture. It creates a `channel: test` key-status and manifest in a
+temporary directory, signs them with deterministic test-only seeds, and checks
+the status/manifest binding plus the names, sizes and hashes of synthetic Intel
+and ARM64 DMG bytes. It makes no network requests and writes no signing key to a
+file. Run it with:
+
+```powershell
+$env:CARGO_NET_OFFLINE = 'true'
+cargo test --offline --locked -p agent-usage-monitor-core `
+  update::macos_release::tests::signed_status_manifest_and_both_dmg_assets_verify_end_to_end
+```
+
+This verifies the existing test-channel format and asset-check path; it is not a
+release-manifest generator, production signer, or check of real release assets.
+The production CLI intentionally has no test-key override and fails closed while
+the production root list is empty. The production ceremony and release remain
+blocked pending separately approved keys/tooling and owner decisions.

@@ -12,9 +12,14 @@ CONTENTS="$APP/Contents"
 MAIN="$CONTENTS/MacOS/agent-usage-monitor"
 HELPER="$CONTENTS/Helpers/agent-usage-monitor-claude-bridge"
 ICON="$CONTENTS/Resources/AppIcon.icns"
+NOTICES="$CONTENTS/Resources/THIRD-PARTY-NOTICES.md"
 INFO="$CONTENTS/Info.plist"
 
-[[ -d "$APP" && -x "$MAIN" && -x "$HELPER" && -s "$ICON" && -s "$INFO" ]]
+[[ -d "$APP" && -x "$MAIN" && -x "$HELPER" && -s "$ICON" && -s "$NOTICES" && -s "$INFO" ]]
+cmp -s "$SCRIPT_DIR/../../THIRD-PARTY-NOTICES.md" "$NOTICES" || {
+    echo "Bundle third-party notices are missing or differ from the repository notice file." >&2
+    exit 1
+}
 /usr/bin/plutil -lint "$INFO"
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$INFO")" == "com.valenticus.agent-usage-monitor" ]]
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$INFO")" == "Agent Usage Monitor" ]]

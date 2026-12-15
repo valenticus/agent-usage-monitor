@@ -217,6 +217,7 @@ Source: "{#StageDir}\aum.ico"; Flags: dontcopy
 Source: "{#StageDir}\{#BridgeExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\THIRD-PARTY-NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 ; Branding for the uninstall window, which cannot read Setup's embedded files.
 ; Removed with the application.
 Source: "{#StageDir}\aum.ico"; DestDir: "{app}"; Flags: ignoreversion

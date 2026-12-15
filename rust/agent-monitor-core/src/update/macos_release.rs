@@ -338,6 +338,22 @@ mod tests {
     }
 
     #[test]
+    fn production_release_check_rejects_test_signed_manifest_and_assets() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = fixture_paths(directory.path());
+        let inputs = signed_inputs(manifest_value());
+        write_inputs(&paths, &inputs);
+
+        // The release CLI has no test-anchor or environment override. Its
+        // production root set is intentionally empty until an owner-approved
+        // key ceremony and reviewed anchor change.
+        assert_eq!(
+            verify_production_macos_release(&paths),
+            Err(MacReleaseError::Trust(TrustError::NoTrustedRoot))
+        );
+    }
+
+    #[test]
     fn empty_test_anchors_fail_closed_independently_of_production_roots() {
         let directory = tempfile::tempdir().unwrap();
         let paths = fixture_paths(directory.path());

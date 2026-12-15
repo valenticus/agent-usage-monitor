@@ -145,6 +145,8 @@ cp "$BUILD_DIR/agent-usage-monitor" \
     "$STAGING/App.app/Contents/MacOS/agent-usage-monitor"
 cp "$BUILD_DIR/agent-usage-monitor-claude-bridge" \
     "$STAGING/App.app/Contents/Helpers/agent-usage-monitor-claude-bridge"
+cp "$REPO_ROOT/THIRD-PARTY-NOTICES.md" \
+    "$STAGING/App.app/Contents/Resources/THIRD-PARTY-NOTICES.md"
 chmod 755 "$STAGING/App.app/Contents/MacOS/agent-usage-monitor" \
     "$STAGING/App.app/Contents/Helpers/agent-usage-monitor-claude-bridge"
 

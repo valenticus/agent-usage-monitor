@@ -118,6 +118,12 @@ function Test-Package([string]$Path) {
         $disk = [IO.File]::ReadAllBytes((Join-Path $StageDirectory $name))
         if ((Get-Sha256Hex $entries[$name]) -ne (Get-Sha256Hex $disk)) { throw "'$name' differs from the staged file" }
     }
+    $noticePath = Join-Path $PSScriptRoot '..\..\..\..\THIRD-PARTY-NOTICES.md'
+    $noticeText = [IO.File]::ReadAllText((Resolve-Path $noticePath).Path)
+    $portableReadme = (New-Object Text.UTF8Encoding($false, $true)).GetString($entries['README.md'])
+    if (-not $portableReadme.Contains($noticeText)) {
+        throw 'Portable README does not contain the exact third-party notices (required because the update transaction manages README.md).'
+    }
     $markerText = (New-Object Text.UTF8Encoding($false, $true)).GetString($entries['aum-portable.json'])
     $marker = $markerText | ConvertFrom-Json
     if ($marker.schema -ne 1 -or $marker.channel -ne 'windows-portable' -or $marker.version -ne $Version) { throw 'marker header' }

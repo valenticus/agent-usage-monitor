@@ -164,6 +164,10 @@ $stage = Join-Path $out "stage-$Version"
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 Copy-Item (Join-Path $release 'agent-usage-monitor.exe'), (Join-Path $release 'agent-usage-monitor-claude-bridge.exe') $stage
 Copy-Item (Join-Path $src 'LICENSE'), (Join-Path $src 'README.md') $stage
+Copy-Item (Join-Path $src 'THIRD-PARTY-NOTICES.md') $stage
+$notices = [IO.File]::ReadAllText((Join-Path $stage 'THIRD-PARTY-NOTICES.md'))
+$readme = Join-Path $stage 'README.md'
+[IO.File]::WriteAllText($readme, [IO.File]::ReadAllText($readme) + "`r`n`r`n---`r`n`r`n" + $notices, (New-Object Text.UTF8Encoding $false))
 $icon = Get-ChildItem (Join-Path $release 'build') -Recurse -Filter 'aum-app.ico' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 Copy-Item $icon.FullName (Join-Path $stage 'aum.ico')
 Copy-Item (Join-Path $release 'lab_tool.exe') (Join-Path $out 'lab_tool.exe') -Force
