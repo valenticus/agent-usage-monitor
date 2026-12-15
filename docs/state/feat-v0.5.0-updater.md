@@ -1,5 +1,13 @@
 # Updater branch state
 
+## Mac pre-handoff cleanup (2026-12-15)
+
+- On `feat/v0.5.0-updater`, HEAD `db133f9f71d63a47bf4d90b81029edece29aac77` matched `origin/feat/v0.5.0-updater` after fetch; the working tree was clean before this state update.
+- The Intel QA DMG volume `/Volumes/AUM Intel 0.4.1` was detached. No test app process or Claude usage request was running. The only AUM process observed was the installed `/Applications/Agent Usage Monitor.app`; it was left running and unchanged.
+- Removed the temporary `rust/target/macos-intel-physical-qa/` tree (2.9 GB), including the copied test app, DMG, isolated profile, logs, and local build/test outputs. The verification summary and DMG SHA-256 remain recorded below. Removed Finder's incidental `rust/.DS_Store` created during the manual QA navigation.
+- Live Claude CLI statistics and a reset-time comparison against live CLI output: **NOT RUN**. `claude` was absent from PATH and the standard `~/.local/bin`, `~/.claude/local`, `/usr/local/bin`, and `/opt/homebrew/bin` locations. To avoid accessing installed AUM settings to discover a possible override, no other executable path was selected. No `claude` command, credentials, transcripts, or Claude configuration were accessed. Current parser correctness against real CLI output therefore remains unverified on this Mac; no tests/builds were started for this closeout.
+- No production AUM files/settings, version, release flags, publisher, or trust anchors were changed. No source changes, merge, or release.
+
 ## Intel MacBook physical QA (2026-12-15, branch HEAD d66f636)
 
 - Resumed `feat/v0.5.0-updater` from clean `fd63dde`; fast-forwarded only to the expected `d66f636e87d514bebe16ff01d1ae44383ac417cb`.
