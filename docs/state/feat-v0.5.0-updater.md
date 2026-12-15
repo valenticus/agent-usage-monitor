@@ -20,7 +20,8 @@
 
 - Starting HEAD for this package: `dfcaf31860abbdbd77528bcaa52082bf6d835e31`.
 - Current branch: `feat/v0.5.0-updater`, upstream: `origin/feat/v0.5.0-updater`.
-- `HEAD before handoff commit: dfcaf31860abbdbd77528bcaa52082bf6d835e31`.
+- Implementation commit `5a37029` is pushed; state-only CI handoff follows.
+- `HEAD before handoff commit: 5a3702916c8be431fdf9884153db9cc6aaf84d4b`.
 - No merge or release performed.
 
 ## Changed files
@@ -35,8 +36,9 @@
 - Windows local full workspace: Core 339 passed; UI 525 passed / 4 ignored; bridge 3 passed; release verifier 4 passed; bridge process integration 1 passed; doctests 18 passed. No failures.
 - `cargo fmt --manifest-path rust/Cargo.toml --all -- --check`: pass.
 - `cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --locked -- -D warnings`: pass.
-- `git diff --check`: pass before final state rewrite; rerun before commit.
-- Prior accepted-source CI: Rust `49494009184` passed `windows-x64`, `windows-packaging`, `macos-intel`, `macos-arm64`; DMG `49494017453` and Homebrew `49494017451` passed. This package's post-push platform CI is pending and must be checked before declaring platform validation complete.
+- `git diff --check`: pass for implementation and final state update.
+- **This package CI is green:** push Rust run `49534796331` and PR Rust run `49534803270` passed Windows x64, Windows packaging, native macOS Intel and native macOS ARM64. macOS Intel: Core 341, UI 642 passed / 2 ignored, bridge 3, verifier 4, doctests 18; ARM64 has the same counts. Both architectures passed the six previously failing handoff cases and `scoped_reverse_swap_crash_resume_is_idempotent_for_the_same_old_caller`.
+- macOS DMGs run `49534803371`: Intel bundle, ARM64 bundle and DMG all passed. Homebrew validation run `49534803168`: Intel and ARM64 passed. No failed or cancelled checks in this package's CI.
 
 ## Blockers and limitations
 
@@ -46,6 +48,5 @@
 
 ## Next actions
 
-1. Commit and push this package on `feat/v0.5.0-updater` with the configured human identity and no AI attribution.
-2. Check all PR and push CI results, including native macOS Intel/ARM64, Windows x64/packaging, DMG, and Homebrew workflows; diagnose failures without stopping independent work.
-3. If all required CI is green, hand off for the physical QA limitations above. Do not merge or release.
+1. Complete physical QA for the listed macOS GUI/runtime and Windows installer/Store limitations.
+2. Any production activation or signing decision is a separate owner-approved scope. Do not merge or release.
