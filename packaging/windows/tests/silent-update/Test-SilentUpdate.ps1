@@ -125,6 +125,12 @@ try {
     Check ($code -eq 0) "exit code 0 (got $code)"
     Check ((Installed-Version) -eq '9.0.1') 'DisplayVersion is 9.0.1'
     Check (Test-Path (Join-Path $app 'agent-usage-monitor.exe')) 'the executable is installed'
+    $noticePath = Join-Path $app 'THIRD-PARTY-NOTICES.md'
+    $noticeHash = (Get-FileHash -LiteralPath (Join-Path $repo 'THIRD-PARTY-NOTICES.md') -Algorithm SHA256).Hash
+    $installedNoticeHash = if (Test-Path -LiteralPath $noticePath -PathType Leaf) {
+        (Get-FileHash -LiteralPath $noticePath -Algorithm SHA256).Hash
+    } else { '' }
+    Check ($installedNoticeHash -ceq $noticeHash) 'the generated installer installs the exact third-party notices'
 
     Write-Host 'upgrade'
     $code = Run-Setup $setup['9.0.2'] "$work\upgrade.log"
@@ -133,6 +139,10 @@ try {
     $stageHash = (Get-FileHash (Join-Path $work 'stage-9.0.2\agent-usage-monitor.exe') -Algorithm SHA256).Hash
     $appHash = (Get-FileHash (Join-Path $app 'agent-usage-monitor.exe') -Algorithm SHA256).Hash
     Check ($stageHash -eq $appHash) 'the executable was replaced by the new one'
+    $upgradedNoticeHash = if (Test-Path -LiteralPath $noticePath -PathType Leaf) {
+        (Get-FileHash -LiteralPath $noticePath -Algorithm SHA256).Hash
+    } else { '' }
+    Check ($upgradedNoticeHash -ceq $noticeHash) 'the installer upgrade keeps the exact third-party notices installed'
 
     Write-Host 'same version'
     $code = Run-Setup $setup['9.0.2'] "$work\same.log"
