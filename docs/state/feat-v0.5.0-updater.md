@@ -1,5 +1,18 @@
 # Updater branch state
 
+## Intel MacBook physical QA (2026-12-15, branch HEAD d66f636)
+
+- Resumed `feat/v0.5.0-updater` from clean `fd63dde`; fast-forwarded only to the expected `d66f636e87d514bebe16ff01d1ae44383ac417cb`.
+- Host: MacBook Pro `MacBookPro12,1`, Dual-Core Intel Core i5, `x86_64`, macOS 15.8.1 (24H32); built-in Retina display reports 2560×1600. UI scaling was not captured. All QA outputs were isolated under `rust/target/macos-intel-physical-qa/`; no production profile, provider accounts, credentials, login items, or notification settings were used.
+- Intel release bundle build: **PASS**. `packaging/macos/build-app.sh --arch x86_64 --sign-identity -` completed; bundle validation confirmed x86_64, valid ad-hoc code signature and bundle ID `com.valenticus.agent-usage-monitor`.
+- Intel DMG build/layout/checksum/`hdiutil verify`: **PASS**. DMG is 9.2 MB; SHA-256 `cf39272c1930eee28dbb91c56c49e818310653b1a17e3979becbae3255dcd614`. Physical user check: image opened, layout looked correct, and app was copied into the disposable QA folder (not `/Applications`). DMG and app were not downloaded from a browser, so browser quarantine preservation: **NOT RUN**.
+- `spctl --assess --type execute` rejected the ad-hoc bundle (exit 3), as expected for an ad-hoc signed, non-notarized QA artifact. No quarantine bypass was used. Successful downloaded-app Gatekeeper launch: **NOT RUN**.
+- Debug build for the documented QA offer fixture: **PASS**. First attempt to use the release bundle for `--qa-update-offer` exited without a window because this fixture is debug-only (confirmed in `main.rs`); this was a harness-mode mismatch, not an application defect. The documented debug binary was then built and launched with isolated `HOME`/`TMPDIR`. User reports all requested physical menu/update-offer interactions **PASS**. No update was installed.
+- Demo UI: **PASS**. Visible Claude sample showed 16% five-hour usage, 0% weekly usage, Demo labels, and reset countdowns. The five-hour countdown moved from `1h 59m` to `1h 58m` after 65 seconds. No Claude CLI refresh, bridge, `/usage` request, or provider account was used.
+- Homebrew: `brew --version`, `brew style`, and strict online audit: **NOT RUN** because `brew` was not present in PATH (`command not found`). CI Homebrew evidence remains recorded in prior state.
+- The two test commands printed in the QA guide use stale filter paths (`update_helper::macos_recovery` and `update_helper::macos_handoff`) and each selected 0 tests. Current names were confirmed with `cargo test -- --list`; corrected focused Intel runs passed: `macos_recovery::tests` 15/15 and `macos_update_handoff::tests` 27/27. No full suite was rerun.
+- Full updater install/restart/health/rollback, production banner, notification authorization, and logout/login remain **NOT RUN** per the missing test-only transaction fixture. Version/package metadata remains 0.4.1 as before; user explicitly said not to change it. No source changes, audits, or optimization were undertaken.
+
 ## Goal and constraints
 
 - Branch: `feat/v0.5.0-updater`; work package: updater efficiency and cleanup from `docs/audit/updater-complexity-audit.md` and `docs/audit/updater-production-code-audit.md`.
@@ -59,7 +72,7 @@
 
 ## Next actions
 
-1. On the Intel MacBook, follow `docs/qa/macos-intel-physical-qa.md`; leave blocked scenarios marked `NOT RUN` until a test-only signed-feed/app transaction harness is supplied.
+1. Intel MacBook physical QA was completed on 2026-12-15 as recorded above. Preserve the stale filter-path finding if the QA guide is next revised.
 2. Perform the physical Apple Silicon checks listed above when that hardware is available.
 3. Any production activation or signing decision is a separate owner-approved scope. Do not merge or release.
 
@@ -68,3 +81,9 @@
 - `HEAD before handoff commit: b9462c6429b4c3fa6b44da6dd8e882e4fa456684`
 - Branch: `feat/v0.5.0-updater`; upstream: `origin/feat/v0.5.0-updater`.
 - This handoff records the Store runtime launch/UI smoke PASS and the active process package identity above.
+
+## Intel QA handoff capture (2026-12-15)
+
+- `HEAD before handoff commit: d66f636e87d514bebe16ff01d1ae44383ac417cb`
+- Branch: `feat/v0.5.0-updater`; upstream: `origin/feat/v0.5.0-updater`.
+- Only this state file is intended for the Intel QA handoff commit. No source, version, publisher, release flag, or trust-anchor changes; no merge or release.
