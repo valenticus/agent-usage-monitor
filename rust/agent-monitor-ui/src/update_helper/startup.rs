@@ -52,11 +52,6 @@ fn read_journal(area: &UpdateArea) -> Option<Journal> {
     Journal::read(&area.journal_path()).ok()?
 }
 
-/// The channel of the journal, when there is one (nothing is created).
-pub fn journal_channel(area: &UpdateArea) -> Option<agent_usage_monitor_core::update::Channel> {
-    read_journal(area).map(|journal| journal.channel)
-}
-
 /// The journal, when there is one (nothing is created).
 pub fn journal(area: &UpdateArea) -> Option<Journal> {
     read_journal(area)

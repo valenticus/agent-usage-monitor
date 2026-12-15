@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 
 use super::lockfile::{DEFAULT_LOCK_WAIT, FileLock, LockError};
 use super::paths::is_link_or_reparse;
-use super::policy::automatic_check_due;
+use super::policy::{automatic_check_delay, automatic_check_due};
 
 const LEDGER_FILE: &str = "update-attempts.json";
 const LEDGER_TEMP: &str = "update-attempts.json.tmp";
@@ -164,6 +164,18 @@ impl AttemptLedger {
         })
     }
 
+    /// Returns a scheduling hint based on the persisted automatic-check
+    /// timestamps. A later reservation always re-reads them under the lock.
+    pub fn next_check_delay(&self, now_unix: i64) -> Result<Duration, ReserveError> {
+        let _lock = self.lock()?;
+        let times = self.read()?;
+        Ok(automatic_check_delay(
+            now_unix,
+            times.last_success_unix,
+            times.last_attempt_unix,
+        ))
+    }
+
     /// Evaluates the schedule and persists the attempt, atomically across
     /// threads and processes. The one place the schedule is decided.
     pub fn reserve_automatic(&self, now_unix: i64) -> Result<Reservation, ReserveError> {
@@ -204,12 +216,17 @@ mod tests {
         let d = dir();
         let ledger = AttemptLedger::open(d.path()).unwrap();
         assert!(ledger.reserve_automatic(NOW).is_ok());
+        assert_eq!(ledger.next_check_delay(NOW), Ok(AUTOMATIC_CHECK_INTERVAL));
         assert_eq!(
             ledger.reserve_automatic(NOW).err(),
             Some(ReserveError::NotDue)
         );
         // Restart: a new object on the same folder still sees the attempt.
         let again = AttemptLedger::open(d.path()).unwrap();
+        assert_eq!(
+            again.next_check_delay(NOW + 60),
+            Ok(AUTOMATIC_CHECK_INTERVAL - Duration::from_secs(60))
+        );
         assert_eq!(
             again.reserve_automatic(NOW + 60).err(),
             Some(ReserveError::NotDue)

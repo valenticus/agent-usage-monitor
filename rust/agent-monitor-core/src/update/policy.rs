@@ -18,22 +18,32 @@ pub fn automatic_check_due(
     last_success_unix: Option<i64>,
     last_attempt_unix: Option<i64>,
 ) -> bool {
-    let interval = AUTOMATIC_CHECK_INTERVAL.as_secs() as i64;
-    if timestamp_is_recent(now_unix, last_attempt_unix, interval) {
-        return false;
-    }
-    !timestamp_is_recent(now_unix, last_success_unix, interval)
+    automatic_check_delay(now_unix, last_success_unix, last_attempt_unix).is_zero()
 }
 
-fn timestamp_is_recent(now_unix: i64, timestamp: Option<i64>, interval: i64) -> bool {
-    timestamp.is_some_and(|timestamp| {
-        let age = now_unix.saturating_sub(timestamp);
-        if age < -CLOCK_SKEW_TOLERANCE_SECONDS {
-            false
-        } else {
-            age.max(0) < interval
-        }
-    })
+/// Time until both persisted automatic-check timestamps stop blocking a
+/// reservation. The ledger remains the authority and rechecks under its lock
+/// before issuing a permit; this value is only a wake-up hint for the UI.
+pub fn automatic_check_delay(
+    now_unix: i64,
+    last_success_unix: Option<i64>,
+    last_attempt_unix: Option<i64>,
+) -> Duration {
+    let interval = AUTOMATIC_CHECK_INTERVAL.as_secs() as i64;
+    let remaining = |timestamp: Option<i64>| {
+        timestamp
+            .filter(|timestamp| {
+                now_unix.saturating_sub(*timestamp) >= -CLOCK_SKEW_TOLERANCE_SECONDS
+            })
+            .map(|timestamp| {
+                timestamp
+                    .saturating_add(interval)
+                    .saturating_sub(now_unix)
+                    .max(0) as u64
+            })
+            .unwrap_or(0)
+    };
+    Duration::from_secs(remaining(last_success_unix).max(remaining(last_attempt_unix)))
 }
 
 /// True while a version that failed or was rolled back at `last_failure_unix`
@@ -158,6 +168,32 @@ mod tests {
             Some(10_000 + interval * 10)
         ));
         assert!(!automatic_check_due(10_000, None, Some(10_000 + 60)));
+    }
+
+    #[test]
+    fn automatic_check_delay_matches_the_due_policy_and_handles_clock_skew() {
+        let interval = AUTOMATIC_CHECK_INTERVAL.as_secs() as i64;
+        assert_eq!(automatic_check_delay(100, None, None), Duration::ZERO);
+        assert_eq!(
+            automatic_check_delay(100, Some(90), Some(80)),
+            Duration::from_secs((interval - 10) as u64)
+        );
+        assert_eq!(
+            automatic_check_delay(100, Some(70), Some(80)),
+            Duration::from_secs((interval - 20) as u64)
+        );
+        assert_eq!(
+            automatic_check_delay(100, None, Some(100 + interval + 1)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            automatic_check_delay(100, None, Some(100 - interval)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            automatic_check_delay(100, None, Some(100 + CLOCK_SKEW_TOLERANCE_SECONDS)),
+            Duration::from_secs((interval + CLOCK_SKEW_TOLERANCE_SECONDS) as u64)
+        );
     }
 
     #[test]

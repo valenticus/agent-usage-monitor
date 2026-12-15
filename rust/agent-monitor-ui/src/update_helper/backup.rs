@@ -14,7 +14,7 @@ use agent_usage_monitor_core::update::{TxId, TxName};
 use serde::{Deserialize, Serialize};
 
 pub use super::engine::{Faults, InjectedFailure, TxError};
-use super::fsx::{FsxError, PinnedDir, Step, plain_name, sha256_hex};
+use super::fsx::{FsxError, PinnedDir, Step, plain_name};
 use super::registry::{KeySnapshot, RegError, RegValue, Registry};
 
 pub const SNAPSHOT_SCHEMA: u32 = 1;
@@ -462,9 +462,4 @@ pub fn differences(
         out.push("shortcut".to_string());
     }
     Ok(out)
-}
-
-/// SHA-256 of a text, for fixtures.
-pub fn hash_text(text: &str) -> String {
-    sha256_hex(text.as_bytes())
 }

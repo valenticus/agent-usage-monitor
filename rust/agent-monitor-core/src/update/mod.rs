@@ -87,8 +87,9 @@ pub use paths::{
     expected_staged_name, is_link_or_reparse,
 };
 pub use policy::{
-    AUTOMATIC_CHECK_INTERVAL, CheckBlocked, MAX_ATTEMPTS, StorageHealth, automatic_check_due,
-    automatic_check_gate, retry_blocked, run_automatic_check, version_retry_blocked,
+    AUTOMATIC_CHECK_INTERVAL, CheckBlocked, MAX_ATTEMPTS, StorageHealth, automatic_check_delay,
+    automatic_check_due, automatic_check_gate, retry_blocked, run_automatic_check,
+    version_retry_blocked,
 };
 pub use recovery::{LeftoverAction, RecoveryAction, RecoveryFacts, leftover_action, recover};
 pub use rollback::{OfferInputs, OfferRejected, TrustState, evaluate_offer};

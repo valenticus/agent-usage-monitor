@@ -5,8 +5,8 @@
 //! guesses: a probe that cannot decide reports `Fact::Unknown`, which can never
 //! prove a self-managed channel (fail closed).
 //!
-//! F9.2 foundation: nothing calls `detect` yet (the UI wiring arrives with F9.7),
-//! `APP_UPDATES_ENABLED` stays false and no probe is run at startup.
+//! The UI may classify the running installation only behind the update-service
+//! activation gate. Production probes remain dormant while updates are disabled.
 #![allow(dead_code)]
 
 use std::path::{Component, Path, PathBuf};

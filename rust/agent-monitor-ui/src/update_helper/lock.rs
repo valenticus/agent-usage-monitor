@@ -166,14 +166,6 @@ impl UpdateArea {
         self.root.join(JOURNAL_FILE)
     }
 
-    pub fn gate_lock_path(&self) -> PathBuf {
-        self.root.join(GATE_LOCK)
-    }
-
-    pub fn helper_lock_path(&self) -> PathBuf {
-        self.root.join(HELPER_LOCK)
-    }
-
     fn pinned(&self) -> Result<PinnedDir, LockError> {
         PinnedDir::open(&self.root).map_err(fs_error)
     }

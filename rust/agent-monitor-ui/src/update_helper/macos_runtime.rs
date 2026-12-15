@@ -2043,13 +2043,6 @@ impl MacOps {
         Ok(())
     }
 
-    pub fn commit_authorized(
-        &mut self,
-        authorization: &mut MacBoundaryAuthorizer,
-    ) -> io::Result<()> {
-        self.commit(|| authorization.recheck())
-    }
-
     /// Exchange the retained old bundle back into the target name.
     pub fn rollback(&mut self) -> io::Result<()> {
         if !self.swapped {

@@ -1,9 +1,9 @@
-//! Windows installer channel, F9.4a: journal-driven transaction engine, backup
-//! and restore, the race-free start gate and the `--apply-update` helper entry.
+//! Windows update channels: journal-driven transaction engine, backup and
+//! restore, the race-free start gate and the `--apply-update` helper entry.
 //!
-//! Nothing here can install anything in this build: the production runner and
-//! authorizer are [`engine::NotReady`], so a transaction fails before any file
-//! changes. The real Setup runner, health report and relaunch are F9.4b.
+//! This module contains Windows-specific adapters around the shared
+//! transaction engine; the macOS helper imports that engine directly.
+//! Production activation remains controlled by release flags.
 #![allow(dead_code)]
 
 pub mod adapter;

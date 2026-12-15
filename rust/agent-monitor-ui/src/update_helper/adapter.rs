@@ -526,8 +526,3 @@ pub fn production_env(exit_app: ExitApp) -> Option<AdapterEnv> {
         wait: Some(WaitPolicy::production()),
     })
 }
-
-/// Where the helper copy of a transaction lives (for diagnostics and tests).
-pub fn helper_copy_path(update_dir: &std::path::Path, tx: &TxId) -> PathBuf {
-    update_dir.join(super::staging::helper_copy_name(tx))
-}

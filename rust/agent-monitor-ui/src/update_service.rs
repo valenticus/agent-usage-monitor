@@ -28,10 +28,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agent_usage_monitor_core::update::{
-    AttemptLedger, AuthorizedOffer, CancelFlag, Channel, CheckBlocked, CheckError, CheckMode,
-    CheckPermit, Clock, ConditionSource, DownloadError, GuardedTransport, OfferRejected, Response,
-    Timeouts, TransactionRoot, Transport, TransportError, TrustAnchors, TrustStore, TxName,
-    UpdateConsent, UpdateEnv, UpdateUrl, VerifiedPackage, check_for_update, download_package,
+    AUTOMATIC_CHECK_INTERVAL, AttemptLedger, AuthorizedOffer, CancelFlag, Channel, CheckBlocked,
+    CheckError, CheckMode, CheckPermit, Clock, ConditionSource, DownloadError, GuardedTransport,
+    OfferRejected, Response, Timeouts, TransactionRoot, Transport, TransportError, TrustAnchors,
+    TrustStore, TxName, UpdateConsent, UpdateEnv, UpdateUrl, VerifiedPackage, check_for_update,
+    download_package,
 };
 
 /// A verified offer as the interface sees it.
@@ -134,6 +135,11 @@ pub enum CheckOutcome {
 /// The seam to the update core.
 pub trait UpdateEngine: Send + Sync {
     fn check(&self, kind: CheckKind) -> Result<CheckOutcome, Failure>;
+    /// Scheduling hint only. The automatic check still reserves its attempt
+    /// through the authoritative ledger before any network request.
+    fn automatic_check_delay(&self) -> std::time::Duration {
+        AUTOMATIC_CHECK_INTERVAL
+    }
     /// Downloads and verifies the package of `offer`; `progress(received,
     /// total)` reports real bytes.
     fn download(
@@ -278,6 +284,10 @@ impl Controller {
             }),
             notified: Mutex::new(notified),
         }
+    }
+
+    pub fn automatic_check_delay(&self) -> std::time::Duration {
+        self.engine.automatic_check_delay()
     }
 
     pub fn phase(&self) -> Phase {
@@ -847,6 +857,12 @@ fn map_download_error(error: &DownloadError) -> Failure {
 }
 
 impl UpdateEngine for CoreEngine {
+    fn automatic_check_delay(&self) -> std::time::Duration {
+        self.ledger
+            .next_check_delay(self.clock.now_unix())
+            .unwrap_or(AUTOMATIC_CHECK_INTERVAL)
+    }
+
     fn check(&self, kind: CheckKind) -> Result<CheckOutcome, Failure> {
         let conditions = self.source.conditions();
         let permit = match kind {

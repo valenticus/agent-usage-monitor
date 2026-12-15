@@ -1,7 +1,7 @@
 # F9.5a: spike results S1 to S5, reuse check, DP-6 and DP-8
 
-Date: 2026-12-08. Status: **results for owner review; no production code, nothing in `rust/` changed.**
-F9.5b is not started and does not start without the owner's approval of these results.
+Date: 2026-12-08. Status: **historical spike results retained for evidence; no spike source is kept in the repository.**
+Subsequent F9.5 work is tracked in the updater state and QA documents.
 Unchanged: `APP_UPDATES_ENABLED=false`, Windows Installer adapter inactive, empty production
 anchors, version 0.4.1, F9.2 to F9.4 guarantees, the approved UI and buttons. `zip 7.3.0` is not
 used. Workspace MSRV stays 1.85.
@@ -9,8 +9,8 @@ used. Workspace MSRV stays 1.85.
 How the spikes were run (all disposable, outside the repository): a copy of the tracked tree in
 `C:\aumlab\spike\src` with the spike tests appended to `fsx.rs` (so they use the **real**
 `PinnedDir` and `nt` primitives), the isolated AUMLab 0.5.0 / 0.5.1 executables from F9.4d as the
-"running images", and a scratch crate for the ZIP work. Reference copies (inert `.txt`) are in
-`packaging/windows/tests/portable-spikes/`. The session is **not elevated**: anything needing an
+"running images", and an external scratch crate for the ZIP work. The inert reference copies were
+removed after their dependency and experiment results were recorded here. The session is **not elevated**: anything needing an
 administrator (VHD/exFAT, network shares, symlink creation, real disk-full) is NOT TESTED and
 listed as such. The real AUM (Store build) was not touched.
 
@@ -71,7 +71,7 @@ written) is not a valid name for the existing primitives. Proposed refinement of
 DP-5 status: NTFS on a fixed local volume (including `subst`, OneDrive, non-ASCII and long paths)
 is **supported by evidence**; junction and UNC are **refused by evidence**; removable, exFAT/FAT and
 network volumes stay undecided until the owner runs the S2 test on real media (command in
-`packaging/windows/tests/portable-spikes/README.txt`), or accepts "refused unless the capability
+an external reproduction of the recorded S2 method), or accepts "refused unless the capability
 probe passes". Recommendation: refuse `DRIVE_REMOTE`; allow `DRIVE_REMOVABLE` and exFAT only if
 the probe passes **and** the native QA on a real stick passes (F9.5f); otherwise `Unmanaged`.
 

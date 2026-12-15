@@ -823,12 +823,6 @@ impl Relauncher for MacRelauncher<'_> {
     }
 }
 
-/// Removes the handoff records of a transaction (best effort).
-pub fn remove_handoff_files(area: &dyn EngineRuntime, tx_id: &TxId) {
-    area.remove_private_file(&app_file(tx_id));
-    area.remove_private_file(&ready_file(tx_id));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

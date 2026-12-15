@@ -13,7 +13,7 @@ use super::manifest::{Arch, MAX_MANIFEST_BYTES};
 use super::package::{DmgArtifactError, verify_macos_dmg_asset};
 use super::rollback::TrustState;
 use super::trust::{
-    MAX_STATUS_BYTES, TrustAnchors, TrustError, VerifiedManifest, verify_key_status,
+    MAX_STATUS_BYTES, TrustAnchors, TrustError, VerifiedManifest, hex_encode, verify_key_status,
     verify_manifest,
 };
 
@@ -188,7 +188,7 @@ fn verify_asset(
     Ok(VerifiedDmgSummary {
         name: asset.name.as_str().to_owned(),
         size: asset.size,
-        sha256: hex(&asset.sha256),
+        sha256: hex_encode(&asset.sha256),
     })
 }
 
@@ -254,10 +254,6 @@ fn io_error(path: &Path, kind: std::io::ErrorKind) -> MacReleaseError {
         path: path.display().to_string(),
         kind,
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 #[cfg(test)]

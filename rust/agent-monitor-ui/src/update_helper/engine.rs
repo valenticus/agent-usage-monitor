@@ -595,14 +595,7 @@ pub fn report_health_result_with_process_in(
     if !area.health_process_valid(&journal, process.as_ref()) {
         return Ok(HealthReportResult::Deferred);
     }
-    let report = HealthReport {
-        tx_id: journal.tx_id.as_str().to_string(),
-        version: running_version.to_string(),
-        process,
-    };
-    let bytes = serde_json::to_vec(&report).map_err(|_| TxError::Broken)?;
-    area.write_private_file(&health_file(&journal.tx_id), &bytes)
-        .map_err(TxError::Backup)?;
+    record_health_report(area, &journal, running_version, process.as_ref())?;
     // A live helper ends the transaction. When it died (killed, crashed), the
     // application that is verifiably up does it, so the update is not left
     // "installed" forever.
@@ -610,14 +603,14 @@ pub fn report_health_result_with_process_in(
         let mut journal = journal;
         journal.advance(JournalPhase::Healthy, unix_now())?;
         write_journal_owned(area, &gate, &journal)?;
-        if area.single_gate() {
+        let cleanup_after_release = !area.single_gate();
+        if !cleanup_after_release {
             area.cleanup_terminal(&journal, &gate);
-        } else {
-            drop(gate);
-            area.cleanup_terminal_after_release(&journal);
-            return Ok(HealthReportResult::Finalized);
         }
         drop(gate);
+        if cleanup_after_release {
+            area.cleanup_terminal_after_release(&journal);
+        }
         return Ok(HealthReportResult::Finalized);
     }
     drop(gate);
@@ -650,6 +643,16 @@ fn report_health_to_owner(
     if !area.health_process_valid(&journal, process) {
         return Ok(HealthReportResult::Deferred);
     }
+    record_health_report(area, &journal, running_version, process)?;
+    Ok(HealthReportResult::Recorded)
+}
+
+fn record_health_report(
+    area: &dyn EngineRuntime,
+    journal: &Journal,
+    running_version: &str,
+    process: Option<&HealthProcessEvidence>,
+) -> Result<(), TxError> {
     let report = HealthReport {
         tx_id: journal.tx_id.as_str().to_string(),
         version: running_version.to_string(),
@@ -657,8 +660,7 @@ fn report_health_to_owner(
     };
     let bytes = serde_json::to_vec(&report).map_err(|_| TxError::Broken)?;
     area.write_private_file(&health_file(&journal.tx_id), &bytes)
-        .map_err(TxError::Backup)?;
-    Ok(HealthReportResult::Recorded)
+        .map_err(TxError::Backup)
 }
 
 fn ownership_error() -> TxError {
@@ -692,8 +694,6 @@ fn write_journal_owned(
 /// How a run ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
-    /// The new version is installed and awaits the health report (F9.4b).
-    Installed,
     /// The new version is installed, started and reported healthy.
     Healthy,
     /// The previous version was restored.
@@ -731,18 +731,13 @@ impl Engine<'_> {
     }
 
     /// The installed application file is there (the installation reported success).
-    fn app_present(&self) -> bool {
-        self.ops.app_present()
-    }
-
-    fn installed_version(&self) -> Result<Option<String>, TxError> {
-        self.ops.installed_version()
-    }
-
     /// Setup is started only for a strictly newer, parseable version (its own
     /// downgrade message box is not suppressible and would hang).
     fn preflight(&self, journal: &Journal) -> Result<(), TxError> {
-        let installed = self.installed_version()?.ok_or(TxError::VersionRefused)?;
+        let installed = self
+            .ops
+            .installed_version()?
+            .ok_or(TxError::VersionRefused)?;
         let installed = parse_release_version(&installed).map_err(|_| TxError::VersionRefused)?;
         let current =
             parse_release_version(&journal.from_version).map_err(|_| TxError::VersionRefused)?;
@@ -781,12 +776,11 @@ impl Engine<'_> {
         match self.prepare_steps(&session, &mut journal) {
             Ok(()) => Ok(Outcome::Nothing),
             Err(TxError::Crashed) => Err(TxError::Crashed),
-            Err(error) => {
-                self.remove_own_backup(&journal);
+            Err(_error) => {
+                self.ops.remove_backup(&journal);
                 journal.backup = None;
                 journal.fail(FailureKind::Prepare, self.host.now_unix())?;
                 self.save_in(&session, &journal)?;
-                let _ = error;
                 Ok(Outcome::Failed(FailureKind::Prepare))
             }
         }
@@ -803,12 +797,6 @@ impl Engine<'_> {
         journal.record_backup(true)?;
         journal.advance(JournalPhase::Prepared, self.host.now_unix())?;
         self.save_in(session, journal)
-    }
-
-    /// Removes this transaction's own backup folder through the pinned update
-    /// folder: a link in its place is removed as a link, never followed.
-    fn remove_own_backup(&self, journal: &Journal) {
-        self.ops.remove_backup(journal);
     }
 
     /// AUM side, after `Prepared`: hand the transaction to the helper.
@@ -924,8 +912,8 @@ impl Engine<'_> {
         };
         self.faults.point()?;
         let installed_ok = exit == Some(0)
-            && self.installed_version()?.as_deref() == Some(journal.to_version.as_str())
-            && self.app_present();
+            && self.ops.installed_version()?.as_deref() == Some(journal.to_version.as_str())
+            && self.ops.app_present();
         if installed_ok {
             journal.advance(JournalPhase::Installed, self.host.now_unix())?;
             self.save_in(&session, &journal)?;
@@ -1005,7 +993,7 @@ impl Engine<'_> {
             self.cleanup_terminal_in(session, &journal)?;
         } else {
             // Preserve the established Windows cleanup order and behavior.
-            self.remove_own_backup(&journal);
+            self.ops.remove_backup(&journal);
             self.area.remove_private_file(&health_file(&journal.tx_id));
             self.area
                 .remove_private_file(&recovery_file(&journal.tx_id));
@@ -1160,8 +1148,8 @@ impl Engine<'_> {
             Err(other) => return Err(other),
         };
         if exit == Some(0)
-            && self.installed_version()?.as_deref() == Some(journal.to_version.as_str())
-            && self.app_present()
+            && self.ops.installed_version()?.as_deref() == Some(journal.to_version.as_str())
+            && self.ops.app_present()
         {
             // The target version is installed after all: the journal returns to
             // `Installed` and the normal health window applies.
@@ -1240,7 +1228,7 @@ impl Engine<'_> {
             return self.discard(session, journal);
         }
         let installed_matches_old = self.ops.installed_matches_old(&journal);
-        let installed_matches_new = match self.installed_version() {
+        let installed_matches_new = match self.ops.installed_version() {
             Ok(Some(version)) if version == journal.to_version => Fact::Yes,
             Ok(_) => Fact::No,
             Err(_) => Fact::Unknown,

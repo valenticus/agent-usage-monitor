@@ -121,7 +121,7 @@ use super::lockfile::{DEFAULT_LOCK_WAIT, FileLock, LockError};
 use super::manifest::parse_release_version;
 use super::paths::is_link_or_reparse;
 use super::rollback::{OfferRejected, TrustState};
-use super::trust::VerifiedKeyStatus;
+use super::trust::{VerifiedKeyStatus, hex_encode};
 
 const STATE_FILE: &str = "trust-state.json";
 const FLOOR_FILE: &str = "trust-state.floor";
@@ -203,13 +203,9 @@ struct Envelope {
     sha256: String,
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 fn checksum(state: &TrustState) -> Result<String, StoreError> {
     let bytes = serde_json::to_vec(state).map_err(|_| StoreError::Corrupt)?;
-    Ok(hex(&Sha256::digest(bytes)))
+    Ok(hex_encode(&Sha256::digest(bytes)))
 }
 
 fn parse_envelope(bytes: &[u8]) -> Result<(TrustState, u64), StoreError> {

@@ -18,8 +18,8 @@
 //! Nothing is returned until the **whole** archive is verified ([`read_package`]
 //! and [`Archive::read_all`] are all-or-nothing and work in memory), so an invalid
 //! archive can never leave partial files and never touches the live installation:
-//! this module writes no file at all. Extraction to the update area, the swap and
-//! the hand-over are F9.5d and later.
+//! this module writes no file. The channel adapter consumes only a fully
+//! validated package and owns the later staging and swap operations.
 //!
 //! The marker inside the package is checked against the extracted executables, but
 //! it is provenance evidence only: the package is authorized by the signed manifest

@@ -81,7 +81,7 @@ use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(not(target_os = "macos"))]
 use agent_usage_monitor_core::run_claude_status_pipe as run_claude_status_bridge;
@@ -117,6 +117,8 @@ static QA_ABOUT_PREVIEW: std::sync::Mutex<Option<AboutPreview>> = std::sync::Mut
 static QA_GEOMETRY: AtomicBool = AtomicBool::new(false);
 static SETTINGS_OPEN_PENDING: AtomicBool = AtomicBool::new(false);
 static DEMO_MODE: AtomicBool = AtomicBool::new(false);
+static AUTO_UPDATE_CHECK_REQUESTED: AtomicBool = AtomicBool::new(false);
+const AUTO_UPDATE_RETRY_FLOOR: Duration = Duration::from_secs(60 * 60);
 #[cfg(target_os = "macos")]
 #[derive(Clone, Copy)]
 enum MacAuthorizationFeedback {
@@ -2543,10 +2545,14 @@ fn main() -> Result<(), slint::PlatformError> {
             &current,
         );
         move || {
+            let mut enabled = false;
             save_setting_change(&context, |settings| {
-                let enabled = !settings.update_checks_requested();
+                enabled = !settings.update_checks_requested();
                 settings.set_update_checks_choice(enabled);
-            })
+            });
+            if enabled {
+                AUTO_UPDATE_CHECK_REQUESTED.store(true, Ordering::Release);
+            }
         }
     });
     // The one-time invitation of a legacy profile: an explicit answer is saved
@@ -2564,7 +2570,10 @@ fn main() -> Result<(), slint::PlatformError> {
         let save_answer = move || {
             save_setting_change(&context, |settings| {
                 settings.set_update_checks_choice(answer);
-            })
+            });
+            if answer {
+                AUTO_UPDATE_CHECK_REQUESTED.store(true, Ordering::Release);
+            }
         };
         if answer {
             settings_window.on_accept_update_invitation(save_answer);
@@ -5480,6 +5489,10 @@ fn update_service_enabled(qa_isolated: bool, demo_mode: bool, channel: Channel) 
         && channel.may_contact_network()
 }
 
+fn automatic_update_tick_due(due: bool, requested: bool, busy: bool) -> bool {
+    !busy && (requested || due)
+}
+
 /// Everything the update service needs from the application.
 struct UpdateWiring {
     panel: slint::Weak<SettingsWindow>,
@@ -5748,7 +5761,21 @@ fn spawn_update_worker(
 /// Wires the update flow. Returns the schedule timer, which must be kept
 /// alive. Does nothing (and probes nothing) while `APP_UPDATES_ENABLED` is
 /// false or in a demo/QA process.
-fn start_update_service(wiring: UpdateWiring, window: &SettingsWindow) -> Option<slint::Timer> {
+#[cfg(windows)]
+fn windows_update_exit_app() -> update_helper::adapter::ExitApp {
+    Box::new(|request| {
+        let _ = slint::invoke_from_event_loop(move || {
+            if request.still_wanted() {
+                let _ = slint::quit_event_loop();
+            }
+        });
+    })
+}
+
+fn start_update_service(
+    wiring: UpdateWiring,
+    window: &SettingsWindow,
+) -> Option<(slint::Timer, slint::Timer)> {
     use agent_usage_monitor_core::update::{
         ConditionSource, Conditions, SystemClock, TrustAnchors,
     };
@@ -5840,13 +5867,7 @@ fn start_update_service(wiring: UpdateWiring, window: &SettingsWindow) -> Option
                 (
                     update_helper::with_windows_staging(engine, channel),
                     update_helper::windows_portable_adapter(
-                        Box::new(|request| {
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if request.still_wanted() {
-                                    let _ = slint::quit_event_loop();
-                                }
-                            });
-                        }),
+                        windows_update_exit_app(),
                         claude_bridge_argument(),
                     ),
                 )
@@ -5855,13 +5876,7 @@ fn start_update_service(wiring: UpdateWiring, window: &SettingsWindow) -> Option
                     update_helper::with_windows_staging(engine, channel),
                     // The exit is executed on the UI thread, which may be late: it is
                     // asked again there whether this transaction still wants it (F-1).
-                    update_helper::windows_installer_adapter(Box::new(|request| {
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if request.still_wanted() {
-                                let _ = slint::quit_event_loop();
-                            }
-                        });
-                    })),
+                    update_helper::windows_installer_adapter(windows_update_exit_app()),
                 )
             } else {
                 (engine, Arc::new(UnavailableInstaller))
@@ -5883,6 +5898,7 @@ fn start_update_service(wiring: UpdateWiring, window: &SettingsWindow) -> Option
             controller,
             notifier: wiring.notifier.clone(),
         };
+        AUTO_UPDATE_CHECK_REQUESTED.store(false, Ordering::Release);
         // How the last update ended, when it ended badly and the user has not
         // been told: the previous version is confirmed (`Reverted`) or not
         // (`Unconfirmed`).
@@ -5919,12 +5935,29 @@ fn start_update_service(wiring: UpdateWiring, window: &SettingsWindow) -> Option
             let controller = context.controller.clone();
             move || controller.cancel()
         });
-        // The schedule: a first look shortly after start, then every minute the
-        // ledger decides whether 24 hours have passed. The permit, the
-        // reservation and the consent are all inside the engine.
+        // The persistent ledger seeds the next wake-up once. Every tick before
+        // that deadline touches only this monotonic deadline; the worker, live
+        // settings and all other filesystem checks are deferred until due.
+        // The Engine still atomically rechecks and reserves the attempt.
+        let next_automatic_check = Arc::new(Mutex::new(
+            Instant::now() + context.controller.automatic_check_delay(),
+        ));
         let tick = {
             let context = context.clone();
+            let next_automatic_check = next_automatic_check.clone();
             move || {
+                let now = Instant::now();
+                let requested = AUTO_UPDATE_CHECK_REQUESTED.load(Ordering::Acquire);
+                let due = next_automatic_check
+                    .lock()
+                    .map(|deadline| now >= *deadline)
+                    .unwrap_or(false);
+                if !automatic_update_tick_due(due, requested, context.controller.is_busy()) {
+                    return;
+                }
+                if requested {
+                    AUTO_UPDATE_CHECK_REQUESTED.store(false, Ordering::Release);
+                }
                 let settings = lock_settings(&context.config);
                 let consent_enabled = matches!(
                     update_ui_inputs(&settings).0,
@@ -5933,17 +5966,46 @@ fn start_update_service(wiring: UpdateWiring, window: &SettingsWindow) -> Option
                         ..
                     }
                 );
-                if consent_enabled && !context.controller.is_busy() {
-                    spawn_update_worker(&context, |controller, emit| {
-                        controller.run_check(CheckKind::Automatic, emit);
-                    });
+                if !consent_enabled {
+                    if let Ok(mut deadline) = next_automatic_check.lock() {
+                        *deadline = Instant::now()
+                            + agent_usage_monitor_core::update::AUTOMATIC_CHECK_INTERVAL;
+                    }
+                    return;
                 }
+                if context.controller.is_busy() {
+                    return;
+                }
+                if let Ok(mut deadline) = next_automatic_check.lock() {
+                    *deadline = Instant::now() + Duration::from_secs(60);
+                }
+                let next_automatic_check = next_automatic_check.clone();
+                spawn_update_worker(&context, move |controller, emit| {
+                    controller.run_check(CheckKind::Automatic, emit);
+                    let delay = controller.automatic_check_delay();
+                    let delay = if delay.is_zero() {
+                        AUTO_UPDATE_RETRY_FLOOR
+                    } else {
+                        delay
+                    };
+                    let deadline = Instant::now() + delay;
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Ok(mut next) = next_automatic_check.lock() {
+                            *next = deadline;
+                        }
+                    });
+                });
             }
         };
-        slint::Timer::single_shot(Duration::from_secs(3), tick.clone());
+        let startup_timer = slint::Timer::default();
+        startup_timer.start(
+            slint::TimerMode::SingleShot,
+            Duration::from_secs(3),
+            tick.clone(),
+        );
         let timer = slint::Timer::default();
         timer.start(slint::TimerMode::Repeated, Duration::from_secs(60), tick);
-        Some(timer)
+        Some((startup_timer, timer))
     }
 }
 
@@ -7058,8 +7120,16 @@ mod tests {
     use super::{
         AboutPreview, AboutPreviewStatus, Channel, Distribution, PhysicalWorkArea,
         SettingsScreenSignature, about_display_distribution, alert_notification_copy,
-        settings_geometry, update_service_enabled,
+        automatic_update_tick_due, settings_geometry, update_service_enabled,
     };
+
+    #[test]
+    fn automatic_update_poll_is_inert_until_due_unless_explicitly_requested() {
+        assert!(!automatic_update_tick_due(false, false, false));
+        assert!(automatic_update_tick_due(true, false, false));
+        assert!(automatic_update_tick_due(false, true, false));
+        assert!(!automatic_update_tick_due(true, true, true));
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
