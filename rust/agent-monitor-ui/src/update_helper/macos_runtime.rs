@@ -9084,6 +9084,9 @@ mod integration_tests {
         fn remove_backup_checked(&self, journal: &Journal) -> Result<bool, TxError> {
             self.inner.remove_backup_checked(journal)
         }
+        fn cleanup_finished(&self, journal: &Journal) -> Result<(), TxError> {
+            self.inner.cleanup_finished(journal)
+        }
         fn backup_loadable(&self, journal: &Journal) -> Result<bool, TxError> {
             self.inner.backup_loadable(journal)
         }

@@ -1710,7 +1710,9 @@ mod tests {
             Some(HandoffError::StaleTransaction)
         );
         // A journal not (or no longer) waiting for exit.
-        for phase in [JournalPhase::Prepared, JournalPhase::Installing] {
+        // Installing is a valid startup-recovery handoff phase: the helper
+        // must resume the transaction rather than reject it as stale.
+        for phase in [JournalPhase::Prepared, JournalPhase::Verified] {
             let lab = Lab::with_phase(phase);
             let runtime = lab.runtime();
             assert_eq!(
@@ -1726,6 +1728,23 @@ mod tests {
         assert!(abort(&lab, &tx(TX_B)).is_err());
         assert_eq!(lab.journal_bytes(), before);
         kill(app);
+
+        // An interrupted Installing transaction is a valid startup recovery
+        // handoff. This sentinel spawner proves the phase gate admitted it;
+        // the launch failure itself leaves the journal untouched.
+        let recovery = Lab::with_phase(JournalPhase::Installing);
+        let (recovery_app, recovery_identity) = recovery.app();
+        let recovery_runtime = recovery.runtime();
+        let recovery_before = recovery.journal_bytes();
+        assert!(matches!(
+            handoff(&recovery_runtime, &spawner, &mut auth, Duration::from_secs(1))
+                .launch_and_await_ready(&tx(TX_A), &recovery_identity)
+                .err(),
+            Some(HandoffError::Launch(message)) if message == "must not be called"
+        ));
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(recovery.journal_bytes(), recovery_before);
+        kill(recovery_app);
     }
 
     #[test]
