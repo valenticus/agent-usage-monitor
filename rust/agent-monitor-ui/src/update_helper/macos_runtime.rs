@@ -2039,6 +2039,12 @@ impl MacBoundaryAuthorizer {
     }
 }
 
+impl Authorizer for MacBoundaryAuthorizer {
+    fn recheck(&mut self) -> Result<(), String> {
+        MacBoundaryAuthorizer::recheck(self)
+    }
+}
+
 /// Helper authorization placeholder for crash recovery. Recovery authority is
 /// reconstructed independently from the transaction ledger and running helper
 /// identity; it must never be reused for a forward install.
@@ -2243,7 +2249,7 @@ pub fn macos_startup_recovery_gate(update_dir: &Path, running_version: &str) -> 
 /// and recovery ledger; the command line carries only the protocol and TxId.
 pub fn run_macos_helper(args: &[String]) -> i32 {
     use crate::macos_update_handoff::{MacHost, parse_helper_args};
-    use crate::shared_update_engine::{Engine, Faults, Outcome};
+    use crate::shared_update_engine::{Engine, Faults, Host, Outcome};
 
     const EXIT_HEALTHY: i32 = 0;
     const EXIT_BAD_ARGS: i32 = 2;
@@ -2452,7 +2458,7 @@ fn make_forward_authorizer(
     if metadata.tx_id != journal.tx_id
         || metadata.channel != journal.channel
         || metadata.version != journal.to_version
-        || identity.bundle_id() != crate::update_channel::AUM_MACOS_BUNDLE_ID
+        || identity.bundle_id() != agent_usage_monitor_core::update::AUM_MACOS_BUNDLE_ID
     {
         return Err(io::Error::from(io::ErrorKind::PermissionDenied));
     }
@@ -15398,8 +15404,8 @@ mod gate_ownership_tests {
                 "/Applications/Agent Usage Monitor.app/Contents/MacOS/agent-usage-monitor",
             ),
             bundle_id: "com.valenticus.agent-usage-monitor".into(),
-            team_id: TEAM_ID.into(),
-            designated_requirement: DESIGNATED_REQUIREMENT.into(),
+            team_id: "TESTTEAM42".into(),
+            designated_requirement: "test designated requirement".into(),
         };
         assert!(health_process_matches_launch(&journal, &launch, &launch));
 
@@ -15434,49 +15440,51 @@ mod gate_ownership_tests {
     }
 
     #[test]
-    fn assisted_cancel_while_verified_preserves_journal_and_staged_release_files() {
-        let temp = canonical_tempdir();
-        let update = temp.path().join("update");
-        #[cfg(target_arch = "x86_64")]
-        let channel = Channel::MacDmgIntel;
-        #[cfg(target_arch = "aarch64")]
-        let channel = Channel::MacDmgArm64;
-        let staging = MacDmgStaging::create(&update, channel).unwrap();
-        let tx = TxId::new("123e4567e89b42d3a456426614174000").unwrap();
-        let mut journal = Journal::new(channel, "0.4.1", "0.5.0", tx, 1_800_000_000).unwrap();
-        journal.record_staged().unwrap();
-        journal
-            .advance(JournalPhase::Verified, 1_800_000_001)
-            .unwrap();
-        staging.runtime.write_journal(&journal).unwrap();
-        *staging.current.lock().unwrap() = Some(journal.clone());
+    fn assisted_cancel_and_expiry_preserve_verified_journal_and_staged_files() {
+        for failure in [Failure::Cancelled, Failure::Timeout] {
+            let temp = canonical_tempdir();
+            let update = temp.path().join("update");
+            #[cfg(target_arch = "x86_64")]
+            let channel = Channel::MacDmgIntel;
+            #[cfg(target_arch = "aarch64")]
+            let channel = Channel::MacDmgArm64;
+            let staging = MacDmgStaging::create(&update, channel).unwrap();
+            let tx = TxId::new("123e4567e89b42d3a456426614174000").unwrap();
+            let mut journal = Journal::new(channel, "0.4.1", "0.5.0", tx, 1_800_000_000).unwrap();
+            journal.record_staged().unwrap();
+            journal
+                .advance(JournalPhase::Verified, 1_800_000_001)
+                .unwrap();
+            staging.runtime.write_journal(&journal).unwrap();
+            *staging.current.lock().unwrap() = Some(journal.clone());
 
-        let name = expected_staged_name(channel, &journal.to_version, &journal.tx_id).unwrap();
-        let payload = b"verified package retained for assisted resume";
-        for suffix in ["", ".manifest", ".manifest.sig", ".status", ".status.sig"] {
-            write_file_at(
-                &staging.staging,
-                &format!("{}{}", name.as_str(), suffix),
-                payload,
-            )
-            .unwrap();
-        }
-
-        staging.failed(Failure::Cancelled);
-
-        assert_eq!(staging.runtime.read_journal().unwrap(), Some(journal));
-        for suffix in ["", ".manifest", ".manifest.sig", ".status", ".status.sig"] {
-            assert_eq!(
-                read_file_at(
+            let name = expected_staged_name(channel, &journal.to_version, &journal.tx_id).unwrap();
+            let payload = b"verified package retained for assisted resume";
+            for suffix in ["", ".manifest", ".manifest.sig", ".status", ".status.sig"] {
+                write_file_at(
                     &staging.staging,
                     &format!("{}{}", name.as_str(), suffix),
-                    4096
+                    payload,
                 )
-                .unwrap()
-                .as_deref(),
-                Some(payload.as_slice()),
-                "cancel must leave staged evidence byte-for-byte unchanged"
-            );
+                .unwrap();
+            }
+
+            staging.failed(failure);
+
+            assert_eq!(staging.runtime.read_journal().unwrap(), Some(journal));
+            for suffix in ["", ".manifest", ".manifest.sig", ".status", ".status.sig"] {
+                assert_eq!(
+                    read_file_at(
+                        &staging.staging,
+                        &format!("{}{}", name.as_str(), suffix),
+                        4096
+                    )
+                    .unwrap()
+                    .as_deref(),
+                    Some(payload.as_slice()),
+                    "cancel/expiry must leave staged evidence byte-for-byte unchanged"
+                );
+            }
         }
     }
 
@@ -15551,8 +15559,13 @@ mod gate_ownership_tests {
             startup_recovery_action(None, "0.5.0"),
             StartupRecoveryAction::Proceed
         );
+        let channel = if cfg!(target_arch = "aarch64") {
+            Channel::MacDmgArm64
+        } else {
+            Channel::MacDmgIntel
+        };
         let mut journal = Journal::new(
-            channel(),
+            channel,
             "0.4.1",
             "0.5.0",
             TxId::new("123e4567e89b42d3a456426614174002").unwrap(),
