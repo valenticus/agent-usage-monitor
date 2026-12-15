@@ -6,6 +6,15 @@
 - Preserve the accepted F0–F8 design and recovery guarantees. Do not reopen F0–F4 audits, broaden the release, or change version metadata, publisher policy, or release flags. No merge or release.
 - Production activation remains off (`APP_UPDATES_ENABLED=false`); production trust anchors remain empty. Commit with the configured human Git identity and no AI attribution.
 
+## Windows to macOS Intel QA handoff (2026-12-15)
+
+- Request: verify final CI for `b1892e6`, run available physical Windows installer and Store checks, prepare and save a controlled Intel Mac QA procedure, update this state and hand off by commit/push. No production updater activation, trust-anchor/publisher/version changes, merge, or release.
+- Final PR CI for branch HEAD `b1892e641be4371f3ecdab9ffb103bdbc9237319`: all required jobs passed. Windows x64, Windows packaging, native macOS Intel and ARM64 passed in run `49541811860`; Intel/ARM64 DMG bundles and DMGs passed in `49541811878`; both Homebrew architectures passed in `49541811850`. The earlier push run `49541799329` passed Intel but cancelled ARM64, so the complete PR run is the final cross-platform gate.
+- Physical Windows installer QA: `Run-NativeQa.ps1 -Scenarios n1,b1` completed in the isolated `C:\aumlab` harness. N1 PASS: real isolated Inno Setup update `0.5.0` to `0.5.1`, health accepted, test settings preserved, no UAC. B1 PASS: simulated missing new-version health report rolled back to byte-identical `0.5.0`, old process relaunched. Results are in `C:\aumlab\qa-results.json` and `trace.log`; private test keys stayed outside the repository.
+- Physical Store runtime: package identity `ValentynFetisov.AgentUsageMonitor_sfbqfhxtgjc58` is installed. CUA launch attempts did not expose a targetable window. User has been asked to launch `AgentUsageMonitor` from Start and report whether the tray/Settings open; record their reply before handoff. No package install, removal, or setting change was attempted.
+- Added `docs/qa/macos-intel-physical-qa.md` with the Intel build/DMG, Gatekeeper, QA UI, Demo Claude/countdown, recovery-test and Homebrew commands. It explicitly marks physical update/install/health/rollback, production banner, notification authorization and logout/login as blocked by the lack of a test-only signed-feed/app transaction harness. Production updater is disabled and anchors remain empty.
+- Apple Silicon physical runtime, ARM64 GUI/banner/click, ARM64 updater lifecycle, and native ARM Homebrew custom-prefix behavior remain outstanding and are explicitly listed in the QA guide and limitations below.
+
 ## Done
 
 - F0–F8 are implemented and accepted. The last source implementation was validated by the four required CI platforms at `ef5fba8`; the accepted F5–F8 results and six formerly failing handoff cases are recorded in prior branch history and CI artifacts. This work does not repeat those audits.
@@ -42,11 +51,21 @@
 
 ## Blockers and limitations
 
-- Physical QA not performed: Apple Silicon GUI interaction, visible banner/click, logout/login, downloaded-app Gatekeeper, installed DMG runtime, Windows installer runtime, and Microsoft Store runtime. These are not verified by CI.
+- Physical QA limitations after the 2026-12-15 Windows run: Microsoft Store runtime launch is awaiting user verification from Start because the UI bridge could not expose a window; installed DMG launch and successful downloaded-app Gatekeeper cannot be validated with CI's ad-hoc artifacts; production-style banner/click, macOS logout/login, and full updater install/restart/health/rollback/recovery are blocked by missing test-only transaction fixtures and stay off production path.
+- Physical Apple Silicon QA remains outstanding: native ARM64 GUI/runtime, banner/click, update lifecycle and logout/login; native Homebrew custom-prefix behavior. Intel results and CI do not establish these.
 - Production signing/notarization and production activation remain out of scope. The four ignored UI tests require live external transport or interactive WindowServer and were not enabled.
 - No source blocker known. A failed platform CI check must be diagnosed and fixed; do not weaken safety checks or skip a required job.
 
 ## Next actions
 
-1. Complete physical QA for the listed macOS GUI/runtime and Windows installer/Store limitations.
-2. Any production activation or signing decision is a separate owner-approved scope. Do not merge or release.
+1. Recheck that `macos-intel` in PR run `49541811860` completed successfully; if it is still running, wait before handoff. Record the user's manual Microsoft Store launch result.
+2. On the Intel MacBook, follow `docs/qa/macos-intel-physical-qa.md`; leave blocked scenarios marked `NOT RUN` until a test-only signed-feed/app transaction harness is supplied.
+3. Perform the physical Apple Silicon checks listed above when that hardware is available.
+4. Any production activation or signing decision is a separate owner-approved scope. Do not merge or release.
+
+## Git handoff capture
+
+- `HEAD before handoff commit: b1892e641be4371f3ecdab9ffb103bdbc9237319`
+- Branch: `feat/v0.5.0-updater`; upstream: `origin/feat/v0.5.0-updater`.
+- Handoff commit contains only this state update and `docs/qa/macos-intel-physical-qa.md`.
+- Store runtime manual result: pending user Start-menu launch; do not mark as passed until observed.
