@@ -155,6 +155,12 @@ pub enum TrustError {
     InvalidField(&'static str),
     /// No root key is embedded (production before the key ceremony).
     NoTrustedRoot,
+    /// One or more configured roots are malformed, weak, duplicated, or missing.
+    InvalidTrustAnchors,
+    /// The supplied offline signing key does not match the operator's expected key.
+    SigningKeyMismatch,
+    /// A later statement omitted a key revoked by its signed predecessor.
+    RevocationHistoryDropped,
     UnknownSigner,
     BadSignature,
     StatusFromFuture,
@@ -193,6 +199,8 @@ impl From<ManifestError> for TrustError {
 pub struct TrustAnchors {
     channel: TrustChannel,
     root_keys: Vec<(KeyId, VerifyingKey)>,
+    configured_key_count: usize,
+    invalid: bool,
 }
 
 impl TrustAnchors {
@@ -202,15 +210,39 @@ impl TrustAnchors {
     }
 
     fn from_keys(channel: TrustChannel, keys: &[[u8; 32]]) -> Self {
-        let root_keys = keys
-            .iter()
-            .filter_map(|bytes| {
-                let key = VerifyingKey::from_bytes(bytes).ok()?;
-                // A weak (small-order) key is never an anchor.
-                (!key.is_weak()).then(|| (KeyId::of_public_key(bytes), key))
-            })
-            .collect();
-        TrustAnchors { channel, root_keys }
+        let mut root_keys = Vec::with_capacity(keys.len());
+        let mut invalid = false;
+        for bytes in keys {
+            let Ok(key) = VerifyingKey::from_bytes(bytes) else {
+                invalid = true;
+                continue;
+            };
+            // A weak (small-order) key is never an anchor, and its presence
+            // invalidates the whole configured set instead of shrinking it.
+            if key.is_weak() {
+                invalid = true;
+                continue;
+            }
+            let id = KeyId::of_public_key(bytes);
+            if root_keys.iter().any(|(existing, _)| existing == &id) {
+                invalid = true;
+                continue;
+            }
+            root_keys.push((id, key));
+        }
+        TrustAnchors {
+            channel,
+            root_keys,
+            configured_key_count: keys.len(),
+            invalid,
+        }
+    }
+
+    /// Ephemeral roots for signer-side validation only. Not present in normal
+    /// builds; the chosen public root must still be authenticated out of band.
+    #[cfg(feature = "offline-signer")]
+    pub(super) fn offline_signing(channel: TrustChannel, keys: &[[u8; 32]]) -> Self {
+        Self::from_keys(channel, keys)
     }
 
     /// Test anchors exist only in test builds: a release binary cannot create
@@ -225,7 +257,14 @@ impl TrustAnchors {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.root_keys.is_empty()
+        self.configured_key_count == 0
+    }
+
+    fn validate(&self) -> Result<(), TrustError> {
+        if self.invalid || self.root_keys.len() != self.configured_key_count {
+            return Err(TrustError::InvalidTrustAnchors);
+        }
+        Ok(())
     }
 
     fn root_key(&self, id: &KeyId) -> Option<&VerifyingKey> {
@@ -429,7 +468,31 @@ pub fn verify_key_status(
     now_unix: i64,
     state: &TrustState,
 ) -> Result<VerifiedKeyStatus, TrustError> {
+    verify_key_status_at(document, signature, anchors, Some(now_unix), state)
+}
+
+/// Verify an archived predecessor at its signed issue time. Used only to
+/// reconstruct the offline signer continuity state; the new statement is
+/// always checked against the actual current clock.
+#[cfg(feature = "offline-signer")]
+pub(super) fn verify_key_status_from_history(
+    document: &[u8],
+    signature: &[u8],
+    anchors: &TrustAnchors,
+    state: &TrustState,
+) -> Result<VerifiedKeyStatus, TrustError> {
+    verify_key_status_at(document, signature, anchors, None, state)
+}
+
+fn verify_key_status_at(
+    document: &[u8],
+    signature: &[u8],
+    anchors: &TrustAnchors,
+    now_unix: Option<i64>,
+    state: &TrustState,
+) -> Result<VerifiedKeyStatus, TrustError> {
     state.validate().map_err(|_| TrustError::InvalidState)?;
+    anchors.validate()?;
     if document.len() > MAX_STATUS_BYTES {
         return Err(TrustError::Oversized);
     }
@@ -450,8 +513,9 @@ pub fn verify_key_status(
     let status = parse_key_status(document, anchors.channel)?;
     let digest = sha256_hex(document);
 
+    let check_time = now_unix.unwrap_or(status.issued_at);
     state
-        .check_status(&status, &digest, now_unix)
+        .check_status(&status, &digest, check_time)
         .map_err(|rejected| match rejected {
             StatusRejected::ClockRolledBack => TrustError::ClockRolledBack,
             StatusRejected::FromFuture => TrustError::StatusFromFuture,
@@ -504,6 +568,7 @@ pub fn verify_manifest(
     anchors: &TrustAnchors,
     now_unix: i64,
 ) -> Result<VerifiedManifest, TrustError> {
+    anchors.validate()?;
     if document.len() > MAX_MANIFEST_BYTES {
         return Err(TrustError::Oversized);
     }

@@ -10,6 +10,12 @@
 .env.*
 !.env.example
 
+# Offline release-signing secrets must never enter the repository.
+/release-signing/private/
+*.seed
+*.private-key
+*.key.secret
+
 # Local provider icon overrides are not committed.
 rust/agent-monitor-ui/assets/provider-icons/*
 !rust/agent-monitor-ui/assets/provider-icons/README.md

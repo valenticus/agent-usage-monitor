@@ -7,6 +7,10 @@ authors.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+offline-signer = ["ed25519-dalek/zeroize", "dep:zeroize"]
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
@@ -17,11 +21,12 @@ tokio.workspace = true
 tokio-util.workspace = true
 tempfile.workspace = true
 ed25519-dalek.workspace = true
+zeroize = { version = "1", default-features = false, optional = true }
 semver = "1"
 sha2.workspace = true
 
-[target.'cfg(target_os = "macos")'.dependencies]
-libc = "0.2"
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
@@ -29,3 +34,8 @@ windows-sys.workspace = true
 [[bin]]
 name = "agent-usage-monitor-claude-bridge"
 path = "src/bin/claude_status_line_bridge.rs"
+
+[[bin]]
+name = "release_signer"
+path = "src/bin/release_signer.rs"
+required-features = ["offline-signer"]

@@ -433,6 +433,41 @@ fn the_channel_and_the_context_separate_test_from_production() {
     );
 }
 
+#[test]
+fn malformed_weak_and_duplicate_trust_anchors_fail_closed_without_shrinking_the_set() {
+    let (doc, sig) = signed_status(&status_value());
+    let invalid_key = (0u8..=u8::MAX)
+        .map(|byte| [byte; 32])
+        .find(|bytes| ed25519_dalek::VerifyingKey::from_bytes(bytes).is_err())
+        .expect("a malformed compressed Edwards point exists");
+    let malformed = TrustAnchors::for_tests(&[public(ROOT), invalid_key]);
+    assert!(
+        !malformed.is_empty(),
+        "the configured count is two, not zero"
+    );
+    assert_eq!(
+        verify_key_status(&doc, &sig, &malformed, NOW, &TrustState::default()),
+        Err(TrustError::InvalidTrustAnchors),
+        "one valid root must not hide a malformed configured root"
+    );
+
+    let weak = TrustAnchors::for_tests(&[[0; 32]]);
+    assert!(
+        !weak.is_empty(),
+        "a weak configured root is not an empty set"
+    );
+    assert_eq!(
+        verify_key_status(&doc, &sig, &weak, NOW, &TrustState::default()),
+        Err(TrustError::InvalidTrustAnchors)
+    );
+
+    let duplicate = TrustAnchors::for_tests(&[public(ROOT), public(ROOT)]);
+    assert_eq!(
+        verify_key_status(&doc, &sig, &duplicate, NOW, &TrustState::default()),
+        Err(TrustError::InvalidTrustAnchors)
+    );
+}
+
 // ------------------------------------------------------- manifest parsing
 
 #[test]

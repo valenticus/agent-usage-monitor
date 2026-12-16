@@ -21,6 +21,8 @@ pub mod macos_consent;
 pub mod macos_publisher;
 pub mod macos_release;
 pub mod manifest;
+#[cfg(feature = "offline-signer")]
+pub mod offline_signer;
 pub mod package;
 pub mod paths;
 pub mod policy;

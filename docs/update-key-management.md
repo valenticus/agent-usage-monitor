@@ -12,7 +12,12 @@ Status: **procedure only. No production key exists and none may be generated unt
 
 Key ID = the first 8 bytes of SHA-256 of the 32-byte public key, hex. Algorithm: Ed25519 (pure signatures, no pre-hashing). The signed payload starts with the context `AUM-UPDATE-MANIFEST-v1` (manifest) or `AUM-UPDATE-KEYSTATUS-v1` (statement) and carries `channel: production|test`.
 
-## 2. Offline generation ceremony (when approved)
+## 2. One-time offline bootstrap ceremony (when approved)
+
+This is a one-time ceremony to establish the initial `B` and `P` keys and
+publish status statement ID 1. `key-status bootstrap` is only for that initial
+statement; all later statements must use `key-status rotate` with the previous
+published signed status pair and the operator-maintained trusted minimum.
 
 1. Use a machine that is offline for the whole ceremony (fresh OS boot from read-only media, or a dedicated laptop with networking disabled). Generate with a small purpose-built tool added later in the F9.2 stage (`tools/` in this repository, built from source with `--locked`, hash of the binary recorded), not an ad-hoc script. The tool prints only the public key, key ID and a fingerprint; the private key is written encrypted (passphrase-protected, a modern KDF) straight to the target media.
 2. Generate `P` and `B` in separate sessions. Never generate both on the same media.
@@ -25,13 +30,99 @@ Key ID = the first 8 bytes of SHA-256 of the 32-byte public key, hex. Algorithm:
 - `P`: hardware token or encrypted drive kept offline; one encrypted backup copy in a different physical location.
 - `B`: two encrypted offline copies in two different physical locations; passphrase stored separately from the media (for example a sealed paper copy). Access is exceptional and logged on paper.
 - Passphrases are unique per key. A third person or sealed instruction ("break glass") is recommended so the project survives the owner being unavailable; that is an owner decision.
+- Keep key files in a private directory owned by the signing operator with mode `0700`; seed files must have mode `0600`. Store keys only on encrypted offline media and outside the repository. The signer does not decrypt encrypted containers or implement Windows ACL checks; Windows key loading fails closed.
+- Before publication, inspect the exact candidate and upload paths and run the project's approved secret scanner over that file set. Also inspect `git status --short --ignored` and `git ls-files` for seed/private-key paths. Never print secret contents or include key files in an artifact upload. Ignore rules are a backstop, not a substitute for this check.
 
-## 4. Signing a release (manual, owner-approved)
+## 4. Signing a release (manual, offline, owner-approved)
 
-1. Build the release assets from the tagged commit; compute SHA-256 and sizes.
-2. Generate the manifest (reproducible tool, no network), review it by eye (version, URLs, hashes), then sign it on the offline machine with `P`; transfer only the `.sig` back.
-3. **Sign a new `key-status.json` with `B`** (mandatory step of every release, see section 5), then verify both signatures with the release verification tool and the embedded `B`, and attach `release-manifest.json`, its `.sig`, `key-status.json` and its `.sig` to the draft GitHub Release.
-4. Publish only after a dry-run of the updater against the draft in a disposable profile (F9.8).
+The signer is an explicit, feature-gated Core binary, separate from the shipped
+UI executable. It uses the existing `signing_input()`, `SignatureFile`, strict
+parsers and verifier; it does not generate keys or contact a network. Run it on
+the offline signing machine with Cargo offline mode and `--locked`:
+
+```sh
+cargo run --offline --locked --manifest-path rust/Cargo.toml \
+  -p agent-usage-monitor-core --features offline-signer --bin release_signer -- \
+  public-key /offline/keys/B.seed /offline/public/B.pub
+
+cargo run --offline --locked --manifest-path rust/Cargo.toml \
+  -p agent-usage-monitor-core --features offline-signer --bin release_signer -- \
+  public-key /offline/keys/P.seed
+
+cargo run --offline --locked --manifest-path rust/Cargo.toml \
+  -p agent-usage-monitor-core --features offline-signer --bin release_signer -- \
+  key-status bootstrap production /offline/keys/B.seed key-status.json \
+  key-status.json.sig /offline/public/B.pub
+
+# Later statements verify the previous published status/signature pair.
+cargo run --offline --locked --manifest-path rust/Cargo.toml \
+  -p agent-usage-monitor-core --features offline-signer --bin release_signer -- \
+  key-status rotate production /offline/keys/B.seed key-status.json \
+  key-status.json.sig /offline/history/previous-key-status.json \
+  /offline/history/previous-key-status.json.sig <trusted-minimum-id> \
+  /offline/public/B.pub
+
+cargo run --offline --locked --manifest-path rust/Cargo.toml \
+  -p agent-usage-monitor-core --features offline-signer --bin release_signer -- \
+  manifest production /offline/keys/P.seed release-manifest.json \
+  release-manifest.json.sig key-status.json key-status.json.sig \
+  /offline/public/B.pub <authoritative-status-id> <trusted-minimum-id>
+```
+
+The signer currently accepts private-key files only on Unix, where it enforces
+no-follow opens and restrictive file modes; Windows signing fails closed until
+the signer can verify Windows file ACLs. Use an offline macOS/Unix signing
+machine for this workflow.
+
+`public-key` prints only the public key and key ID. Compare the B public-key
+fingerprint with the separately recorded ceremony value before using it as the
+manifest checker's root. Private key inputs are raw 32-byte Ed25519 seeds in
+owner-managed files on encrypted offline media; the signer does not encrypt
+private-key files. Unix inputs must be regular files owned by the current user,
+with mode denying group and other access; the loader checks metadata before and
+after opening and rejects symlinks and special files. Prepare and independently
+review the exact JSON document bytes before signing. `key-status bootstrap` only
+accepts statement ID 1. `key-status rotate` verifies the previous published
+status and signature, requires its ID to equal the operator-maintained trusted
+minimum, enforces strictly increasing statement ID and `issued_at`, and
+preserves every prior revocation. The signer cannot discover the globally
+latest published status; the operator must maintain authoritative signed status
+history offline and supply the latest pair and minimum ID. On recovery, restore
+that history from independently protected encrypted backups and reconcile the
+latest published IDs before signing. If continuity cannot be established, stop
+and follow the root-loss recovery procedure rather than signing from stale
+state. `manifest` verifies the status signature against the
+supplied 32-byte root public key, then refuses an unauthorized/revoked release
+key, malformed manifest, a status older than the trusted minimum or different
+from the declared authoritative status ID, invalid date, version above the
+status ceiling, or sequence outside its window. Both commands refuse oversized
+inputs and only create a new signature output if the destination does not
+already exist. No private-key bytes are printed or written by the signer.
+
+1. Build the release assets from the tagged commit; compute and independently
+   review all names, URLs, SHA-256 hashes and sizes in the manifest.
+2. Prepare a new status statement and matching manifest; confirm their IDs,
+   sequence/version bounds, release key, and dates against the last published
+   signed pair. Keep the private keys on the offline signing machine.
+3. Sign status with `B`, then sign the exact manifest bytes with authorized `P`.
+   Verify both detached signatures and the final DMG/asset bindings with the
+   production verifier after the production root is installed in a reviewed
+   application change. Transfer only public documents, signatures and assets.
+4. Publish only after owner approval and a dry-run against a draft release in a
+   disposable profile (F9.8). Signing alone does not authorize activation or
+   publication.
+
+### Production activation prerequisites
+
+Production signing is not sufficient to turn updater behavior on. Before any
+production activation, the owner must separately approve the release and the
+activation scope, complete the B/P key ceremony and independent recovery drill,
+review and install the production B public anchor in a separate code change,
+verify the signed status/manifest and exact release assets with the production
+verifier, and complete all required platform gates and release QA. Keep current
+activation flags/defaults unchanged until that separate approval. This signer
+does not enable macOS self-update, install anchors, publish assets, or alter
+application configuration.
 
 ## 5. Key status statement: one per release, 365 days
 
@@ -40,7 +131,7 @@ Final owner decision (supersedes the earlier 120-day/quarterly plan):
 - **Every release creates a new `key-status.json`** with a new, monotonic `statement_id` (strictly higher than every earlier one) and `valid_until` = the moment of signing + **365 days** at most (`MAX_STATUS_VALIDITY_SECONDS`; 365 days exactly is accepted, one second more is rejected by the verifier). There is no separate periodic re-signing.
 - An expired statement **blocks installing updates only**; AUM itself keeps working. A new valid statement (the next release, or an incident statement) restores updating without reinstalling.
 - Signing the statement is part of the **mandatory release ceremony**; the private keys `B` and `P` stay local with the owner and never enter CI, the repository, chat or cloud storage.
-- **Requirements for the future release tooling (not implemented yet):** it must (a) produce `key-status.json` and `release-manifest.json` bytes with the formats of section 10, (b) refuse to sign a statement whose `statement_id` is not higher than the last published one or whose validity exceeds 365 days, (c) refuse a manifest whose `key_status_id` is not **exactly** the `statement_id` of the statement published with it (every release gets a new statement and a matching manifest), or whose `sequence`, version or key do not fit that statement, (d) sign only on the offline machine and only through `signing_input()`, (e) verify every produced signature with the verifier crate (including a release-profile build) before anything is attached to a release, (f) run entirely offline and write no secret to disk unencrypted or to any log.
+- The feature-gated signer validates and signs caller-prepared exact document bytes; it does not generate or serialize status/manifest documents, assets, production keys, or encryption. Operators must retain the authoritative latest signed status pair and trusted minimum statement ID in protected offline history; the signer cannot independently discover globally latest publication state. Signatures are reverified by the helper, but the normal production verifier still fails closed until an owner-approved production root is installed. Signing must be offline and separate from public CI.
 
 ## 6. Rotation
 
@@ -68,7 +159,7 @@ Once per year, and before the first production release: restore `P` and `B` from
 
 ## 10. Implemented formats (F9.2 verifier)
 
-The verifier in `rust/agent-monitor-core/src/update/trust.rs` fixes the formats this procedure signs: the signed message is `CONTEXT ":" channel "\n" document` (exact file bytes), the detached `.sig` is `<key_id>:<128 hex>`, and `key-status.json` carries each authorised release key as `{key_id, public_key, not_before}` together with `revoked_key_ids`, `version_ceiling`, `sequence_floor`, `sequence_ceiling`, `statement_id`, `issued_at`, `valid_until`. The production application embeds only the public root key `B`; `P` reaches clients through the `B`-signed statement (architecture section 18.2). The ceremony tool must use `signing_input()` from that module. `PRODUCTION_ROOT_KEYS` is empty until the ceremony; the `B` public key is added there in a reviewed commit.
+The verifier in `rust/agent-monitor-core/src/update/trust.rs` fixes the formats this procedure signs: the signed message is `CONTEXT ":" channel "\n" document` (exact file bytes), the detached `.sig` is `<key_id>:<128 hex>`, and `key-status.json` carries each authorised release key as `{key_id, public_key, not_before}` together with `revoked_key_ids`, `version_ceiling`, `sequence_floor`, `sequence_ceiling`, `statement_id`, `issued_at`, `valid_until`. The production application embeds only the public root key `B`; `P` reaches clients through the `B`-signed statement (architecture section 18.2). The feature-gated offline signer uses `signing_input()` and the verifier's parsers. `PRODUCTION_ROOT_KEYS` remains empty until the separate owner key ceremony and reviewed anchor change.
 
 ## 11. macOS release asset verification (F9.6-C)
 
