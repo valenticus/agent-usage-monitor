@@ -16,12 +16,22 @@
 
   Usage:  powershell.exe -File Run-NativeQa.ps1 [-Scenarios n1,l1,...]
 #>
-param([string[]]$Scenarios = @('n1'))
+param(
+    [string[]]$Scenarios = @('n1'),
+    [string]$EvidenceDir
+)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Lab.ps1')
+if (-not $EvidenceDir) { $EvidenceDir = Join-Path $Lab.Root ("evidence\{0}-{1}" -f ($Scenarios -join '-'), [DateTime]::Now.ToString('yyyyMMdd-HHmmss')) }
+$EvidenceDir = [IO.Path]::GetFullPath($EvidenceDir)
+if (Test-Path -LiteralPath $EvidenceDir) { throw "Evidence directory already exists; refusing to overwrite: $EvidenceDir" }
+New-Item -ItemType Directory -Force -Path $EvidenceDir | Out-Null
+$Lab.Evidence = $EvidenceDir
+$Lab.Shots = Join-Path $EvidenceDir 'screenshots'
+Start-Transcript -Path (Join-Path $EvidenceDir 'run-transcript.txt') | Out-Null
 Add-Type -MemberDefinition '[DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);' -Name Win -Namespace Qa
 
-function Trace([string]$m) { Add-Content (Join-Path $Lab.Root 'trace.log') ("{0} {1}" -f [DateTime]::Now.ToString('HH:mm:ss.fff'), $m) }
+function Trace([string]$m) { Add-Content (Join-Path $Lab.Evidence 'trace.log') ("{0} {1}" -f [DateTime]::Now.ToString('HH:mm:ss.fff'), $m) }
 
 # The settings window of the lab application on the Updates tab. All UI
 # Automation goes through Ui-Child (see Lab-Ui.ps1).
@@ -242,7 +252,24 @@ function Invoke-Cycle([string]$tag, [string]$fault = 'none', [int]$timeout = 150
 foreach ($s in ($Scenarios | ForEach-Object { $_ -split ',' })) { & "Scenario-$s" }
 Write-Host "`n==== RESULTS ===="
 $Results | ForEach-Object { "{0,-10} {1,-10} {2}" -f $_.Verdict, $_.Id, $_.Title }
-$Results | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $Lab.Root 'qa-results.json')
+foreach ($result in $Results) {
+    $result | Add-Member -NotePropertyName evidence_directory -NotePropertyValue $EvidenceDir -Force
+    $result | Add-Member -NotePropertyName tested_versions -NotePropertyValue @('0.5.0', '0.5.1') -Force
+    $result | Add-Member -NotePropertyName terminal_journal_state -NotePropertyValue (Phase-Now) -Force
+    $result | Add-Member -NotePropertyName running_application_pids -NotePropertyValue @((Lab-App | ForEach-Object { $_.ProcessId })) -Force
+    $result | Add-Member -NotePropertyName tested_install_version -NotePropertyValue (Installed-Version) -Force
+    $result | Add-Member -NotePropertyName application_running -NotePropertyValue ([bool](Lab-App)) -Force
+    $result | Add-Member -NotePropertyName cleanup_remaining_count -NotePropertyValue $(if ($Lab.Mode -eq 'portable') { @(Get-ChildItem (Join-Path $Lab.AppDir '_aum-update') -Force -ErrorAction SilentlyContinue).Count + @(Get-ChildItem (Join-Path $Lab.Data 'update') -Filter 'target-*.json' -ErrorAction SilentlyContinue).Count } else { @(Get-ChildItem (Join-Path $Lab.Data 'update\staging') -File -Recurse -ErrorAction SilentlyContinue).Count }) -Force
+    $authEvidence = Join-Path $EvidenceDir 'helper-authorization.log'
+    $result | Add-Member -NotePropertyName helper_authorization_trace -NotePropertyValue $(if (Test-Path -LiteralPath $authEvidence) { $authEvidence } else { $null }) -Force
+    $result | Add-Member -NotePropertyName installer_0_5_0_sha256 -NotePropertyValue ((Get-FileHash (Join-Path $Lab.Root 'out\AUMLab-0.5.0-setup.exe') -Algorithm SHA256).Hash) -Force
+    $result | Add-Member -NotePropertyName installer_0_5_1_sha256 -NotePropertyValue ((Get-FileHash (Join-Path $Lab.Root 'out\AUMLab-0.5.1-setup.exe') -Algorithm SHA256).Hash) -Force
+    $result | Add-Member -NotePropertyName portable_0_5_0_sha256 -NotePropertyValue ((Get-FileHash (Join-Path $Lab.Root 'out\AUMLab-0.5.0-portable.zip') -Algorithm SHA256).Hash) -Force
+    $result | Add-Member -NotePropertyName portable_0_5_1_sha256 -NotePropertyValue ((Get-FileHash (Join-Path $Lab.Root 'out\AUMLab-0.5.1-portable.zip') -Algorithm SHA256).Hash) -Force
+    $result | Add-Member -NotePropertyName screenshots -NotePropertyValue @((Get-ChildItem (Join-Path $EvidenceDir 'screenshots') -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })) -Force
+}
+$Results | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 (Join-Path $EvidenceDir 'qa-results.json')
+Stop-Transcript | Out-Null
 
 
 

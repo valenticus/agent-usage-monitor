@@ -58,7 +58,7 @@ New-Item -ItemType Directory -Force -Path $src, $out | Out-Null
 # 1. Copy the tracked tree as it is on disk now.
 Push-Location $repo
 try {
-    $files = git ls-files -- rust packaging LICENSE README.md Cargo.toml
+    $files = git ls-files -- rust packaging LICENSE README.md Cargo.toml THIRD-PARTY-NOTICES.md
     foreach ($file in $files) {
         $from = Join-Path $repo $file
         if (-not (Test-Path -LiteralPath $from)) { continue }
@@ -102,7 +102,7 @@ Patch "$ui\update_helper\portable_adapter.rs" 'pub const PORTABLE_ADAPTER_READY:
 # F9.5f lab-only fault hooks (never in the committed source): a pause at every numbered point of the
 # transaction steps, so that the QA harness can interrupt a phase from outside; and a measured
 # free-space override, so that the free-space refusal is exercised on the real application.
-Patch "$ui\update_helper\backup.rs" '        self.counter += 1;
+Patch "$ui\update_helper\engine.rs" '        self.counter += 1;
         if self.crash_at == Some(self.counter) {' '        self.counter += 1;
         if let Some(ms) = std::env::var("AUM_LAB_POINT_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
             std::thread::sleep(std::time::Duration::from_millis(ms));
@@ -120,7 +120,7 @@ $authTracePatch = @'
                 Ok(()) => "authorized".to_string(),
                 Err(error) => format!("refused: {error}"),
             };
-            let line = format!("pid={} channel={channel:?} {result}\\n", std::process::id());
+            let line = format!("pid={} channel={channel:?} {result}\n", std::process::id());
             if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(trace) {
                 use std::io::Write as _;
                 let _ = file.write_all(line.as_bytes());

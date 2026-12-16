@@ -18,6 +18,15 @@ function Update-Dir { Join-Path $Lab.Data 'update' }
 function Hidden-Dir([string]$dir) { Join-Path $dir '_aum-update' }
 function Tx-Folders([string]$dir) { @(Get-ChildItem -LiteralPath (Hidden-Dir $dir) -Directory -Force -ErrorAction SilentlyContinue) }
 function Sidecars { @(Get-ChildItem -LiteralPath (Update-Dir) -Filter 'target-*.json' -ErrorAction SilentlyContinue) }
+function Auth-Trace-Path { if ($Lab.Evidence) { Join-Path $Lab.Evidence 'helper-authorization.log' } else { Join-Path (Update-Dir) 'qa-auth-recheck.log' } }
+function Test-HelperAuthorizationTrace([string]$Path, [string]$Channel, [ValidateSet('authorized', 'KeyRevoked')][string]$Outcome) {
+    $resultPattern = if ($Outcome -eq 'authorized') { 'authorized' } else { 'refused: trust verification failed: KeyRevoked' }
+    $pattern = '^pid=\d+ channel=' + [regex]::Escape($Channel) + ' ' + [regex]::Escape($resultPattern) + '$'
+    foreach ($line in (Get-Content -LiteralPath $Path -ErrorAction SilentlyContinue)) {
+        if ($line -cmatch $pattern) { return $true }
+    }
+    return $false
+}
 function Journal-StagedPackage {
     $journal = Update-Journal
     if (-not $journal -or -not $journal.staged) { throw 'the transaction journal has no staged package name' }
@@ -112,9 +121,32 @@ function Scenario-p1 {
     Settings-Kept $f
     Check (Extras-Intact $PDir) 'files of the user in the folder were not touched' $f
     Start-Sleep 3
-    Check (-not (Test-Path -LiteralPath (Hidden-Dir $PDir))) 'the hidden _aum-update folder was cleaned up' $f
-    Check ((Sidecars).Count -eq 0) 'the target sidecar was removed' $f
-    Record 'P1' 'Portable: full cycle (check, download, authorization, unpack, swap, restart, health, cleanup) and an explicit bridge flag' $(if ($f.Count) { 'FAIL' } else { 'PASS' }) (($f -join '; ') + " | phases: $($o.Phases -join '>') | $($o.Elapsed)s")
+    $hiddenAtTerminal = Test-Path -LiteralPath (Hidden-Dir $PDir)
+    $sidecarsAtTerminal = (Sidecars).Count
+    Write-Host "   cleanup at terminal transaction observation: hidden=$hiddenAtTerminal sidecars=$sidecarsAtTerminal"
+    $cleanupAtTerminal = -not $hiddenAtTerminal -and $sidecarsAtTerminal -eq 0
+    if ($cleanupAtTerminal) {
+        Check $true 'transaction cleanup was complete by the terminal healthy observation' $f
+    } else {
+        Check $true 'cleanup is deferred for the next application startup' $f
+        Stop-Lab; Start-Sleep 1; [void](Start-Lab)
+        $restarted = Wait-Until { Lab-App | Select-Object -First 1 } 20 200
+        Check ([bool]$restarted) 'the updated application starts for deferred terminal cleanup' $f
+        $cleanedOnStart = Wait-Until { -not (Test-Path -LiteralPath (Hidden-Dir $PDir)) -and (Sidecars).Count -eq 0 } 20 200
+        Check ([bool]$cleanedOnStart) 'deferred transaction artifacts are removed during the next application startup' $f
+    }
+    $newPid = (Lab-App | Select-Object -First 1).ProcessId
+    $newWindow = if ($newPid) { Open-Settings-Updates $newPid } else { $null }
+    Check ([bool]$newWindow) 'the updated application opens its Updates page for a subsequent check' $f
+    if ($newWindow) {
+        $checkClick = Ui-Child 'click' $newPid 'Check for updates'
+        Check ($checkClick -in @('invoke', 'mouse')) "the subsequent check was activated ($checkClick)" $f
+        $latestText = Wait-Until { $t = Updates-Text $newPid; if ($t -match 'up to date') { $t } } 25 100
+        Check ([bool]$latestText) "the subsequent signed-feed check reports up to date ($latestText)" $f
+        Check ((Ui-Child 'button' $newPid 'Update') -ne 'YES') 'no Update action is offered after reaching the latest signed version' $f
+        [void](Shot 'p1-up-to-date' $newWindow.Handle)
+    }
+    Record 'P1' 'Portable: full cycle, cleanup, and subsequent up-to-date check' $(if ($f.Count) { 'FAIL' } else { 'PASS' }) (($f -join '; ') + " | phases: $($o.Phases -join '>') | $($o.Elapsed)s")
 }
 
 # ----------------------------------------------- P1b: a RUNNING bridge is replaced; cleanup is retried at the next start
@@ -205,7 +237,10 @@ function Scenario-p3 {
     Show-Timeline $o
     $f = New-Object System.Collections.Generic.List[string]
     Portable-Old-Restored $o $f 'after the health failure'
+    Check ((Phase-Now) -eq 'rolledback') "the journal is terminal RolledBack ($(Phase-Now))" $f
+    Check (@(Lab-Helper).Count -eq 0) 'no update helper remains after rollback' $f
     Check ([bool](Wait-Until { Lab-App } 40)) 'the old version runs again' $f
+    Settings-Kept $f
     Check (Extras-Intact $PDir) 'files of the user were not touched' $f
     Start-Sleep 5
     Check (-not (Test-Path -LiteralPath (Hidden-Dir $PDir))) 'nothing is left in the folder' $f
@@ -684,14 +719,23 @@ function Scenario-n1trustwaiting {
     Show-Timeline $o
     $f = New-Object System.Collections.Generic.List[string]
     Check ($script:N1WaitingRevoked -and $o.Phases -contains 'waitingforexit') 'trust was revoked at WaitingForExit' $f
-    $authTrace = Join-Path (Update-Dir) 'qa-auth-recheck.log'
-    $authResult = if (Test-Path -LiteralPath $authTrace) { Get-Content -LiteralPath $authTrace -Raw } else { '' }
-    Check ($authResult -match 'pid=\d+ channel=WindowsPortable refused:.*KeyRevoked') 'the helper process actually refused authorization for the revoked release key' $f
+    $authTrace = Auth-Trace-Path
+    Check (Test-HelperAuthorizationTrace $authTrace 'WindowsPortable' 'KeyRevoked') 'the helper process actually refused authorization for the revoked release key' $f
     Check ((Phase-Now) -eq 'failed') "authorization refusal closed the transaction as Failed ($(Phase-Now))" $f
     Check ((Installed-Version) -eq '0.5.0' -and (Exe-Hash) -eq $o.OldHash -and (Tree-Hash $PDir) -eq $o.OldTree) 'no installation file changed before the authorization refusal' $f
     [void](Start-Lab)
-    Check ([bool](Wait-Until { Lab-App } 30)) 'AUM starts on the first restart after the early refusal' $f
+    $restartedApp = Wait-Until { Lab-App | Select-Object -First 1 } 30
+    Check ([bool]$restartedApp) 'AUM starts on the first restart after the early refusal' $f
     Check (@(Lab-Helper).Count -eq 0) 'the failed transaction has no helper left' $f
+    Check ((Installed-Version) -eq '0.5.0' -and (Exe-Hash) -eq $o.OldHash) 'the original application remains installed and launches after rejection' $f
+    Settings-Kept $f
+    if ($restartedApp) {
+        $updatesWin = Open-Settings-Updates $restartedApp.ProcessId
+        $rejectionText = if ($updatesWin) { Updates-Text $restartedApp.ProcessId } else { '' }
+        Check ([bool]$updatesWin) 'the original app opens Updates after the authorization refusal' $f
+        Check ($rejectionText -match 'could not|failed|Try again|previous version|restored|unconfirmed') "the UI reports the rejected update state ($rejectionText)" $f
+        if ($updatesWin) { [void](Shot 'authorization-rejected-updates' $updatesWin.Handle) }
+    }
     $tree = Tree-Hash $PDir
     Start-Second-N1Restart $f $tree 'failed'
     Record 'N1-trust-waiting' 'N1: revoked release trust at WaitingForExit closes safely and survives two starts' $(if ($f.Count) { 'FAIL' } else { 'PASS' }) ($f -join '; ')
@@ -718,9 +762,8 @@ function Scenario-n1trustinstalling {
     Show-Timeline $o
     $f = New-Object System.Collections.Generic.List[string]
     Check ([bool]$script:N1InstallingRevoked) 'trust was revoked while the journal was Installing and files were mixed' $f
-    $authTrace = Join-Path (Update-Dir) 'qa-auth-recheck.log'
-    $authResult = if (Test-Path -LiteralPath $authTrace) { Get-Content -LiteralPath $authTrace -Raw } else { '' }
-    Check ($authResult -match 'pid=\d+ channel=WindowsPortable authorized') 'the helper had authorized the package before recovery testing revoked it' $f
+    $authTrace = Auth-Trace-Path
+    Check (Test-HelperAuthorizationTrace $authTrace 'WindowsPortable' 'authorized') 'the helper had authorized the package before recovery testing revoked it' $f
     $before = Phase-Now
     $settled = Restart-And-Settle 150
     Check ([bool]$settled) "startup recovery reached a terminal phase (started at $before)" $f

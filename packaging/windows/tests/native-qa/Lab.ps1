@@ -54,7 +54,7 @@ $script:Lab.Feed = Join-Path $Lab.Root 'feed'
 $script:Lab.AppDir = $Lab.Programs
 $script:Lab.Mode = 'installer'
 $script:Lab.Extra = New-Object System.Collections.Generic.List[string]
-$script:Lab.Shots = Join-Path $Lab.Root 'shots'
+$script:Lab.Shots = if ($Lab.Evidence) { Join-Path $Lab.Evidence 'screenshots' } else { Join-Path $Lab.Root 'shots' }
 $script:Lab.UninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{$($Lab.Guid)}_is1"
 $script:Results = New-Object System.Collections.Generic.List[object]
 $script:Notes = New-Object System.Collections.Generic.List[string]
@@ -200,7 +200,7 @@ function Publish-Feed([string]$version, [int]$sequence = 10, [int]$statement = 5
 
 function Start-Lab([string[]]$extra = @()) {
     $env:AUM_LAB_DIR = $Lab.Feed
-    $env:AUM_LAB_AUTH_TRACE = Join-Path (Update-Dir) 'qa-auth-recheck.log'
+    $env:AUM_LAB_AUTH_TRACE = if ($Lab.Evidence) { Join-Path $Lab.Evidence 'helper-authorization.log' } else { Join-Path (Update-Dir) 'qa-auth-recheck.log' }
     $exe = Join-Path $Lab.AppDir 'agent-usage-monitor.exe'
     if ($extra.Count) { Start-Process -FilePath $exe -ArgumentList $extra -PassThru -WorkingDirectory $Lab.AppDir } else { Start-Process -FilePath $exe -PassThru -WorkingDirectory $Lab.AppDir }
 }

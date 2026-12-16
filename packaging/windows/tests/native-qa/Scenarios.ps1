@@ -10,10 +10,34 @@ function Scenario-n1 {
     Check ($o.Uac -eq 0) 'no UAC/consent prompt appeared' $f
     Check ($o.Final.Version -eq '0.5.1') "DisplayVersion is 0.5.1 (got $($o.Final.Version))" $f
     Check ($o.Final.Hash -eq $o.NewHash) 'the installed executable is the 0.5.1 one' $f
+    Check ($o.Final.Phase -eq 'healthy') "the journal is terminal Healthy ($($o.Final.Phase))" $f
+    Check ($o.Final.Helpers.Count -eq 0) 'no update helper remains after success' $f
+    $staging = Join-Path $Lab.Data 'update\staging'
+    $beforeCleanup = @(Get-ChildItem -LiteralPath $staging -File -Recurse -ErrorAction SilentlyContinue)
+    Write-Host "   staged artifacts awaiting the terminal startup cleanup: $($beforeCleanup.Count)"
     Check ($o.Final.AppPids.Count -ge 1 -and $o.Final.AppPids -notcontains $o.OldPid) 'the new version was started automatically (old process gone)' $f
     $settings = Get-Content (Join-Path $Lab.Data 'settings.json') -Raw
     Check ($settings -match '"warning_threshold":\s*37' -and $settings -match 'english') 'settings survived the update' $f
-    Record 'N1' 'full cycle: detect, one click, download, backup, exit, Setup window, relaunch, health, settings' $(if ($f.Count) { 'FAIL' } else { 'PASS' }) (($f -join '; ') + " | phases: $($o.Phases -join '>')")
+    $updatedPid = ($o.Final.AppPids | Select-Object -First 1)
+    $updatesPage = if ($updatedPid) { Open-Settings-Updates $updatedPid } else { $null }
+    Check ([bool]$updatesPage) 'the updated application opens the Updates page for a subsequent check' $f
+    if ($updatesPage) {
+        [void](Shot 'n1-updated-updates-page' $updatesPage.Handle)
+        $checkClick = Ui-Child 'click' $updatedPid 'Check for updates'
+        Check ($checkClick -in @('invoke', 'mouse')) "the subsequent check was activated ($checkClick)" $f
+        $latestText = Wait-Until { $t = Updates-Text $updatedPid; if ($t -match 'up to date') { $t } } 25 100
+        Check ([bool]$latestText) "the updated 0.5.1 application reports up to date from the same signed feed ($latestText)" $f
+        Check ((Ui-Child 'button' $updatedPid 'Update') -ne 'YES') 'no Update action is offered at the current signed version' $f
+        [void](Shot 'n1-up-to-date' $updatesPage.Handle)
+    }
+    Stop-Lab; Start-Sleep 1
+    [void](Start-Lab)
+    $cleanupApp = Wait-Until { Lab-App | Select-Object -First 1 } 20 200
+    Check ([bool]$cleanupApp) 'the updated application restarts for the terminal cleanup retry' $f
+    $cleaned = Wait-Until { @(Get-ChildItem -LiteralPath $staging -File -Recurse -ErrorAction SilentlyContinue).Count -eq 0 } 15 200
+    Check ([bool]$cleaned) 'staged package and signed sidecars are removed on the next start' $f
+    Check ((Phase-Now) -eq 'healthy') "the journal remains terminal Healthy after cleanup ($(Phase-Now))" $f
+    Record 'N1' 'full cycle: detect, install, restart, health, preserve settings, cleanup, and subsequent up-to-date check' $(if ($f.Count) { 'FAIL' } else { 'PASS' }) (($f -join '; ') + " | phases: $($o.Phases -join '>')")
 }
 
 
@@ -100,7 +124,14 @@ function Scenario-b1 {   # failed health check
     $o = Invoke-Cycle 'b1' 'bad-health' 150; Show-Timeline $o
     $f = New-Object System.Collections.Generic.List[string]
     Old-Restored $o $f
+    Check ($o.Final.Phase -eq 'rolledback') "the journal is terminal RolledBack ($($o.Final.Phase))" $f
+    Check ($o.Final.Helpers.Count -eq 0) 'no update helper remains after rollback' $f
+    $staged = @(Get-ChildItem (Join-Path $Lab.Data 'update\staging') -File -Recurse -ErrorAction SilentlyContinue)
+    Check ($staged.Count -eq 0) 'no staged package remains after rollback' $f
+    Check ($o.Uac -eq 0) 'no UAC/consent prompt appeared during rollback' $f
     Check ([bool](Wait-Until { Lab-App } 40)) 'the old version runs again' $f
+    $settings = Get-Content (Join-Path $Lab.Data 'settings.json') -Raw
+    Check ($settings -match '"warning_threshold":\s*37' -and $settings -match 'english') 'settings survived the failed update' $f
     Verdict 'B1' 'the new version never reports health: rolled back to the old version' $f $o
 }
 
