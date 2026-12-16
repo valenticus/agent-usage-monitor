@@ -1791,7 +1791,7 @@ export component SettingsWindow inherits Window {
     out property <length> settings-about-feature-agents-overflow: about-feature-agents.text-overflow;
     out property <length> settings-about-feature-local-height: about-feature-local.preferred-height;
     out property <length> settings-about-feature-agents-height: about-feature-agents.preferred-height;
-    out property <length> settings-about-distribution-height: update-distribution-row.preferred-height;
+    out property <length> settings-about-distribution-height: update-distribution-row.height;
     out property <length> settings-about-status-text-height: update-status-label.preferred-height;
     out property <length> settings-about-links-height: about-links.height;
     out property <length> settings-about-legal-note-height: legal-note-label.preferred-height;
@@ -2361,8 +2361,13 @@ export component SettingsWindow inherits Window {
                 spacing: 0px;
                 if root.update-distribution-visible: Rectangle { height: 10px; }
                 update-distribution-row := VerticalLayout {
+                    // The empty layout can keep a nonzero preferred height after
+                    // its conditional child disappears. Collapse its actual slot
+                    // explicitly on macOS, where this Windows label is hidden.
+                    height: root.update-distribution-visible ? update-distribution-label.preferred-height : 0px;
                     spacing: 0px;
-                    if root.update-distribution-visible: update-distribution-label := Text {
+                    update-distribution-label := Text {
+                        visible: root.update-distribution-visible;
                         text: root.update-distribution-label;
                         font-size: Typography.caption;
                         color: Theme.text-muted;
