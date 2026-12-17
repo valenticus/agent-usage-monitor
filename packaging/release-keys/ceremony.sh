@@ -3,6 +3,7 @@
 # docs/release-key-ceremony.md). It automates checks and mechanics only. It never
 # prints, logs or transmits a private seed, and it never runs in CI.
 #
+#   ceremony.sh media     <B|P|B-BACKUP|P-BACKUP>   creates+mounts an encrypted 64 MB volume (you type its passphrase)
 #   ceremony.sh preflight <key-dir>            checks + builds/hashes the signer
 #   ceremony.sh generate  <B|P> <key-dir>      creates <NAME>.seed (0600), <NAME>.pub, <NAME>.public.txt
 #   ceremony.sh verify    <B|P> <key-dir>      re-derives the public key and compares it
@@ -43,6 +44,18 @@ build_signer() {
 
 cmd="${1:-}"; shift || true
 case "$cmd" in
+  media)
+    m="${1:-}"; case "$m" in B|P|B-BACKUP|P-BACKUP) ;; *) die "media name: B, P, B-BACKUP or P-BACKUP" ;; esac
+    img="$HOME/AUM-offline/AUM-$m.dmg"
+    mkdir -p -m 700 "$HOME/AUM-offline"
+    [ ! -e "$img" ] || die "$img already exists"
+    echo "Choose a UNIQUE passphrase for volume AUM-$m (hdiutil prompts; it is not stored)."
+    hdiutil create -size 64m -fs APFS -encryption AES-256 -volname "AUM-$m" -type UDIF "$img"
+    echo "Enter the passphrase again to mount it."
+    hdiutil attach -nobrowse "$img" >/dev/null
+    mkdir -m 700 "/Volumes/AUM-$m/keys"
+    echo "Ready: /Volumes/AUM-$m/keys   (image: $img)"
+    ;;
   preflight)
     dir="$(check_dir "${1:?usage: preflight <key-dir>}")"
     if ifconfig 2>/dev/null | awk '/^en[0-9]+:/{i=$1} /status: active/{print i}' | grep -q .; then

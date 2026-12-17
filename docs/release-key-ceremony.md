@@ -6,26 +6,31 @@ Helper: `packaging/release-keys/ceremony.sh` (macOS). It only automates checks a
 
 ## Before you start
 
-- Two separate encrypted volumes (for example two encrypted disk images or encrypted USB drives): one for `B`, one for `P`. Create a folder `keys` on each and `chmod 700` it.
-- A paper sheet for: signer SHA-256, source commit, key IDs and fingerprints.
-- Networking off for the whole session (Wi-Fi off, no cable). Build once beforehand while online: `cargo fetch --locked` in `rust/`.
+- Paper sheet for: signer SHA-256, source commit, key IDs.
+- Wi-Fi off for the sessions below. Build the signer beforehand while online: `cd rust && cargo fetch --locked`.
+- Encrypted volumes are created by the helper in `~/AUM-offline/` (AES-256 disk images, mounted at `/Volumes/AUM-<name>`). Key folder: `/Volumes/AUM-<name>/keys`. Primary copies stay on this Mac only while you work; afterwards copy `AUM-B.dmg` / `AUM-P.dmg` and the `*-BACKUP.dmg` images to **different physical USB drives** and delete them from the Mac (FileVault is currently OFF, so do not leave seeds unencrypted anywhere).
 
-## Session 1: key `B` (root)
+## Session 1: key B (root)
 
 ```sh
-cd <repo>
-git checkout <approved commit>            # note: git rev-parse HEAD
-packaging/release-keys/ceremony.sh preflight /Volumes/B-VOLUME/keys
-packaging/release-keys/ceremony.sh generate  B /Volumes/B-VOLUME/keys
-packaging/release-keys/ceremony.sh verify    B /Volumes/B-VOLUME/keys
-packaging/release-keys/ceremony.sh backup    B /Volumes/B-VOLUME/keys /Volumes/B-BACKUP/keys
+cd ~/Projects/agent-usage-monitor
+C=packaging/release-keys/ceremony.sh
+$C media B                      # passphrase prompt x2; mounts /Volumes/AUM-B
+$C media B-BACKUP               # a different passphrase is not required, a different USB later is
+$C preflight /Volumes/AUM-B/keys
+$C generate  B /Volumes/AUM-B/keys
+$C verify    B /Volumes/AUM-B/keys
+$C backup    B /Volumes/AUM-B/keys /Volumes/AUM-B-BACKUP/keys
+hdiutil detach /Volumes/AUM-B; hdiutil detach /Volumes/AUM-B-BACKUP
 ```
 
-`backup` asks for a unique passphrase twice (encrypt, then decrypt check). Keep the passphrase apart from the media (sealed paper). Store the backup in a different physical place.
+## Session 2: key P (release), separate session
 
-## Session 2: key `P` (release), separate media, separate session
+Same commands with `P` and `P-BACKUP` (`AUM-P`, `AUM-P-BACKUP`).
 
-Same four commands with `P` and the P volumes.
+## Afterwards
+
+Copy the four images from `~/AUM-offline/` to separate USB drives (B and its backup on different drives; P likewise), verify they mount from the USB, then delete them from the Mac.
 
 ## What to send back
 
