@@ -1465,7 +1465,7 @@ pub(crate) mod tests {
         );
     }
 
-    // -- the real engine with a scripted transport and empty production anchors
+    // -- the real engine with a scripted transport and the production anchors
 
     struct FixedClock(i64);
 
@@ -1519,9 +1519,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn with_the_empty_production_anchors_no_answer_is_ever_an_update() {
-        // Whatever the server says, nothing can be verified: the real engine
-        // never reports an available update before the key ceremony.
+    fn unsigned_server_answers_are_never_an_update_under_the_production_anchors() {
+        // Whatever the server says, nothing unsigned by production root B can
+        // be verified: the real engine never reports an update for it.
         let dir = tempfile::tempdir().unwrap();
         let ok = |body: &[u8]| {
             Ok(Response {

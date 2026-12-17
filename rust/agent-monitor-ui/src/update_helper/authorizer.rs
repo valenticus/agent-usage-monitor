@@ -12,8 +12,9 @@
 //!    (`verify_reader`), then `ensure_current` once more;
 //! 3. the held installer still hashes to what was verified.
 //!
-//! With the production anchors empty (this build) step 2 can never succeed,
-//! so nothing is installed. The signed documents come from the staging folder
+//! Step 2 verifies against the compiled-in production root `B`: documents
+//! that are missing, unsigned, invalid or signed by any other key never
+//! succeed, so nothing is installed. The signed documents come from the staging folder
 //! (written next to the package when the download finished, F9.4c).
 
 use std::path::PathBuf;
@@ -273,28 +274,69 @@ mod tests {
         assert_eq!(auth.recheck().unwrap_err(), "revoked");
     }
 
-    #[test]
-    fn production_anchors_are_empty_so_nothing_can_be_authorized_in_this_build() {
-        let (dir, installer) = held();
-        let staging = PinnedDir::open(dir.path()).unwrap();
+    /// An authorizer wired to the compiled-in production anchors, reading its
+    /// signed documents from `dir` (the staging folder of the test).
+    fn production_authorizer(
+        dir: &std::path::Path,
+        installer: Arc<Mutex<HeldInstaller>>,
+    ) -> ProductionAuthorizer {
         let trust = CoreTrust {
             anchors: TrustAnchors::production(),
-            trust_dir: dir.path().join("trust"),
-            staging,
+            trust_dir: dir.join("trust"),
+            staging: PinnedDir::open(dir).unwrap(),
             staged_name: "staged".to_string(),
             installed_version: "0.4.1".to_string(),
             target_version: "0.5.0".to_string(),
             clock: Box::new(agent_usage_monitor_core::update::SystemClock::new()),
         };
-        let mut auth = ProductionAuthorizer {
+        ProductionAuthorizer {
             expected_channel: Channel::WindowsInstaller,
             installed_exe: PathBuf::from("C:\\x\\agent-usage-monitor.exe"),
             detect: Box::new(|_| Channel::WindowsInstaller),
             installer,
             trust: Box::new(trust),
-        };
+        }
+    }
+
+    #[test]
+    fn production_anchors_are_installed_and_missing_signed_documents_fail_closed() {
+        let (dir, installer) = held();
+        // The production root B is compiled in, so the check gets as far as
+        // the signed documents and refuses because they are not there.
+        assert!(!TrustAnchors::production().is_empty());
+        let mut auth = production_authorizer(dir.path(), installer);
         let error = auth.recheck().unwrap_err();
-        assert!(error.contains("no trust anchors"), "{error}");
+        assert!(!error.contains("no trust anchors"), "{error}");
+        assert!(
+            error.contains("staged.manifest") && error.contains("is missing"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn unsigned_or_invalid_signed_documents_never_authorize_an_install() {
+        // Every document present but empty (unsigned) or garbage (invalid):
+        // the production verifier must refuse, and not for a missing file.
+        let zeros = "0".repeat(64).into_bytes();
+        for (document, signature) in [
+            (b"".as_slice(), b"".as_slice()),
+            (b"{}".as_slice(), b"not-a-signature".as_slice()),
+            (b"garbage".as_slice(), zeros.as_slice()),
+        ] {
+            let (dir, installer) = held();
+            for name in bundle_names("staged").iter().take(4) {
+                let bytes = if name.ends_with(".sig") {
+                    signature
+                } else {
+                    document
+                };
+                std::fs::write(dir.path().join(name), bytes).unwrap();
+            }
+            let mut auth = production_authorizer(dir.path(), installer);
+            let error = auth.recheck().unwrap_err();
+            assert!(!error.contains("no trust anchors"), "{error}");
+            assert!(!error.contains("is missing"), "{error}");
+        }
     }
 
     #[test]

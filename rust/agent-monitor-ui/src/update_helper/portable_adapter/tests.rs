@@ -1178,7 +1178,8 @@ fn production_authorization_cannot_succeed_with_empty_anchors_for_a_portable_tra
     )
     .unwrap();
     // The channel check (a temporary folder is not a positive Portable install in a test
-    // build) and, behind it, the empty production anchors both refuse.
+    // build) and, behind it, the missing signed documents under the production
+    // anchors both refuse.
     assert!(auth.recheck().is_err());
 }
 
