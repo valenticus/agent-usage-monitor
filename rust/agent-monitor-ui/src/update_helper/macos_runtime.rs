@@ -5219,7 +5219,7 @@ fn run_ditto_child_with_fault(
                 "ditto did not produce observable output before test deadline",
             ));
         }
-        thread::sleep(Duration::from_millis(2));
+        thread::sleep(Duration::from_micros(200));
     }
 }
 
@@ -8613,15 +8613,17 @@ mod test_support {
         );
     }
 
-    pub(super) const INTERRUPTED_COPY_FILES: usize = 16;
+    /// The observable window of a partial copy is (files x per-file cost), so
+    /// it is made long by the number of entries, not by their size: on a fast
+    /// APFS disk (native arm64 CI) a few large files can be cloned in under a
+    /// polling interval, hundreds of entries cannot. Total size stays 16 MiB.
+    pub(super) const INTERRUPTED_COPY_FILES: usize = 512;
 
     /// Adds enough sealed, regular resource entries to give a native ditto
     /// child a stable interval in which the test can observe partial output.
     pub(super) fn add_interruption_payload(bundle: &Path) {
         let resources = bundle.join("Contents/Resources");
-        // Keep a 16 MiB payload so the real ditto child remains observable
-        // between creating the first and last entries even on fast CI disks.
-        let bytes = vec![0x6d; 1024 * 1024];
+        let bytes = vec![0x6d; 32 * 1024];
         for index in 0..INTERRUPTED_COPY_FILES {
             std::fs::write(resources.join(format!("aum-copy-{index:04}.bin")), &bytes).unwrap();
         }

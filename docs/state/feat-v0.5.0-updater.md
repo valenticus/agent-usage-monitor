@@ -53,6 +53,11 @@
 - Checks: `macos_update_handoff` 30/30 pass; Clippy (`clippy-driver` wrapper, all targets, `-D warnings`) clean; rustfmt on both files and `git diff --check` clean. `cargo check --all-targets --features macos-qa` failed at HEAD `40e1e3f` as well (confirmed in a temporary worktree, no stash): the `update_channel` tests call production `classify`, whose import was gated `not(macos-qa)`. Fixed by importing it also under `test`; `update_channel` tests now pass 27/27 with `macos-qa`. Clippy under `macos-qa` still reports three older findings in QA-only code (`option_env!().expect` deny lint in `transport_macos.rs`, one `manual_map` in `settings.rs`, one needless `return` in `main.rs`); CI does not run it and they were left unchanged. Full suite not rerun.
 - QA artifacts rebuilt after the L4 change under `rust/target/macos-update-qa/health-timeout` (QA keys/CA outside the repo); runbook: `docs/qa/macos-update-health-timeout-qa.md`. The physical health-timeout rollback now passes. Gates still OPEN: startup-recovery handoff (blocked in this run by same-version cooldown), native ARM64 CI, and Windows regression QA (the Windows engine path gained only the defaulted `Relauncher::stopped()`; needs Windows CI).
 
+## CI follow-up: arm64 partial-ditto test made structurally deterministic (2026-12-17; after `650081d`)
+
+- `scoped_recovery_rejects_unregistered_restore_root_and_resumes_real_partial_ditto` failed on native macos-arm64 CI (`ditto exited before interruption with exit status: 0`): the whole 16-entry payload was copied between two polls. The observable partial-copy window is entries x per-entry cost, so the fixture now uses 512 resource entries of 32 KiB (still 16 MiB, was 16 x 1 MiB) and the test-only watcher polls every 200 microseconds instead of 2 ms. Test-only (`cfg(test)`); production copy, fencing and recovery code unchanged and the real-ditto, partial-output, integrity and recovery assertions are unchanged.
+- Verified locally on Intel only (test passes, about 240 s); the arm64 failure could not be reproduced locally, so native ARM64 CI on the follow-up commit is the evidence.
+
 ## Startup-recovery QA enablement and transport diagnostics (2026-12-17; working tree uncommitted)
 
 ### Physical startup-recovery attempt (2026-12-17)
