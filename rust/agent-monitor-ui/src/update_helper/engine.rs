@@ -143,6 +143,12 @@ pub trait Relauncher {
     fn alive(&mut self) -> bool;
     /// Ends that process (and nothing else).
     fn stop(&mut self);
+    /// False when the last `stop` could not confirm that the process is gone.
+    /// The Engine then touches no bundle: the journal stays as it is and a
+    /// later recovery retries. Launchers that always confirm keep the default.
+    fn stopped(&mut self) -> bool {
+        true
+    }
 }
 
 /// What the helper observes about the host.
@@ -1009,6 +1015,11 @@ impl Engine<'_> {
         mut journal: Journal,
     ) -> Result<Outcome, TxError> {
         self.launcher.stop();
+        if !self.launcher.stopped() {
+            // Replacing the bundle under a process that may still run would
+            // leave two versions alive; leave `Installed` for recovery.
+            return Err(TxError::AumStillRunning);
+        }
         journal.fail(FailureKind::Relaunch, self.host.now_unix())?;
         self.save_in(session, &journal)?;
         self.faults.point()?;

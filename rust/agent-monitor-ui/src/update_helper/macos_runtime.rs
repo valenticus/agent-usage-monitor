@@ -447,6 +447,16 @@ pub fn report_health_after_start(update_dir: &Path, version: &str) {
         HealthProcessEvidence, HealthReportResult, report_health_result_with_process_in,
     };
 
+    // Updater QA only (the `macos-qa` feature is never part of a distribution
+    // build): a marker file in the per-user temporary directory makes the
+    // relaunched app stay alive without reporting health, so the helper's
+    // health timeout and rollback can be exercised on a real bundle.
+    #[cfg(feature = "macos-qa")]
+    if std::env::temp_dir().join("aum-qa-suppress-health").exists() {
+        eprintln!("MACOS_UPDATE_QA_HEALTH: report suppressed by QA marker");
+        return;
+    }
+
     let Ok(runtime) = MacUpdateRuntime::open(update_dir) else {
         return;
     };
@@ -1165,7 +1175,7 @@ impl MacDmgStaging {
                     area: self.runtime,
                     spawner: self.spawner,
                     auth: self.helper_authorizer,
-                    ready_wait: Duration::from_secs(15),
+                    ready_wait: crate::macos_update_handoff::HELPER_READY_WAIT,
                 };
                 self.ready = Some(
                     handoff
@@ -2585,7 +2595,7 @@ pub fn macos_startup_recovery_gate(update_dir: &Path, running_version: &str) -> 
         area: &runtime,
         spawner: &spawner,
         auth: &mut authorization,
-        ready_wait: Duration::from_secs(5),
+        ready_wait: crate::macos_update_handoff::HELPER_READY_WAIT,
     };
     let _ = handoff.launch_and_await_ready(&journal.tx_id, &app);
     false
@@ -12312,6 +12322,53 @@ mod integration_tests {
         // The opposite order: consent revoked while Homebrew is clear.
         fx.consent.store(false, Ordering::SeqCst);
         assert!(authorizer.recheck().unwrap_err().contains("consent"));
+    }
+
+    /// L4: the new version never reports health and cannot be confirmed
+    /// stopped (e.g. SIGKILL did not take effect). The helper must not swap
+    /// the old bundle back under it: the new bundle stays, the journal stays
+    /// `Installed` for a later recovery, and the old version is not launched.
+    #[test]
+    fn health_timeout_with_an_unconfirmed_stop_replaces_no_bundle() {
+        struct StuckLauncher(u32);
+        impl Relauncher for StuckLauncher {
+            fn launch(&mut self) -> Result<(), String> {
+                self.0 += 1;
+                Ok(())
+            }
+            fn alive(&mut self) -> bool {
+                true
+            }
+            fn stop(&mut self) {}
+            fn stopped(&mut self) -> bool {
+                false
+            }
+        }
+        let fx = Fixture::new();
+        let waiting = fx.waiting_for_exit();
+        let runtime = fx.runtime();
+        let host = TestHost {
+            now: Cell::new(INSTALL_AT),
+        };
+        let mut launcher = StuckLauncher(0);
+        let mut auth = Allow;
+        let mut faults = Faults::none();
+        let outcome = Engine {
+            area: &runtime,
+            ops: Box::new(waiting.clone()),
+            auth: &mut auth,
+            host: &host,
+            launcher: &mut launcher,
+            faults: &mut faults,
+        }
+        .run_helper();
+        assert!(
+            matches!(outcome, Err(TxError::AumStillRunning)),
+            "{outcome:?}"
+        );
+        assert_eq!(launcher.0, 1, "the old version was not launched");
+        assert_eq!(fx.journal().phase, JournalPhase::Installed);
+        assert_eq!(marker(&fx.target), "new");
     }
 
     /// F4: Homebrew takes over between the handoff and the swap. The commit's

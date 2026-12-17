@@ -841,6 +841,8 @@ fn map_store(error: &agent_usage_monitor_core::update::StoreError) -> Failure {
 
 /// `Ok(None)` means "this is not an update" (current, older or a prerelease).
 fn map_check_error(error: &CheckError) -> Result<(), Failure> {
+    #[cfg(feature = "macos-qa")]
+    eprintln!("MACOS_UPDATE_QA_CHECK: {error:?}");
     match error {
         CheckError::Offer(
             OfferRejected::AlreadyCurrent
@@ -856,6 +858,8 @@ fn map_check_error(error: &CheckError) -> Result<(), Failure> {
 }
 
 fn map_download_error(error: &DownloadError) -> Failure {
+    #[cfg(feature = "macos-qa")]
+    eprintln!("MACOS_UPDATE_QA_DOWNLOAD: {error:?}");
     match error {
         DownloadError::Authorization(_) => Failure::Unverified,
         DownloadError::Transport(error) => map_transport(error),

@@ -761,7 +761,11 @@ impl Host for MacHost<'_> {
             }
         }
         match processes_executing_from(&self.bundle, &self.ignore) {
-            Ok(found) if found.is_empty() => false,
+            Ok(found) if found.is_empty() => {
+                #[cfg(feature = "macos-qa")]
+                qa_crash_before_install();
+                false
+            }
             Ok(_found) => {
                 #[cfg(feature = "macos-qa")]
                 qa_helper_wait_diagnostic(&format!(
@@ -835,6 +839,26 @@ fn qa_helper_wait_diagnostic(reason: &str) {
     }
 }
 
+/// Bounded wait for the helper's readiness acknowledgement, shared by the
+/// normal handoff and startup recovery. A physical Intel update measured about
+/// 8.2 s, so a shorter recovery-only bound would time out on a healthy start.
+pub const HELPER_READY_WAIT: Duration = Duration::from_secs(15);
+
+/// Updater QA only (the `macos-qa` feature is never part of a distribution
+/// build): when the one-shot marker exists in the per-user temporary directory,
+/// the helper ends abruptly (as SIGKILL would) right after the application has
+/// exited and before it touches the bundle, leaving an unfinished journal for
+/// the startup recovery to take over. The marker is removed first, so only this
+/// one helper dies and the recovery helper proceeds normally.
+#[cfg(feature = "macos-qa")]
+fn qa_crash_before_install() {
+    let marker = std::env::temp_dir().join("aum-qa-crash-helper-before-install");
+    if marker.exists() && std::fs::remove_file(&marker).is_ok() {
+        eprintln!("MACOS_UPDATE_QA_HELPER: crashing before install (one-shot QA marker)");
+        unsafe { libc::_exit(137) };
+    }
+}
+
 /// Relaunches the exact app executable from the installed bundle and records
 /// its PID/start-time and signed identity for transaction-bound health checks.
 pub struct MacRelauncher<'a> {
@@ -842,6 +866,8 @@ pub struct MacRelauncher<'a> {
     tx_id: TxId,
     bundle: PathBuf,
     launched: Option<ProcessIdentity>,
+    /// False after a `stop` that could not prove the process gone.
+    stop_confirmed: bool,
 }
 
 impl<'a> MacRelauncher<'a> {
@@ -851,6 +877,7 @@ impl<'a> MacRelauncher<'a> {
             tx_id,
             bundle,
             launched: None,
+            stop_confirmed: true,
         }
     }
 }
@@ -858,6 +885,9 @@ impl<'a> MacRelauncher<'a> {
 impl Relauncher for MacRelauncher<'_> {
     fn launch(&mut self) -> Result<(), String> {
         self.stop();
+        if !self.stop_confirmed {
+            return Err("the previously launched process could not be confirmed gone".into());
+        }
         let (bundle_id, team_id, designated_requirement) =
             crate::macos_update_runtime::MacOps::trusted_self_identity()
                 .map_err(|error| error.to_string())?;
@@ -948,22 +978,53 @@ impl Relauncher for MacRelauncher<'_> {
     }
 
     fn stop(&mut self) {
-        if let Some(identity) = self.launched.take()
-            && process_identity_running(identity)
-        {
-            unsafe { libc::kill(identity.pid, libc::SIGTERM) };
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < deadline && process_identity_running(identity) {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            if process_identity_running(identity) {
-                unsafe { libc::kill(identity.pid, libc::SIGKILL) };
-                while process_identity_running(identity) {
-                    std::thread::sleep(Duration::from_millis(50));
+        self.stop_confirmed = match self.launched.take() {
+            Some(identity) => {
+                let gone = terminate_identity(identity, STOP_TERM_WAIT, STOP_KILL_WAIT);
+                if !gone {
+                    // Keep tracking it: a later stop must not report success.
+                    self.launched = Some(identity);
                 }
+                gone
             }
-        }
+            None => true,
+        };
     }
+
+    fn stopped(&mut self) -> bool {
+        self.stop_confirmed
+    }
+}
+
+/// How long the helper waits for a relaunched process to leave after SIGTERM
+/// and then after SIGKILL. Both waits are bounded: a process stuck in the
+/// kernel (or one that cannot be inspected) must not hang the helper, because
+/// the rollback that follows `stop` is what restores the previous version.
+const STOP_TERM_WAIT: Duration = Duration::from_secs(5);
+const STOP_KILL_WAIT: Duration = Duration::from_secs(5);
+
+/// Returns true when the exact process is gone afterwards.
+fn terminate_identity(identity: ProcessIdentity, term_wait: Duration, kill_wait: Duration) -> bool {
+    if !process_identity_running(identity) {
+        return true;
+    }
+    unsafe { libc::kill(identity.pid, libc::SIGTERM) };
+    if wait_until_gone(identity, term_wait) {
+        return true;
+    }
+    unsafe { libc::kill(identity.pid, libc::SIGKILL) };
+    wait_until_gone(identity, kill_wait)
+}
+
+fn wait_until_gone(identity: ProcessIdentity, wait: Duration) -> bool {
+    let deadline = Instant::now() + wait;
+    while process_identity_running(identity) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
 }
 
 fn process_identity_running(identity: ProcessIdentity) -> bool {
@@ -1571,6 +1632,65 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn production_discovery_reports_nothing_for_a_bundle_no_registered_app_runs_from() {
+        // Production discovery asks LaunchServices for AUM-registered
+        // applications. A plain process executing from the bundle path (like
+        // the short-lived `Helpers/agent-usage-monitor-claude-bridge`) is not
+        // registered and is deliberately not reported (M1); a registered AUM
+        // elsewhere does not execute from this bundle. The answer is empty and
+        // never an error.
+        let lab = Lab::new();
+        let exe = lab.bundle().join("Contents/MacOS/AgentUsageMonitor");
+        signed_copy(&stand_in(), &exe);
+        let child = Proc::new(Command::new(&exe).arg("120").spawn().unwrap());
+        assert!(
+            processes_executing_from(&lab.bundle(), &[])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            processes_executing_from(&lab.bundle(), &[child.id() as i32])
+                .unwrap()
+                .is_empty()
+        );
+        kill(child);
+    }
+
+    #[test]
+    fn terminate_escalates_to_sigkill_for_a_process_that_ignores_sigterm() {
+        let child = Proc::new(
+            Command::new("/bin/sh")
+                .args(["-c", "trap '' TERM; exec /bin/sleep 120"])
+                .spawn()
+                .unwrap(),
+        );
+        // Let the shell install the trap and exec before signalling.
+        std::thread::sleep(Duration::from_millis(300));
+        let identity = match inspect_process(child.id() as i32).unwrap() {
+            ProcessState::Running(identity) => identity,
+            other => panic!("stand-in is not running: {other:?}"),
+        };
+        let started = Instant::now();
+        assert!(terminate_identity(
+            identity,
+            Duration::from_millis(300),
+            Duration::from_secs(5)
+        ));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!process_identity_running(identity));
+        kill(child);
+    }
+
+    #[test]
+    fn waiting_for_a_process_to_leave_is_bounded() {
+        let (child, identity) = spawn_app();
+        let started = Instant::now();
+        assert!(!wait_until_gone(identity, Duration::from_millis(150)));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        kill(child);
     }
 
     #[test]

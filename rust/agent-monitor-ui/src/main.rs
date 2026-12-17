@@ -1782,8 +1782,11 @@ fn main() -> Result<(), slint::PlatformError> {
             return Ok(());
         }
     };
+    // Startup recovery runs for every normal start. The `macos-qa` updater build
+    // is always "isolated" yet uses its own QA settings folder and bundle, so it
+    // runs the same production gate; other isolated modes never do.
     #[cfg(target_os = "macos")]
-    if !qa_isolated {
+    if !qa_isolated || cfg!(feature = "macos-qa") {
         let update_dir = settings::settings_directory().map(|directory| directory.join("update"));
         if let Some(update_dir) = update_dir
             && !macos_update_runtime::macos_startup_recovery_gate(&update_dir, APP_VERSION)
