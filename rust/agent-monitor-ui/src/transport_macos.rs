@@ -81,7 +81,11 @@ fn ceil_seconds(duration: Duration) -> u64 {
 
 pub(crate) fn arguments(url: &UpdateUrl, timeouts: &Timeouts) -> Vec<String> {
     let seconds = |d: Duration| d.as_secs().clamp(1, 3600).to_string();
-    vec![
+    #[allow(
+        unused_mut,
+        reason = "the macos-qa build appends its local TLS options"
+    )]
+    let mut args = vec![
         "-q".into(), // must stay first: ignore any curlrc
         "--silent".into(),
         "--include".into(),
@@ -104,7 +108,26 @@ pub(crate) fn arguments(url: &UpdateUrl, timeouts: &Timeouts) -> Vec<String> {
         "Accept: */*".into(),
         "--url".into(),
         url.as_str().to_string(),
-    ]
+    ];
+    #[cfg(feature = "macos-qa")]
+    if url
+        .as_str()
+        .starts_with("https://aum-update-qa.local:8443/")
+    {
+        // QA builds trust only the explicitly compiled private test CA and
+        // route only this exact host to loopback. Curl still verifies both
+        // the certificate chain and the DNS name; no TLS verification is
+        // disabled and production URLs never receive these options.
+        let ca_file = option_env!("AUM_MACOS_QA_CA_FILE")
+            .expect("macos-qa builds require AUM_MACOS_QA_CA_FILE at compile time");
+        args.extend([
+            "--cacert".into(),
+            ca_file.into(),
+            "--resolve".into(),
+            "aum-update-qa.local:8443:127.0.0.1".into(),
+        ]);
+    }
+    args
 }
 
 /// What curl's exit code says about a failed transfer.

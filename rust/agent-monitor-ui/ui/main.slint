@@ -1751,6 +1751,10 @@ export component SettingsWindow inherits Window {
     in property <bool> updates-ui-visible: false;
     in property <string> update-auto-label: "";
     in property <string> update-auto-description: "";
+    in property <bool> macos-update-management-visible: false;
+    in property <string> macos-update-management-title: "";
+    in property <string> macos-update-management-description: "";
+    in property <string> macos-update-management-button: "";
     in property <length> settings-window-height: 480px;
     in property <length> minimum-settings-window-height: 0px;
     out property <length> general-page-required-height: general-page.preferred-height;
@@ -1842,6 +1846,7 @@ export component SettingsWindow inherits Window {
     callback accept-update-invitation();
     callback decline-update-invitation();
     callback toggle-automatic-update-checks();
+    callback toggle-macos-update-management();
     callback close-settings();
     // The measured content height changed (tab, language, wrapped text or
     // conditional rows); Rust refits the native window on macOS.
@@ -2502,6 +2507,26 @@ export component SettingsWindow inherits Window {
                             ToggleSwitch {
                                 checked: root.automatic-update-checks-enabled;
                                 toggled => { root.toggle-automatic-update-checks(); }
+                            }
+                        }
+                    }
+                    update-management-card := Card {
+                        visible: root.updates-ui-visible && root.macos-update-management-visible;
+                        height: self.visible ? self.preferred-height : 0px;
+                        VerticalLayout {
+                            SettingsRow {
+                                title: root.macos-update-management-title;
+                                description: root.macos-update-management-description;
+                            }
+                            HorizontalLayout {
+                                height: Theme.button-height + 12px;
+                                padding-left: 16px;
+                                padding-right: 16px;
+                                padding-bottom: 12px;
+                                SettingsButton {
+                                    text: root.macos-update-management-button;
+                                    clicked => { root.toggle-macos-update-management(); }
+                                }
                             }
                         }
                     }

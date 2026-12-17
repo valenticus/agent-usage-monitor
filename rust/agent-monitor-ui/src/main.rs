@@ -1564,6 +1564,8 @@ fn validate_synthetic_settings(path: &Path, fixture: &Path) -> Result<(), &'stat
 }
 
 fn main() -> Result<(), slint::PlatformError> {
+    #[cfg(all(target_os = "macos", feature = "macos-qa"))]
+    configure_macos_qa_stderr();
     let args: Vec<String> = std::env::args().collect();
     #[cfg(all(target_os = "macos", debug_assertions))]
     let qa_notification_sequence = args.iter().any(|arg| arg == "--qa-notification-sequence");
@@ -1667,9 +1669,9 @@ fn main() -> Result<(), slint::PlatformError> {
         };
     }
     #[cfg(debug_assertions)]
-    let qa_isolated = args.iter().any(|arg| arg == "--qa-isolated");
+    let qa_isolated = args.iter().any(|arg| arg == "--qa-isolated") || cfg!(feature = "macos-qa");
     #[cfg(not(debug_assertions))]
-    let qa_isolated = false;
+    let qa_isolated = cfg!(feature = "macos-qa");
     #[cfg(not(all(target_os = "macos", debug_assertions)))]
     let qa_notification_sequence = false;
     QA_ISOLATED.store(qa_isolated, Ordering::Release);
@@ -1736,7 +1738,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let demo_mode = args.iter().any(|arg| arg == "--demo");
     DEMO_MODE.store(demo_mode, Ordering::Release);
     let live_mode = args.iter().any(|arg| arg == "--live");
-    let empty_mode = args.iter().any(|arg| arg == "--empty");
+    let empty_mode = args.iter().any(|arg| arg == "--empty") || cfg!(feature = "macos-qa");
     let claude_bridge_enabled = args.iter().any(|arg| arg == "--enable-claude-bridge");
     if qa_isolated && (!empty_mode || live_mode || demo_mode || claude_bridge_enabled) {
         eprintln!("--qa-isolated requires --empty and cannot use live integrations.");
@@ -1784,10 +1786,7 @@ fn main() -> Result<(), slint::PlatformError> {
     if !qa_isolated {
         let update_dir = settings::settings_directory().map(|directory| directory.join("update"));
         if let Some(update_dir) = update_dir
-            && !macos_update_runtime::macos_startup_recovery_gate(
-                &update_dir,
-                env!("CARGO_PKG_VERSION"),
-            )
+            && !macos_update_runtime::macos_startup_recovery_gate(&update_dir, APP_VERSION)
         {
             return Ok(());
         }
@@ -1806,7 +1805,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let data_directory = {
         #[cfg(all(target_os = "macos", debug_assertions))]
         {
-            if qa_isolated {
+            if qa_isolated && !cfg!(feature = "macos-qa") {
                 None
             } else if let Some(profile) = qa_notification_profile.as_ref() {
                 Some(profile.settings_directory.clone())
@@ -1816,7 +1815,7 @@ fn main() -> Result<(), slint::PlatformError> {
         }
         #[cfg(not(all(target_os = "macos", debug_assertions)))]
         {
-            if cfg!(target_os = "macos") && qa_isolated {
+            if cfg!(target_os = "macos") && qa_isolated && !cfg!(feature = "macos-qa") {
                 None
             } else {
                 settings::settings_directory()
@@ -2527,7 +2526,53 @@ fn main() -> Result<(), slint::PlatformError> {
     settings_window.set_update_auto_label(labels.update_auto.into());
     settings_window
         .set_automatic_update_checks_enabled(lock_settings(&config).update_checks_requested());
-    settings_window.set_updates_ui_visible(update_checker::APP_UPDATES_ENABLED);
+    settings_window
+        .set_updates_ui_visible(update_checker::APP_UPDATES_ENABLED || cfg!(feature = "macos-qa"));
+    #[cfg(target_os = "macos")]
+    settings_window.on_toggle_macos_update_management({
+        use agent_usage_monitor_core::update::MacUpdateManagementConsent;
+        let context = callback_context(
+            &config,
+            &settings_path,
+            &locale,
+            &settings_sender,
+            &window,
+            &settings_window,
+            &current,
+        );
+        move || {
+            let existing = lock_settings(&context.0).macos_update_management_consent;
+            let (identity, granted) = match existing.as_ref() {
+                Some(consent)
+                    if macos_update_runtime::MacOps::fresh_consented_identity(consent).is_ok() =>
+                {
+                    (consent.identity().clone(), false)
+                }
+                _ => match macos_update_runtime::MacOps::current_install_identity() {
+                    Ok(identity) => (identity, true),
+                    Err(error) => {
+                        eprintln!(
+                            "MACOS_UPDATE_CONSENT: unable to establish app identity: {error}"
+                        );
+                        return;
+                    }
+                },
+            };
+            save_setting_change(&context, move |settings| {
+                settings.macos_update_management_consent =
+                    Some(MacUpdateManagementConsent::record(identity, granted));
+            });
+            let persisted_consent = settings::load(&context.1)
+                .ok()
+                .and_then(|settings| settings.macos_update_management_consent)
+                .is_some_and(|consent| {
+                    macos_update_runtime::MacOps::fresh_consented_identity(&consent).is_ok()
+                });
+            if let Ok(mut update_ui) = UPDATE_UI.lock() {
+                update_ui.installer_ready = persisted_consent;
+            }
+        }
+    });
     // The isolated QA About preview shows the block although updates are off.
     #[cfg(debug_assertions)]
     if qa_isolated
@@ -3516,19 +3561,20 @@ fn main() -> Result<(), slint::PlatformError> {
         update_helper::report_health_if_pending(qa_isolated)
     });
     #[cfg(target_os = "macos")]
-    if !qa_isolated && packaged::is_confirmed_unpackaged() {
+    if (!qa_isolated || cfg!(feature = "macos-qa")) && packaged::is_confirmed_unpackaged() {
         if let Some(root) = settings::settings_directory() {
             let update_dir = root.join("update");
             thread::spawn(move || {
-                macos_update_runtime::report_health_after_start(
-                    &update_dir,
-                    env!("CARGO_PKG_VERSION"),
-                );
+                macos_update_runtime::report_health_after_start(&update_dir, APP_VERSION);
             });
         }
     }
 
+    #[cfg(all(target_os = "macos", feature = "macos-qa"))]
+    eprintln!("MACOS_UPDATE_QA_SHUTDOWN: event loop entering");
     let result = slint::run_event_loop_until_quit();
+    #[cfg(all(target_os = "macos", feature = "macos-qa"))]
+    eprintln!("MACOS_UPDATE_QA_SHUTDOWN: event loop returned");
     #[cfg(windows)]
     drop(settings_layout_timer);
     #[cfg(target_os = "macos")]
@@ -3545,6 +3591,47 @@ fn main() -> Result<(), slint::PlatformError> {
     #[cfg(target_os = "macos")]
     let _ = signal_listener.join();
     result
+}
+
+/// LaunchServices normally connects GUI app stderr to `/dev/null`. In the
+/// disposable updater QA build only, keep app and inherited helper stderr in
+/// the private QA profile so handoff failures remain diagnosable.
+#[cfg(all(target_os = "macos", feature = "macos-qa"))]
+fn configure_macos_qa_stderr() {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let Some(directory) = settings::settings_directory() else {
+        return;
+    };
+    let directory = directory.join("update");
+    if std::fs::create_dir_all(&directory).is_err() {
+        return;
+    }
+    let Ok(canonical) = std::fs::canonicalize(&directory) else {
+        return;
+    };
+    if canonical != directory {
+        return;
+    }
+    let path = directory.join("qa-stderr.log");
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)
+    else {
+        return;
+    };
+    let Ok(metadata) = file.metadata() else {
+        return;
+    };
+    if !metadata.is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+        || unsafe { libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&file), libc::STDERR_FILENO) } == -1
+    {
+        return;
+    }
 }
 
 /// Explicit debug-only, single-request QA path. It creates no UI, worker loop,
@@ -5329,7 +5416,7 @@ fn update_settings_window(
     window.set_import_description(labels.import_description.into());
     window.set_import_button_label(labels.import_button.into());
 
-    let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let version = format!("v{APP_VERSION}");
     window.set_app_version(version.as_str().into());
     window.set_about_product("AgentUsageMonitor".into());
     window.set_about_tagline(labels.about_tagline.into());
@@ -5351,7 +5438,41 @@ fn update_settings_window(
     render_update_block(window, locale, &update_inputs);
     window.set_update_auto_label(labels.update_auto.into());
     window.set_automatic_update_checks_enabled(settings.update_checks_requested());
-    window.set_about_version(format!("{}  {}", labels.version, env!("CARGO_PKG_VERSION")).into());
+    #[cfg(target_os = "macos")]
+    {
+        let channel = update_channel::detect(
+            QA_ISOLATED.load(Ordering::Acquire),
+            DEMO_MODE.load(Ordering::Acquire),
+        );
+        let direct_channel = matches!(
+            channel,
+            agent_usage_monitor_core::update::Channel::MacDmgIntel
+                | agent_usage_monitor_core::update::Channel::MacDmgArm64
+        );
+        let management_granted = settings
+            .macos_update_management_consent
+            .as_ref()
+            .is_some_and(|consent| {
+                macos_update_runtime::MacOps::fresh_consented_identity(consent).is_ok()
+            });
+        let current_identity_available = direct_channel
+            && (management_granted
+                || macos_update_runtime::MacOps::current_install_identity().is_ok());
+        window.set_macos_update_management_visible(direct_channel && current_identity_available);
+        window.set_macos_update_management_title(labels.macos_update_management_title.into());
+        window.set_macos_update_management_description(
+            labels.macos_update_management_description.into(),
+        );
+        window.set_macos_update_management_button(
+            if management_granted {
+                labels.macos_update_management_disable
+            } else {
+                labels.macos_update_management_enable
+            }
+            .into(),
+        );
+    }
+    window.set_about_version(format!("{}  {APP_VERSION}", labels.version).into());
     window.set_about_author(format!("{}  Valentyn Fetisov", labels.author).into());
     window.set_about_repository(labels.repository.into());
     window.set_about_report_issue(labels.report_issue.into());
@@ -5391,6 +5512,14 @@ static UPDATE_UI: std::sync::Mutex<UpdateUiState> = std::sync::Mutex::new(Update
 
 const RELEASES_PAGE: &str = "https://github.com/valenticus/agent-usage-monitor/releases";
 
+#[cfg(feature = "macos-qa")]
+const APP_VERSION: &str = match option_env!("AUM_MACOS_QA_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+#[cfg(not(feature = "macos-qa"))]
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// Whether closing Settings now leaves the one-time invitation unanswered
 /// while it is in front of the user (the Updates tab, update block visible).
 fn invitation_closed_unanswered(updates_visible: bool, invitation_visible: bool, tab: i32) -> bool {
@@ -5413,19 +5542,14 @@ fn update_ui_inputs(settings: &AppSettings) -> UpdateUiInputs {
         .lock()
         .map(|ui| (ui.phase.clone(), ui.channel, ui.installer_ready))
         .unwrap_or((update_service::Phase::Idle, Channel::Unknown, false));
-    let isolated = QA_ISOLATED.load(Ordering::Acquire) || DEMO_MODE.load(Ordering::Acquire);
+    let isolated = (QA_ISOLATED.load(Ordering::Acquire) && !cfg!(feature = "macos-qa"))
+        || DEMO_MODE.load(Ordering::Acquire);
     let consent = update_channel::consent_for(settings, channel, isolated);
     (update_service::surface(channel, consent), phase, ready)
 }
 
 fn render_update_block(window: &SettingsWindow, locale: Locale, inputs: &UpdateUiInputs) {
-    let vm = update_ui::view(
-        locale,
-        inputs.0,
-        &inputs.1,
-        inputs.2,
-        env!("CARGO_PKG_VERSION"),
-    );
+    let vm = update_ui::view(locale, inputs.0, &inputs.1, inputs.2, APP_VERSION);
     update_ui::apply(window, &vm);
 }
 
@@ -5487,8 +5611,8 @@ fn preview_inputs(preview: AboutPreview) -> UpdateUiInputs {
 
 /// Whether the update service may run at all in this process.
 fn update_service_enabled(qa_isolated: bool, demo_mode: bool, channel: Channel) -> bool {
-    update_checker::APP_UPDATES_ENABLED
-        && !qa_isolated
+    (update_checker::APP_UPDATES_ENABLED || cfg!(feature = "macos-qa"))
+        && (!qa_isolated || cfg!(feature = "macos-qa"))
         && !demo_mode
         && channel.may_contact_network()
 }
@@ -5793,7 +5917,10 @@ fn start_update_service(
             }
         }
     });
-    if !update_checker::APP_UPDATES_ENABLED || wiring.qa_isolated || wiring.demo_mode {
+    if (!update_checker::APP_UPDATES_ENABLED && !cfg!(feature = "macos-qa"))
+        || (wiring.qa_isolated && !cfg!(feature = "macos-qa"))
+        || wiring.demo_mode
+    {
         return None;
     }
     let (qa_isolated, demo_mode) = (wiring.qa_isolated, wiring.demo_mode);
@@ -5801,6 +5928,13 @@ fn start_update_service(
     if let Ok(mut ui) = UPDATE_UI.lock() {
         ui.channel = channel;
     }
+    // The Settings window is rendered before native package detection runs.
+    // Refresh it now so the initial `Unknown` placeholder does not remain visible.
+    render_update_block(
+        window,
+        lock_locale(&wiring.locale),
+        &update_ui_inputs(&lock_settings(&wiring.config)),
+    );
     if !update_service_enabled(qa_isolated, demo_mode, channel) {
         return None;
     }
@@ -5826,7 +5960,7 @@ fn start_update_service(
                     consent: update_channel::consent_for(
                         &settings,
                         channel,
-                        qa_isolated || demo_mode,
+                        (qa_isolated && !cfg!(feature = "macos-qa")) || demo_mode,
                     ),
                     storage: update_channel::storage_health(&path),
                     channel,
@@ -5839,9 +5973,30 @@ fn start_update_service(
             agent_usage_monitor_core::update::Channel::MacDmgIntel
                 | agent_usage_monitor_core::update::Channel::MacDmgArm64
         ) {
-            macos_update_runtime::MacDmgStaging::create(&dir, channel)
-                .ok()
-                .map(Arc::new)
+            // A new profile may not exist until the first Settings change.
+            // Create its parent before the updater makes its private 0700 tree.
+            match dir.parent() {
+                Some(profile_dir) => match std::fs::create_dir_all(profile_dir) {
+                    Ok(()) => match macos_update_runtime::MacDmgStaging::create(&dir, channel) {
+                        Ok(staging) => Some(Arc::new(staging)),
+                        Err(error) => {
+                            eprintln!(
+                                "MACOS_UPDATE_STAGING: initialization failed ({})",
+                                error.kind()
+                            );
+                            None
+                        }
+                    },
+                    Err(error) => {
+                        eprintln!(
+                            "MACOS_UPDATE_STAGING: profile directory creation failed ({})",
+                            error.kind()
+                        );
+                        None
+                    }
+                },
+                None => None,
+            }
         } else {
             None
         };
@@ -5849,15 +6004,18 @@ fn start_update_service(
             &dir,
             Arc::new(SystemClock::new()),
             transport,
-            TrustAnchors::production(),
+            TrustAnchors::for_channel(channel.trust_channel()),
             source,
             channel,
-            env!("CARGO_PKG_VERSION"),
+            APP_VERSION,
         )
         .ok()?;
         #[cfg(target_os = "macos")]
-        let engine = match mac_staging {
-            Some(staging) => engine.with_staging(staging),
+        let engine = match mac_staging.as_ref() {
+            Some(staging) => {
+                let staging_policy: Arc<dyn update_service::StagingPolicy> = staging.clone();
+                engine.with_staging(staging_policy)
+            }
             None => engine,
         };
         // The Windows installer channel stages the package under the
@@ -5885,7 +6043,19 @@ fn start_update_service(
             } else {
                 (engine, Arc::new(UnavailableInstaller))
             };
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        let installer: Arc<dyn update_service::InstallerAdapter> = match mac_staging {
+            Some(staging) => Arc::new(macos_update_runtime::MacInstallerAdapter::new(
+                staging,
+                Arc::new(|| {
+                    let _ = slint::invoke_from_event_loop(|| {
+                        let _ = slint::quit_event_loop();
+                    });
+                }),
+            )),
+            None => Arc::new(UnavailableInstaller),
+        };
+        #[cfg(not(any(windows, target_os = "macos")))]
         let installer: Arc<dyn update_service::InstallerAdapter> = Arc::new(UnavailableInstaller);
         let controller = Arc::new(update_service::Controller::new(
             Arc::new(engine),

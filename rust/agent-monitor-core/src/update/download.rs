@@ -533,7 +533,15 @@ fn check_once(
         }
     };
     let get = |document: TrustDocument, max: usize| {
-        fetcher.get_bytes(&UpdateUrl::trust_document(document), &small(max))
+        #[cfg(feature = "macos-qa")]
+        let url = if channel.trust_channel() == super::trust::TrustChannel::Test {
+            UpdateUrl::macos_qa_trust_document(document)
+        } else {
+            UpdateUrl::trust_document(document)
+        };
+        #[cfg(not(feature = "macos-qa"))]
+        let url = UpdateUrl::trust_document(document);
+        fetcher.get_bytes(&url, &small(max))
     };
 
     let status_doc = get(TrustDocument::KeyStatus, MAX_STATUS_BYTES)?;

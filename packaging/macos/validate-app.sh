@@ -25,6 +25,7 @@ cmp -s "$SCRIPT_DIR/../../THIRD-PARTY-NOTICES.md" "$NOTICES" || {
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$INFO")" == "Agent Usage Monitor" ]]
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :LSUIElement' "$INFO")" == "true" ]]
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$INFO")" == "agent-usage-monitor" ]]
+[[ "$(/usr/libexec/PlistBuddy -c 'Print :AUMUpdateDistribution' "$INFO")" == "direct-download" ]]
 /usr/bin/file "$ICON" | /usr/bin/grep -q 'Mac OS X icon'
 MINIMUM="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$INFO")"
 [[ "$MINIMUM" == "14.0" ]] || { echo "Bundle minimum must be 14.0, got $MINIMUM." >&2; exit 1; }

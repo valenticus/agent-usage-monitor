@@ -33,7 +33,9 @@ use crate::shared_update_engine::{
     Authorizer, ChannelOps, EngineRuntime, Faults, OwnedGate, RuntimeError, RuntimeLock,
     SetupRequest, TxError, acquire_gate,
 };
-use crate::update_service::{Failure, OfferInfo, SignedBundle, StagingPolicy};
+use crate::update_service::{
+    Failure, InstallError, InstallEvent, InstallerAdapter, OfferInfo, SignedBundle, StagingPolicy,
+};
 
 const JOURNAL: &str = "journal.json";
 const GATE_LOCK: &str = "update.lock";
@@ -617,7 +619,6 @@ fn health_process_matches_launch(
         && reported.start_sec > 0
         && reported.bundle_id == "com.valenticus.agent-usage-monitor"
         && !reported.executable.as_os_str().is_empty()
-        && !reported.team_id.is_empty()
         && !reported.designated_requirement.is_empty()
         && journal.phase == JournalPhase::Installed
 }
@@ -814,6 +815,83 @@ pub struct MacDmgStaging {
     package: Mutex<Option<VerifiedDmgMetadata>>,
 }
 
+/// Application adapter for the existing F9.6 DMG staging and helper handoff.
+pub struct MacInstallerAdapter {
+    staging: std::sync::Arc<MacDmgStaging>,
+    exit_app: std::sync::Arc<dyn Fn() + Send + Sync>,
+}
+
+impl MacInstallerAdapter {
+    pub fn new(
+        staging: std::sync::Arc<MacDmgStaging>,
+        exit_app: std::sync::Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self { staging, exit_app }
+    }
+
+    fn installation_identity(&self) -> Option<MacInstallIdentity> {
+        let settings_path = crate::settings::settings_path()?;
+        let settings = crate::settings::load(&settings_path).ok()?;
+        let consent = settings.macos_update_management_consent.as_ref()?;
+        MacOps::fresh_consented_identity(consent).ok()
+    }
+}
+
+impl InstallerAdapter for MacInstallerAdapter {
+    fn is_ready(&self) -> bool {
+        self.installation_identity().is_some()
+    }
+
+    fn install(
+        &self,
+        _offer: &OfferInfo,
+        events: &mut dyn FnMut(InstallEvent),
+    ) -> Result<(), InstallError> {
+        events(InstallEvent::Preparing);
+        let Some(identity) = self.installation_identity() else {
+            return Err(InstallError::NotReady);
+        };
+        events(InstallEvent::Installing);
+        match self.staging.prepare_and_handoff(identity) {
+            Ok(_ready) => {
+                #[cfg(feature = "macos-qa")]
+                eprintln!("MACOS_UPDATE_QA_HANDOFF: ready; requesting app shutdown");
+                events(InstallEvent::Restarting);
+                (self.exit_app)();
+                Ok(())
+            }
+            Err(HandoffFailure::Reverted(_error)) => {
+                #[cfg(feature = "macos-qa")]
+                eprintln!("MACOS_UPDATE_QA_HANDOFF: result={_error:?}");
+                Err(InstallError::Reverted)
+            }
+            Err(HandoffFailure::Unconfirmed(_error)) => {
+                #[cfg(feature = "macos-qa")]
+                eprintln!("MACOS_UPDATE_QA_HANDOFF: result={_error:?}");
+                Err(InstallError::Unconfirmed)
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum HandoffFailure {
+    Reverted(String),
+    Unconfirmed(String),
+}
+
+impl From<String> for HandoffFailure {
+    fn from(error: String) -> Self {
+        Self::Reverted(error)
+    }
+}
+
+impl From<&str> for HandoffFailure {
+    fn from(error: &str) -> Self {
+        Self::Reverted(error.to_owned())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedDmgMetadata {
     pub channel: Channel,
@@ -920,7 +998,9 @@ impl MacDmgStaging {
         let verified = agent_usage_monitor_core::update::reauthorize_staged_package(
             &store,
             &clock,
-            &agent_usage_monitor_core::update::TrustAnchors::production(),
+            &agent_usage_monitor_core::update::TrustAnchors::for_channel(
+                journal.channel.trust_channel(),
+            ),
             journal.channel,
             &journal.from_version,
             agent_usage_monitor_core::update::StagedReleaseDocuments {
@@ -1016,10 +1096,10 @@ impl MacDmgStaging {
 /// return means the child acknowledged readiness; the caller must then exit so
 /// the helper can prove the exact parent process has gone before any swap.
 impl MacDmgStaging {
-    pub fn prepare_and_handoff(
+    pub(crate) fn prepare_and_handoff(
         &self,
         identity: MacInstallIdentity,
-    ) -> Result<crate::macos_update_handoff::ReadyHelper, String> {
+    ) -> Result<crate::macos_update_handoff::ReadyHelper, HandoffFailure> {
         use crate::macos_update_handoff::{
             AppHandoff, AppProcess, HelperPin, ProcessSpawner, ReadyHelper,
         };
@@ -1085,7 +1165,7 @@ impl MacDmgStaging {
                     area: self.runtime,
                     spawner: self.spawner,
                     auth: self.helper_authorizer,
-                    ready_wait: Duration::from_secs(10),
+                    ready_wait: Duration::from_secs(15),
                 };
                 self.ready = Some(
                     handoff
@@ -1171,18 +1251,49 @@ impl MacDmgStaging {
         let ready = coordinator.ready.take();
         drop(coordinator);
         match result {
-            Ok(()) => {
-                ready.ok_or_else(|| "helper handoff completed without readiness proof".into())
-            }
+            Ok(()) => ready.ok_or_else(|| {
+                HandoffFailure::Unconfirmed(
+                    "helper handoff completed without readiness proof".into(),
+                )
+            }),
             Err(HandoffError::Prepare(error)) => {
-                Err(format!("update preparation failed: {error:?}"))
+                #[cfg(feature = "macos-qa")]
+                eprintln!("MACOS_UPDATE_QA_HANDOFF: preparation failed: {error:?}");
+                Err(HandoffFailure::Reverted(format!(
+                    "update preparation failed: {error:?}"
+                )))
             }
-            Err(HandoffError::UnexpectedOutcome(outcome)) => Err(format!(
-                "unexpected update preparation outcome: {outcome:?}"
-            )),
+            Err(HandoffError::UnexpectedOutcome(outcome)) => {
+                #[cfg(feature = "macos-qa")]
+                eprintln!("MACOS_UPDATE_QA_HANDOFF: unexpected prepare outcome: {outcome:?}");
+                Err(HandoffFailure::Unconfirmed(format!(
+                    "unexpected update preparation outcome: {outcome:?}"
+                )))
+            }
             Err(HandoffError::Handoff(error)) => {
-                let _ = engine.abort_handoff(&journal.tx_id);
-                Err(format!("update helper handoff failed: {error:?}"))
+                let abort = engine.abort_handoff(&journal.tx_id);
+                #[cfg(feature = "macos-qa")]
+                eprintln!("MACOS_UPDATE_QA_HANDOFF: abort_handoff result={abort:?}");
+                match abort {
+                    Ok(Outcome::Failed(FailureKind::Prepare)) => {
+                        #[cfg(feature = "macos-qa")]
+                        eprintln!(
+                            "MACOS_UPDATE_QA_HANDOFF: handoff failed after confirmed abort: {error:?}"
+                        );
+                        Err(HandoffFailure::Reverted(format!(
+                            "update helper handoff failed after confirmed abort: {error:?}"
+                        )))
+                    }
+                    result => {
+                        #[cfg(feature = "macos-qa")]
+                        eprintln!(
+                            "MACOS_UPDATE_QA_HANDOFF: handoff state unconfirmed; error={error:?}; abort={result:?}"
+                        );
+                        Err(HandoffFailure::Unconfirmed(format!(
+                            "update helper handoff failed: {error:?}; abort_handoff failed: {result:?}"
+                        )))
+                    }
+                }
             }
         }
     }
@@ -1476,16 +1587,29 @@ impl PreparedBundle {
 /// object created here is owned by a `CfOwned` and released on every path;
 /// values read out of the signing dictionary follow the CF "Get" rule and are
 /// copied before the dictionary is released.
-/// Approves a signing identity against the compiled-in production publisher
-/// policy and returns the canonical requirement to evaluate. Tests may swap
-/// the policy only through `test_support` (compiled under `cfg(test)`).
-fn approve_publisher(bundle_id: &str, team_id: &str, requirement: &str) -> io::Result<String> {
-    #[cfg(test)]
-    let policy = test_support::publisher_policy();
-    #[cfg(not(test))]
-    let policy = agent_usage_monitor_core::update::PRODUCTION_PUBLISHERS;
-    agent_usage_monitor_core::update::approve_in(policy, bundle_id, team_id, requirement)
-        .map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))
+/// A macOS code signature establishes sealed bundle integrity. Publisher
+/// authenticity is established separately by the updater's signed manifest
+/// and SHA-256 package digest; Team ID presence is not a release trust anchor.
+fn validate_bundle_requirement(
+    bundle_id: &str,
+    team_id: Option<&str>,
+    requirement: &str,
+) -> io::Result<()> {
+    let identifier = format!("identifier \"{bundle_id}\"");
+    let valid = match team_id {
+        None => requirement == identifier,
+        Some(team) => {
+            !team.is_empty()
+                && requirement.contains("anchor apple generic")
+                && requirement.contains(&identifier)
+                && requirement.contains(&format!("certificate leaf[subject.OU] = \"{team}\""))
+        }
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(io::Error::from(io::ErrorKind::PermissionDenied))
+    }
 }
 
 fn signing_facts(code: &CfOwned) -> io::Result<(String, Option<String>, String, Vec<u8>)> {
@@ -1547,9 +1671,62 @@ fn signing_facts(code: &CfOwned) -> io::Result<(String, Option<String>, String, 
 }
 
 impl MacOps {
-    /// Obtains the current process identity from Security.framework itself.
-    /// Persisted settings may grant consent for this exact identity, but never
-    /// define the trusted Team ID or designated requirement.
+    /// Captures the current supported direct-download bundle before the user
+    /// grants updater management consent. This snapshot binds consent to the
+    /// signed bundle identity and its exact canonical location.
+    pub fn current_install_identity() -> Result<MacInstallIdentity, String> {
+        let (bundle_id, team_id, requirement) =
+            Self::trusted_self_identity().map_err(|error| error.to_string())?;
+        let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+        let bundle = crate::update_channel::macos_bundle_root(&executable)
+            .ok_or_else(|| "the running executable is not in an AUM app bundle".to_string())?;
+        let bundle = std::fs::canonicalize(bundle).map_err(|error| error.to_string())?;
+        let info = bundle.join("Contents/Info.plist");
+        let info = std::fs::read(info).map_err(|error| error.to_string())?;
+        if crate::update_channel::plist_bundle_identifier(&info).as_deref()
+            != Some(agent_usage_monitor_core::update::AUM_MACOS_BUNDLE_ID)
+            || !info
+                .windows(b"<string>direct-download</string>".len())
+                .any(|window| window == b"<string>direct-download</string>")
+            || bundle.to_string_lossy().contains("/AppTranslocation/")
+            || bundle.starts_with("/Volumes/")
+        {
+            return Err("this installation is not a supported direct-download bundle".into());
+        }
+        let parent = bundle
+            .parent()
+            .ok_or_else(|| "the app bundle parent is unavailable".to_string())?;
+        let probe = parent.join(format!(".aum-update-permission-{}", std::process::id()));
+        let writable = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+            .map(|file| {
+                drop(file);
+                std::fs::remove_file(probe).is_ok()
+            })
+            .unwrap_or(false);
+        if !writable {
+            return Err("the direct-download app folder is not writable by this user".into());
+        }
+        Self::verify_bundle_identity(&bundle, &bundle_id, &team_id, &requirement)
+            .map_err(|error| error.to_string())?;
+        let install_id = agent_usage_monitor_core::update::generate_install_id(
+            std::fs::File::open("/dev/urandom").map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| format!("could not create installation identity: {error:?}"))?;
+        MacInstallIdentity::new(
+            install_id,
+            bundle_id,
+            bundle.to_string_lossy().into_owned(),
+            requirement,
+            team_id,
+        )
+        .map_err(|error| format!("invalid installation identity: {error:?}"))
+    }
+
+    /// Obtains the current process's signed identity from Security.framework.
+    /// Release authenticity is checked by the signed update documents.
     pub fn trusted_self_identity() -> io::Result<(String, String, String)> {
         let (identifier, team, requirement, _) = Self::trusted_self_code_identity()?;
         Ok((identifier, team, requirement))
@@ -1565,16 +1742,21 @@ impl MacOps {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
         let code = CfOwned(code);
-        let (identifier, team, requirement, cdhash) = signing_facts(&code)?;
-        let team = team.ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))?;
-        // Independent trust anchor: the running signature facts must name an
-        // approved publisher of the compiled-in policy (empty today: fail
-        // closed) and the designated requirement must be semantically the
-        // approved Developer ID form. SecCodeCopySelf alone is never trusted.
-        let canonical = approve_publisher(&identifier, &team, &requirement)?;
-        // Cryptographic check: the running process must dynamically satisfy
-        // the canonical requirement, validated by Security.framework.
-        let canonical_text = CString::new(canonical.as_str())
+        let (identifier, team, system_requirement, cdhash) = signing_facts(&code)?;
+        if identifier != agent_usage_monitor_core::update::AUM_MACOS_BUNDLE_ID {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        // Ad-hoc designated requirements are CDHash-pinned by macOS, so they
+        // necessarily change with every release. For this signature type use
+        // the stable exact bundle identifier as the identity requirement;
+        // the signed manifest and package digest authorize release contents.
+        let requirement = if team.is_some() {
+            system_requirement
+        } else {
+            format!("identifier \"{identifier}\"")
+        };
+        validate_bundle_requirement(&identifier, team.as_deref(), &requirement)?;
+        let canonical_text = CString::new(requirement.as_str())
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         let requirement_text = CfOwned(unsafe {
             CFStringCreateWithCString(
@@ -1601,7 +1783,7 @@ impl MacOps {
         {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
-        Ok((identifier, team, canonical, cdhash))
+        Ok((identifier, team.unwrap_or_default(), requirement, cdhash))
     }
 
     /// Uses Security.framework to compile and evaluate the stored designated
@@ -1614,25 +1796,16 @@ impl MacOps {
         expected_team_id: &str,
         designated_requirement: &str,
     ) -> io::Result<()> {
-        // Production: the identity must be an approved publisher of the
-        // compiled-in policy (empty today, so this fails closed) and the
-        // requirement evaluated by Security.framework is always the canonical
-        // one derived from that policy, never the caller's or settings' text.
-        // Tests cannot hold a Developer ID certificate. Under an explicit
-        // thread-scoped `cfg(test)` guard they validate a real ad-hoc
-        // signature against an identifier-only requirement (still a genuine
-        // Security.framework check of the sealed contents).
+        // The exact signed bundle identifier and signing identity are pinned
+        // by the user's per-install consent. The release itself is authorized
+        // by Ed25519-signed metadata and the verified package digest.
         #[cfg(test)]
         let ad_hoc = test_support::ad_hoc_trust();
         #[cfg(test)]
         let approved = if ad_hoc {
             None
         } else {
-            Some(approve_publisher(
-                expected_bundle_id,
-                expected_team_id,
-                designated_requirement,
-            )?)
+            Some(designated_requirement.to_owned())
         };
         #[cfg(test)]
         let fallback_requirement = format!("identifier \"{expected_bundle_id}\"");
@@ -1641,12 +1814,16 @@ impl MacOps {
         #[cfg(test)]
         let require_team = !ad_hoc;
         #[cfg(not(test))]
-        let approved =
-            approve_publisher(expected_bundle_id, expected_team_id, designated_requirement)?;
+        let approved = designated_requirement.to_owned();
         #[cfg(not(test))]
         let designated_requirement: &str = &approved;
         #[cfg(not(test))]
-        let require_team = true;
+        let require_team = !expected_team_id.is_empty();
+        validate_bundle_requirement(
+            expected_bundle_id,
+            require_team.then_some(expected_team_id),
+            designated_requirement,
+        )?;
         let pinned = open_directory_no_follow(path)?;
         let before = identity(&pinned)?;
         let path_bytes = path.as_os_str().as_bytes();
@@ -1736,6 +1913,7 @@ impl MacOps {
             || unsafe { CFEqual(identifier, expected_bundle_id.0) } == 0
             || (require_team
                 && (team_id.is_null() || unsafe { CFEqual(team_id, expected_team_id.0) } == 0))
+            || (!require_team && !team_id.is_null())
         {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
@@ -2555,6 +2733,8 @@ pub fn run_macos_helper(args: &[String]) -> i32 {
     } else {
         engine.run_helper()
     };
+    #[cfg(feature = "macos-qa")]
+    eprintln!("MACOS_UPDATE_QA_HELPER: {outcome:?}");
     match outcome {
         Ok(Outcome::Healthy) => EXIT_HEALTHY,
         Ok(Outcome::RolledBack) => EXIT_ROLLED_BACK,
@@ -6098,7 +6278,6 @@ fn validate_persisted_record_consistency(
     }
     if record.installation.bundle_id() != "com.valenticus.agent-usage-monitor"
         || record.installation.designated_requirement().is_empty()
-        || record.installation.team_id().is_empty()
         || record.old_helper.version != journal.from_version
         || record.new_helper.version != journal.to_version
         || record.old_helper.bundle_id != record.installation.bundle_id()
@@ -8299,8 +8478,6 @@ mod test_support {
     }
 
     thread_local! {
-        static POLICY: Cell<&'static [agent_usage_monitor_core::update::ApprovedPublisher]> =
-            const { Cell::new(agent_usage_monitor_core::update::PRODUCTION_PUBLISHERS) };
         static CLEANUP_DIAGNOSTIC: Cell<Option<&'static str>> = const { Cell::new(None) };
         static FULL_SYNC_KINDS: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
     }
@@ -8313,38 +8490,12 @@ mod test_support {
         FULL_SYNC_KINDS.with(|calls| std::mem::take(&mut *calls.borrow_mut()))
     }
 
-    /// The publisher policy in force on this thread: the compiled production
-    /// list unless a test installed its own through `TestPublisherPolicy`.
-    pub(super) fn publisher_policy()
-    -> &'static [agent_usage_monitor_core::update::ApprovedPublisher] {
-        POLICY.with(Cell::get)
-    }
-
     pub(super) fn record_cleanup_diagnostic(reason: &'static str) {
         CLEANUP_DIAGNOSTIC.with(|slot| slot.set(Some(reason)));
     }
 
     pub(super) fn take_cleanup_diagnostic() -> Option<&'static str> {
         CLEANUP_DIAGNOSTIC.with(|slot| slot.replace(None))
-    }
-
-    /// Installs a test-only publisher policy on this thread while alive. Exists
-    /// only under `cfg(test)`; there is no run-time source for it.
-    pub(super) struct TestPublisherPolicy;
-
-    impl TestPublisherPolicy {
-        pub(super) fn install(
-            entries: &'static [agent_usage_monitor_core::update::ApprovedPublisher],
-        ) -> Self {
-            POLICY.with(|slot| slot.set(entries));
-            Self
-        }
-    }
-
-    impl Drop for TestPublisherPolicy {
-        fn drop(&mut self) {
-            POLICY.with(|slot| slot.set(agent_usage_monitor_core::update::PRODUCTION_PUBLISHERS));
-        }
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -8452,12 +8603,15 @@ mod test_support {
         );
     }
 
-    pub(super) const INTERRUPTED_COPY_FILES: usize = 256;
+    pub(super) const INTERRUPTED_COPY_FILES: usize = 16;
 
     /// Adds enough sealed, regular resource entries to give a native ditto
     /// child a stable interval in which the test can observe partial output.
     pub(super) fn add_interruption_payload(bundle: &Path) {
         let resources = bundle.join("Contents/Resources");
+        // Keep the fixture large enough for ditto to expose a partial copy,
+        // while avoiding repeated production bundle digests over a huge
+        // synthetic payload in this recovery test.
         let bytes = vec![0x6d; 64 * 1024];
         for index in 0..INTERRUPTED_COPY_FILES {
             std::fs::write(resources.join(format!("aum-copy-{index:04}.bin")), &bytes).unwrap();
@@ -8570,8 +8724,7 @@ mod tests {
         let temp = canonical_tempdir();
         let bundle = temp.path().join("Signed.app");
         build_test_app(&bundle, "0.4.1", "signed");
-        // Production semantics: an ad-hoc signature has no Team ID and does not
-        // satisfy the Developer ID designated requirement, so it is refused.
+        // A no-Team-ID signature must fail a Developer ID-specific identity.
         assert!(
             MacOps::verify_bundle_identity(&bundle, BUNDLE_ID, TEAM_ID, DESIGNATED_REQUIREMENT)
                 .is_err()
@@ -8579,6 +8732,11 @@ mod tests {
         let _trust = AdHocTrust::enable();
         let identifier_only = "identifier \"com.valenticus.agent-usage-monitor\"";
         assert!(MacOps::verify_bundle_identity(&bundle, BUNDLE_ID, "", identifier_only).is_ok());
+        let next_version = temp.path().join("Signed-Next.app");
+        build_test_app(&next_version, "0.4.2", "different signed payload");
+        assert!(
+            MacOps::verify_bundle_identity(&next_version, BUNDLE_ID, "", identifier_only).is_ok()
+        );
         assert!(
             MacOps::verify_bundle_identity(
                 &bundle,
@@ -14581,6 +14739,7 @@ mod integration_tests {
 /// the production identity path. These replace the former header-text greps.
 #[cfg(test)]
 mod sdk_ffi_tests {
+    use super::test_support::canonical_tempdir;
     use super::*;
     use std::process::{Command, Stdio};
 
@@ -14874,21 +15033,17 @@ int main(void) {
         .expect("valid test identity")
     }
 
-    /// The real Security.framework chain (SecCodeCopySelf ->
-    /// SecCodeCopyDesignatedRequirement with its flags argument ->
-    /// SecCodeCopySigningInformation -> SecRequirementCopyString) must run
-    /// cleanly on the test binary, and the ad-hoc / linker-signed identity must
-    /// still be refused fail-closed.
+    /// The test harness itself is not the AUM bundle identity.
     #[test]
-    fn production_identity_path_fails_closed_for_ad_hoc_test_binary() {
+    fn self_identity_rejects_non_aum_process() {
         let mut code = std::ptr::null_mut();
         assert_eq!(
             unsafe { SecCodeCopySelf(SEC_CS_DEFAULT_FLAGS, &mut code) },
             0
         );
         let code = CfOwned(code);
-        // FFI chain reaches the end without an ABI fault; the test binary is
-        // not Developer ID signed, so identity must be rejected afterwards.
+        // FFI chain reaches the end; this test executable does not carry the
+        // AUM bundle identifier and cannot grant installation consent.
         let facts = signing_facts(&code);
         if let Ok((identifier, team, _requirement, _cdhash)) = &facts {
             assert!(!(identifier == "com.valenticus.agent-usage-monitor" && team.is_some()));
@@ -14949,10 +15104,9 @@ int main(void) {
         assert_eq!(static_cdhash, running_cdhash);
     }
 
-    /// Production `MacBoundaryAuthorizer::new` keeps its real identity source
-    /// (no `identity_source` override): an ad-hoc process can never satisfy it.
+    /// Consent cannot be used by a process with a different bundle identity.
     #[test]
-    fn production_boundary_authorizer_rejects_ad_hoc_process() {
+    fn boundary_authorizer_rejects_non_aum_process() {
         let identity = developer_id_identity();
         let consent_identity = identity.clone();
         let mut authorizer = MacBoundaryAuthorizer::new(
@@ -14966,107 +15120,6 @@ int main(void) {
             identity,
         );
         assert!(authorizer.recheck().is_err());
-    }
-
-    // ---- M2: independent publisher trust -------------------------------
-
-    use super::test_support::{
-        BUNDLE_ID, DESIGNATED_REQUIREMENT, TEAM_ID, TestPublisherPolicy, build_test_app,
-        canonical_tempdir,
-    };
-    use agent_usage_monitor_core::update::{ApprovedPublisher, canonical_requirement};
-
-    const TEST_POLICY: &[ApprovedPublisher] = &[ApprovedPublisher {
-        bundle_id: "com.valenticus.agent-usage-monitor",
-        team_id: "TESTTEAM42",
-    }];
-
-    #[test]
-    fn production_policy_is_empty_and_fails_closed_everywhere() {
-        // No test policy installed: this is the compiled production policy.
-        assert!(agent_usage_monitor_core::update::PRODUCTION_PUBLISHERS.is_empty());
-        assert!(approve_publisher(BUNDLE_ID, TEAM_ID, DESIGNATED_REQUIREMENT).is_err());
-        assert!(MacOps::trusted_self_identity().is_err());
-        let consent = MacUpdateManagementConsent::record(developer_id_identity(), true);
-        assert!(MacOps::fresh_consented_identity(&consent).is_err());
-        // A genuinely ad-hoc signed bundle is refused without the test guard.
-        let temp = canonical_tempdir();
-        let bundle = temp.path().join("Agent Usage Monitor.app");
-        build_test_app(&bundle, "1.0.0", "x");
-        assert!(
-            MacOps::verify_bundle_identity(&bundle, BUNDLE_ID, TEAM_ID, DESIGNATED_REQUIREMENT)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn approved_test_policy_still_rejects_ad_hoc_identity() {
-        let _policy = TestPublisherPolicy::install(TEST_POLICY);
-        // Policy accepts the shape, but the real signature is only ad-hoc, so
-        // Security.framework refuses it (no Developer ID chain, no Team ID).
-        let temp = canonical_tempdir();
-        let bundle = temp.path().join("Agent Usage Monitor.app");
-        build_test_app(&bundle, "1.0.0", "x");
-        let canonical = canonical_requirement(BUNDLE_ID, TEAM_ID);
-        assert!(MacOps::verify_bundle_identity(&bundle, BUNDLE_ID, TEAM_ID, &canonical).is_err());
-        assert!(MacOps::trusted_self_identity().is_err());
-    }
-
-    #[test]
-    fn forged_consent_and_wrong_publisher_are_refused_by_policy() {
-        let _policy = TestPublisherPolicy::install(TEST_POLICY);
-        let canonical = canonical_requirement(BUNDLE_ID, TEAM_ID);
-        assert!(approve_publisher(BUNDLE_ID, TEAM_ID, &canonical).is_ok());
-        // Consent naming another Team ID, with a self-consistent requirement.
-        let forged = canonical_requirement(BUNDLE_ID, "FORGED9999");
-        assert!(approve_publisher(BUNDLE_ID, "FORGED9999", &forged).is_err());
-        // Right publisher but a weakened requirement text from consent.
-        for weak in [
-            format!("identifier \"{BUNDLE_ID}\""),
-            format!("{canonical} or anchor apple"),
-            "anchor apple generic".to_string(),
-            String::new(),
-        ] {
-            assert!(
-                approve_publisher(BUNDLE_ID, TEAM_ID, &weak).is_err(),
-                "{weak}"
-            );
-        }
-        // The bundle verifier applies the same policy to consent-supplied text.
-        let temp = canonical_tempdir();
-        let bundle = temp.path().join("Agent Usage Monitor.app");
-        build_test_app(&bundle, "1.0.0", "x");
-        assert!(MacOps::verify_bundle_identity(&bundle, BUNDLE_ID, "FORGED9999", &forged).is_err());
-        assert!(
-            MacOps::verify_bundle_identity(&bundle, BUNDLE_ID, TEAM_ID, "identifier \"x\"")
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn missing_or_invalid_signature_is_refused_under_an_approved_policy() {
-        let _policy = TestPublisherPolicy::install(TEST_POLICY);
-        let canonical = canonical_requirement(BUNDLE_ID, TEAM_ID);
-        let temp = canonical_tempdir();
-        // Missing bundle.
-        assert!(
-            MacOps::verify_bundle_identity(
-                &temp.path().join("none.app"),
-                BUNDLE_ID,
-                TEAM_ID,
-                &canonical
-            )
-            .is_err()
-        );
-        // Unsigned directory.
-        let unsigned = temp.path().join("Unsigned.app");
-        std::fs::create_dir_all(unsigned.join("Contents")).unwrap();
-        assert!(MacOps::verify_bundle_identity(&unsigned, BUNDLE_ID, TEAM_ID, &canonical).is_err());
-        // Signed, then tampered after signing.
-        let bundle = temp.path().join("Agent Usage Monitor.app");
-        build_test_app(&bundle, "1.0.0", "x");
-        std::fs::write(bundle.join("Contents/Resources/marker.txt"), b"tampered").unwrap();
-        assert!(MacOps::verify_bundle_identity(&bundle, BUNDLE_ID, TEAM_ID, &canonical).is_err());
     }
 
     #[test]

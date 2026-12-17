@@ -388,7 +388,22 @@ pub fn settings_directory() -> Option<PathBuf> {
     DIRECTORY
         .get_or_init(|| {
             #[cfg(target_os = "macos")]
-            let directory = macos_data_directory(std::env::home_dir().as_deref());
+            let directory = {
+                #[cfg(feature = "macos-qa")]
+                if let Some(home) = std::env::home_dir().filter(|home| home.is_absolute()) {
+                    Some(
+                        home.join("Library")
+                            .join("Application Support")
+                            .join("AUM macOS Updater QA"),
+                    )
+                } else {
+                    None
+                }
+                #[cfg(not(feature = "macos-qa"))]
+                {
+                    macos_data_directory(std::env::home_dir().as_deref())
+                }
+            };
             #[cfg(not(target_os = "macos"))]
             let directory = resolve_data_directory(
                 crate::packaged::state(),
@@ -429,6 +444,7 @@ fn data_root() -> PathBuf {
 }
 
 #[cfg(target_os = "macos")]
+#[cfg(any(not(feature = "macos-qa"), test))]
 fn macos_data_directory(home: Option<&Path>) -> Option<PathBuf> {
     home.filter(|home| home.is_absolute()).map(|home| {
         home.join("Library")

@@ -41,6 +41,8 @@ pub const REDIRECT_HOSTS: &[&str] = &[
 /// Where the signed documents of the latest release are published.
 pub const LATEST_DOWNLOAD_PREFIX: &str =
     "https://github.com/valenticus/agent-usage-monitor/releases/latest/download/";
+#[cfg(feature = "macos-qa")]
+pub const MACOS_QA_DOWNLOAD_PREFIX: &str = "https://aum-update-qa.local:8443/";
 pub const MAX_REDIRECTS: usize = 5;
 const MAX_URL_BYTES: usize = 4096;
 const READ_CHUNK: usize = 64 * 1024;
@@ -129,9 +131,27 @@ impl UpdateUrl {
         parse(&text, REQUEST_HOSTS).expect("constant release URL is valid")
     }
 
+    /// Feature-gated endpoint for disposable physical updater QA builds.
+    #[cfg(feature = "macos-qa")]
+    pub fn macos_qa_trust_document(document: TrustDocument) -> UpdateUrl {
+        let text = format!("{MACOS_QA_DOWNLOAD_PREFIX}{}", document.file_name());
+        parse(&text, &["aum-update-qa.local"]).expect("fixed QA URL is valid")
+    }
+
     /// A package URL from a verified manifest: exactly the release download
     /// pattern of this repository, no query.
     pub fn release_asset(url: &str) -> Result<UpdateUrl, TransportError> {
+        #[cfg(feature = "macos-qa")]
+        if url.starts_with(MACOS_QA_DOWNLOAD_PREFIX) {
+            let parsed = parse(url, &["aum-update-qa.local"])?;
+            let tail = url
+                .strip_prefix(MACOS_QA_DOWNLOAD_PREFIX)
+                .ok_or(TransportError::InvalidUrl)?;
+            if tail.contains('?') || tail.matches('/').count() != 1 {
+                return Err(TransportError::InvalidUrl);
+            }
+            return Ok(parsed);
+        }
         let parsed = parse(url, REQUEST_HOSTS)?;
         let tail = url
             .strip_prefix(RELEASE_URL_PREFIX)
@@ -177,8 +197,17 @@ fn parse(text: &str, hosts: &[&str]) -> Result<UpdateUrl, TransportError> {
         return invalid;
     };
     let (host, path_and_query) = rest.split_at(host_len);
-    // No user info, no explicit port, no IPv6 literal, an exact allow-listed host.
-    if host.contains(['@', ':', '[', ']', '?']) || !hosts.contains(&host) {
+    // No user info or IPv6. Production URLs have no explicit port; the
+    // feature-only local QA feed is pinned to 8443 and a fixed hostname.
+    let hostname = if let Some((hostname, port)) = host.split_once(':') {
+        if !cfg!(feature = "macos-qa") || hostname != "aum-update-qa.local" || port != "8443" {
+            return invalid;
+        }
+        hostname
+    } else {
+        host
+    };
+    if host.contains(['@', '[', ']', '?']) || !hosts.contains(&hostname) {
         return invalid;
     }
     let path = path_and_query.split('?').next().unwrap_or("");

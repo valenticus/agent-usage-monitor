@@ -45,6 +45,8 @@ pub const MAX_ARTIFACT_BYTES: u64 = 1 << 30;
 /// The only place assets may be downloaded from.
 pub const RELEASE_URL_PREFIX: &str =
     "https://github.com/valenticus/agent-usage-monitor/releases/download/";
+#[cfg(feature = "macos-qa")]
+pub const MACOS_QA_URL_PREFIX: &str = "https://aum-update-qa.local:8443/";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -233,7 +235,21 @@ pub(super) fn parse_authenticated(
         if !name.as_str().ends_with(key.distribution.extension()) {
             return Err(ManifestError::InvalidField("name"));
         }
-        if item.url != format!("{RELEASE_URL_PREFIX}v{version}/{}", name.as_str()) {
+        let production_url = format!("{RELEASE_URL_PREFIX}v{version}/{}", name.as_str());
+        #[cfg(feature = "macos-qa")]
+        let qa_url = format!("{MACOS_QA_URL_PREFIX}v{version}/{}", name.as_str());
+        let allowed_url = item.url == production_url
+            || (expected_channel == TrustChannel::Test && cfg!(feature = "macos-qa") && {
+                #[cfg(feature = "macos-qa")]
+                {
+                    item.url == qa_url
+                }
+                #[cfg(not(feature = "macos-qa"))]
+                {
+                    false
+                }
+            });
+        if !allowed_url {
             return Err(ManifestError::UrlNotAllowed);
         }
         if item.size == 0 || item.size > MAX_ARTIFACT_BYTES {

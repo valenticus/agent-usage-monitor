@@ -18,7 +18,6 @@ pub mod download;
 pub mod journal;
 pub mod lockfile;
 pub mod macos_consent;
-pub mod macos_publisher;
 pub mod macos_release;
 pub mod manifest;
 #[cfg(feature = "offline-signer")]
@@ -50,6 +49,8 @@ pub use attempt::{AttemptLedger, Reservation, ReserveError};
 pub use authorization::{
     AuthorizationError, AuthorizedArtifact, AuthorizedOffer, Current, VerifiedPackage,
 };
+#[cfg(feature = "macos-qa")]
+pub use channel::classify_macos_qa;
 pub use channel::{
     Channel, ChannelEvidence, Fact, MacArch, MacFacts, NATIVE_MACOS_SELF_UPDATE, PackageIdentity,
     Platform, WindowsFacts, classify,
@@ -68,10 +69,6 @@ pub use journal::{
 pub use macos_consent::{
     AUM_MACOS_BUNDLE_ID, MacIdentityError, MacInstallIdentity, MacUpdateManagementConsent,
     generate_install_id,
-};
-pub use macos_publisher::{
-    ApprovedPublisher, PRODUCTION_PUBLISHERS, PublisherError, approve_in, approve_production,
-    canonical_requirement, requirement_matches,
 };
 pub use macos_release::{
     MacReleaseError, MacReleasePaths, MacReleaseSummary, VerifiedDmgSummary,

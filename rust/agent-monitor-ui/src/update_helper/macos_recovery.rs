@@ -147,7 +147,6 @@ impl VerifiedHelperIdentity {
 
 fn validate_helper_record(record: &PersistedHelperIdentity) -> Result<(), ContextError> {
     if record.bundle_id.is_empty()
-        || record.team_id.is_empty()
         || record.designated_requirement.is_empty()
         || record.version.is_empty()
         || !matches!(record.architecture.as_str(), "x86_64" | "arm64")

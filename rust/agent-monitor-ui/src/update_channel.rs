@@ -11,9 +11,11 @@
 
 use std::path::{Component, Path, PathBuf};
 
+#[cfg(not(feature = "macos-qa"))]
+use agent_usage_monitor_core::update::classify;
 use agent_usage_monitor_core::update::{
     AUM_MACOS_BUNDLE_ID, Channel, ChannelEvidence, Fact, MacArch, MacFacts, PackageIdentity,
-    Platform, StorageHealth, UpdateConsent, WindowsFacts, classify, update_consent,
+    Platform, StorageHealth, UpdateConsent, WindowsFacts, update_consent,
 };
 
 use crate::settings::AppSettings;
@@ -71,23 +73,30 @@ pub fn new_management_install_id() -> std::io::Result<String> {
 
 /// Detects the channel of the running process.
 pub fn detect(qa_isolated: bool, demo: bool) -> Channel {
+    #[cfg(feature = "macos-qa")]
+    let _ = qa_isolated;
     let package = match crate::packaged::state() {
         crate::packaged::PackageState::Packaged => PackageIdentity::Packaged,
         crate::packaged::PackageState::Unpackaged => PackageIdentity::Unpackaged,
         crate::packaged::PackageState::Unknown => PackageIdentity::Unknown,
     };
+    #[cfg(feature = "macos-qa")]
+    let dev_or_qa = demo || cfg!(debug_assertions);
+    #[cfg(not(feature = "macos-qa"))]
     let dev_or_qa = qa_isolated || demo || cfg!(debug_assertions);
-    let channel = classify(&ChannelEvidence {
+    let evidence = ChannelEvidence {
         package,
         dev_or_qa,
         platform: platform_facts(),
-    });
+    };
+    #[cfg(feature = "macos-qa")]
+    let channel = agent_usage_monitor_core::update::classify_macos_qa(&evidence);
+    #[cfg(not(feature = "macos-qa"))]
+    let channel = classify(&evidence);
     // F9.5b: core classifies Portable by exclusion; it only counts when the marker,
     // the files, the volume and the rename right are positively there.
     match std::env::current_exe() {
-        Ok(exe) => {
-            crate::portable_channel::apply_gate(channel, &exe, Some(env!("CARGO_PKG_VERSION")))
-        }
+        Ok(exe) => crate::portable_channel::apply_gate(channel, &exe, Some(crate::APP_VERSION)),
         Err(_) if channel == Channel::WindowsPortable => Channel::Unmanaged,
         Err(_) => channel,
     }
@@ -298,15 +307,16 @@ pub fn mac_facts(
 ) -> MacFacts {
     let bundle = macos_bundle_root(exe);
     let bundle_is_app = Fact::from_bool(bundle.is_some());
-    let bundle_id_matches = match &bundle {
-        Some(bundle) => match std::fs::read(bundle.join("Contents/Info.plist")) {
-            Ok(plist) => match plist_bundle_identifier(&plist) {
-                Some(id) => Fact::from_bool(id == MACOS_BUNDLE_ID),
-                None => Fact::Unknown,
-            },
-            Err(_) => Fact::Unknown,
-        },
-        None => Fact::No,
+    let plist = bundle
+        .as_ref()
+        .and_then(|bundle| std::fs::read(bundle.join("Contents/Info.plist")).ok());
+    let bundle_id_matches = match plist
+        .as_deref()
+        .and_then(|bytes| plist_value(bytes, "CFBundleIdentifier"))
+    {
+        Some(id) => Fact::from_bool(id == MACOS_BUNDLE_ID),
+        None if bundle.is_none() => Fact::No,
+        None => Fact::Unknown,
     };
     let path_text = exe.to_string_lossy();
     let parent_writable = match bundle.as_ref().and_then(|bundle| bundle.parent()) {
@@ -318,9 +328,16 @@ pub fn mac_facts(
         bundle_is_app,
         bundle_id_matches,
         homebrew_evidence: homebrew_evidence(caskroom_roots, &marker),
-        // The current direct-download provenance mechanism is unresolved and
-        // a local marker is forgeable. Never promote it to positive evidence.
-        direct_install_evidence: Fact::Unknown,
+        // The packaging-signed Info.plist contains this immutable distribution
+        // marker. Homebrew evidence still takes precedence in `classify_macos`.
+        direct_install_evidence: match plist
+            .as_deref()
+            .and_then(|bytes| plist_value(bytes, "AUMUpdateDistribution"))
+        {
+            Some("direct-download") => Fact::Yes,
+            Some(_) => Fact::No,
+            None => Fact::Unknown,
+        },
         translocated: Fact::from_bool(path_text.contains("/AppTranslocation/")),
         on_mounted_volume: Fact::from_bool(path_text.starts_with("/Volumes/")),
         parent_writable,
@@ -343,16 +360,21 @@ pub fn macos_bundle_root(exe: &Path) -> Option<PathBuf> {
 /// Reads `CFBundleIdentifier` from an XML `Info.plist`. A binary or otherwise
 /// unparseable plist returns `None` (treated as unknown, never as a match).
 pub fn plist_bundle_identifier(plist: &[u8]) -> Option<String> {
+    plist_value(plist, "CFBundleIdentifier").map(str::to_string)
+}
+
+fn plist_value<'a>(plist: &'a [u8], key: &str) -> Option<&'a str> {
     let text = std::str::from_utf8(plist).ok()?;
-    let key = text.find("<key>CFBundleIdentifier</key>")?;
-    let rest = &text[key + "<key>CFBundleIdentifier</key>".len()..];
+    let key_element = format!("<key>{key}</key>");
+    let key_offset = text.find(&key_element)?;
+    let rest = &text[key_offset + key_element.len()..];
     let start = rest.find("<string>")? + "<string>".len();
     // The value must follow its key directly (only whitespace in between).
     if !rest[..start - "<string>".len()].trim().is_empty() {
         return None;
     }
     let end = rest[start..].find("</string>")?;
-    Some(rest[start..start + end].trim().to_string())
+    Some(rest[start..start + end].trim())
 }
 
 /// What the provenance marker says.

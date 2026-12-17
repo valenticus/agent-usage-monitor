@@ -12,7 +12,9 @@
 //! this module repeats the rule (`NATIVE_MACOS_SELF_UPDATE`) so a hand-built
 //! `Channel` value cannot be used to bypass it.
 
-use super::channel::{Channel, NATIVE_MACOS_SELF_UPDATE};
+use super::channel::Channel;
+#[cfg(not(feature = "macos-qa"))]
+use super::channel::NATIVE_MACOS_SELF_UPDATE;
 use super::manifest::{Arch, Artifact, ArtifactKey, Distribution, Platform};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,7 +58,11 @@ pub(super) fn select_in(
     artifacts: &[Artifact],
     channel: Channel,
 ) -> Result<&Artifact, SelectError> {
-    select_with_policy(artifacts, channel, NATIVE_MACOS_SELF_UPDATE)
+    #[cfg(feature = "macos-qa")]
+    let native_macos_self_update = matches!(channel, Channel::MacDmgIntel | Channel::MacDmgArm64);
+    #[cfg(not(feature = "macos-qa"))]
+    let native_macos_self_update = NATIVE_MACOS_SELF_UPDATE;
+    select_with_policy(artifacts, channel, native_macos_self_update)
 }
 
 /// Private (see `channel::classify_with`): the macOS mapping is testable here
@@ -119,5 +125,19 @@ mod tests {
         }
         // Windows channels are unaffected by the macOS policy.
         assert!(name(Channel::WindowsInstaller, false).is_ok());
+    }
+
+    #[test]
+    fn normal_artifact_selection_keeps_macos_update_qa_feature_gated() {
+        let (sdoc, ssig) = signed_status(&status_value());
+        let status =
+            verify_key_status(&sdoc, &ssig, &anchors(), NOW, &TrustState::default()).unwrap();
+        let (doc, sig) = signed_manifest(&manifest_value());
+        let manifest = verify_manifest(&doc, &sig, &status, &anchors(), NOW).unwrap();
+        let selected = select_in(&manifest.manifest().artifacts, Channel::MacDmgIntel);
+        #[cfg(feature = "macos-qa")]
+        assert_eq!(selected.unwrap().name.as_str(), "AUM-Intel-0.5.1.dmg");
+        #[cfg(not(feature = "macos-qa"))]
+        assert_eq!(selected, Err(SelectError::NativeMacosDisabled));
     }
 }

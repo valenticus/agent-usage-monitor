@@ -628,12 +628,22 @@ const DOCUMENTS: [agent_usage_monitor_core::update::TrustDocument; 4] = [
     agent_usage_monitor_core::update::TrustDocument::ManifestSignature,
 ];
 
+fn recorded_trust_url(document: agent_usage_monitor_core::update::TrustDocument) -> UpdateUrl {
+    #[cfg(feature = "macos-qa")]
+    {
+        UpdateUrl::macos_qa_trust_document(document)
+    }
+    #[cfg(not(feature = "macos-qa"))]
+    {
+        UpdateUrl::trust_document(document)
+    }
+}
+
 impl RecordingTransport {
     pub fn new(inner: Arc<dyn Transport>) -> Self {
         RecordingTransport {
             inner,
-            urls: DOCUMENTS
-                .map(|document| UpdateUrl::trust_document(document).as_str().to_string()),
+            urls: DOCUMENTS.map(|document| recorded_trust_url(document).as_str().to_string()),
             capture: Arc::new(Mutex::new(Capture::default())),
         }
     }
@@ -1610,7 +1620,7 @@ pub(crate) mod tests {
     }
 
     fn document_url(document: agent_usage_monitor_core::update::TrustDocument) -> UpdateUrl {
-        UpdateUrl::trust_document(document)
+        recorded_trust_url(document)
     }
 
     fn timeouts() -> Timeouts {

@@ -77,16 +77,20 @@ impl MacInstallIdentity {
         if !is_canonical_absolute_path(&self.canonical_bundle_path) {
             return Err(MacIdentityError::InvalidBundlePath);
         }
-        if !is_team_id(&self.team_id)
-            || !self.designated_requirement.contains("anchor apple generic")
-            || !self
-                .designated_requirement
-                .contains(&format!("identifier \"{}\"", self.bundle_id))
-            || !self.designated_requirement.contains(&format!(
-                "certificate leaf[subject.OU] = \"{}\"",
-                self.team_id
-            ))
-        {
+        let valid_requirement = if !self.team_id.is_empty() {
+            let team_id = &self.team_id;
+            is_team_id(team_id)
+                && self.designated_requirement.contains("anchor apple generic")
+                && self
+                    .designated_requirement
+                    .contains(&format!("identifier \"{}\"", self.bundle_id))
+                && self
+                    .designated_requirement
+                    .contains(&format!("certificate leaf[subject.OU] = \"{}\"", team_id))
+        } else {
+            self.designated_requirement == format!("identifier \"{}\"", self.bundle_id)
+        };
+        if !valid_requirement {
             return Err(MacIdentityError::InvalidSigningIdentity);
         }
         Ok(())
@@ -230,6 +234,29 @@ mod tests {
         )
         .unwrap();
         assert!(!saved.grants_for(&moved));
+    }
+
+    #[test]
+    fn ad_hoc_identity_requires_the_exact_bundle_identifier_requirement() {
+        let identity = MacInstallIdentity::new(
+            INSTALL_ID.into(),
+            AUM_MACOS_BUNDLE_ID.into(),
+            "/Users/alice/Applications/Agent Usage Monitor.app".into(),
+            format!("identifier \"{AUM_MACOS_BUNDLE_ID}\""),
+            String::new(),
+        )
+        .unwrap();
+        assert!(MacUpdateManagementConsent::record(identity.clone(), true).grants_for(&identity));
+        assert!(
+            MacInstallIdentity::new(
+                INSTALL_ID.into(),
+                AUM_MACOS_BUNDLE_ID.into(),
+                "/Users/alice/Applications/Agent Usage Monitor.app".into(),
+                format!("identifier \"{AUM_MACOS_BUNDLE_ID}\" or anchor apple generic"),
+                String::new(),
+            )
+            .is_err()
+        );
     }
 
     #[test]

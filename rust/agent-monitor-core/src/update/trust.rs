@@ -53,6 +53,14 @@ pub const CLOCK_SKEW_SECONDS: i64 = 3600;
 /// ceremony (`docs/update-key-management.md`). Never add a test key here.
 const PRODUCTION_ROOT_KEYS: &[[u8; 32]] = &[];
 
+/// Disposable updater QA root. This fixed key is compiled only with the
+/// explicit `macos-qa` feature and is domain-separated as `test`.
+#[cfg(feature = "macos-qa")]
+const MACOS_QA_ROOT_KEYS: &[[u8; 32]] = &[[
+    0x85, 0xab, 0x34, 0x30, 0x6a, 0x4a, 0x19, 0xae, 0xeb, 0xd2, 0xcd, 0xd5, 0xff, 0x27, 0x47, 0x0c,
+    0x91, 0x9c, 0xd2, 0xab, 0xac, 0xec, 0x3e, 0xcd, 0x24, 0xf0, 0xf8, 0x6d, 0x3f, 0x46, 0xa8, 0x5f,
+]];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TrustChannel {
@@ -207,6 +215,29 @@ impl TrustAnchors {
     /// The anchors of a release build: channel `production`, currently no keys.
     pub fn production() -> Self {
         Self::from_keys(TrustChannel::Production, PRODUCTION_ROOT_KEYS)
+    }
+
+    /// Selects the isolated QA anchors only in a feature-specific QA binary.
+    pub fn for_channel(channel: TrustChannel) -> Self {
+        match channel {
+            TrustChannel::Production => Self::production(),
+            TrustChannel::Test => {
+                #[cfg(feature = "macos-qa")]
+                {
+                    Self::macos_qa()
+                }
+                #[cfg(not(feature = "macos-qa"))]
+                {
+                    Self::from_keys(TrustChannel::Test, &[])
+                }
+            }
+        }
+    }
+
+    /// Test-only updater root, available only to a feature-specific QA build.
+    #[cfg(feature = "macos-qa")]
+    pub fn macos_qa() -> Self {
+        Self::from_keys(TrustChannel::Test, MACOS_QA_ROOT_KEYS)
     }
 
     fn from_keys(channel: TrustChannel, keys: &[[u8; 32]]) -> Self {

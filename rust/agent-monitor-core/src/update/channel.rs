@@ -69,6 +69,15 @@ impl Channel {
     pub fn may_contact_network(self) -> bool {
         !matches!(self, Channel::Msix | Channel::Unknown)
     }
+
+    /// The release trust context is separate from the filesystem channel.
+    pub fn trust_channel(self) -> crate::update::TrustChannel {
+        #[cfg(feature = "macos-qa")]
+        if matches!(self, Channel::MacDmgIntel | Channel::MacDmgArm64) {
+            return crate::update::TrustChannel::Test;
+        }
+        crate::update::TrustChannel::Production
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,6 +164,18 @@ pub const NATIVE_MACOS_SELF_UPDATE: bool = false;
 /// ```
 pub fn classify(evidence: &ChannelEvidence) -> Channel {
     classify_with(evidence, NATIVE_MACOS_SELF_UPDATE)
+}
+
+/// Feature-only policy for disposable physical updater QA. It preserves the
+/// normal channel evidence checks and Homebrew precedence while leaving the
+/// production activation constant unchanged.
+#[cfg(feature = "macos-qa")]
+pub fn classify_macos_qa(evidence: &ChannelEvidence) -> Channel {
+    if matches!(evidence.platform, Platform::MacOs(_)) {
+        classify_with(evidence, true)
+    } else {
+        classify(evidence)
+    }
 }
 
 /// Classification with an explicit macOS policy. **Private on purpose**: only

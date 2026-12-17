@@ -35,6 +35,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use agent_usage_monitor_core::update::{Fact, JournalPhase, TxId};
+use objc2_app_kit::NSRunningApplication;
+use objc2_foundation::NSString;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -129,7 +131,7 @@ impl AppProcess {
                 ProcessState::Running(identity) => identity,
                 ProcessState::Zombie | ProcessState::Gone => return Ok(None),
             };
-            let Some(executable) = executable_path(pid)? else {
+            let Some(executable) = executable_path_for_identity(pid, identity)? else {
                 return Ok(None);
             };
             match inspect_process(pid)? {
@@ -168,35 +170,6 @@ pub fn has_exited(identity: &ProcessIdentity) -> io::Result<bool> {
     })
 }
 
-fn user_pids() -> io::Result<Vec<i32>> {
-    const MAX_PIDS: usize = 1_048_576;
-    let uid = unsafe { libc::geteuid() };
-    let mut capacity = 256usize;
-    loop {
-        let mut pids = vec![0 as libc::pid_t; capacity];
-        let bytes = unsafe {
-            libc::proc_listpids(
-                4, // PROC_UID_ONLY
-                uid,
-                pids.as_mut_ptr().cast(),
-                std::mem::size_of_val(pids.as_slice()) as libc::c_int,
-            )
-        };
-        if bytes < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let count = bytes as usize / std::mem::size_of::<libc::pid_t>();
-        if count < capacity {
-            pids.truncate(count);
-            return Ok(pids.into_iter().filter(|pid| *pid > 0).collect());
-        }
-        if capacity >= MAX_PIDS {
-            return Err(io::Error::other("process list reached its safety bound"));
-        }
-        capacity = (capacity * 2).min(MAX_PIDS);
-    }
-}
-
 fn executable_path(pid: i32) -> io::Result<Option<PathBuf>> {
     let mut buffer = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     let length =
@@ -204,7 +177,7 @@ fn executable_path(pid: i32) -> io::Result<Option<PathBuf>> {
     if length <= 0 {
         let error = io::Error::last_os_error();
         return match error.raw_os_error() {
-            Some(libc::ESRCH) => Ok(None),
+            Some(libc::ESRCH) | Some(libc::ENOENT) => Ok(None),
             _ => Err(error),
         };
     }
@@ -214,26 +187,93 @@ fn executable_path(pid: i32) -> io::Result<Option<PathBuf>> {
     )))
 }
 
-/// Live same-user processes (zombies excluded) whose executable lies inside
-/// `bundle`, minus `ignore`. An uninspectable process is an error, so callers
-/// never read "nothing found" out of a failed look.
+/// A missing process path can race with process teardown. Recheck the exact
+/// PID/start-time before treating it as gone; a still-live process with no
+/// inspectable executable remains a fail-closed error.
+fn executable_path_for_identity(
+    pid: i32,
+    identity: ProcessIdentity,
+) -> io::Result<Option<PathBuf>> {
+    match executable_path(pid)? {
+        Some(path) => Ok(Some(path)),
+        None => match inspect_process(pid)? {
+            ProcessState::Gone | ProcessState::Zombie => Ok(None),
+            ProcessState::Running(current) if current != identity => {
+                Err(io::Error::from(io::ErrorKind::Interrupted))
+            }
+            ProcessState::Running(_) => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "live process executable path is unavailable",
+            )),
+        },
+    }
+}
+
+/// Registered AUM application processes whose executable lies inside `bundle`,
+/// minus `ignore`. Unknown metadata for a matching bundle identity is an error.
 pub fn processes_executing_from(bundle: &Path, ignore: &[i32]) -> io::Result<Vec<ProcessIdentity>> {
+    // The target is a LaunchServices GUI app. Ask LaunchServices for processes
+    // registered under its bundle identity, then bind each reported executable
+    // path to a live PID/start-time. Scanning every same-user process with
+    // proc_pidpath makes unrelated helpers whose image path is unavailable
+    // block the updater, while LaunchServices can identify the exact app.
+    let bundle_id = NSString::from_str(agent_usage_monitor_core::update::AUM_MACOS_BUNDLE_ID);
+    let applications = NSRunningApplication::runningApplicationsWithBundleIdentifier(&bundle_id);
     let mut found = Vec::new();
-    for pid in user_pids()? {
+    for index in 0..applications.count() {
+        let application = applications.objectAtIndex(index);
+        if application.isTerminated() {
+            continue;
+        }
+        let pid: i32 = unsafe { objc2::msg_send![&*application, processIdentifier] };
         if ignore.contains(&pid) {
             continue;
         }
-        // PID enumeration, process identity and executable lookup are separate
-        // kernel calls. A process can exit (or its PID can be reused) between
-        // any two of them. Bind the path to the same start-time identity on
-        // both sides of proc_pidpath; transient churn is retried by `look_at`,
-        // while a still-live process that cannot be inspected remains an error.
+        let identity = match inspect_process(pid)? {
+            ProcessState::Running(identity) => identity,
+            ProcessState::Gone | ProcessState::Zombie => continue,
+        };
+        let executable_url = application
+            .executableURL()
+            .ok_or_else(|| io::Error::other("registered AUM process has no executable URL"))?;
+        let executable = executable_url
+            .path()
+            .ok_or_else(|| io::Error::other("registered AUM process has no executable path"))?;
+        let path = PathBuf::from(executable.to_string());
+        match inspect_process(pid)? {
+            ProcessState::Running(after) if after == identity => {}
+            ProcessState::Gone | ProcessState::Zombie => continue,
+            ProcessState::Running(_) => {
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+        }
+        if path.starts_with(bundle) {
+            found.push(identity);
+        }
+    }
+    Ok(found)
+}
+
+/// Path-based process lookup is retained for focused process-identity tests;
+/// production uses LaunchServices identity above to avoid unrelated user
+/// processes with unavailable executable paths.
+#[cfg(test)]
+fn processes_executing_from_by_pid(
+    bundle: &Path,
+    pids: &[i32],
+    ignore: &[i32],
+) -> io::Result<Vec<ProcessIdentity>> {
+    let mut found = Vec::new();
+    for &pid in pids {
+        if ignore.contains(&pid) {
+            continue;
+        }
         let Some((identity, path)) = look_at(pid, |pid| {
             let identity = match inspect_process(pid)? {
                 ProcessState::Running(identity) => identity,
                 ProcessState::Zombie | ProcessState::Gone => return Ok(None),
             };
-            let Some(path) = executable_path(pid)? else {
+            let Some(path) = executable_path_for_identity(pid, identity)? else {
                 return Ok(None);
             };
             match inspect_process(pid)? {
@@ -478,7 +518,11 @@ impl HelperSpawner for ProcessSpawner {
             .envs(self.home.iter().map(|home| ("HOME", home)))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(if cfg!(feature = "macos-qa") {
+                Stdio::inherit()
+            } else {
+                Stdio::null()
+            });
         // SAFETY: `setsid` is async-signal-safe and touches no Rust state.
         unsafe {
             command.pre_exec(|| {
@@ -577,6 +621,11 @@ impl AppHandoff<'_> {
             .map_err(|error| HandoffError::Launch(io_text(error)))?;
         let helper = child.identity();
         let started = Instant::now();
+        #[cfg(feature = "macos-qa")]
+        eprintln!(
+            "MACOS_UPDATE_QA_HANDOFF: helper spawned; ready_wait_ms={}",
+            self.ready_wait.as_millis()
+        );
         loop {
             let ack = self
                 .area
@@ -591,6 +640,11 @@ impl AppHandoff<'_> {
                 {
                     return Err(HandoffError::ReadyMismatch);
                 }
+                #[cfg(feature = "macos-qa")]
+                eprintln!(
+                    "MACOS_UPDATE_QA_HANDOFF: helper readiness acknowledged; elapsed_ms={}",
+                    started.elapsed().as_millis()
+                );
                 break;
             }
             if child
@@ -600,6 +654,11 @@ impl AppHandoff<'_> {
                 return Err(HandoffError::HelperExited);
             }
             if started.elapsed() >= self.ready_wait {
+                #[cfg(feature = "macos-qa")]
+                eprintln!(
+                    "MACOS_UPDATE_QA_HANDOFF: helper readiness timeout; elapsed_ms={}",
+                    started.elapsed().as_millis()
+                );
                 return Err(HandoffError::NoReadiness);
             }
             std::thread::sleep(POLL);
@@ -684,11 +743,44 @@ impl Host for MacHost<'_> {
     fn aum_running(&self) -> bool {
         match has_exited(&self.app) {
             Ok(true) => {}
-            _ => return true,
+            Ok(false) => {
+                #[cfg(feature = "macos-qa")]
+                qa_helper_wait_diagnostic(&format!(
+                    "recorded AUM process pid={} start={}.{} is still running",
+                    self.app.pid, self.app.start_sec, self.app.start_usec
+                ));
+                return true;
+            }
+            Err(_error) => {
+                #[cfg(feature = "macos-qa")]
+                qa_helper_wait_diagnostic(&format!(
+                    "could not inspect recorded AUM process pid={}: {}",
+                    self.app.pid, _error
+                ));
+                return true;
+            }
         }
         match processes_executing_from(&self.bundle, &self.ignore) {
-            Ok(found) => !found.is_empty(),
-            Err(_) => true,
+            Ok(found) if found.is_empty() => false,
+            Ok(_found) => {
+                #[cfg(feature = "macos-qa")]
+                qa_helper_wait_diagnostic(&format!(
+                    "other same-user process(es) still execute from target bundle: {:?}",
+                    _found
+                        .iter()
+                        .map(|identity| identity.pid)
+                        .collect::<Vec<_>>()
+                ));
+                true
+            }
+            Err(_error) => {
+                #[cfg(feature = "macos-qa")]
+                qa_helper_wait_diagnostic(&format!(
+                    "could not enumerate target-bundle processes: {}",
+                    _error
+                ));
+                true
+            }
         }
     }
 
@@ -723,13 +815,33 @@ impl Host for MacHost<'_> {
     }
 }
 
+#[cfg(feature = "macos-qa")]
+fn qa_helper_wait_diagnostic(reason: &str) {
+    static LAST: std::sync::OnceLock<std::sync::Mutex<(Instant, String)>> =
+        std::sync::OnceLock::new();
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let now = Instant::now();
+    let start = START.get_or_init(Instant::now);
+    let state =
+        LAST.get_or_init(|| std::sync::Mutex::new((now - Duration::from_secs(10), String::new())));
+    if let Ok(mut state) = state.lock()
+        && (state.1 != reason || now.duration_since(state.0) >= Duration::from_secs(5))
+    {
+        eprintln!(
+            "MACOS_UPDATE_QA_HELPER_WAIT: elapsed_since_first_probe_ms={} {reason}",
+            start.elapsed().as_millis()
+        );
+        *state = (now, reason.to_owned());
+    }
+}
+
 /// Relaunches the exact app executable from the installed bundle and records
 /// its PID/start-time and signed identity for transaction-bound health checks.
 pub struct MacRelauncher<'a> {
     area: &'a dyn EngineRuntime,
     tx_id: TxId,
     bundle: PathBuf,
-    child: Option<std::process::Child>,
+    launched: Option<ProcessIdentity>,
 }
 
 impl<'a> MacRelauncher<'a> {
@@ -738,7 +850,7 @@ impl<'a> MacRelauncher<'a> {
             area,
             tx_id,
             bundle,
-            child: None,
+            launched: None,
         }
     }
 }
@@ -756,20 +868,48 @@ impl Relauncher for MacRelauncher<'_> {
             &designated_requirement,
         )
         .map_err(|error| error.to_string())?;
-        let executable = std::fs::canonicalize(
-            self.bundle
-                .join(crate::macos_recovery::VerifiedHelperIdentity::RELATIVE_PATH),
-        )
-        .map_err(|error| error.to_string())?;
-        let mut child = Command::new(&executable)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|error| error.to_string())?;
+        // Use LaunchServices for normal macOS bundle launch and Gatekeeper
+        // behavior. The update helper itself is excluded while finding the
+        // relaunched app process.
+        let mut open = Command::new("/usr/bin/open");
+        open.arg("-n").arg("-a").arg(&self.bundle).arg("--args");
+        if cfg!(feature = "macos-qa") {
+            open.args(["--qa-isolated", "--empty"]);
+        }
+        let status = open.status().map_err(|error| error.to_string())?;
+        if !status.success() {
+            return Err(format!("LaunchServices returned {status}"));
+        }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let helper_pid = std::process::id() as i32;
+        let (child, executable) = loop {
+            let candidates = processes_executing_from(&self.bundle, &[helper_pid])
+                .map_err(|error| error.to_string())?;
+            let mut found = None;
+            for identity in candidates {
+                if let Ok(app) = AppProcess::of(identity.pid)
+                    && app.identity == identity
+                    && app.executable.starts_with(&self.bundle)
+                    && app
+                        .executable
+                        .file_name()
+                        .is_some_and(|name| name == "agent-usage-monitor")
+                {
+                    found = Some((identity, app.executable));
+                    break;
+                }
+            }
+            if let Some((identity, executable)) = found {
+                break (identity, executable);
+            }
+            if Instant::now() >= deadline {
+                return Err("LaunchServices did not start the updated AUM bundle".into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
         let evidence = (|| -> Result<HealthProcessEvidence, String> {
-            let app = AppProcess::of(child.id() as i32).map_err(|error| error.to_string())?;
-            if app.executable != executable {
+            let app = AppProcess::of(child.pid).map_err(|error| error.to_string())?;
+            if app.executable != executable || app.identity != child {
                 return Err("relaunched process does not execute the pinned bundle binary".into());
             }
             let health = HealthProcessEvidence {
@@ -786,8 +926,6 @@ impl Relauncher for MacRelauncher<'_> {
         let health = match evidence {
             Ok(evidence) => evidence,
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
                 return Err(error);
             }
         };
@@ -795,31 +933,44 @@ impl Relauncher for MacRelauncher<'_> {
         let bytes = match serde_json::to_vec(&health) {
             Ok(bytes) => bytes,
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
                 return Err(error.to_string());
             }
         };
-        if let Err(error) = self.area.write_private_file(&name, &bytes) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(error);
-        }
-        self.child = Some(child);
+        self.area.write_private_file(&name, &bytes)?;
+        self.launched = Some(child);
         Ok(())
     }
 
     fn alive(&mut self) -> bool {
-        self.child
-            .as_mut()
-            .is_some_and(|child| child.try_wait().is_ok_and(|status| status.is_none()))
+        self.launched.is_some_and(|identity| {
+            matches!(inspect_process(identity.pid), Ok(ProcessState::Running(current)) if current == identity)
+        })
     }
 
     fn stop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Some(identity) = self.launched.take()
+            && process_identity_running(identity)
+        {
+            unsafe { libc::kill(identity.pid, libc::SIGTERM) };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline && process_identity_running(identity) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if process_identity_running(identity) {
+                unsafe { libc::kill(identity.pid, libc::SIGKILL) };
+                while process_identity_running(identity) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
         }
+    }
+}
+
+fn process_identity_running(identity: ProcessIdentity) -> bool {
+    match inspect_process(identity.pid) {
+        Ok(ProcessState::Running(current)) => current == identity,
+        Ok(ProcessState::Gone | ProcessState::Zombie) => false,
+        Err(_) => true,
     }
 }
 
@@ -1401,27 +1552,29 @@ mod tests {
         let inside_child = Proc::new(Command::new(&exe).arg("120").spawn().unwrap());
         let outside_child = Proc::new(Command::new(&outside).arg("120").spawn().unwrap());
         let inside_pid = inside_child.id() as i32;
-        let found = processes_executing_from(&lab.bundle(), &[]).unwrap();
+        let outside_pid = outside_child.id() as i32;
+        let candidate_pids = [inside_pid, outside_pid];
+        let found = processes_executing_from_by_pid(&lab.bundle(), &candidate_pids, &[]).unwrap();
         assert_eq!(
             found.iter().map(|p| p.pid).collect::<Vec<_>>(),
             [inside_pid]
         );
         assert!(
-            processes_executing_from(&lab.bundle(), &[inside_pid])
+            processes_executing_from_by_pid(&lab.bundle(), &candidate_pids, &[inside_pid])
                 .unwrap()
                 .is_empty()
         );
         kill(inside_child);
         kill(outside_child);
         assert!(
-            processes_executing_from(&lab.bundle(), &[])
+            processes_executing_from_by_pid(&lab.bundle(), &candidate_pids, &[])
                 .unwrap()
                 .is_empty()
         );
     }
 
     #[test]
-    fn host_reports_the_app_running_until_the_exact_process_and_the_bundle_are_clear() {
+    fn host_reports_the_recorded_process_until_its_identity_is_gone() {
         let lab = Lab::new();
         let runtime = lab.runtime();
         let (app, identity) = lab.app();
@@ -1435,20 +1588,8 @@ mod tests {
         )
         .unwrap();
         assert!(host.aum_running(), "the recorded process is alive");
-        // Another process now executes from the bundle while the app is gone.
-        let straggler = Proc::new(
-            Command::new(lab.app_executable())
-                .arg("120")
-                .spawn()
-                .unwrap(),
-        );
         kill(app);
-        assert!(
-            host.aum_running(),
-            "the app is gone but a process still executes from the target bundle"
-        );
-        kill(straggler);
-        assert!(!host.aum_running(), "both proofs hold");
+        assert!(!host.aum_running(), "the recorded process is gone");
     }
 
     #[test]
@@ -1588,19 +1729,12 @@ mod tests {
     }
 
     #[test]
-    fn a_process_still_executing_from_the_bundle_blocks_the_install_without_mutation() {
+    fn a_recorded_process_still_running_blocks_the_install_without_mutation() {
         let lab = Lab::new();
         let (app, app_process) = lab.app();
         lab.record_app(TX_A, &app_process);
-        // The recorded application exits, but another process (the app's
-        // helper tool, a second copy) still executes from the target bundle.
-        let straggler = Proc::new(
-            Command::new(lab.app_executable())
-                .arg("120")
-                .spawn()
-                .unwrap(),
-        );
-        kill(app);
+        // The exact recorded application remains alive, so the helper must
+        // refuse to prepare without touching the installation.
         let before = lab.journal_bytes();
         let counters = Arc::new(Counters::default());
         let outcome = run_real_helper(
@@ -1622,7 +1756,7 @@ mod tests {
             "only the journal records the refusal"
         );
         assert_eq!(lab.phase(), JournalPhase::Failed);
-        kill(straggler);
+        kill(app);
     }
 
     #[test]
