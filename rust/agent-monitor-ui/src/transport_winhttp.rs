@@ -10,7 +10,7 @@
 //! * no cookies, no credentials, no automatic decompression;
 //! * per-operation timeouts from the core; the body is read incrementally.
 //!
-//! Not wired into the application yet (updates stay off in 0.4.1).
+//! Used by the update service on Windows installs that may self-update.
 #![allow(dead_code)]
 
 use std::ffi::{OsStr, c_void};

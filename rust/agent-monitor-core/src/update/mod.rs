@@ -5,8 +5,8 @@
 //! typed authorization chain, the persistent `TrustStore`, and the transport
 //! contract with the download orchestration. The core uses no Windows or AppKit
 //! API and performs no network I/O itself: the platform adapters implement the
-//! one-hop `Transport` in the UI crate. Updates stay off (`APP_UPDATES_ENABLED`
-//! is false) and nothing here installs a package.
+//! one-hop `Transport` in the UI crate. Nothing here installs a package;
+//! installation is the platform adapters' job after authorization.
 //! See `docs/f9-updater-architecture.md`.
 pub mod artifact;
 pub mod attempt;

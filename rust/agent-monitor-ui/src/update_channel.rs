@@ -5,8 +5,8 @@
 //! guesses: a probe that cannot decide reports `Fact::Unknown`, which can never
 //! prove a self-managed channel (fail closed).
 //!
-//! The UI may classify the running installation only behind the update-service
-//! activation gate. Production probes remain dormant while updates are disabled.
+//! The UI classifies the running installation only when the update service may
+//! run (`APP_UPDATES_ENABLED`, not in QA isolation or demo mode).
 #![allow(dead_code)]
 
 use std::path::{Component, Path, PathBuf};

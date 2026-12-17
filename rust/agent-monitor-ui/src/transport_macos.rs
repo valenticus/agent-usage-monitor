@@ -22,8 +22,8 @@
 //!   version is sent.
 //!
 //! The module is plain `std` so its parsing and process handling are tested on
-//! every platform; only macOS uses it in production. Not wired into the
-//! application yet (updates stay off in 0.4.1).
+//! every platform; only macOS uses it in production. Used by the update
+//! service on macOS Direct Download installs.
 #![allow(dead_code)]
 
 use std::io::{BufRead, BufReader, Read};

@@ -4,9 +4,9 @@
 //! rebuilds everything from disk (journal, installed location, held installer,
 //! trust store) and runs [`Engine::run_helper`].
 //!
-//! Nothing starts it in this build (`APP_UPDATES_ENABLED` is false and the
-//! user-interface adapter is F9.4c); with the production anchors empty every
-//! run ends at the first authorization check, before any file changes.
+//! The helper re-authorizes against the compiled-in production root `B`
+//! before any file changes: missing, unsigned or invalidly signed documents
+//! end the run at the first authorization check.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

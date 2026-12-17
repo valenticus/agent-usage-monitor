@@ -6023,7 +6023,7 @@ fn start_update_service(
         };
         // The Windows installer channel stages the package under the
         // transaction journal and installs through the helper (F9.4c); every
-        // other channel keeps `UnavailableInstaller`. Not ready in this build.
+        // other channel keeps `UnavailableInstaller`.
         #[cfg(windows)]
         let (engine, installer): (CoreEngine, Arc<dyn update_service::InstallerAdapter>) =
             if channel == agent_usage_monitor_core::update::Channel::WindowsPortable {
