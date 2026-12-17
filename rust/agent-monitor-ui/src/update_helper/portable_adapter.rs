@@ -16,7 +16,7 @@
 //!   journal: DP-6);
 //! * the environments of the application, of the start-up recovery and of the helper.
 //!
-//! The adapter is **not ready** in this build ([`PORTABLE_ADAPTER_READY`]).
+//! The adapter is enabled for v0.5.0 ([`PORTABLE_ADAPTER_READY`]).
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -40,8 +40,8 @@ use super::setup_runner::HeldInstaller;
 use super::staging::cleanup_transaction;
 use crate::portable_zip::MAX_ARCHIVE_BYTES;
 
-/// The Portable adapter is complete but **not enabled** (like `WINDOWS_ADAPTER_READY`).
-pub const PORTABLE_ADAPTER_READY: bool = false;
+/// The Portable adapter is enabled for v0.5.0 (like `WINDOWS_ADAPTER_READY`).
+pub const PORTABLE_ADAPTER_READY: bool = true;
 
 /// The only argument carried to the restarted application (DP-8).
 pub const BRIDGE_ARGUMENT: &str = "--enable-claude-bridge";

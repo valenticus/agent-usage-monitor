@@ -23,11 +23,12 @@
       key-status, rollback and SHA-256 checks run unchanged;
     * transport: requests are answered from the folder named by AUM_LAB_DIR
       (the signed documents and installers), instead of github.com;
-    * the two production switches (APP_UPDATES_ENABLED, WINDOWS_ADAPTER_READY)
-      are on, because the lab must exercise the real adapter.
+    * the update switches (APP_UPDATES_ENABLED, WINDOWS_ADAPTER_READY,
+      PORTABLE_ADAPTER_READY) are already on in the committed v0.5.0 source;
+      the lab only asserts that, and keeps the real adapters under test.
 
-  The committed source keeps APP_UPDATES_ENABLED=false, WINDOWS_ADAPTER_READY=false,
-  the empty production anchors and version 0.4.1.
+  The committed source carries the production root B and version 0.5.0; the
+  lab swaps B for its throw-away root (test channel) in the copy only.
 #>
 [CmdletBinding()]
 param(
@@ -93,12 +94,15 @@ Patch "$ui\autostart.rs" 'const VALUE_NAME: &str = "AgentUsageMonitor";' 'const 
 Patch "$ui\notifications.rs" 'pub const APP_USER_MODEL_ID: &str = "Valenticus.AgentUsageMonitor";' 'pub const APP_USER_MODEL_ID: &str = "Valenticus.AUMLab";' 1
 Patch "$ui\settings.rs" 'const UNPACKAGED_FOLDER: &str = "Agent Usage Monitor";' 'const UNPACKAGED_FOLDER: &str = "AUM-Lab";' 1
 # version
-Patch "rust\agent-monitor-ui\Cargo.toml" 'version = "0.4.1"' "version = `"$Version`"" 1
-Patch "$core\Cargo.toml" 'version = "0.4.1"' "version = `"$Version`"" 1
+Patch "rust\agent-monitor-ui\Cargo.toml" 'version = "0.5.0"' "version = `"$Version`"" 1
+Patch "$core\Cargo.toml" 'version = "0.5.0"' "version = `"$Version`"" 1
 # the two production switches
-Patch "$ui\update_checker.rs" 'pub const APP_UPDATES_ENABLED: bool = false;' 'pub const APP_UPDATES_ENABLED: bool = true;' 1
-Patch "$ui\update_helper\adapter.rs" 'pub const WINDOWS_ADAPTER_READY: bool = false;' 'pub const WINDOWS_ADAPTER_READY: bool = true;' 1
-Patch "$ui\update_helper\portable_adapter.rs" 'pub const PORTABLE_ADAPTER_READY: bool = false;' 'pub const PORTABLE_ADAPTER_READY: bool = true;' 1
+# the switches are on in the committed source: assert it (no patch)
+foreach ($flag in @(@("$ui\update_checker.rs", 'pub const APP_UPDATES_ENABLED: bool = true;'),
+                    @("$ui\update_helper\adapter.rs", 'pub const WINDOWS_ADAPTER_READY: bool = true;'),
+                    @("$ui\update_helper\portable_adapter.rs", 'pub const PORTABLE_ADAPTER_READY: bool = true;'))) {
+    if (-not ([IO.File]::ReadAllText((Join-Path $src $flag[0])).Contains($flag[1]))) { throw "Update switch drifted: $($flag[1]) in $($flag[0])" }
+}
 # F9.5f lab-only fault hooks (never in the committed source): a pause at every numbered point of the
 # transaction steps, so that the QA harness can interrupt a phase from outside; and a measured
 # free-space override, so that the free-space refusal is exercised on the real application.
@@ -131,7 +135,12 @@ $authTracePatch = @'
 Patch "$ui\update_helper\authorizer.rs" '        self.trust.check(&mut installer, channel)?;' $authTracePatch 1
 # trust: one throw-away root, `test` channel
 $bytes = (0..31 | ForEach-Object { '0x' + $RootPublicKeyHex.Substring($_ * 2, 2) }) -join ', '
-Patch "$core\src\update\trust.rs" 'const PRODUCTION_ROOT_KEYS: &[[u8; 32]] = &[];' "const PRODUCTION_ROOT_KEYS: &[[u8; 32]] = &[[$bytes]];" 1
+$trustPath = Join-Path $src "$core\src\update\trust.rs"
+$trustText = [IO.File]::ReadAllText($trustPath)
+$rootRx = [regex]'(?s)const PRODUCTION_ROOT_KEYS: &\[\[u8; 32\]\] = &\[\[.*?\]\];'
+if (-not $rootRx.IsMatch($trustText)) { throw 'Lab patch drifted: PRODUCTION_ROOT_KEYS block not found.' }
+$labRoot = "const PRODUCTION_ROOT_KEYS: &[[u8; 32]] = &[[$bytes]];"
+[IO.File]::WriteAllText($trustPath, $rootRx.Replace($trustText, { param($m) $labRoot }, 1), (New-Object Text.UTF8Encoding($false)))
 Patch "$core\src\update\trust.rs" 'Self::from_keys(TrustChannel::Production, PRODUCTION_ROOT_KEYS)' 'Self::from_keys(TrustChannel::Test, PRODUCTION_ROOT_KEYS)' 1
 # transport: local folder
 $fetch = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'lab_transport.rs.txt'))

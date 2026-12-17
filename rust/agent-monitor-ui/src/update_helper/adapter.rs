@@ -14,8 +14,8 @@
 //!    and the helper can run Setup.
 //!
 //! Everything before the helper starts is undone if it fails: the old version
-//! is intact and the interface is told `Reverted`. The adapter is **not ready**
-//! in this build ([`WINDOWS_ADAPTER_READY`]), so the interface never offers it.
+//! is intact and the interface is told `Reverted`. The adapter is enabled
+//! for v0.5.0 ([`WINDOWS_ADAPTER_READY`]); a non-ready adapter is never offered.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,10 +39,11 @@ use super::setup_runner::HeldInstaller;
 use super::staging::STAGING_DIR;
 use crate::update_service::{InstallError, InstallEvent, InstallerAdapter, OfferInfo};
 
-/// The Windows installer adapter is complete but **not enabled**: the product
-/// owner enables updates only after the key ceremony and the release QA
-/// (`APP_UPDATES_ENABLED` is separate and also false).
-pub const WINDOWS_ADAPTER_READY: bool = false;
+/// The Windows installer adapter is enabled for v0.5.0 (owner decision after
+/// the key ceremony). Only the installer channel gets it: the channel is
+/// classified at run time, so Microsoft Store (MSIX), Homebrew, Unmanaged and
+/// Unknown installs never receive an adapter.
+pub const WINDOWS_ADAPTER_READY: bool = true;
 
 pub type AuthorizerFactory =
     Box<dyn Fn(&Journal, Arc<Mutex<HeldInstaller>>) -> Box<dyn Authorizer> + Send + Sync>;

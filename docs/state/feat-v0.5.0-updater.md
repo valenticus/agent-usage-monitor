@@ -1,5 +1,11 @@
 # Updater branch state
 
+## v0.5.0 Windows activation (2026-12-18)
+
+- **Owner decision:** Windows Installer and Portable have full self-update in v0.5.0. `WINDOWS_ADAPTER_READY` and `PORTABLE_ADAPTER_READY` are now `true`. No technical blocker found in the code: both adapters are complete and passed the earlier lab QA (f9-4d, f9-5f); channel classification keeps MSIX/Homebrew/Unmanaged/Unknown out (tests: `surface`, `update_service_enabled`, `classify`).
+- **Tests adapted:** the two "adapter is not ready in this build" tests now assert the production adapters are ready, and keep the refusal path through `with_ready(.., false)`. `New-LabBuild.ps1` no longer patches the switches/version/anchor strings that changed (asserts the switches, patches `0.5.0`, swaps `B` for a lab root by regex). Windows-only tests are verified by Windows CI only.
+- **NOT verified:** physical Windows QA of this commit (installer and Portable update, rollback, Store smoke). Release must not be published before it passes.
+
 ## v0.5.0 activation and production config (2026-12-17)
 
 - **Owner generated B and P offline** (script `packaging/release-keys/ceremony.sh`). Public: B `f14644786da82bcd966986b6692300dc514958737ae1837c7d48a97efd4932c4` (ID `750c0e542ff0ff4a`), P `41dd9787e8d1f0a72bf90e06a22cda80227f06b34500268607127e1f40d7abbd` (ID `ec4f35f41ed14031`). IDs recomputed from the public bytes and match. Images: B on `/Volumes/transcend/AUM-offline`, B-BACKUP and P in `~/AUM-offline-backup` (internal disk, encrypted), P-BACKUP on the SSD; **each key's two copies are on different volumes, but the internal-disk images must still be moved to a second external drive and removed from the Mac.** FileVault is off.

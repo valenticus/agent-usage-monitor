@@ -612,15 +612,17 @@ fn authorizer_for(
 // ------------------------------------------------------------------ tests
 
 #[test]
-fn f9_4c_the_adapter_is_not_ready_in_this_build_and_does_nothing() {
-    const { assert!(!WINDOWS_ADAPTER_READY) };
+fn f9_4c_the_production_adapter_is_ready_and_a_not_ready_one_does_nothing() {
+    const { assert!(WINDOWS_ADAPTER_READY) };
     let lab = Lab::new();
     lab.stage();
-    let production = WindowsInstallerAdapter::production(lab.env());
-    assert!(!production.is_ready());
+    assert!(WindowsInstallerAdapter::production(lab.env()).is_ready());
+    // The refusal path of a not-ready adapter stays covered: it touches nothing.
+    let not_ready = WindowsInstallerAdapter::with_ready(lab.env(), false);
+    assert!(!not_ready.is_ready());
     let mut events = Vec::new();
     assert_eq!(
-        production.install(&offer(), &mut |e| events.push(e)),
+        not_ready.install(&offer(), &mut |e| events.push(e)),
         Err(InstallError::NotReady)
     );
     assert!(events.is_empty());

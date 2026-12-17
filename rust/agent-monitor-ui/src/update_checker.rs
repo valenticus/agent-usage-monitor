@@ -5,9 +5,10 @@
 
 /// Master switch of the application updater (enabled for v0.5.0). Which
 /// installation channels may actually install is decided per channel:
-/// macOS Direct Download (`NATIVE_MACOS_SELF_UPDATE`); the Windows adapters
-/// stay off until their own release QA; Microsoft Store (MSIX), Homebrew and
-/// unmanaged installs never self-replace. Microsoft Store updates and
+/// macOS Direct Download (`NATIVE_MACOS_SELF_UPDATE`), Windows Installer and
+/// Windows Portable (`WINDOWS_ADAPTER_READY`, `PORTABLE_ADAPTER_READY`);
+/// Microsoft Store (MSIX), Homebrew, Unmanaged and Unknown installs never
+/// self-replace. Microsoft Store updates and
 /// installer upgrades do not depend on this switch.
 pub const APP_UPDATES_ENABLED: bool = true;
 

@@ -1139,11 +1139,11 @@ fn a_sidecar_with_a_different_executable_identity_is_refused() {
 // --------------------------------------------------------------- authorization and gates
 
 #[test]
-fn the_portable_adapter_is_not_ready_in_this_build() {
-    const { assert!(!PORTABLE_ADAPTER_READY) };
+fn the_production_portable_adapter_is_ready_and_a_not_ready_one_refuses() {
+    const { assert!(PORTABLE_ADAPTER_READY) };
     let lab = Lab::new(false);
     let mut env = lab.env(true);
-    let adapter = WindowsInstallerAdapter::production(AdapterEnv {
+    let adapter_env = AdapterEnv {
         area: env.area.clone(),
         target: Target::Portable(lab.target()),
         host: std::mem::replace(&mut env.host, Box::new(|| unreachable!())),
@@ -1152,7 +1152,23 @@ fn the_portable_adapter_is_not_ready_in_this_build() {
         exit_app: std::mem::replace(&mut env.exit_app, Box::new(|_| {})),
         faults: Box::new(Faults::none),
         wait: None,
-    });
+    };
+    assert!(WindowsInstallerAdapter::production(adapter_env).is_ready());
+    // The refusal path of a not-ready adapter stays covered.
+    let mut env = lab.env(true);
+    let adapter = WindowsInstallerAdapter::with_ready(
+        AdapterEnv {
+            area: env.area.clone(),
+            target: Target::Portable(lab.target()),
+            host: std::mem::replace(&mut env.host, Box::new(|| unreachable!())),
+            authorizer: std::mem::replace(&mut env.authorizer, Box::new(|_, _| unreachable!())),
+            spawn_helper: std::mem::replace(&mut env.spawn_helper, Box::new(|_| unreachable!())),
+            exit_app: std::mem::replace(&mut env.exit_app, Box::new(|_| {})),
+            faults: Box::new(Faults::none),
+            wait: None,
+        },
+        false,
+    );
     assert!(!adapter.is_ready());
     assert_eq!(
         adapter.install(&offer(), &mut |_| {}),
@@ -1161,7 +1177,7 @@ fn the_portable_adapter_is_not_ready_in_this_build() {
 }
 
 #[test]
-fn production_authorization_cannot_succeed_with_empty_anchors_for_a_portable_transaction() {
+fn production_authorization_cannot_succeed_without_signed_documents_for_a_portable_transaction() {
     let lab = Lab::new(false);
     let tx = lab.stage();
     let journal = lab.journal();
