@@ -1,5 +1,12 @@
 # Updater branch state
 
+## v0.5.0 MacBook release prep: key bootstrap tooling (2026-12-17)
+
+- **Signing facts (verified):** released v0.4.1 Intel DMG (SHA-256 `cf92a6e7…9c64d74`, matches release `SHA256SUMS.txt`) is **ad-hoc** signed, no Team ID. Installed `/Applications` app (0.4.0) is Apple Development signed (Team `K9XMA8AGM9`); only an Apple Development identity exists in this Mac's keychain, no Developer ID. CI bundles are ad-hoc. Plan for 0.5.0: ad-hoc, as in v0.4.1 and the accepted free-signing update flow; not notarized.
+- **Blocker for the production updater config:** no production B/P keys exist; `PRODUCTION_ROOT_KEYS` is empty (`trust.rs:54`); `APP_UPDATES_ENABLED`, `NATIVE_MACOS_SELF_UPDATE`, `WINDOWS_ADAPTER_READY`, `PORTABLE_ADAPTER_READY` remain `false`; version remains 0.4.1. Owner decision: the owner generates keys offline; agent must not generate or receive private keys.
+- **Added:** `packaging/release-keys/ceremony.sh` (preflight/generate/verify/backup, public output only) and `docs/release-key-ceremony.md`. Tested with throwaway keys (deleted): generation, mode checks, overwrite and repo/permission refusals, encrypt/decrypt roundtrip primitive. The interactive `backup` prompt was not run end to end.
+- **Pending after public keys arrive:** insert B anchor, bump version to 0.5.0, build Intel DMG on this Mac and ARM64 via CI, verify codesign/version/SHA-256, store artifacts and Windows instructions. Final MacBook DMG is NOT built yet because it must contain the anchor.
+
 ## Startup-recovery physical QA (2026-12-17)
 
 - **Startup recovery: PASS with intermediate-observation limitation.** Prepared Intel recovery bundle began as 0.5.0 (executable SHA-256 `6d4946c65dff9fef3e1c7e29dbc861723e4b4b7ed318fe344f1120c0ee574988`; signature verification passed). The one-shot helper crash marker was consumed; stderr records normal app shutdown followed by `crashing before install (one-shot QA marker)`. A later recovery handoff recorded `ready_wait_ms=15000`, readiness at `elapsed_ms=2664`, and helper result `Ok(Healthy)`. Final journal transaction `4859986141cee3d3569238e10169a29c` is `healthy`, 0.5.0 → 0.5.1, backup complete, no failure. Final bundle 0.5.1 executable SHA-256 `aaeb6b16d3c4373e5ce9de1233464f118ccb0e096971f492541790583f3fe5f0`; `codesign --verify --deep --strict` passed.
