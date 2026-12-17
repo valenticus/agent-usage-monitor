@@ -8609,10 +8609,9 @@ mod test_support {
     /// child a stable interval in which the test can observe partial output.
     pub(super) fn add_interruption_payload(bundle: &Path) {
         let resources = bundle.join("Contents/Resources");
-        // Keep the fixture large enough for ditto to expose a partial copy,
-        // while avoiding repeated production bundle digests over a huge
-        // synthetic payload in this recovery test.
-        let bytes = vec![0x6d; 64 * 1024];
+        // Keep a 16 MiB payload so the real ditto child remains observable
+        // between creating the first and last entries even on fast CI disks.
+        let bytes = vec![0x6d; 1024 * 1024];
         for index in 0..INTERRUPTED_COPY_FILES {
             std::fs::write(resources.join(format!("aum-copy-{index:04}.bin")), &bytes).unwrap();
         }
