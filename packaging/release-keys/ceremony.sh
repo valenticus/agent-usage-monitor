@@ -46,15 +46,31 @@ cmd="${1:-}"; shift || true
 case "$cmd" in
   media)
     m="${1:-}"; case "$m" in B|P|B-BACKUP|P-BACKUP) ;; *) die "media name: B, P, B-BACKUP or P-BACKUP" ;; esac
-    img="$HOME/AUM-offline/AUM-$m.dmg"
-    mkdir -p -m 700 "$HOME/AUM-offline"
+    odir="${AUM_OFFLINE_DIR:-$HOME/AUM-offline}"
+    mkdir -p "$odir"; odir="$(cd "$odir" && pwd -P)"
+    case "$odir/" in "$repo"/*) die "image folder is inside the repository" ;; esac
+    img="$odir/AUM-$m.dmg"
+    dev() { stat -f %d "$1"; }  # filesystem id: one per volume
+    here="$(dev "$odir")"
+    for other in B P B-BACKUP P-BACKUP; do
+      [ "$other" != "$m" ] || continue
+      for f in "$odir/AUM-$other.dmg" "$HOME/AUM-offline/AUM-$other.dmg" "${AUM_OTHER_DIR:-/nonexistent}/AUM-$other.dmg"; do
+        [ -e "$f" ] || continue
+        same=$([ "$(dev "$(dirname "$f")")" = "$here" ] && echo yes || echo no)
+        [ "$same" = yes ] || continue
+        case "$m:$other" in
+          B:B-BACKUP|B-BACKUP:B|P:P-BACKUP|P-BACKUP:P) die "$m and $other would share one volume/drive; use another drive via AUM_OFFLINE_DIR" ;;
+          B:P|P:B) echo "WARNING: B and P images share one volume/drive; the guide recommends separate media." >&2 ;;
+        esac
+      done
+    done
     [ ! -e "$img" ] || die "$img already exists"
     echo "Choose a UNIQUE passphrase for volume AUM-$m (hdiutil prompts; it is not stored)."
     hdiutil create -size 64m -fs APFS -encryption AES-256 -volname "AUM-$m" -type UDIF "$img"
     echo "Enter the passphrase again to mount it."
     hdiutil attach -nobrowse "$img" >/dev/null
     mkdir -m 700 "/Volumes/AUM-$m/keys"
-    echo "Ready: /Volumes/AUM-$m/keys   (image: $img)"
+    echo "Ready: /Volumes/AUM-$m/keys   (image: $img)"; echo "Image folder: $odir"
     ;;
   preflight)
     dir="$(check_dir "${1:?usage: preflight <key-dir>}")"

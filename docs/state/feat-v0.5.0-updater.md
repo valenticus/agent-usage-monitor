@@ -6,6 +6,7 @@
 - **Blocker for the production updater config:** no production B/P keys exist; `PRODUCTION_ROOT_KEYS` is empty (`trust.rs:54`); `APP_UPDATES_ENABLED`, `NATIVE_MACOS_SELF_UPDATE`, `WINDOWS_ADAPTER_READY`, `PORTABLE_ADAPTER_READY` remain `false`; version remains 0.4.1. Owner decision: the owner generates keys offline; agent must not generate or receive private keys.
 - **Added:** `packaging/release-keys/ceremony.sh` (preflight/generate/verify/backup, public output only) and `docs/release-key-ceremony.md`. Tested with throwaway keys (deleted): generation, mode checks, overwrite and repo/permission refusals, encrypt/decrypt roundtrip primitive. The interactive `backup` prompt was not run end to end.
 - **Added `ceremony.sh media`** (encrypted 64 MB APFS images under `~/AUM-offline/`, mounted at `/Volumes/AUM-<name>`); mount/generate/verify path tested with a throwaway image (deleted). No external media or FileVault present on this Mac; owner copies images to separate USB drives.
+- **SSD:** `/Volumes/transcend` (exFAT, USB, 127.7 GB free, empty) is the primary key-image drive via `AUM_OFFLINE_DIR`; `media` now refuses a backup image on the same volume as its primary. Nothing was written to the SSD; no keys generated.
 - **Pending after public keys arrive:** insert B anchor, bump version to 0.5.0, build Intel DMG on this Mac and ARM64 via CI, verify codesign/version/SHA-256, store artifacts and Windows instructions. Final MacBook DMG is NOT built yet because it must contain the anchor.
 
 ## Startup-recovery physical QA (2026-12-17)

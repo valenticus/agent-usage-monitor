@@ -6,17 +6,19 @@ Helper: `packaging/release-keys/ceremony.sh` (macOS). It only automates checks a
 
 ## Before you start
 
-- Paper sheet for: signer SHA-256, source commit, key IDs.
-- Wi-Fi off for the sessions below. Build the signer beforehand while online: `cd rust && cargo fetch --locked`.
-- Encrypted volumes are created by the helper in `~/AUM-offline/` (AES-256 disk images, mounted at `/Volumes/AUM-<name>`). Key folder: `/Volumes/AUM-<name>/keys`. Primary copies stay on this Mac only while you work; afterwards copy `AUM-B.dmg` / `AUM-P.dmg` and the `*-BACKUP.dmg` images to **different physical USB drives** and delete them from the Mac (FileVault is currently OFF, so do not leave seeds unencrypted anywhere).
+- Primary SSD: `/Volumes/transcend` (exFAT, empty when checked). Encrypted images go to `/Volumes/transcend/AUM-offline/` (`export AUM_OFFLINE_DIR=/Volumes/transcend/AUM-offline`). exFAT has no Unix permissions; the keys live inside the encrypted APFS image (`/Volumes/AUM-<name>/keys`, mode 0700), not on exFAT.
+- Backups (`B-BACKUP`, `P-BACKUP`) MUST be on a different physical drive. The helper refuses a backup image on the same volume as its primary. Use a second USB drive: `export AUM_OFFLINE_DIR=/Volumes/<second-drive>/AUM-offline` for those commands. Do not use the Mac's internal disk for the final copy (FileVault is OFF).
+- B and P share the one SSD unless you use a third drive; the helper warns. The documented ideal is separate media for B and P; accepting the shared SSD is an owner decision.
+- Paper sheet for: signer SHA-256, source commit, key IDs. Wi-Fi off during sessions; build the signer beforehand: `cd rust && cargo fetch --locked`.
 
 ## Session 1: key B (root)
 
 ```sh
 cd ~/Projects/agent-usage-monitor
 C=packaging/release-keys/ceremony.sh
-$C media B                      # passphrase prompt x2; mounts /Volumes/AUM-B
-$C media B-BACKUP               # a different passphrase is not required, a different USB later is
+export AUM_OFFLINE_DIR=/Volumes/transcend/AUM-offline
+$C media B                                   # passphrase prompt x2; mounts /Volumes/AUM-B
+AUM_OFFLINE_DIR=/Volumes/<second-drive>/AUM-offline $C media B-BACKUP
 $C preflight /Volumes/AUM-B/keys
 $C generate  B /Volumes/AUM-B/keys
 $C verify    B /Volumes/AUM-B/keys
@@ -30,7 +32,7 @@ Same commands with `P` and `P-BACKUP` (`AUM-P`, `AUM-P-BACKUP`).
 
 ## Afterwards
 
-Copy the four images from `~/AUM-offline/` to separate USB drives (B and its backup on different drives; P likewise), verify they mount from the USB, then delete them from the Mac.
+Check that each image mounts from its drive, keep the backup drive in a different physical place, and make sure no copy of a seed or image remains on the Mac.
 
 ## What to send back
 
