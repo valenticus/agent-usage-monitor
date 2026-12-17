@@ -9,9 +9,9 @@
 //!   `sequence_ceiling`) any manifest may use, and a validity period.
 //! * `P` signs `release-manifest.json`. A manifest verifies only against a
 //!   key listed (and not revoked) in a **valid, fresh** key-status statement.
-//! * Production anchors are **empty** until the owner's key ceremony: every
-//!   verification then fails closed with [`TrustError::NoTrustedRoot`]. Test
-//!   keys exist only inside `#[cfg(test)]` code and can never become anchors
+//! * Production anchors hold only the public root `B` from the owner's key
+//!   ceremony. An empty set (never shipped) would fail closed with
+//!   [`TrustError::NoTrustedRoot`]. Test keys exist only inside `#[cfg(test)]` code and can never become anchors
 //!   of a release build.
 //!
 //! # Signed bytes (one unambiguous format)
@@ -48,10 +48,13 @@ pub const MAX_STATUS_VALIDITY_SECONDS: i64 = 365 * 24 * 3600;
 /// Tolerated difference between the local clock and a signed time.
 pub const CLOCK_SKEW_SECONDS: i64 = 3600;
 
-/// Public keys of the root authority `B` compiled into release builds.
-/// **Empty by design**: no production key exists until the owner schedules the
-/// ceremony (`docs/update-key-management.md`). Never add a test key here.
-const PRODUCTION_ROOT_KEYS: &[[u8; 32]] = &[];
+/// Public key of the production root authority `B` (key ID `750c0e542ff0ff4a`),
+/// created in the owner's offline ceremony (`docs/release-key-ceremony.md`).
+/// Only the public half is here. Never add a test key.
+const PRODUCTION_ROOT_KEYS: &[[u8; 32]] = &[[
+    0xf1, 0x46, 0x44, 0x78, 0x6d, 0xa8, 0x2b, 0xcd, 0x96, 0x69, 0x86, 0xb6, 0x69, 0x23, 0x00, 0xdc,
+    0x51, 0x49, 0x58, 0x73, 0x7a, 0xe1, 0x83, 0x7c, 0x7d, 0x48, 0xa9, 0x7e, 0xfd, 0x49, 0x32, 0xc4,
+]];
 
 /// Disposable updater QA root. This fixed key is compiled only with the
 /// explicit `macos-qa` feature and is domain-separated as `test`.
@@ -212,7 +215,7 @@ pub struct TrustAnchors {
 }
 
 impl TrustAnchors {
-    /// The anchors of a release build: channel `production`, currently no keys.
+    /// The anchors of a release build: channel `production`, one root key `B`.
     pub fn production() -> Self {
         Self::from_keys(TrustChannel::Production, PRODUCTION_ROOT_KEYS)
     }
@@ -289,6 +292,14 @@ impl TrustAnchors {
 
     pub fn is_empty(&self) -> bool {
         self.configured_key_count == 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn root_key_ids(&self) -> Vec<String> {
+        self.root_keys
+            .iter()
+            .map(|(id, _)| id.as_str().to_owned())
+            .collect()
     }
 
     fn validate(&self) -> Result<(), TrustError> {

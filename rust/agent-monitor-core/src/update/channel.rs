@@ -142,13 +142,12 @@ pub struct ChannelEvidence {
     pub platform: Platform,
 }
 
-/// Native macOS self-update stays disabled until separate production
-/// activation after the F9.6 security and QA gates.
-///
-/// A DMG marker (which can be forged, stale or copied) cannot by itself allow
-/// self-replacement. The independent Direct Download provenance mechanism is
-/// still unresolved, so production classification remains fail-closed.
-pub const NATIVE_MACOS_SELF_UPDATE: bool = false;
+/// Native macOS self-update, activated for v0.5.0 for Direct Download (DMG)
+/// installs only. Every other state stays notice-only or manual: Homebrew
+/// evidence always wins, and a DMG marker alone is never enough (see
+/// `classify_macos`: positive Homebrew-absent and direct-install evidence, not
+/// translocated, not on a mounted volume, writable parent).
+pub const NATIVE_MACOS_SELF_UPDATE: bool = true;
 
 /// The only public entry point for channel classification. It always applies
 /// the production policy (`NATIVE_MACOS_SELF_UPDATE`); there is no public way
@@ -358,23 +357,53 @@ mod tests {
     }
 
     #[test]
-    fn production_policy_keeps_native_macos_self_update_disabled_until_activation() {
-        const { assert!(!NATIVE_MACOS_SELF_UPDATE) };
+    fn production_policy_activates_native_macos_self_update_for_dmg_only() {
+        const { assert!(NATIVE_MACOS_SELF_UPDATE) };
         for arch in [MacArch::Intel, MacArch::Arm64] {
-            // Perfect DMG evidence still never self-updates in production.
+            // Complete DMG evidence self-updates in production.
             let evidence = mac_evidence(mac(arch));
-            assert_eq!(super::classify(&evidence), Channel::Unmanaged);
-            assert!(!super::classify(&evidence).self_updating());
-            assert!(!super::classify(&evidence).may_replace_files());
-            assert!(classify_with(&evidence, true).self_updating());
-            // Positive Homebrew evidence keeps priority under both policies.
+            let expected = match arch {
+                MacArch::Intel => Channel::MacDmgIntel,
+                MacArch::Arm64 => Channel::MacDmgArm64,
+            };
+            assert_eq!(super::classify(&evidence), expected);
+            assert!(super::classify(&evidence).self_updating());
+            // Positive Homebrew evidence keeps priority: manual, never replaced.
             let brew = mac_evidence(MacFacts {
                 homebrew_evidence: Yes,
                 ..mac(arch)
             });
             assert_eq!(super::classify(&brew), Channel::Homebrew);
-            assert_eq!(classify_with(&brew, true), Channel::Homebrew);
+            assert!(!super::classify(&brew).self_updating());
+            assert!(!super::classify(&brew).may_replace_files());
+            // Missing or contradictory evidence stays notice-only.
+            for weak in [
+                MacFacts {
+                    direct_install_evidence: Unknown,
+                    ..mac(arch)
+                },
+                MacFacts {
+                    translocated: Yes,
+                    ..mac(arch)
+                },
+                MacFacts {
+                    on_mounted_volume: Yes,
+                    ..mac(arch)
+                },
+                MacFacts {
+                    parent_writable: No,
+                    ..mac(arch)
+                },
+            ] {
+                assert_eq!(super::classify(&mac_evidence(weak)), Channel::Unmanaged);
+            }
         }
+        // A packaged (MSIX/Store) process is never a macOS or Windows self-updater.
+        let mut packaged = mac_evidence(mac(MacArch::Intel));
+        packaged.package = PackageIdentity::Packaged;
+        assert_eq!(super::classify(&packaged), Channel::Msix);
+        assert!(!Channel::Msix.may_contact_network());
+        assert!(!Channel::Msix.self_updating());
     }
 
     #[test]

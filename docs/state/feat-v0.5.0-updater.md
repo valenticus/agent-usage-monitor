@@ -1,5 +1,13 @@
 # Updater branch state
 
+## v0.5.0 activation and production config (2026-12-17)
+
+- **Owner generated B and P offline** (script `packaging/release-keys/ceremony.sh`). Public: B `f14644786da82bcd966986b6692300dc514958737ae1837c7d48a97efd4932c4` (ID `750c0e542ff0ff4a`), P `41dd9787e8d1f0a72bf90e06a22cda80227f06b34500268607127e1f40d7abbd` (ID `ec4f35f41ed14031`). IDs recomputed from the public bytes and match. Images: B on `/Volumes/transcend/AUM-offline`, B-BACKUP and P in `~/AUM-offline-backup` (internal disk, encrypted), P-BACKUP on the SSD; **each key's two copies are on different volumes, but the internal-disk images must still be moved to a second external drive and removed from the Mac.** FileVault is off.
+- **Production config:** `PRODUCTION_ROOT_KEYS` = B only; version 0.5.0 (core, ui, lockfile); `APP_UPDATES_ENABLED = true`; `NATIVE_MACOS_SELF_UPDATE = true` (owner approved activation). **Windows adapters stay off** (`WINDOWS_ADAPTER_READY`, `PORTABLE_ADAPTER_READY` false): Windows regression QA for the final commit is an open gate that cannot run on the Mac, so Windows Installer/Portable stay check/notice-only. MSIX/Store and Unknown never contact the server; Homebrew evidence always wins and never self-replaces; Unmanaged stays notice-only.
+- **Tests updated** (they pinned the empty anchor/off flags): production roots == `[750c0e54…]`, test-signed docs now `UnknownSigner`, macOS DMG artifacts selectable/authorized per arch, channel policy (Homebrew precedence, weak evidence stays Unmanaged, Msix never contacts network), service-enabled matrix. Core 340+ pass, UI 644 pass (2 ignored), clippy `-D warnings` clean, rustfmt clean.
+- **Signing tooling:** `packaging/release-keys/prepare-release-docs.py` (unsigned key-status/manifest from final assets) and `docs/release-signing-v0.5.0.md` (exact commands). Dry-run with throwaway keys: both documents sign (bootstrap + manifest). Real signing NOT done: owner only, after final assets exist.
+- **Not verified here:** Windows behaviour with the master switch on (checks now run for consented Windows Installer/Portable installs; no installs), physical ARM64, Gatekeeper/notarization (ad-hoc, not notarized).
+
 ## v0.5.0 MacBook release prep: key bootstrap tooling (2026-12-17)
 
 - **Signing facts (verified):** released v0.4.1 Intel DMG (SHA-256 `cf92a6e7…9c64d74`, matches release `SHA256SUMS.txt`) is **ad-hoc** signed, no Team ID. Installed `/Applications` app (0.4.0) is Apple Development signed (Team `K9XMA8AGM9`); only an Apple Development identity exists in this Mac's keychain, no Developer ID. CI bundles are ad-hoc. Plan for 0.5.0: ad-hoc, as in v0.4.1 and the accepted free-signing update flow; not notarized.

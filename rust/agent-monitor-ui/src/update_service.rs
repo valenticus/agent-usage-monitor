@@ -1443,9 +1443,18 @@ pub(crate) mod tests {
                 homebrew: true
             }
         );
-        // Production classification can never produce a macOS DMG channel
-        // (NATIVE_MACOS_SELF_UPDATE is false): macOS is notice-only.
-        const { assert!(!agent_usage_monitor_core::update::NATIVE_MACOS_SELF_UPDATE) };
+        // Production classification yields a macOS DMG channel only with full
+        // direct-install evidence (NATIVE_MACOS_SELF_UPDATE is true); an
+        // unclassified macOS install stays notice-only.
+        const { assert!(agent_usage_monitor_core::update::NATIVE_MACOS_SELF_UPDATE) };
+        assert_eq!(
+            surface(Channel::MacDmgIntel, Enabled),
+            Surface::Checks {
+                automatic: true,
+                self_updating: true,
+                homebrew: false
+            }
+        );
         assert_eq!(
             surface(Channel::Unmanaged, Enabled),
             Surface::Checks {

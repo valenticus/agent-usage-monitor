@@ -128,16 +128,13 @@ mod tests {
     }
 
     #[test]
-    fn normal_artifact_selection_keeps_macos_update_qa_feature_gated() {
+    fn normal_artifact_selection_picks_the_macos_dmg_in_production() {
         let (sdoc, ssig) = signed_status(&status_value());
         let status =
             verify_key_status(&sdoc, &ssig, &anchors(), NOW, &TrustState::default()).unwrap();
         let (doc, sig) = signed_manifest(&manifest_value());
         let manifest = verify_manifest(&doc, &sig, &status, &anchors(), NOW).unwrap();
         let selected = select_in(&manifest.manifest().artifacts, Channel::MacDmgIntel);
-        #[cfg(feature = "macos-qa")]
         assert_eq!(selected.unwrap().name.as_str(), "AUM-Intel-0.5.1.dmg");
-        #[cfg(not(feature = "macos-qa"))]
-        assert_eq!(selected, Err(SelectError::NativeMacosDisabled));
     }
 }

@@ -330,15 +330,16 @@ fn the_authorization_is_bound_to_the_distribution_channel() {
             Some(AuthorizationError::Select(SelectError::NotSelfUpdating))
         );
     }
-    // The macOS ban of F9.2 holds through the whole chain.
-    for channel in [Channel::MacDmgIntel, Channel::MacDmgArm64] {
+    // macOS DMG channels authorize their own per-architecture artifact.
+    for (channel, name) in [
+        (Channel::MacDmgIntel, "AUM-Intel-0.5.1.dmg"),
+        (Channel::MacDmgArm64, "AUM-ARM64-0.5.1.dmg"),
+    ] {
         let offer = offer_for_channel(channel);
-        assert_eq!(
-            offer
-                .authorize_artifact(&at(offer.next_state(), NOW, channel))
-                .err(),
-            Some(AuthorizationError::Select(SelectError::NativeMacosDisabled))
-        );
+        let artifact = offer
+            .authorize_artifact(&at(offer.next_state(), NOW, channel))
+            .unwrap();
+        assert_eq!(artifact.artifact().name.as_str(), name);
     }
     // The portable offer yields the portable artifact, never the installer.
     let offer = offer_for_channel(Channel::WindowsPortable);

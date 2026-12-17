@@ -1429,7 +1429,7 @@ mod tests {
     }
 
     #[test]
-    fn staged_macos_reauthorization_stays_behind_the_existing_release_flag() {
+    fn staged_macos_reauthorization_is_no_longer_blocked_by_the_release_flag() {
         let f = fixture();
         let (status, status_signature, manifest, manifest_signature) = signed_macos_documents();
         let error = reauthorize_staged_package(
@@ -1446,11 +1446,13 @@ mod tests {
             },
             PACKAGE,
         )
-        .unwrap_err();
-        assert!(matches!(
+        .err();
+        assert!(!matches!(
             error,
-            StagedPackageError::Authorization(AuthorizationError::Select(
-                super::super::artifact::SelectError::NativeMacosDisabled
+            Some(StagedPackageError::Authorization(
+                AuthorizationError::Select(
+                    super::super::artifact::SelectError::NativeMacosDisabled
+                )
             ))
         ));
     }

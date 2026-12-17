@@ -7729,28 +7729,32 @@ mod tests {
     }
 
     #[test]
-    fn unreleased_app_updates_are_hidden_and_never_run() {
-        // No manual, startup or automatic check on any channel, even when
-        // automatic checks were saved as enabled by a development build.
+    fn app_updates_run_only_for_channels_that_may_contact_the_release_server() {
+        const { assert!(update_checker::APP_UPDATES_ENABLED) };
         for channel in [
             Channel::WindowsInstaller,
             Channel::WindowsPortable,
-            Channel::Msix,
             Channel::MacDmgIntel,
+            Channel::MacDmgArm64,
             Channel::Homebrew,
             Channel::Unmanaged,
-            Channel::Unknown,
         ] {
-            for qa_isolated in [false, true] {
-                for demo_mode in [false, true] {
-                    assert!(
-                        !update_service_enabled(qa_isolated, demo_mode, channel),
-                        "{channel:?} qa={qa_isolated} demo={demo_mode}"
-                    );
-                }
+            // Never in QA isolation (without the feature) or demo mode.
+            assert!(update_service_enabled(false, false, channel), "{channel:?}");
+            for (qa_isolated, demo_mode) in [(true, false), (false, true), (true, true)] {
+                assert!(
+                    !update_service_enabled(qa_isolated, demo_mode, channel),
+                    "{channel:?} qa={qa_isolated} demo={demo_mode}"
+                );
             }
         }
-        const { assert!(!update_checker::APP_UPDATES_ENABLED) };
+        // Microsoft Store (MSIX) and unknown identity never contact the server.
+        for channel in [Channel::Msix, Channel::Unknown] {
+            assert!(
+                !update_service_enabled(false, false, channel),
+                "{channel:?}"
+            );
+        }
         const UI: &str = include_str!("../ui/main.slint");
         assert!(UI.contains("in property <bool> updates-ui-visible: false;"));
         for gated in [

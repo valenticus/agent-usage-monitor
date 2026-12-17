@@ -345,11 +345,11 @@ mod tests {
         write_inputs(&paths, &inputs);
 
         // The release CLI has no test-anchor or environment override. Its
-        // production root set is intentionally empty until an owner-approved
-        // key ceremony and reviewed anchor change.
+        // production root set holds only the owner's root B, so a document
+        // signed by the test root has an unknown signer.
         assert_eq!(
             verify_production_macos_release(&paths),
-            Err(MacReleaseError::Trust(TrustError::NoTrustedRoot))
+            Err(MacReleaseError::Trust(TrustError::UnknownSigner))
         );
     }
 

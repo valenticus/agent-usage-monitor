@@ -374,19 +374,24 @@ fn a_manifest_must_name_exactly_the_statement_it_is_checked_with() {
 // ------------------------------------------------- test/production split
 
 #[test]
-fn production_trust_is_empty_and_rejects_every_test_signed_document() {
+fn production_trust_holds_only_root_b_and_rejects_every_test_signed_document() {
     let production = TrustAnchors::production();
     assert_eq!(production.channel(), TrustChannel::Production);
-    assert!(production.is_empty(), "no production key exists yet");
+    assert!(!production.is_empty());
+    assert_eq!(
+        production.root_key_ids(),
+        vec!["750c0e542ff0ff4a".to_owned()],
+        "exactly one production root: B"
+    );
     assert_eq!(anchors().channel(), TrustChannel::Test);
     assert!(!anchors().is_empty());
     let (doc, sig) = signed_status(&status_value());
     assert_eq!(
         verify_key_status(&doc, &sig, &production, NOW, &TrustState::default()),
-        Err(TrustError::NoTrustedRoot)
+        Err(TrustError::UnknownSigner)
     );
     // Even a production-channel document signed with the test root cannot
-    // verify: production anchors hold no key at all.
+    // verify: it is not the production root B.
     let pdoc = bytes(&{
         let mut v = status_value();
         v["channel"] = json!("production");
@@ -395,7 +400,7 @@ fn production_trust_is_empty_and_rejects_every_test_signed_document() {
     let psig = sign(SignedKind::KeyStatus, TrustChannel::Production, &pdoc, ROOT);
     assert_eq!(
         verify_key_status(&pdoc, &psig, &production, NOW, &TrustState::default()),
-        Err(TrustError::NoTrustedRoot)
+        Err(TrustError::UnknownSigner)
     );
 }
 
@@ -704,13 +709,11 @@ fn each_confirmed_channel_gets_exactly_its_artifact() {
 }
 
 #[test]
-fn macos_artifacts_are_not_selectable_in_production_before_f9_6() {
+fn macos_artifacts_are_selectable_in_production_per_architecture() {
     let (_, manifest) = verified_manifest();
     for channel in [Channel::MacDmgIntel, Channel::MacDmgArm64] {
-        assert_eq!(
-            select_in(&manifest.manifest().artifacts, channel).err(),
-            Some(SelectError::NativeMacosDisabled)
-        );
+        let selected = select_in(&manifest.manifest().artifacts, channel).unwrap();
+        assert!(selected.name.as_str().ends_with(".dmg"), "{channel:?}");
     }
 }
 

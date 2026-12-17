@@ -3,11 +3,13 @@
 //! F9.3: the old GitHub-API checker is gone. Checks, trust verification and the
 //! download are done by the verified core through `update_service`.
 
-/// Application update checks are not released yet. While false, the Settings
-/// update controls are hidden and no manual, startup or automatic check runs,
-/// whatever the saved settings say. Microsoft Store updates and installer
-/// upgrades do not depend on this switch.
-pub const APP_UPDATES_ENABLED: bool = false;
+/// Master switch of the application updater (enabled for v0.5.0). Which
+/// installation channels may actually install is decided per channel:
+/// macOS Direct Download (`NATIVE_MACOS_SELF_UPDATE`); the Windows adapters
+/// stay off until their own release QA; Microsoft Store (MSIX), Homebrew and
+/// unmanaged installs never self-replace. Microsoft Store updates and
+/// installer upgrades do not depend on this switch.
+pub const APP_UPDATES_ENABLED: bool = true;
 
 /// Scheduling policy moved to the platform-independent core (F9.2), with its tests.
 #[allow(unused_imports)]
