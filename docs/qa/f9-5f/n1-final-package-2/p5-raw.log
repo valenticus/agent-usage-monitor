@@ -1,0 +1,24 @@
+   using tray HWND 35718038 owned by AUMLab PID 29516
+      0,01s click Update
+      2,02s clicked (mouse)
+      2,11s application 29516: UI thread frozen (the process cannot exit)
+      2,21s journal phase: downloading
+      9,97s while held: helpers=0 phase=verified
+     10,38s journal phase: verified
+     11,08s journal phase: waitingforexit
+     11,23s the staged new application was REPLACED by other bytes while the application was held
+     14,70s application UI thread resumed
+     15,21s journal phase: installing
+     15,98s journal phase: rolledback
+     16,74s finished (rolledback)
+    ok   a staged file was substituted
+    ok   the marker is still 0.5.0 (got 0.5.0)
+    ok   the old application is untouched
+    ok   the substituted bytes were never installed
+    ok   every file of the folder is byte-identical to before
+    ok   the transaction ended as a confirmed failure (rolledback)
+    ok   files of the user were not touched
+[PASS] P5 Portable: a staged file substituted after prepare is never installed -  | phases: downloading>verified>waitingforexit>installing>rolledback
+
+==== RESULTS ====
+PASS       P5         Portable: a staged file substituted after prepare is never installed

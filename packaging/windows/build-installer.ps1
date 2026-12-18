@@ -98,6 +98,13 @@ if (-not $icon) { throw 'aum-app.ico not found in the release build output' }
 New-Item -ItemType Directory -Force $stage | Out-Null
 Copy-Item $appExe, $bridgeExe $stage
 Copy-Item (Join-Path $repo 'LICENSE'), (Join-Path $repo 'README.md') $stage
+Copy-Item (Join-Path $repo 'THIRD-PARTY-NOTICES.md') $stage
+# The Portable ZIP has a deliberately closed entry list and its existing
+# updater transaction replaces README.md. Keep the notices inside that managed
+# document for Portable while the installer also ships the standalone file.
+$readme = Join-Path $stage 'README.md'
+$notices = [IO.File]::ReadAllText((Join-Path $stage 'THIRD-PARTY-NOTICES.md'))
+[IO.File]::WriteAllText($readme, [IO.File]::ReadAllText($readme) + "`r`n`r`n---`r`n`r`n" + $notices, (New-Object Text.UTF8Encoding $false))
 Copy-Item $icon.FullName (Join-Path $stage 'aum.ico')
 
 # Guard: provider marks live only inside the EXE; no loose third-party
@@ -107,7 +114,10 @@ $forbidden = Get-ChildItem $stage -Recurse -File | Where-Object {
 }
 if ($forbidden) { throw "Provider artwork found in the staging folder: $($forbidden.Name -join ', ')" }
 
-Compress-Archive -Path (Join-Path $stage '*.exe'), (Join-Path $stage 'LICENSE'), (Join-Path $stage 'README.md') -DestinationPath $zip
+# F9.5b: deterministic ZIP with the aum-portable.json marker (replaces Compress-Archive),
+# then an independent strict check of the bytes it just wrote.
+& (Join-Path $PSScriptRoot 'New-PortableZip.ps1') -StageDirectory $stage -Version $version -OutputZip $zip
+& (Join-Path $PSScriptRoot 'tests\portable-package\Test-PortableZip.ps1') -Zip $zip -StageDirectory $stage -Version $version
 Write-Host "Portable ZIP: $zip"
 
 if (-not $Iscc) {

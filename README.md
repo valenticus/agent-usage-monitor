@@ -4,6 +4,8 @@
 
 # Agent Usage Monitor
 
+English · [Українська](README.uk.md) · [Polski](README.pl.md) · [Русский](README.ru.md)
+
 **Codex and Claude Code usage limits, always in sight.**
 
 A small Windows tray and macOS menu bar app that shows remaining quota, reset countdowns and low-limit alerts for your AI coding assistants.
@@ -46,6 +48,16 @@ AUM is built with **Rust** and **Slint**. It is an independent community project
 - **macOS menu bar:** a native status item with the same two-column quota icon, hover preview, full window and an Open / Refresh / Settings / Exit menu. Light and Dark follow the system (or can be pinned), and notifications start off on a fresh macOS profile.
 - **App updates:** Microsoft Store manages updates to the MSIX edition. For installer and portable editions, download newer releases from [GitHub Releases](https://github.com/valenticus/agent-usage-monitor/releases). The in-app GitHub release checker is **not available in v0.4.1**: its controls and all automatic application-update checks are disabled. This does not affect automatic refresh of Codex and Claude usage limits.
 - **Local-first:** settings and alert state stay in your user profile. AUM does not store provider credentials and does not change your agent settings.
+
+## Privacy
+
+In v0.4.1, application-update requests are disabled. Provider refresh is separate
+from application updates. See the [privacy note in English, Ukrainian, Polish and
+Russian](docs/privacy.md) for what a future, separately approved updater would
+send and what remains local. This branch's updater is not active in production;
+the [v0.5.0 release notes](docs/release-notes/v0.5.0.md) and
+[bootstrap/installation checklist](docs/release-bootstrap-v0.5.0.md) are drafts,
+not release announcements or instructions to install a CI artifact.
 
 ## Screenshots
 
@@ -107,6 +119,8 @@ A native macOS build (macOS 14 or later; Intel and Apple Silicon) shares the Rus
 ## Download and install
 
 Download from **[GitHub Releases](https://github.com/valenticus/agent-usage-monitor/releases/tag/v0.4.1)**; each release lists SHA-256 checksums in `SHA256SUMS.txt`. Windows users can also install from the **[Microsoft Store](https://apps.microsoft.com/detail/9N20DHG8SSS1)**, which is updated separately and may not yet offer the newest version.
+
+For the unreleased v0.5.0 work, see the [localized bootstrap and installation checklist](docs/release-bootstrap-v0.5.0.md). It is a draft release gate, not a way to install the updater build as a production release.
 
 | Platform | v0.4.1 download |
 | --- | --- |
@@ -206,7 +220,7 @@ packaging/macos/build-app.sh --arch "$(uname -m)" --output-dir rust/target/macos
 
 ## License
 
-Agent Usage Monitor is licensed under the [MIT License](LICENSE). Copyright © 2026 Valentyn Fetisov. You may use, modify, distribute, and sell copies under the license terms; copies or substantial portions must retain the copyright and permission notices. The software is provided “AS IS,” without warranty. Third-party dependencies, names, and marks may have separate terms.
+Agent Usage Monitor is licensed under the [MIT License](LICENSE). Copyright © 2026 Valentyn Fetisov. You may use, modify, distribute, and sell copies under the license terms; copies or substantial portions must retain the copyright and permission notices. The software is provided “AS IS,” without warranty. See the [third-party notices](THIRD-PARTY-NOTICES.md) for the applicable dependency notices. The published v0.4.1 packages predate these packaging updates; notice inclusion is being verified for the unreleased package builds.
 
 ## Links
 

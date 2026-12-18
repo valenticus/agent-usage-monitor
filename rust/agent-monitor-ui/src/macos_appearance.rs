@@ -569,13 +569,15 @@ define_class!(
     }
 );
 
+type NotificationRegistration = (
+    Retained<NSNotificationCenter>,
+    Retained<ProtocolObject<dyn NSObjectProtocol>>,
+);
+
 /// Keeps every observer alive; dropping it removes all of them.
 pub struct Observation {
     kvo: Option<(Retained<NSApplication>, Retained<AppearanceObserver>)>,
-    registrations: Vec<(
-        Retained<NSNotificationCenter>,
-        Retained<ProtocolObject<dyn NSObjectProtocol>>,
-    )>,
+    registrations: Vec<NotificationRegistration>,
 }
 
 const EFFECTIVE_APPEARANCE_KEY: &str = "effectiveAppearance";

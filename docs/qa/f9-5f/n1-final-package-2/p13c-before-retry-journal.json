@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "channel": "windows_portable",
+  "tx_id": "0fadac6be860f92215f769481a6f54b4",
+  "from_version": "0.5.0",
+  "to_version": "0.5.1",
+  "phase": "healthy",
+  "attempt": 1,
+  "started_unix": 1796844154,
+  "updated_unix": 1796844207,
+  "staged": "staged-windows_portable-0.5.1-0fadac6be860f92215f769481a6f54b4",
+  "backup": {
+    "location": "backup-windows_portable-0.5.0-0fadac6be860f92215f769481a6f54b4",
+    "complete": true
+  },
+  "failure": null
+}

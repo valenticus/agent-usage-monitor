@@ -1,6 +1,6 @@
 [package]
 name = "agent-usage-monitor-ui"
-version = "0.4.1"
+version = "0.5.0"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -16,9 +16,14 @@ tokio-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 chrono.workspace = true
 semver = "1"
+
+# Strict Portable ZIP reader (F9.5c): inflate only. Already in the lock file through the PNG stack;
+# no new crate and no feature that is not already enabled there.
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 
 # Encodes the notification identity PNG and decodes embedded provider marks.
 png = "0.18"
@@ -46,6 +51,9 @@ raw-window-handle.workspace = true
 # data folder (Windows.Storage.ApplicationData); RoInitialize for the threads
 # that call them (Win32_System_WinRT; Win32_System_Com for the STA test).
 windows = { version = "0.62.2", features = ["ApplicationModel", "Data_Xml_Dom", "Foundation", "Storage", "Storage_Search", "UI_Notifications", "Win32_System_Com", "Win32_System_WinRT"] }
+
+[features]
+macos-qa = ["agent-usage-monitor-core/macos-qa"]
 
 [build-dependencies]
 slint-build.workspace = true

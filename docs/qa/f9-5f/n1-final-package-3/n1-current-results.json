@@ -1,0 +1,6 @@
+{
+    "Id":  "N1",
+    "Title":  "full cycle: detect, one click, download, backup, exit, Setup window, relaunch, health, settings",
+    "Verdict":  "PASS",
+    "Detail":  " | phases: downloading\u003ewaitingforexit\u003einstalling\u003einstalled\u003ehealthy"
+}

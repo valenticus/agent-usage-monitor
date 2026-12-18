@@ -3,7 +3,7 @@
 ; Build with packaging\windows\build-installer.ps1, which compiles the release
 ; binaries, stages the static AUM icon and passes the version from Cargo.toml.
 ; Manual build (from this folder):
-;   ISCC.exe /DAppVersion=0.4.1 /DStageDir=..\..\rust\target\installer\stage AgentUsageMonitor.iss
+;   ISCC.exe /DAppVersion=0.5.0 /DStageDir=..\..\rust\target\installer\stage AgentUsageMonitor.iss
 ;
 ; Policy for this release:
 ; - Per-user install under %LOCALAPPDATA%\Programs; no administrator rights.
@@ -26,7 +26,7 @@
 #endif
 
 #ifndef AppVersion
-  #define AppVersion "0.4.1"
+  #define AppVersion "0.5.0"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\rust\target\installer\stage"
@@ -217,6 +217,7 @@ Source: "{#StageDir}\aum.ico"; Flags: dontcopy
 Source: "{#StageDir}\{#BridgeExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\THIRD-PARTY-NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 ; Branding for the uninstall window, which cannot read Setup's embedded files.
 ; Removed with the application.
 Source: "{#StageDir}\aum.ico"; DestDir: "{app}"; Flags: ignoreversion
@@ -632,7 +633,10 @@ begin
   WizardDefaultHeight := WizardForm.Height;
   WizardForm.Caption := '{#AppName} {#AppVersion}';
   WizardForm.BackButton.Visible := False;
-  WizardForm.NextButton.Visible := False;
+  { Silent runs (the updater) need Inno to click Next itself; the control stays
+    invisible to a person by having no size. Interactive runs are unchanged. }
+  WizardForm.NextButton.Visible := WizardSilent;
+  if WizardSilent then WizardForm.NextButton.SetBounds(0, 0, 0, 0);
   { The visually hidden label stays in place as the license viewer's
     accessible name; replace Inno's generic radio-button instruction. }
   WizardForm.LicenseLabel1.Caption := CustomMessage('LicenseViewerLabel');
@@ -690,7 +694,10 @@ begin
     exit;
 
   WizardForm.BackButton.Visible := False;
-  WizardForm.NextButton.Visible := False;
+  { Silent runs (the updater) need Inno to click Next itself; the control stays
+    invisible to a person by having no size. Interactive runs are unchanged. }
+  WizardForm.NextButton.Visible := WizardSilent;
+  if WizardSilent then WizardForm.NextButton.SetBounds(0, 0, 0, 0);
   WizardForm.CancelButton.Visible := True;
 
   if CurPageID = wpLicense then begin

@@ -160,6 +160,11 @@ build_one() {
         echo "Mounted DMG is missing its app, Applications shortcut or Finder layout: $dmg" >&2
         return 1
     }
+    cmp -s "$REPO_ROOT/THIRD-PARTY-NOTICES.md" \
+        "$mount/$APP_NAME/Contents/Resources/THIRD-PARTY-NOTICES.md" || {
+        echo "Mounted DMG is missing the exact third-party notices: $dmg" >&2
+        return 1
+    }
     [[ "$(/usr/bin/readlink "$mount/Applications")" == /Applications ]] || {
         echo "Applications shortcut has the wrong target: $dmg" >&2
         return 1

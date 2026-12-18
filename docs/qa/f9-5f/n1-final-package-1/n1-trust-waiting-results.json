@@ -1,0 +1,6 @@
+{
+    "Id":  "N1-trust-waiting",
+    "Title":  "N1: revoked release trust at WaitingForExit closes safely and survives two starts",
+    "Verdict":  "FAIL",
+    "Detail":  "authorization refusal closed the transaction as Failed (healthy); no installation file changed before the authorization refusal; the journal stays at the same terminal/unconfirmed phase (failed)"
+}

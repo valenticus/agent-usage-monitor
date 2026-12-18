@@ -1,0 +1,28 @@
+{
+  "root_cause": "Lab build passed relpub into RootPublicKeyHex; the test root anchor therefore equaled the release key instead of the root key.",
+  "wrong_embedded_anchor_key_id": "ea4ed7a64667c803",
+  "key_status_root_signature_key_id": "f237d25fc8d35f82",
+  "corrected_embedded_root_key_id": "f237d25fc8d35f82",
+  "release_key_id": "ea4ed7a64667c803",
+  "corrected_root_matches_key_status_signature": true,
+  "build_flags": {
+    "APP_UPDATES_ENABLED": true,
+    "WINDOWS_ADAPTER_READY": true,
+    "PORTABLE_ADAPTER_READY": true
+  },
+  "observed_channel": "Windows Portable (Updates UI distribution label: GitHub Portable)",
+  "installed_marker_version": "0.5.0",
+  "available_manifest_version": "0.5.1",
+  "manifest_distribution": "portable",
+  "staged_zip_present": true,
+  "staged_zip_sha256_matches_manifest": true,
+  "portable_and_exe_file_ids": {
+    "portable_root": "0000000000000000038100000000910d",
+    "application_exe": "0000000000000000055b000000009c36",
+    "claude_bridge": "00000000000000000175000000010c58"
+  },
+  "p2a_after_root_fix": "PASS: helper killed while journal showed WaitingForExit; restart rolled back to 0.5.0; transaction closed; app running; no helper remained.",
+  "failed_attempt_trust_error": "TrustError::UnknownSigner",
+  "failed_attempt_offer_result": "CheckError::Trust maps to Failure::Unverified; no Update offer",
+  "corrected_p2a_downloaded_package_verified": true
+}

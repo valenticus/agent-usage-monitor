@@ -1,0 +1,6 @@
+{
+    "Id":  "P13-onedrive",
+    "Title":  "Portable path: a folder inside OneDrive (files-on-demand client) (51 chars)",
+    "Verdict":  "FAIL",
+    "Detail":  "the hidden folder was cleaned up within 30 seconds | phases: downloading\u003everified\u003ewaitingforexit\u003einstalling\u003einstalled\u003ehealthy | 57s"
+}

@@ -1,0 +1,46 @@
+name: Homebrew Cask validation
+
+on:
+  pull_request:
+    paths:
+      - "packaging/homebrew/**"
+      - ".github/workflows/homebrew-cask-macos.yml"
+  push:
+    branches:
+      - "feat/**"
+      - "feature/**"
+    paths:
+      - "packaging/homebrew/**"
+      - ".github/workflows/homebrew-cask-macos.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-cask:
+    name: homebrew-cask-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: intel
+            runner: macos-15-intel
+          - arch: arm64
+            runner: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Assert native architecture
+        run: |
+          case "${{ matrix.arch }}:$(uname -m)" in
+            intel:x86_64|arm64:arm64) ;;
+            *) echo "Unexpected native architecture: $(uname -m)" >&2; exit 1 ;;
+          esac
+
+      - name: Validate and exercise candidate Cask in isolated Homebrew state
+        env:
+          HOMEBREW_GITHUB_API_TOKEN: ${{ github.token }}
+        run: bash packaging/homebrew/test-cask.sh

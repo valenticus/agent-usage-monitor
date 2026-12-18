@@ -20,11 +20,14 @@ use crate::tray::IconRect;
 
 const SHOW_DURATION: Duration = Duration::from_millis(180);
 const HIDE_DURATION: Duration = Duration::from_millis(150);
+#[cfg(not(target_os = "macos"))]
 const LEAVE_DELAY: Duration = Duration::from_secs(2);
 const REFRESH_HOLD: Duration = Duration::from_secs(5);
 /// How long the cursor must rest on the tray icon (Windows default hover time).
+#[cfg(any(not(target_os = "macos"), test))]
 const HOVER_DELAY: Duration = Duration::from_millis(400);
 /// Safety net: a temporary preview never waits longer than this for a refresh.
+#[cfg(not(target_os = "macos"))]
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(60);
 const FRAME: Duration = Duration::from_millis(15);
 /// Vertical slide distance of the show/hide animation, logical pixels.
@@ -100,6 +103,7 @@ pub struct Flyout {
     /// events never shorten it.
     hold_until: Cell<Option<Instant>>,
     /// First pointer movement over the tray icon while a preview is eligible.
+    #[cfg(not(target_os = "macos"))]
     hover_since: Cell<Option<Instant>>,
     /// Set while a context-menu refresh is running; the preview stays visible.
     refresh_started: Cell<Option<Instant>>,
@@ -109,6 +113,7 @@ pub struct Flyout {
     /// Target on-screen rectangle of the current presentation.
     target: Cell<Option<Rect>>,
     /// DWM corner preference key (hwnd, width, height) last applied.
+    #[cfg(windows)]
     corner_key: Cell<Option<(isize, i32, i32)>>,
     hiding: Cell<bool>,
     generation: Cell<u64>,
@@ -199,12 +204,14 @@ enum HoverAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(any(not(target_os = "macos"), test))]
 enum HoverTimerAction {
     Cancel,
     Wait,
     Dispatch,
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn next_hover_since(
     pending_since: Option<Instant>,
     candidate: bool,
@@ -213,6 +220,7 @@ fn next_hover_since(
     candidate.then_some(pending_since.unwrap_or(now))
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn pointer_hover_candidate(mode: Mode, full_window_is_foreground: bool) -> bool {
     match mode {
         Mode::Hidden => !full_window_is_foreground,
@@ -221,6 +229,7 @@ fn pointer_hover_candidate(mode: Mode, full_window_is_foreground: bool) -> bool 
     }
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn hover_timer_action(
     mode: Mode,
     full_window_is_foreground: bool,
@@ -270,11 +279,13 @@ impl Flyout {
             mode: Cell::new(Mode::Hidden),
             hide_deadline: Cell::new(None),
             hold_until: Cell::new(None),
+            #[cfg(not(target_os = "macos"))]
             hover_since: Cell::new(None),
             refresh_started: Cell::new(None),
             #[cfg(not(target_os = "macos"))]
             pinned_position: Cell::new(None),
             target: Cell::new(None),
+            #[cfg(windows)]
             corner_key: Cell::new(None),
             hiding: Cell::new(false),
             generation: Cell::new(0),
@@ -403,6 +414,7 @@ impl Flyout {
     }
 
     /// Read-only foreground check for deciding whether preview is redundant.
+    #[cfg(not(target_os = "macos"))]
     fn main_window_is_foreground(&self) -> bool {
         let Some(window) = self.main_window.as_ref().and_then(slint::Weak::upgrade) else {
             return false;
@@ -435,6 +447,7 @@ impl Flyout {
 
     /// Pointer movement over the tray icon. The preview opens once the cursor
     /// has rested there for `HOVER_DELAY` (checked in `tick`).
+    #[cfg(not(target_os = "macos"))]
     pub fn pointer_over_icon(&self) {
         if self.role != WindowRole::Preview {
             return;
@@ -576,6 +589,7 @@ impl Flyout {
 
     /// Called every 50 ms on the UI thread: keeps the native rounded shape in
     /// sync and drives the temporary preview's hide deadlines.
+    #[cfg(not(target_os = "macos"))]
     pub fn tick(self: &Rc<Self>) {
         let Some(window) = self.window.upgrade() else {
             return;
@@ -893,6 +907,7 @@ impl Flyout {
             });
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn cursor_inside(&self) -> bool {
         let Some((x, y)) = cursor_position() else {
             return true;
@@ -903,6 +918,7 @@ impl Flyout {
         self.cursor_over_window()
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn cursor_over_icon(&self) -> bool {
         let Some((x, y)) = cursor_position() else {
             return false;
@@ -910,6 +926,7 @@ impl Flyout {
         (self.icon_rect)().is_some_and(|rect| rect.contains(x, y, 2))
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn cursor_over_window(&self) -> bool {
         let Some((x, y)) = cursor_position() else {
             return false;
@@ -1266,11 +1283,6 @@ pub(crate) fn work_area_at(x: i32, y: i32) -> Option<WorkArea> {
     }
 }
 
-#[cfg(not(windows))]
-pub(crate) fn work_area_at(_x: i32, _y: i32) -> Option<WorkArea> {
-    None
-}
-
 /// Restores a remembered pinned position unchanged while its center remains on
 /// a monitor. If that monitor disappeared, the caller falls back to the tray.
 #[cfg(not(target_os = "macos"))]
@@ -1322,11 +1334,6 @@ fn cursor_position() -> Option<(i32, i32)> {
     use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
     let mut point = POINT { x: 0, y: 0 };
     (unsafe { GetCursorPos(&mut point) } != 0).then_some((point.x, point.y))
-}
-
-#[cfg(not(windows))]
-fn cursor_position() -> Option<(i32, i32)> {
-    None
 }
 
 /// Windows "Animation effects" (reduced motion when off).

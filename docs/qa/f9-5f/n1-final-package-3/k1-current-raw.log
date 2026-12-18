@@ -1,0 +1,34 @@
+   using tray HWND 14943826 owned by AUMLab PID 33340
+      0,00s click Update
+      0,89s clicked (mouse)
+      0,90s journal phase: downloading
+      1,80s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 8% (0.7 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      3,40s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 24% (2.1 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      4,93s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 41% (3.4 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      6,52s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 57% (4.8 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      8,10s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 73% (6.1 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      9,61s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 89% (7.5 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+     10,93s UI: Updates | Distribution: GitHub Installer | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+     11,31s journal phase: waitingforexit
+     11,86s journal phase: installing
+     12,53s Inno Setup window visible
+     13,12s Setup reached the file installation stage (log); process tree frozen and killed
+     13,72s journal phase: rollingback
+     14,38s journal phase: rolledback
+     14,80s finished (rolledback)
+   state: Updates | Distribution: GitHub Installer | Cancel | Downloading 8% (0.7 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Installer | Cancel | Downloading 24% (2.1 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Installer | Cancel | Downloading 41% (3.4 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Installer | Cancel | Downloading 57% (4.8 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Installer | Cancel | Downloading 73% (6.1 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Installer | Cancel | Downloading 89% (7.5 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Installer | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+    ok   Setup was interrupted at the file installation stage (synchronised on the real stage, not on a delay)
+    ok   DisplayVersion is back at 0.5.0 (got 0.5.0)
+    ok   the executable is byte-identical to the old one
+    ok   the whole install folder is byte-identical to before
+    ok   the old version was started again after the rollback
+[PASS] K1 Setup interrupted (process tree killed): rolled back to the old version -  | phases: downloading>waitingforexit>installing>rollingback>rolledback | 21s
+
+==== RESULTS ====
+PASS       K1         Setup interrupted (process tree killed): rolled back to the old version

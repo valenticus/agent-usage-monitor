@@ -144,7 +144,7 @@ fn claude_command(resolved: Option<std::path::PathBuf>) -> Result<Command, Strin
         }
         let mut command = Command::new(executable);
         command.args(CLAUDE_ARGUMENTS);
-        return Ok(command);
+        Ok(command)
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
@@ -192,6 +192,7 @@ fn claude_command(resolved: Option<std::path::PathBuf>) -> Result<Command, Strin
 /// `& | < > ^ ( )` in it are literal. `%` is still expanded inside quotes and
 /// `"` cannot be quoted, so paths containing them (or control characters) are
 /// refused.
+#[cfg(windows)]
 fn cmd_shim_command_line(path: &std::path::Path) -> Result<String, String> {
     let text = path
         .to_str()
@@ -330,20 +331,8 @@ async fn run_command(
         parse_started.elapsed().as_millis()
     );
     if !CLAUDE_RESET_DIAGNOSTIC_WRITTEN.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        let reset_text_present = |prefix: &str| {
-            stdout.lines().any(|line| {
-                line.trim()
-                    .strip_prefix(prefix)
-                    .and_then(|rest| rest.split_once("% used"))
-                    .is_some_and(|(_, reset)| {
-                        reset
-                            .trim()
-                            .trim_start_matches('·')
-                            .trim()
-                            .starts_with("resets ")
-                    })
-            })
-        };
+        let reset_text_present =
+            |label: &str| agent_usage_monitor_core::claude_cli_usage_has_reset_text(&stdout, label);
         eprintln!(
             "CLAUDE_RESET: /usage 5-hour source_text={} parsed={} weekly source_text={} parsed={}",
             reset_text_present("Current session:"),
@@ -418,7 +407,6 @@ pub async fn run(
             },
         )
         .await;
-        return;
     }
     #[cfg(not(target_os = "macos"))]
     {

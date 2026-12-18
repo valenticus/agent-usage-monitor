@@ -1,0 +1,12 @@
+{
+  "OneDriveTarget": "C:\\Users\\fetis\\OneDrive\\AUMLab-QA-temp\\AUM Portable",
+  "observedAfterHealthyAnd30SecondCleanupWait": true,
+  "transactionId": "0fadac6be860f92215f769481a6f54b4",
+  "leftovers": [
+    { "path": "old/agent-usage-monitor-claude-bridge.exe", "length": 378880, "sha256": "c8477d8fc18030702afe5826f2101141fdc20572b153413c9b38b96f3e2508b6" },
+    { "path": "old/agent-usage-monitor.exe", "length": 16836096, "sha256": "a31882c99a49667a185aa6240242d5cb75d0300d71b1328ce492188c26c6800b" },
+    { "path": "old/aum-portable.json", "length": 336, "sha256": "4f444d5a1eddccd551305e5feaeefa7b7ddde6e115499efe7c9c56e5ada93887" }
+  ],
+  "newDirectoryEmpty": true,
+  "qaRootCleanupAfterCapture": "P13c finally removed the temporary AUMLab-QA-temp root after this inventory was printed."
+}

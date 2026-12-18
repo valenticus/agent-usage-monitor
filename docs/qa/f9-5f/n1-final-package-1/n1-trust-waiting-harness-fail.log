@@ -1,0 +1,8 @@
+   using tray HWND 5639108 owned by AUMLab PID 19792
+cannot inject trust revocation: staged package is missing
+At C:\project\agent-usage-monitor\packaging\windows\tests\native-qa\ScenariosPortable.ps1:535 char:28
++ ... tagedZip) { throw 'cannot inject trust revocation: staged package is  ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : OperationStopped: (cannot inject t...kage is missing:String) [], RuntimeException
+    + FullyQualifiedErrorId : cannot inject trust revocation: staged package is missing
+ 

@@ -1,0 +1,40 @@
+   using tray HWND 20645360 owned by AUMLab PID 24132
+      0,01s click Update
+      2,03s clicked (mouse)
+      2,15s journal phase: downloading
+      4,39s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 29% (2.0 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      7,31s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 65% (4.5 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+     10,21s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+     11,04s journal phase: waitingforexit
+     12,63s journal phase: installed
+     19,48s journal phase: healthy
+     20,09s finished (healthy/closed)
+   state: Updates | Distribution: GitHub Portable | Cancel | Downloading 29% (2.0 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Portable | Cancel | Downloading 65% (4.5 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   available: Updates | Distribution: GitHub Portable | Update | Open release | A new version is available: v0.5.0 → v0.5.1 | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+    ok   the new version is detected from the signed documents
+    ok   the Updates tab names the Portable distribution (Updates | Distribution: GitHub Portable | Update | Open release | A new version is available: v0.5.0 → v0.5.1 | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.)
+    ok   real download progress was shown
+    ok   no Setup window (nothing is installed by an installer)
+    ok   no UAC/consent prompt
+    ok   the journal went through the phases (downloading>waitingforexit>installed>healthy)
+    ok   the marker says 0.5.1 (got 0.5.1)
+    ok   after the update : the marker says 0.5.1 (got 0.5.1)
+    ok   after the update : agent-usage-monitor.exe matches the marker (size and SHA-256)
+    ok   after the update : agent-usage-monitor-claude-bridge.exe matches the marker (size and SHA-256)
+    ok   after the update : agent-usage-monitor.exe is the 0.5.1 file
+    ok   after the update : agent-usage-monitor-claude-bridge.exe is the 0.5.1 file
+    ok   after the update : LICENSE is the 0.5.1 file
+    ok   after the update : README.md is the 0.5.1 file
+    ok   the new version was started automatically (old process gone, one process)
+   command line of the restarted application: "\\?\C:\aumlab\portable\AUM Portable\agent-usage-monitor.exe" --enable-claude-bridge
+    ok   only the explicit --enable-claude-bridge was carried to the restarted application
+    ok   the user settings survived
+    ok   files of the user in the folder were not touched
+    ok   the hidden _aum-update folder was cleaned up
+    ok   the target sidecar was removed
+[PASS] P1 Portable: full cycle (check, download, authorization, unpack, swap, restart, health, cleanup) and an explicit bridge flag -  | phases: downloading>waitingforexit>installed>healthy | 23s
+
+==== RESULTS ====
+PASS       P1         Portable: full cycle (check, download, authorization, unpack, swap, restart, health, cleanup) and an explicit bridge flag

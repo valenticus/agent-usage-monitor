@@ -1,0 +1,40 @@
+   using tray HWND 15532742 owned by AUMLab PID 1248
+      0,00s click Update
+      0,94s clicked (mouse)
+      0,95s journal phase: downloading
+      2,00s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 12% (0.9 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      3,70s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 34% (2.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      5,22s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 53% (3.6 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      6,76s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 73% (5.0 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      8,45s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 95% (6.5 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      9,13s journal phase: verified
+     10,04s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+     25,76s journal phase: waitingforexit
+     28,28s journal phase: installing
+     44,55s journal phase: installed
+     53,24s journal phase: healthy
+     53,72s finished (healthy/closed)
+   state: Updates | Distribution: GitHub Portable | Cancel | Downloading 12% (0.9 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Portable | Cancel | Downloading 34% (2.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Portable | Cancel | Downloading 53% (3.6 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Portable | Cancel | Downloading 73% (5.0 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Portable | Cancel | Downloading 95% (6.5 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   canonical path diagnostics: {"Rooted":true,"Expected":"C:\\aumlab\\portable\\segment-number-01-of-a-long-path\\segment-number-02-of-a-long-path\\segment-number-03-of-a-long-path\\segment-number-04-of-a-long-path\\segment-number-05-of-a-long-path\\segment-number-06-of-a-long-path\\AUM","TargetKey":"C:\\AUMLAB\\PORTABLE\\SEGMENT-NUMBER-01-OF-A-LONG-PATH\\SEGMENT-NUMBER-02-OF-A-LONG-PATH\\SEGMENT-NUMBER-03-OF-A-LONG-PATH\\SEGMENT-NUMBER-04-OF-A-LONG-PATH\\SEGMENT-NUMBER-05-OF-A-LONG-PATH\\SEGMENT-NUMBER-06-OF-A-LONG-PATH\\AUM","ExpectedKey":"C:\\AUMLAB\\PORTABLE\\SEGMENT-NUMBER-01-OF-A-LONG-PATH\\SEGMENT-NUMBER-02-OF-A-LONG-PATH\\SEGMENT-NUMBER-03-OF-A-LONG-PATH\\SEGMENT-NUMBER-04-OF-A-LONG-PATH\\SEGMENT-NUMBER-05-OF-A-LONG-PATH\\SEGMENT-NUMBER-06-OF-A-LONG-PATH\\AUM"}
+    ok   the sidecar target is the canonicalized existing folder (\\?\C:\aumlab\portable\segment-number-01-of-a-long-path\segment-number-02-of-a-long-path\segment-number-03-of-a-long-path\segment-number-04-of-a-long-path\segment-number-05-of-a-long-path\segment-number-06-of-a-long-path\AUM)
+    ok   the executable path stays below MAX_PATH while transaction files exceed it (exe=244, transaction=293)
+    ok   the update is offered (Updates | Distribution: GitHub Portable | Update | Open release | A new version is available: v0.5.0 → v0.5.1 | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.)
+    ok   completed: the marker says 0.5.1 (got 0.5.1)
+    ok   long path (exe path under 260, files inside the update folder beyond it) : the marker says 0.5.1 (got 0.5.1)
+    ok   long path (exe path under 260, files inside the update folder beyond it) : agent-usage-monitor.exe matches the marker (size and SHA-256)
+    ok   long path (exe path under 260, files inside the update folder beyond it) : agent-usage-monitor-claude-bridge.exe matches the marker (size and SHA-256)
+    ok   long path (exe path under 260, files inside the update folder beyond it) : agent-usage-monitor.exe is the 0.5.1 file
+    ok   long path (exe path under 260, files inside the update folder beyond it) : agent-usage-monitor-claude-bridge.exe is the 0.5.1 file
+    ok   long path (exe path under 260, files inside the update folder beyond it) : LICENSE is the 0.5.1 file
+    ok   long path (exe path under 260, files inside the update folder beyond it) : README.md is the 0.5.1 file
+    ok   files of the user were not touched
+    ok   the hidden folder was cleaned up
+[PASS] P13-long Portable path: long path (exe path under 260, files inside the update folder beyond it) (220 chars) -  | phases: downloading>verified>waitingforexit>installing>installed>healthy | 57s
+
+==== RESULTS ====
+PASS       P13-long   Portable path: long path (exe path under 260, files inside the update folder beyond it) (220 chars)

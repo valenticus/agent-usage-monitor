@@ -1,0 +1,39 @@
+   using tray HWND 2490904 owned by AUMLab PID 14344
+      0,00s click Update
+      0,73s clicked (mouse)
+      0,75s journal phase: downloading
+      2,03s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 15% (1.1 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      3,84s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 39% (2.7 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      5,65s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 62% (4.2 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      7,44s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 85% (5.8 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      9,34s UI: Updates | Distribution: GitHub Portable | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+     10,00s journal phase: installing
+     10,88s journal phase: installed
+     11,61s new version 18104 killed before its health report
+     12,01s journal phase: rolledback
+     12,48s finished (rolledback)
+   state: Updates | Distribution: GitHub Portable | Cancel | Downloading 15% (1.1 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Portable | Cancel | Downloading 39% (2.7 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Portable | Cancel | Downloading 62% (4.2 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Portable | Cancel | Downloading 85% (5.8 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Portable | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+    ok   after the health failure : the marker is back at 0.5.0 (got 0.5.0)
+    ok   after the health failure : the application is byte-identical to the old one
+    ok   after the health failure : every file of the folder is byte-identical to before
+    ok   after the health failure : the marker says 0.5.0 (got 0.5.0)
+    ok   after the health failure : agent-usage-monitor.exe matches the marker (size and SHA-256)
+    ok   after the health failure : agent-usage-monitor-claude-bridge.exe matches the marker (size and SHA-256)
+    ok   after the health failure : agent-usage-monitor.exe is the 0.5.0 file
+    ok   after the health failure : agent-usage-monitor-claude-bridge.exe is the 0.5.0 file
+    ok   after the health failure : LICENSE is the 0.5.0 file
+    ok   after the health failure : README.md is the 0.5.0 file
+    ok   the old version runs again
+    ok   files of the user were not touched
+    ok   nothing is left in the folder
+   using tray HWND 13698642 owned by AUMLab PID 32312
+   Updates tab after the rollback: Updates | Distribution: GitHub Portable | Try again | Open release | The update could not be installed. The previous version was restored and is unchanged. | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+    ok   the Updates tab reports the reverted update (Updates | Distribution: GitHub Portable | Try again | Open release | The update could not be installed. The previous version was restored and is unchanged. | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.)
+[PASS] P3 Portable: the new version never reports health: rolled back (pair and marker of the old version) -  | phases: downloading>installing>installed>rolledback
+
+==== RESULTS ====
+PASS       P3         Portable: the new version never reports health: rolled back (pair and marker of the old version)

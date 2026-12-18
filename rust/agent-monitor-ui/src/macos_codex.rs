@@ -289,20 +289,11 @@ fn run_bounded_command(
     })
 }
 
+#[derive(Default)]
 struct CacheState {
     executable: Option<DiscoveredExecutable>,
     failure: Option<DiscoveryError>,
     retry_at: Option<Instant>,
-}
-
-impl Default for CacheState {
-    fn default() -> Self {
-        Self {
-            executable: None,
-            failure: None,
-            retry_at: None,
-        }
-    }
 }
 
 #[derive(Default)]

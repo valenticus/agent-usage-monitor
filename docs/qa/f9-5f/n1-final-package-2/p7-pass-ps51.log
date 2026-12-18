@@ -1,0 +1,27 @@
+   using tray HWND 6426080 owned by AUMLab PID 18548
+      0,00s click Update
+      0,89s clicked (mouse)
+      0,94s journal phase: downloading
+      1,83s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 10% (0.7 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      3,40s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 31% (2.1 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      4,92s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 50% (3.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      6,41s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 69% (4.8 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      8,16s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 91% (6.2 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      8,85s journal phase: failed
+      9,30s finished (failed)
+   state: Updates | Distribution: GitHub Portable | Cancel | Downloading 10% (0.7 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Portable | Cancel | Downloading 31% (2.1 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Portable | Cancel | Downloading 50% (3.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Portable | Cancel | Downloading 69% (4.8 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Portable | Cancel | Downloading 91% (6.2 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+    ok   the update was refused (failed)
+    ok   the update is reported as Unconfirmed (Updates | Distribution: GitHub Portable | Try again | Open release | The installation did not finish. The installed version could not be confirmed: restart the app and check the version in this section. | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.)
+    ok   the old version is untouched
+    ok   foreign leftovers retain their original SHA-256; none was deleted, restored or overwritten
+    ok   the application starts after foreign leftovers are reported
+    ok   foreign leftovers retain the same SHA-256 after restart
+    ok   and the live files are still the old ones
+[PASS] P7 Portable DP-6: foreign leftovers without a journal are not deleted, restored or overwritten -  | phases: downloading>failed
+
+==== RESULTS ====
+PASS       P7         Portable DP-6: foreign leftovers without a journal are not deleted, restored or overwritten

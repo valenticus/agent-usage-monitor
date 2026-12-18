@@ -8,14 +8,17 @@ OUTPUT_DIR="$REPO_ROOT/rust/target/macos"
 MACOS_MIN_VERSION="14.0"
 SIGNING_IDENTITY="${AUM_SIGNING_IDENTITY:--}"
 QA_NOTIFICATIONS=0
+MACOS_UPDATE_QA=0
 OUTPUT_EXPLICIT=0
 ARCH="${AUM_ARCH:-$(uname -m)}"
 EXPECTED_ARCHS="${AUM_EXPECTED_ARCHS:-}"
+QA_VERSION=""
 EXPECTED_TEAM_ID="K9XMA8AGM9"
 
 usage() {
     cat <<'EOF'
 Usage: packaging/macos/build-app.sh [--arch x86_64|arm64] [--qa-notifications]
+       [--macos-update-qa --qa-version VERSION]
        [--output-dir DIR]
        [--sign-identity IDENTITY] [--expected-archs ARCHES]
 
@@ -46,6 +49,15 @@ while (($#)); do
             QA_NOTIFICATIONS=1
             shift
             ;;
+        --macos-update-qa)
+            MACOS_UPDATE_QA=1
+            shift
+            ;;
+        --qa-version)
+            [[ $# -ge 2 ]] || { usage >&2; exit 2; }
+            QA_VERSION="$2"
+            shift 2
+            ;;
         --sign-identity)
             [[ $# -ge 2 ]] || { usage >&2; exit 2; }
             SIGNING_IDENTITY="$2"
@@ -66,6 +78,24 @@ while (($#)); do
             ;;
     esac
 done
+
+if ((MACOS_UPDATE_QA)); then
+    [[ "$OUTPUT_EXPLICIT" == 1 && -n "$QA_VERSION" && -s "${AUM_MACOS_QA_CA_FILE:-}" ]] || {
+        echo "macOS updater QA requires --output-dir, --qa-version and AUM_MACOS_QA_CA_FILE." >&2
+        exit 2
+    }
+    ((QA_NOTIFICATIONS == 0)) || { echo "Updater QA and notification QA are separate build modes." >&2; exit 2; }
+    [[ "$OUTPUT_DIR" != "$REPO_ROOT/rust/target/macos" && "$OUTPUT_DIR" != "$REPO_ROOT/rust/target/macos-arm64" ]] || {
+        echo "macOS updater QA output must be isolated from release bundle directories." >&2
+        exit 2
+    }
+    [[ "$QA_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]] || {
+        echo "QA version is not a valid bundle version: $QA_VERSION" >&2
+        exit 2
+    }
+    export AUM_MACOS_QA_VERSION="$QA_VERSION"
+    export AUM_MACOS_QA_CA_FILE
+fi
 
 if ((QA_NOTIFICATIONS && !OUTPUT_EXPLICIT)); then
     OUTPUT_DIR="$REPO_ROOT/rust/target/macos-qa-bundle"
@@ -104,6 +134,7 @@ fi
 
 VERSION="$(cargo metadata --manifest-path "$MANIFEST" --no-deps --format-version 1 --offline \
     | /usr/bin/python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "agent-usage-monitor-ui"))')"
+if ((MACOS_UPDATE_QA)); then VERSION="$QA_VERSION"; fi
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]] || {
     echo "Cargo package version is not a safe bundle version: $VERSION" >&2
     exit 1
@@ -116,7 +147,13 @@ if ((QA_NOTIFICATIONS)); then
         -C "link-arg=-mmacosx-version-min=$MACOS_MIN_VERSION"
     BUILD_DIR="$REPO_ROOT/rust/target/$TARGET/debug"
 else
-    cargo build --manifest-path "$MANIFEST" --workspace --release --target "$TARGET" --locked --offline
+    if ((MACOS_UPDATE_QA)); then
+        cargo build --manifest-path "$MANIFEST" -p agent-usage-monitor-ui \
+            --release --target "$TARGET" --features macos-qa --locked --offline
+    else
+        cargo build --manifest-path "$MANIFEST" --workspace --release --target "$TARGET" \
+            --locked --offline
+    fi
     cargo rustc --manifest-path "$MANIFEST" -p agent-usage-monitor-core \
         --bin agent-usage-monitor-claude-bridge --release --target "$TARGET" --locked --offline -- \
         -C "link-arg=-mmacosx-version-min=$MACOS_MIN_VERSION"
@@ -145,6 +182,8 @@ cp "$BUILD_DIR/agent-usage-monitor" \
     "$STAGING/App.app/Contents/MacOS/agent-usage-monitor"
 cp "$BUILD_DIR/agent-usage-monitor-claude-bridge" \
     "$STAGING/App.app/Contents/Helpers/agent-usage-monitor-claude-bridge"
+cp "$REPO_ROOT/THIRD-PARTY-NOTICES.md" \
+    "$STAGING/App.app/Contents/Resources/THIRD-PARTY-NOTICES.md"
 chmod 755 "$STAGING/App.app/Contents/MacOS/agent-usage-monitor" \
     "$STAGING/App.app/Contents/Helpers/agent-usage-monitor-claude-bridge"
 

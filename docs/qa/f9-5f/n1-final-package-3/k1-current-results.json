@@ -1,0 +1,6 @@
+{
+    "Id":  "K1",
+    "Title":  "Setup interrupted (process tree killed): rolled back to the old version",
+    "Verdict":  "PASS",
+    "Detail":  " | phases: downloading\u003ewaitingforexit\u003einstalling\u003erollingback\u003erolledback | 21s"
+}

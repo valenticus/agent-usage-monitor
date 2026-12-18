@@ -1,0 +1,6 @@
+{
+    "Id":  "P1",
+    "Title":  "Portable: full cycle (check, download, authorization, unpack, swap, restart, health, cleanup) and an explicit bridge flag",
+    "Verdict":  "PASS",
+    "Detail":  " | phases: downloading\u003ewaitingforexit\u003einstalled\u003ehealthy | 23s"
+}

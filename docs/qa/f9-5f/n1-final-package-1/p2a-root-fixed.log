@@ -1,0 +1,48 @@
+   using tray HWND 13239890 owned by AUMLab PID 38204
+      0,00s click Update
+      0,75s clicked (mouse)
+      0,79s journal phase: downloading
+      1,70s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 11% (0.8 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      3,31s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 32% (2.2 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      4,91s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 52% (3.6 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      6,58s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 73% (5.0 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      8,16s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 93% (6.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      8,88s journal phase: verified
+      9,79s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+     14,19s journal phase: waitingforexit
+     14,50s helper 16076 killed at phase waitingforexit
+     15,16s journal phase: installing
+   state: Updates | Distribution: GitHub Portable | Cancel | Downloading 11% (0.8 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Portable | Cancel | Downloading 32% (2.2 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Portable | Cancel | Downloading 52% (3.6 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Portable | Cancel | Downloading 73% (5.0 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Portable | Cancel | Downloading 93% (6.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   after the crash: phase=installing marker=0.5.0 apps=0 helpers=0
+   waiting out the 20 s helper-start grace
+   application started again
+   +  0s phase=installing marker=0.5.0 apps=1 helpers=0
+   +  1s phase=installing marker=0.5.0 apps=0 helpers=0
+   after the restart: phase=rolledback marker=0.5.0
+    ok   the marker is of one definite version (0.5.0)
+    ok   recovered (waitingforexit) : the marker is back at 0.5.0 (got 0.5.0)
+    ok   recovered (waitingforexit) : the application is byte-identical to the old one
+    ok   recovered (waitingforexit) : every file of the folder is byte-identical to before
+    ok   recovered (waitingforexit) : the marker says 0.5.0 (got 0.5.0)
+    ok   recovered (waitingforexit) : agent-usage-monitor.exe matches the marker (size and SHA-256)
+    ok   recovered (waitingforexit) : agent-usage-monitor-claude-bridge.exe matches the marker (size and SHA-256)
+    ok   recovered (waitingforexit) : agent-usage-monitor.exe is the 0.5.0 file
+    ok   recovered (waitingforexit) : agent-usage-monitor-claude-bridge.exe is the 0.5.0 file
+    ok   recovered (waitingforexit) : LICENSE is the 0.5.0 file
+    ok   recovered (waitingforexit) : README.md is the 0.5.0 file
+    ok   the transaction is closed (phase rolledback)
+    ok   an application is running at the end
+    ok   no helper is left running
+    ok   files of the user were not touched
+    ok   the user settings survived
+    ok   the hidden folder is gone after the next start
+    ok   the sidecar is gone
+[PASS] P2-waitingforexit Portable: helper killed at phase 'waitingforexit', then start-up recovery -  | before restart: installing | final marker 0.5.0 | phase rolledback
+
+==== RESULTS ====
+PASS       P2-waitingforexit Portable: helper killed at phase 'waitingforexit', then start-up recovery

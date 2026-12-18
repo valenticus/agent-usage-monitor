@@ -1,0 +1,8 @@
+   using tray HWND 3016750 owned by AUMLab PID 15120
+Settings did not open
+At C:\project\agent-usage-monitor\packaging\windows\tests\native-qa\Run-NativeQa.ps1:122 char:22
++     if (-not $win) { throw 'Settings did not open' }
++                      ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : OperationStopped: (Settings did not open:String) [], RuntimeException
+    + FullyQualifiedErrorId : Settings did not open
+ 

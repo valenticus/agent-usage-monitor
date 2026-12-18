@@ -1,0 +1,45 @@
+    fn fetch(&self, url: &UpdateUrl, timeouts: &Timeouts) -> Result<Response, TransportError> {
+        // QA LAB ONLY (patched into the disposable copy): serve the signed lab
+        // documents and packages from a local folder, keyed by the file name of
+        // the request. Every verification above this layer is unchanged.
+        if let Some(dir) = std::env::var_os("AUM_LAB_DIR") {
+            if timeouts.cancel.is_cancelled() {
+                return Err(TransportError::Cancelled);
+            }
+            let name = url.as_str().rsplit('/').next().unwrap_or("");
+            let path = std::path::Path::new(&dir).join(name);
+            return match std::fs::File::open(&path) {
+                Ok(file) => {
+                    let length = file.metadata().ok().map(|m| m.len());
+                    // AUM_LAB_KBPS slows the local feed down so that every state of
+                    // a real download is visible to the QA harness.
+                    let kbps: u64 = std::env::var("AUM_LAB_KBPS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+                    let body: Box<dyn Read + Send> = if kbps > 0 {
+                        struct Slow(std::fs::File, u64);
+                        impl Read for Slow {
+                            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                                let cap = buf.len().min(65_536);
+                                let n = self.0.read(&mut buf[..cap])?;
+                                std::thread::sleep(std::time::Duration::from_micros(n as u64 * 1_000_000 / (self.1 * 1024)));
+                                Ok(n)
+                            }
+                        }
+                        Box::new(Slow(file, kbps))
+                    } else {
+                        Box::new(file)
+                    };
+                    Ok(Response {
+                        status: 200,
+                        location: None,
+                        content_length: length,
+                        body,
+                    })
+                }
+                Err(_) => Ok(Response {
+                    status: 404,
+                    location: None,
+                    content_length: Some(0),
+                    body: Box::new(std::io::empty()),
+                }),
+            };
+        }

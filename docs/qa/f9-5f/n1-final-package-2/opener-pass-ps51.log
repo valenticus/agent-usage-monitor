@@ -1,0 +1,4 @@
+
+==== RESULTS ====
+   using tray HWND 4918806 owned by AUMLab PID 21596
+PASS PS=5.1.26100.10068 PID=21596 TITLE=AgentUsageMonitor — Settings CONTENT=Updates | Distribution: GitHub Portable | Check for updates | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.

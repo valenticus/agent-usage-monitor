@@ -10,6 +10,8 @@ pub enum TrayEvent {
     /// Menu "Refresh": real refresh plus a temporary preview.
     Refresh,
     OpenSettings,
+    /// Menu "Update available": Settings, About.
+    OpenUpdate,
     Quit,
     /// Right-click (or keyboard menu key) on the tray icon: open the custom
     /// context menu at this point (physical screen pixels).
@@ -716,11 +718,13 @@ pub fn render_macos_template_alpha(size: u32, values: [QuotaValue; 2]) -> Option
         paint_template_shape(
             &mut alpha,
             size,
-            x,
-            inset,
-            column_width,
-            bar_height,
-            radius,
+            TemplateShape {
+                x,
+                y: inset,
+                width: column_width,
+                height: bar_height,
+                radius,
+            },
             track_alpha,
             EDGE_SAMPLES,
             false,
@@ -737,11 +741,13 @@ pub fn render_macos_template_alpha(size: u32, values: [QuotaValue; 2]) -> Option
         paint_template_shape(
             &mut alpha,
             size,
-            x,
-            size as f32 - inset - fill_height,
-            column_width,
-            fill_height,
-            radius.min(fill_height / 2.0),
+            TemplateShape {
+                x,
+                y: size as f32 - inset - fill_height,
+                width: column_width,
+                height: fill_height,
+                radius: radius.min(fill_height / 2.0),
+            },
             fill_alpha,
             EDGE_SAMPLES,
             percent == 100,
@@ -751,18 +757,31 @@ pub fn render_macos_template_alpha(size: u32, values: [QuotaValue; 2]) -> Option
 }
 
 #[cfg(target_os = "macos")]
-fn paint_template_shape(
-    alpha: &mut [u8],
-    size: u32,
+#[derive(Clone, Copy)]
+struct TemplateShape {
     x: f32,
     y: f32,
     width: f32,
     height: f32,
     radius: f32,
+}
+
+#[cfg(target_os = "macos")]
+fn paint_template_shape(
+    alpha: &mut [u8],
+    size: u32,
+    shape: TemplateShape,
     value: u8,
     edge_samples: u32,
     replace_coverage: bool,
 ) {
+    let TemplateShape {
+        x,
+        y,
+        width,
+        height,
+        radius,
+    } = shape;
     let left = x.floor().max(0.0) as u32;
     let top = y.floor().max(0.0) as u32;
     let right = (x + width).ceil().min(size as f32) as u32;
@@ -844,63 +863,118 @@ pub fn render_rgba_with_thresholds(
     }
     let neutral = [128, 136, 144, 255];
     let track = [82, 88, 96, 255];
-    let mut pixels = vec![0; (size * size * 4) as usize];
-    let col_width = (size / 4).max(3);
-    let gap = (size / 8).max(2);
+    let (col_width, gap) = tray_bar_metrics(size);
     let total_width = col_width * 2 + gap;
     let x_start = (size - total_width) / 2;
     let top = 2;
     let bottom = size - 2;
     let height = bottom - top;
+    // Every bar is one rounded rail; the quota fill is the part of that rail
+    // below a flat level line, so the fill keeps the rail's rounded bottom.
+    let mut pixels = vec![0; (size * size * 4) as usize];
     for (column, value) in values.into_iter().enumerate() {
         let x0 = x_start + column as u32 * (col_width + gap);
-        // Paint a full-height neutral rail first; the quota fill overlays it.
-        paint_rect(&mut pixels, size, x0, top, col_width, height, track);
-        let Some(pct) = value.remaining_percent else {
+        let (fill_color, fill_height) = match value.remaining_percent {
             // A muted full track clearly indicates unavailable data.
-            paint_rect(&mut pixels, size, x0, top, col_width, height, neutral);
-            continue;
+            None => (neutral, height),
+            Some(pct) => {
+                let pct = pct.min(100);
+                // Stale readings use one muted, solid colour instead of a
+                // misleading healthy/warning/critical colour. (A former
+                // row-skipping pattern read as a striped artifact at 16–20 px.)
+                let color = match value.freshness {
+                    DataFreshness::Fresh if pct <= critical_threshold => TRAY_CRITICAL,
+                    DataFreshness::Fresh if pct <= warning_threshold => TRAY_WARNING,
+                    DataFreshness::Fresh => TRAY_NORMAL,
+                    DataFreshness::Stale => TRAY_STALE,
+                    DataFreshness::Unavailable => neutral,
+                };
+                (color, ((height * u32::from(pct)) / 100).max(1))
+            }
         };
-        let pct = pct.min(100);
-        let fill_height = ((height * u32::from(pct)) / 100).max(1);
-        // Stale readings use one muted, solid colour instead of a misleading
-        // healthy/warning/critical colour. (A former row-skipping pattern read
-        // as a striped artifact at 16–20 px.)
-        let color = match value.freshness {
-            DataFreshness::Fresh if pct <= critical_threshold => TRAY_CRITICAL,
-            DataFreshness::Fresh if pct <= warning_threshold => TRAY_WARNING,
-            DataFreshness::Fresh => TRAY_NORMAL,
-            DataFreshness::Stale => TRAY_STALE,
-            DataFreshness::Unavailable => neutral,
+        let bar = TrayBar {
+            x: x0 as f32,
+            y: top as f32,
+            width: col_width as f32,
+            height: height as f32,
+            radius: col_width as f32 * TRAY_BAR_RADIUS_RATIO,
+            fill_top: (bottom - fill_height) as f32,
+            fill_color,
         };
-        paint_rect(
-            &mut pixels,
-            size,
-            x0,
-            bottom - fill_height,
-            col_width,
-            fill_height,
-            color,
-        );
+        paint_tray_bar(&mut pixels, size, &bar, track);
     }
     Some(pixels)
 }
 
-fn paint_rect(
-    pixels: &mut [u8],
-    size: u32,
-    x: u32,
-    y: u32,
-    width: u32,
-    height: u32,
-    color: [u8; 4],
-) {
-    for row in y..y + height {
-        for column in x..x + width {
-            let index = ((row * size + column) * 4) as usize;
-            pixels[index..index + 4].copy_from_slice(&color);
+/// Bar width and gap in pixels. Bars are one pixel wider than a quarter of the
+/// icon (v0.5.0 refresh); the gap between them is unchanged.
+fn tray_bar_metrics(size: u32) -> (u32, u32) {
+    (size / 4 + 1, (size / 8).max(2))
+}
+
+/// Corner radius of a tray bar as a share of its width (max 0.5 = full round).
+const TRAY_BAR_RADIUS_RATIO: f32 = 0.4;
+
+struct TrayBar {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    radius: f32,
+    /// Rows at or below this y show `fill_color`; rows above show the track.
+    fill_top: f32,
+    fill_color: [u8; 4],
+}
+
+/// Paints one rounded bar with 4×4 supersampled edges (straight RGBA output).
+fn paint_tray_bar(pixels: &mut [u8], size: u32, bar: &TrayBar, track: [u8; 4]) {
+    const SAMPLES: u32 = 4;
+    let first_x = bar.x.floor() as u32;
+    let last_x = ((bar.x + bar.width).ceil() as u32).min(size);
+    let first_y = bar.y.floor() as u32;
+    let last_y = ((bar.y + bar.height).ceil() as u32).min(size);
+    for y in first_y..last_y {
+        for x in first_x..last_x {
+            let mut sum = [0.0f32; 3];
+            let mut covered = 0u32;
+            for sy in 0..SAMPLES {
+                for sx in 0..SAMPLES {
+                    let px = x as f32 + (sx as f32 + 0.5) / SAMPLES as f32;
+                    let py = y as f32 + (sy as f32 + 0.5) / SAMPLES as f32;
+                    if !in_rounded_bar(px, py, bar) {
+                        continue;
+                    }
+                    let color = if py >= bar.fill_top {
+                        bar.fill_color
+                    } else {
+                        track
+                    };
+                    for channel in 0..3 {
+                        sum[channel] += f32::from(color[channel]);
+                    }
+                    covered += 1;
+                }
+            }
+            if covered == 0 {
+                continue;
+            }
+            let index = ((y * size + x) * 4) as usize;
+            for channel in 0..3 {
+                pixels[index + channel] = (sum[channel] / covered as f32).round() as u8;
+            }
+            pixels[index + 3] = (covered * 255 / (SAMPLES * SAMPLES)) as u8;
         }
     }
+}
+
+fn in_rounded_bar(px: f32, py: f32, bar: &TrayBar) -> bool {
+    if px < bar.x || px >= bar.x + bar.width || py < bar.y || py >= bar.y + bar.height {
+        return false;
+    }
+    let dx = (bar.x + bar.radius - px).max(px - (bar.x + bar.width - bar.radius));
+    let dy = (bar.y + bar.radius - py).max(py - (bar.y + bar.height - bar.radius));
+    let (dx, dy) = (dx.max(0.0), dy.max(0.0));
+    dx * dx + dy * dy <= bar.radius * bar.radius
 }
 
 #[cfg(windows)]
@@ -1305,8 +1379,7 @@ mod tests {
                     [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
                 };
                 // First column's centre line, from the bottom edge upwards.
-                let col_width = (size / 4).max(3);
-                let gap = (size / 8).max(2);
+                let (col_width, gap) = tray_bar_metrics(size);
                 let x = (size - (col_width * 2 + gap)) / 2 + col_width / 2;
                 let (top, bottom) = (2, size - 2);
                 let fill = (((bottom - top) * u32::from(percent)) / 100).max(1);
@@ -1320,6 +1393,49 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// v0.5.0 refresh: bars are one pixel wider, their ends and corners are
+    /// rounded (soft alpha edge) and the gap between them is unchanged.
+    #[test]
+    fn bars_are_wider_rounded_and_keep_their_gap() {
+        let full = QuotaValue {
+            remaining_percent: Some(100),
+            freshness: DataFreshness::Fresh,
+        };
+        for size in [16, 20, 24, 32] {
+            let (col_width, gap) = tray_bar_metrics(size);
+            assert_eq!(col_width, size / 4 + 1, "size {size}");
+            assert_eq!(gap, (size / 8).max(2), "size {size}: gap is unchanged");
+            let pixels = render_rgba_with_thresholds(size, [full; 2], true, 25, 10).unwrap();
+            let alpha = |x: u32, y: u32| pixels[((y * size + x) * 4 + 3) as usize];
+            let x0 = (size - (col_width * 2 + gap)) / 2;
+            let (top, bottom) = (2, size - 2);
+            let middle = (top + bottom) / 2;
+            // Every corner pixel is softened; the straight edges stay solid.
+            for (cx, cy) in [
+                (x0, top),
+                (x0 + col_width - 1, top),
+                (x0, bottom - 1),
+                (x0 + col_width - 1, bottom - 1),
+            ] {
+                assert!(
+                    alpha(cx, cy) < 255,
+                    "size {size}: corner ({cx},{cy}) is square"
+                );
+            }
+            assert_eq!(alpha(x0, middle), 255, "size {size}");
+            assert_eq!(alpha(x0 + col_width / 2, top), 255, "size {size}");
+            // The gap stays fully transparent.
+            for x in x0 + col_width..x0 + col_width + gap {
+                assert!(
+                    (top..bottom).all(|y| alpha(x, y) == 0),
+                    "size {size}: gap x {x}"
+                );
+            }
+            // Nothing is drawn outside the two bars.
+            assert_eq!(alpha(x0 - 1, middle), 0, "size {size}");
         }
     }
 
@@ -1388,17 +1504,17 @@ mod tests {
         }
 
         let a = render_rgba_with_thresholds(16, cases[0].1, true, 25, 10).unwrap();
-        assert_eq!(count_color(&a, 16, [76, 190, 126, 255], 3, 7), 44);
-        assert_eq!(count_color(&a, 16, [76, 190, 126, 255], 9, 13), 20);
+        assert_eq!(count_color(&a, 16, [76, 190, 126, 255], 2, 7), 47);
+        assert_eq!(count_color(&a, 16, [76, 190, 126, 255], 9, 14), 19);
         let b = render_rgba_with_thresholds(16, cases[1].1, true, 25, 10).unwrap();
-        assert_eq!(count_color(&b, 16, TRAY_WARNING, 3, 7), 8);
-        assert_eq!(count_color(&b, 16, [76, 190, 126, 255], 9, 13), 36);
+        assert_eq!(count_color(&b, 16, TRAY_WARNING, 2, 7), 4);
+        assert_eq!(count_color(&b, 16, [76, 190, 126, 255], 9, 14), 39);
         let c = render_rgba_with_thresholds(16, cases[2].1, true, 25, 10).unwrap();
-        assert_eq!(count_color(&c, 16, [128, 136, 144, 255], 3, 7), 48);
-        assert_eq!(count_color(&c, 16, [76, 190, 126, 255], 9, 13), 28);
+        assert_eq!(count_color(&c, 16, [128, 136, 144, 255], 2, 7), 48);
+        assert_eq!(count_color(&c, 16, [76, 190, 126, 255], 9, 14), 29);
         let d = render_rgba_with_thresholds(16, cases[3].1, true, 25, 10).unwrap();
-        assert_eq!(count_color(&d, 16, [128, 136, 144, 255], 3, 7), 48);
-        assert_eq!(count_color(&d, 16, [128, 136, 144, 255], 9, 13), 48);
+        assert_eq!(count_color(&d, 16, [128, 136, 144, 255], 2, 7), 48);
+        assert_eq!(count_color(&d, 16, [128, 136, 144, 255], 9, 14), 48);
         assert_eq!(&d[..3], &[0, 0, 0]);
     }
 

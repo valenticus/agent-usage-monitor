@@ -1,0 +1,19 @@
+F9.5f P14 targeted rerun — 2026-12-09
+Branch worktree: feat/v0.5.0-updater, HEAD c4174d3018993a8f6947222f81bfffadf7351b3f
+
+Harness-only correction
+- Replaced the global class-only tray lookup with enumeration that matches both the expected tray class and owner PID.
+- Before enumerating or posting a tray message, the PID is checked through Win32_Process: exact image name and executable path rooted under C:\aumlab.
+- Waits up to 15 s, polling every 100 ms, for the actual tray HWND belonging to that process; no fixed 2 s startup sleep remains in P14.
+- Follow-up panel and settings-window discovery remains scoped to the lab PID. The global FindWindowW import was removed.
+- PowerShell parser check passed for Run-NativeQa.ps1 and ScenariosPortable.ps1.
+
+P14 ran once in foreground, five cases, each with a fresh 0.5.0 Portable install and 0.5.1 feed:
+- Read-only application: PASS; Updates page showed Check for updates + Open release, no Update button. Tray HWND 2821540, PID 31200.
+- Missing marker: PASS; same manual-only result. HWND 11666258, PID 12704.
+- Marker version mismatch: PASS; same manual-only result. HWND 722172, PID 12644.
+- Modified EXE: PASS; same manual-only result. HWND 9372358, PID 30656.
+- Junction launch path: PASS; same manual-only result. HWND 3081558, PID 37744.
+- Aggregate P14: PASS. Machine-readable result in final2-p14-qa-results.json; one screenshot per case in final2-p14-*.png.
+
+Post-run: no AUMLab/helper process remained. No installer regression, P8/P13 rerun or workspace test was run. Product code, UI, architecture and production flags were not changed. F9.6 remains not started.

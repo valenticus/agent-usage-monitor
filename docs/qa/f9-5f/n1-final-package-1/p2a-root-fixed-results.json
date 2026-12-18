@@ -1,0 +1,6 @@
+{
+    "Id":  "P2-waitingforexit",
+    "Title":  "Portable: helper killed at phase \u0027waitingforexit\u0027, then start-up recovery",
+    "Verdict":  "PASS",
+    "Detail":  " | before restart: installing | final marker 0.5.0 | phase rolledback"
+}

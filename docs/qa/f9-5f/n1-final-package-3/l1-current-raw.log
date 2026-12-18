@@ -1,0 +1,33 @@
+   using tray HWND 6884886 owned by AUMLab PID 22300
+      0,00s click Update
+      0,89s clicked (mouse)
+      0,90s journal phase: downloading
+      1,81s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 8% (0.7 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      3,38s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 24% (2.1 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      4,93s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 41% (3.4 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      6,50s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 57% (4.8 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      8,05s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 73% (6.1 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      9,60s UI: Updates | Distribution: GitHub Installer | Cancel | Downloading 89% (7.5 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+     10,92s UI: Updates | Distribution: GitHub Installer | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+     11,29s journal phase: waitingforexit
+     11,85s journal phase: installing
+     12,53s Inno Setup window visible
+     18,44s journal phase: rollingback
+     18,98s journal phase: rolledback
+     19,48s finished (rolledback)
+   state: Updates | Distribution: GitHub Installer | Cancel | Downloading 8% (0.7 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Installer | Cancel | Downloading 24% (2.1 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Installer | Cancel | Downloading 41% (3.4 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Installer | Cancel | Downloading 57% (4.8 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Installer | Cancel | Downloading 73% (6.1 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Installer | Cancel | Downloading 89% (7.5 of 8.4 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Installer | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+    ok   DisplayVersion is back at 0.5.0 (got 0.5.0)
+    ok   the executable is byte-identical to the old one
+    ok   the whole install folder is byte-identical to before
+    ok   no UAC prompt
+    ok   the old version was started again after the rollback
+[PASS] L1 a locked file: Setup fails, the installation is restored, the old version runs again -  | phases: downloading>waitingforexit>installing>rollingback>rolledback | 25s
+
+==== RESULTS ====
+PASS       L1         a locked file: Setup fails, the installation is restored, the old version runs again

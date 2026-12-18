@@ -1,0 +1,47 @@
+[
+  {
+    "path": "AUMLab/out\\stage-0.5.0\\agent-usage-monitor.exe",
+    "size": 16837120,
+    "sha256": "8ed84fbad4cf20617927d3a7ad0d419cd0e22685b17c650b8b89be280c0bde04"
+  },
+  {
+    "path": "AUMLab/out\\stage-0.5.0\\agent-usage-monitor-claude-bridge.exe",
+    "size": 378880,
+    "sha256": "e0a8f3ba3407322ee67e26374bdfe85aa82c0bd7def2303067e5eaa4e9f88232"
+  },
+  {
+    "path": "AUMLab/out\\stage-0.5.1\\agent-usage-monitor.exe",
+    "size": 16837120,
+    "sha256": "68865e5df71e7db04b1bd9f21e8383f8438ce1ab45360460fb06a1152bf36090"
+  },
+  {
+    "path": "AUMLab/out\\stage-0.5.1\\agent-usage-monitor-claude-bridge.exe",
+    "size": 378880,
+    "sha256": "c648fb309f99df8f900e21dfcddbeb7ff53d536b3545ed9ccc5dbfcd8d313aa6"
+  },
+  {
+    "path": "AUMLab/out\\AUMLab-0.5.0-portable.zip",
+    "size": 7165851,
+    "sha256": "d8b95a104f3476b6e6ed0786647c9b570cb6feea34a24f9d55e9768cd8a936f4"
+  },
+  {
+    "path": "AUMLab/out\\AUMLab-0.5.1-portable.zip",
+    "size": 7165461,
+    "sha256": "90d8a72d388f2c804eb53550c39d671b0d7b2cf45142530f9379348949a6721c"
+  },
+  {
+    "path": "AUMLab/portable\\AUM Portable\\agent-usage-monitor.exe",
+    "size": 16837120,
+    "sha256": "8ed84fbad4cf20617927d3a7ad0d419cd0e22685b17c650b8b89be280c0bde04"
+  },
+  {
+    "path": "AUMLab/portable\\AUM Portable\\agent-usage-monitor-claude-bridge.exe",
+    "size": 378880,
+    "sha256": "e0a8f3ba3407322ee67e26374bdfe85aa82c0bd7def2303067e5eaa4e9f88232"
+  },
+  {
+    "path": "AUMLab/portable\\AUM Portable\\aum-portable.json",
+    "size": 336,
+    "sha256": "471be9d92fe1484bcf0bce10e6a7ccd2925eccac68e44d2006c7ddff7a130b92"
+  }
+]

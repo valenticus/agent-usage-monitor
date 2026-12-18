@@ -1,0 +1,6 @@
+{
+    "Id":  "P2-waitingforexit",
+    "Title":  "Portable: helper killed at phase \u0027waitingforexit\u0027, then start-up recovery",
+    "Verdict":  "FAIL",
+    "Detail":  "the transaction is closed (phase ) | before restart:  | final marker 0.5.0 | phase "
+}

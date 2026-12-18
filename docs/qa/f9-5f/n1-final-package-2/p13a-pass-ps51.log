@@ -1,0 +1,41 @@
+   using tray HWND 12911306 owned by AUMLab PID 34748
+      0,00s click Update
+      0,89s clicked (mouse)
+      0,91s journal phase: downloading
+      1,79s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 10% (0.7 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      3,38s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 31% (2.1 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      4,95s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 51% (3.5 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      6,50s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 70% (4.8 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      8,29s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 93% (6.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      8,98s journal phase: verified
+      9,94s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+     25,51s UI: Updates | Distribution: GitHub Portable | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+     25,88s journal phase: waitingforexit
+     28,40s journal phase: installing
+     44,47s journal phase: installed
+     53,22s journal phase: healthy
+     53,70s finished (healthy/closed)
+   state: Updates | Distribution: GitHub Portable | Cancel | Downloading 10% (0.7 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Portable | Cancel | Downloading 31% (2.1 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Portable | Cancel | Downloading 51% (3.5 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Portable | Cancel | Downloading 70% (4.8 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Portable | Cancel | Downloading 93% (6.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Portable | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   canonical path diagnostics: {"Rooted":true,"Expected":"C:\\aumlab\\portable\\Портативна AUM (тест) 1","TargetKey":"C:\\AUMLAB\\PORTABLE\\ПОРТАТИВНА AUM (ТЕСТ) 1","ExpectedKey":"C:\\AUMLAB\\PORTABLE\\ПОРТАТИВНА AUM (ТЕСТ) 1"}
+    ok   the sidecar target is the canonicalized existing folder (\\?\C:\aumlab\portable\Портативна AUM (тест) 1)
+    ok   the update is offered (Updates | Distribution: GitHub Portable | Update | Open release | A new version is available: v0.5.0 → v0.5.1 | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.)
+    ok   completed: the marker says 0.5.1 (got 0.5.1)
+    ok   Cyrillic name with spaces and parentheses : the marker says 0.5.1 (got 0.5.1)
+    ok   Cyrillic name with spaces and parentheses : agent-usage-monitor.exe matches the marker (size and SHA-256)
+    ok   Cyrillic name with spaces and parentheses : agent-usage-monitor-claude-bridge.exe matches the marker (size and SHA-256)
+    ok   Cyrillic name with spaces and parentheses : agent-usage-monitor.exe is the 0.5.1 file
+    ok   Cyrillic name with spaces and parentheses : agent-usage-monitor-claude-bridge.exe is the 0.5.1 file
+    ok   Cyrillic name with spaces and parentheses : LICENSE is the 0.5.1 file
+    ok   Cyrillic name with spaces and parentheses : README.md is the 0.5.1 file
+    ok   files of the user were not touched
+    ok   the hidden folder was cleaned up
+[PASS] P13-cyrillic Portable path: Cyrillic name with spaces and parentheses (42 chars) -  | phases: downloading>verified>waitingforexit>installing>installed>healthy | 57s
+
+==== RESULTS ====
+PASS       P13-cyrillic Portable path: Cyrillic name with spaces and parentheses (42 chars)

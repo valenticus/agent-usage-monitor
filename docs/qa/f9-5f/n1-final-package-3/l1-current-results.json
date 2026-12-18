@@ -1,0 +1,6 @@
+{
+    "Id":  "L1",
+    "Title":  "a locked file: Setup fails, the installation is restored, the old version runs again",
+    "Verdict":  "PASS",
+    "Detail":  " | phases: downloading\u003ewaitingforexit\u003einstalling\u003erollingback\u003erolledback | 25s"
+}

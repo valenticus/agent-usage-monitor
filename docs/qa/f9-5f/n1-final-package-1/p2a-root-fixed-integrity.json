@@ -1,0 +1,62 @@
+{
+  "checks": {
+    "prior_embedded_root_id": "ea4ed7a64667c803",
+    "expected_root_and_status_signature_id": "f237d25fc8d35f82",
+    "release_key_and_manifest_signature_id": "ea4ed7a64667c803",
+    "corrected_embedded_root_matches_status_signature": true,
+    "manifest_signature_matches_release_key": true,
+    "offered_version": "0.5.1",
+    "offered_distribution": "portable",
+    "offer_zip_sha256_matches_manifest": true,
+    "installed_marker_version": "0.5.0",
+    "installed_app_sha256_matches_marker": true,
+    "installed_bridge_sha256_matches_marker": true
+  },
+  "files": [
+    {
+      "lab_path": "AUMLab/out/stage-0.5.0/agent-usage-monitor.exe",
+      "size": 16837120,
+      "sha256": "f310755cc0032d0f0c08033788df30ac79ac8b39346ca031cc2165167f31eb8d"
+    },
+    {
+      "lab_path": "AUMLab/out/stage-0.5.0/agent-usage-monitor-claude-bridge.exe",
+      "size": 378880,
+      "sha256": "461ce52a1cec9880bae7ca55bf67002fe6587a58d4cfb6ee10e76bb119d69d25"
+    },
+    {
+      "lab_path": "AUMLab/out/stage-0.5.1/agent-usage-monitor.exe",
+      "size": 16837120,
+      "sha256": "971e5f6aa53e3a810291b55b784d112ddda7c64bd4e33aadb929fdbc07c95b48"
+    },
+    {
+      "lab_path": "AUMLab/out/stage-0.5.1/agent-usage-monitor-claude-bridge.exe",
+      "size": 378880,
+      "sha256": "80fd42033d3d34a5f621af6581706b4633d138b9cd2796f1f6b012bb8a328381"
+    },
+    {
+      "lab_path": "AUMLab/out/AUMLab-0.5.0-portable.zip",
+      "size": 7165871,
+      "sha256": "e701e49fe7deb994ad5d66e36896e532fd9e9854dc2534fd87f7b8a5cf3c019d"
+    },
+    {
+      "lab_path": "AUMLab/out/AUMLab-0.5.1-portable.zip",
+      "size": 7166005,
+      "sha256": "18eb70750662a397d59cdca81edb8c6b50083669115627b7947daf5f0b2387c3"
+    },
+    {
+      "lab_path": "AUMLab/portable/AUM Portable/agent-usage-monitor.exe",
+      "size": 16837120,
+      "sha256": "f310755cc0032d0f0c08033788df30ac79ac8b39346ca031cc2165167f31eb8d"
+    },
+    {
+      "lab_path": "AUMLab/portable/AUM Portable/agent-usage-monitor-claude-bridge.exe",
+      "size": 378880,
+      "sha256": "461ce52a1cec9880bae7ca55bf67002fe6587a58d4cfb6ee10e76bb119d69d25"
+    },
+    {
+      "lab_path": "AUMLab/portable/AUM Portable/aum-portable.json",
+      "size": 336,
+      "sha256": "21cd5499b22b3b1201e257940d8db5ec3262015fff12082c057363f018d22bf1"
+    }
+  ]
+}

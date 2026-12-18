@@ -1,0 +1,44 @@
+   using tray HWND 7340264 owned by AUMLab PID 21612
+      0,00s click Update
+      0,92s clicked (mouse)
+      0,95s journal phase: downloading
+      1,85s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 10% (0.7 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      3,44s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 31% (2.1 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      5,04s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 52% (3.6 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      6,68s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 72% (4.9 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      8,26s UI: Updates | Distribution: GitHub Portable | Cancel | Downloading 93% (6.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+      8,95s journal phase: verified
+      9,83s UI: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+     25,69s UI: Updates | Distribution: GitHub Portable | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+     26,07s journal phase: waitingforexit
+     28,06s journal phase: installing
+     44,77s journal phase: installed
+     53,72s journal phase: healthy
+     54,21s finished (healthy/closed)
+   state: Updates | Distribution: GitHub Portable | Cancel | Downloading 10% (0.7 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Portable | Cancel | Downloading 31% (2.1 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Portable | Cancel | Downloading 52% (3.6 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Portable | Cancel | Downloading 72% (4.9 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Portable | Cancel | Downloading 93% (6.4 of 6.8 MB) | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Portable | Preparing the installation… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   state: Updates | Distribution: GitHub Portable | Installing… | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.
+   canonical path diagnostics: {"Rooted":true,"Expected":"C:\\Users\\fetis\\OneDrive\\AUMLab-QA-temp\\AUM Portable","TargetKey":"C:\\USERS\\FETIS\\ONEDRIVE\\AUMLAB-QA-TEMP\\AUM PORTABLE","ExpectedKey":"C:\\USERS\\FETIS\\ONEDRIVE\\AUMLAB-QA-TEMP\\AUM PORTABLE"}
+    ok   the sidecar target is the canonicalized existing folder (\\?\C:\Users\fetis\OneDrive\AUMLab-QA-temp\AUM Portable)
+    ok   the update is offered (Updates | Distribution: GitHub Portable | Update | Open release | A new version is available: v0.5.0 → v0.5.1 | Check for updates automatically | Looks for new versions once every 24 hours while AUM is running. Downloading and installing start only after you press “Update”.)
+    ok   completed: the marker says 0.5.1 (got 0.5.1)
+    ok   a folder inside OneDrive (files-on-demand client) : the marker says 0.5.1 (got 0.5.1)
+    ok   a folder inside OneDrive (files-on-demand client) : agent-usage-monitor.exe matches the marker (size and SHA-256)
+    ok   a folder inside OneDrive (files-on-demand client) : agent-usage-monitor-claude-bridge.exe matches the marker (size and SHA-256)
+    ok   a folder inside OneDrive (files-on-demand client) : agent-usage-monitor.exe is the 0.5.1 file
+    ok   a folder inside OneDrive (files-on-demand client) : agent-usage-monitor-claude-bridge.exe is the 0.5.1 file
+    ok   a folder inside OneDrive (files-on-demand client) : LICENSE is the 0.5.1 file
+    ok   a folder inside OneDrive (files-on-demand client) : README.md is the 0.5.1 file
+   installed payload SHA-256: [{"Name":"aum-portable.json","Length":336,"Sha256":"4f02e71aabb7fe8092455f61c2d9689a346cfe130d9d6d4d3191a842e4b3daec"},{"Name":"agent-usage-monitor.exe","Length":16836096,"Sha256":"044e5fdcb54f8a7ee9d918e6a135bbc4fd1a2c0ada04fa65424f511c41e9b33e"},{"Name":"agent-usage-monitor-claude-bridge.exe","Length":378880,"Sha256":"8d053d706062c9e5f3e8c2651fa5705ff561a0c2763e99f865bdae951712e7fc"},{"Name":"LICENSE","Length":1074,"Sha256":"529588c76fdb5e6041001fb1ccd87b25274d54cb76b00ec2d80a2da0a0af6fa3"},{"Name":"README.md","Length":16996,"Sha256":"f53e776d3360466397e6d540c8aa29aab3bcfdaac3608086743eaaa7a281d550"}]
+    ok   files of the user were not touched
+   staged cleanup leftovers: [{"RelativePath":"2538312350dddc1f9fcc2250022d79e6","Length":null,"Sha256":null},{"RelativePath":"2538312350dddc1f9fcc2250022d79e6\\new","Length":null,"Sha256":null},{"RelativePath":"2538312350dddc1f9fcc2250022d79e6\\old","Length":null,"Sha256":null},{"RelativePath":"2538312350dddc1f9fcc2250022d79e6\\old\\agent-usage-monitor-claude-bridge.exe","Length":378880,"Sha256":"c8477d8fc18030702afe5826f2101141fdc20572b153413c9b38b96f3e2508b6"},{"RelativePath":"2538312350dddc1f9fcc2250022d79e6\\old\\agent-usage-monitor.exe","Length":16836096,"Sha256":"a31882c99a49667a185aa6240242d5cb75d0300d71b1328ce492188c26c6800b"},{"RelativePath":"2538312350dddc1f9fcc2250022d79e6\\old\\aum-portable.json","Length":336,"Sha256":"4f444d5a1eddccd551305e5feaeefa7b7ddde6e115499efe7c9c56e5ada93887"}]
+    FAIL the hidden folder was cleaned up within 30 seconds
+[FAIL] P13-onedrive Portable path: a folder inside OneDrive (files-on-demand client) (51 chars) - the hidden folder was cleaned up within 30 seconds | phases: downloading>verified>waitingforexit>installing>installed>healthy | 57s
+   preserved failed OneDrive QA target for diagnostics: C:\Users\fetis\OneDrive\AUMLab-QA-temp\AUM Portable
+
+==== RESULTS ====
+FAIL       P13-onedrive Portable path: a folder inside OneDrive (files-on-demand client) (51 chars)
