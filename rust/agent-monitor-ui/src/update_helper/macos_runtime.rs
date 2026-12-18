@@ -2407,13 +2407,13 @@ fn startup_recovery_action(
 /// Ends a `Prepared` transaction as `Failed(Prepare)`: nothing was replaced
 /// and no helper exists, so (as on Windows) it must not block every later start.
 /// `None` when the journal changed meanwhile or cannot be written.
-fn close_prepared(runtime: &MacUpdateRuntime, journal: &Journal) -> Option<Journal> {
+fn close_prepared(runtime: &MacUpdateRuntime, journal: &Journal, now: i64) -> Option<Journal> {
     let _gate = runtime.lock_gate(Duration::from_secs(3)).ok()?;
     if runtime.read_journal().ok().flatten().as_ref() != Some(journal) {
         return None;
     }
     let mut closed = journal.clone();
-    closed.fail(FailureKind::Prepare, unix_now()).ok()?;
+    closed.fail(FailureKind::Prepare, now).ok()?;
     runtime.write_journal(&closed).ok()?;
     Some(closed)
 }
@@ -2480,7 +2480,7 @@ pub fn macos_startup_recovery_gate(update_dir: &Path, running_version: &str) -> 
         return true;
     };
     if journal.phase == JournalPhase::Prepared {
-        match close_prepared(&runtime, &journal) {
+        match close_prepared(&runtime, &journal, unix_now()) {
             Some(closed) => journal = closed,
             None => return false,
         }
@@ -10022,10 +10022,10 @@ mod integration_tests {
         // A journal that changed meanwhile is never closed.
         let mut changed = prepared.clone();
         changed.updated_unix += 1;
-        assert!(close_prepared(&fx.runtime(), &changed).is_none());
+        assert!(close_prepared(&fx.runtime(), &changed, NOW + 10).is_none());
         assert_eq!(fx.journal(), prepared);
 
-        let closed = close_prepared(&fx.runtime(), &prepared).unwrap();
+        let closed = close_prepared(&fx.runtime(), &prepared, NOW + 10).unwrap();
         assert_eq!(closed.phase, JournalPhase::Failed);
         assert_eq!(fx.journal(), closed);
 
