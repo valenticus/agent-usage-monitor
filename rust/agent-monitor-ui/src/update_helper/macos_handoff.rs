@@ -19,15 +19,10 @@
 //!   "still running".
 //! * **Independent lifecycle.** The helper is started in its own session, so
 //!   the application's exit does not signal it.
-//!
-//! Production wiring of this module (the application's launch of the helper and
-//! the `main.rs` helper entry) stays gated off with the rest of the macOS
-//! updater.
-#![allow(dead_code)]
 
 use std::ffi::CStr;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -421,14 +416,8 @@ fn open_pinned_executable(path: &Path) -> io::Result<File> {
 
 fn sha256_of(file: &mut File) -> io::Result<[u8; 32]> {
     let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            return Ok(hasher.finalize().into());
-        }
-        hasher.update(&buffer[..read]);
-    }
+    io::copy(file, &mut hasher)?;
+    Ok(hasher.finalize().into())
 }
 
 impl HelperPin {

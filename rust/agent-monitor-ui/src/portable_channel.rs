@@ -24,8 +24,8 @@
 //! signed package. Any doubt is `Unmanaged`: the release link, no self-update, no
 //! write.
 //!
-//! The wiring of the update itself arrives with F9.5c to F9.5f.
-#![allow(dead_code)]
+//! Only Windows Portable installs use it; macOS compiles it but never calls it.
+#![cfg_attr(not(windows), allow(dead_code))]
 
 use std::path::Path;
 

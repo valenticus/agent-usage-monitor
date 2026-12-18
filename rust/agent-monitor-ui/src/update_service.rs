@@ -18,9 +18,7 @@
 //!   version produces one notification.
 //!
 //! Everything here is blocking and runs on a worker thread; the UI layer maps
-//! [`Event`]s back to the event loop. `APP_UPDATES_ENABLED` stays false in
-//! production, so no part of this runs there.
-#![allow(dead_code)]
+//! [`Event`]s back to the event loop.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -75,6 +73,7 @@ pub enum Failure {
     /// The installation failed and the installed version could not be confirmed.
     Unconfirmed,
     /// The persisted update journal is corrupt; automatic recovery stopped.
+    #[cfg_attr(not(windows), allow(dead_code))]
     CorruptJournal,
 }
 
@@ -108,6 +107,7 @@ pub enum Phase {
 }
 
 impl Phase {
+    #[cfg(test)]
     /// A step that is running right now (the interface offers no new action).
     pub fn is_busy(&self) -> bool {
         matches!(
@@ -503,6 +503,7 @@ struct NotifiedFile {
 
 impl NotifiedStore {
     /// Memory only (tests, or no usable folder).
+    #[cfg(test)]
     pub fn in_memory() -> Self {
         NotifiedStore {
             path: None,

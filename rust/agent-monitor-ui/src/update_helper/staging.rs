@@ -121,6 +121,7 @@ pub struct WindowsStaging {
 }
 
 impl WindowsStaging {
+    #[cfg(test)]
     pub fn new(area: UpdateArea) -> Self {
         Self::for_channel(area, Channel::WindowsInstaller)
     }

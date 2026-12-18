@@ -25,8 +25,6 @@
 //! update (decision DP-6: leftovers without an authoritative journal are neither
 //! restored nor deleted, they block a new transaction).
 
-#![allow(dead_code)] // wired into the adapter in F9.5e
-
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 

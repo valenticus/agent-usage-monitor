@@ -17,6 +17,8 @@ use slint::ComponentHandle;
 
 use crate::MainWindow;
 use crate::tray::IconRect;
+#[cfg(windows)]
+use crate::tray::cursor_position;
 
 const SHOW_DURATION: Duration = Duration::from_millis(180);
 const HIDE_DURATION: Duration = Duration::from_millis(150);
@@ -1326,14 +1328,6 @@ fn restore_pinned_position(
     center_on_monitor: bool,
 ) -> Option<slint::PhysicalPosition> {
     center_on_monitor.then_some(position)
-}
-
-#[cfg(windows)]
-fn cursor_position() -> Option<(i32, i32)> {
-    use windows_sys::Win32::Foundation::POINT;
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
-    let mut point = POINT { x: 0, y: 0 };
-    (unsafe { GetCursorPos(&mut point) } != 0).then_some((point.x, point.y))
 }
 
 /// Windows "Animation effects" (reduced motion when off).

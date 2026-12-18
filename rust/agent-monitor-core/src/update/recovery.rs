@@ -9,7 +9,6 @@
 
 use super::channel::Fact;
 use super::journal::{Journal, JournalPhase};
-use super::paths::TxName;
 
 /// A new version that has not reported healthy within this time is rolled back.
 pub const HEALTH_DEADLINE_SECONDS: i64 = 30;
@@ -31,11 +30,10 @@ pub struct RecoveryFacts {
 pub enum RecoveryAction {
     /// Nothing to do.
     Nothing,
-    /// Remove partial/staged files and return to idle (nothing was replaced).
+    /// Remove partial/staged files and return to idle (nothing was replaced). Also
+    /// the answer for intact staged files whose confirmation belongs to a run that
+    /// no longer exists: the user is asked again.
     DiscardStagingAndIdle,
-    /// Staged files are intact but the user's confirmation belongs to a run
-    /// that no longer exists: ask again before continuing.
-    RequireFreshConfirmation,
     /// The new version is installed and may still report healthy in time.
     AwaitHealthReport,
     /// Restore the complete backup, relaunch the previous version, record
@@ -45,26 +43,6 @@ pub enum RecoveryAction {
     CleanUpBackup,
     /// Fail closed: the state cannot be repaired safely and automatically.
     ReportBrokenInstall,
-}
-
-/// What to do with a staging or backup folder found on disk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LeftoverAction {
-    /// Belongs to the journal's own attempt: recovery may use it.
-    Own,
-    /// Belongs to another attempt (or to none): never adopted, resumed or
-    /// restored from; the adapter deletes it (after `resolve_checked`).
-    DiscardNeverReuse,
-}
-
-/// Recovery trusts only folders named by the journal itself, which contain its
-/// unique attempt id. A folder left by an earlier attempt to the same version
-/// has another id and is therefore foreign.
-pub fn leftover_action(journal: Option<&Journal>, found: &TxName) -> LeftoverAction {
-    match journal {
-        Some(journal) if journal.owns(found) => LeftoverAction::Own,
-        _ => LeftoverAction::DiscardNeverReuse,
-    }
 }
 
 fn restore_or_report(journal: &Journal) -> RecoveryAction {
@@ -80,7 +58,6 @@ pub fn recover(journal: &Journal, facts: &RecoveryFacts) -> RecoveryAction {
         JournalPhase::Downloading => RecoveryAction::DiscardStagingAndIdle,
         JournalPhase::Verified | JournalPhase::Prepared | JournalPhase::WaitingForExit => {
             match (facts.installed_matches_old, facts.staged_intact) {
-                (Fact::Yes, Fact::Yes) => RecoveryAction::RequireFreshConfirmation,
                 (Fact::Yes, _) => RecoveryAction::DiscardStagingAndIdle,
                 // Nothing should have been replaced yet, but the files say otherwise.
                 _ => restore_or_report(journal),
@@ -203,7 +180,7 @@ mod tests {
             let journal = journal(phase, Some(true));
             assert_eq!(
                 recover(&journal, &facts(Yes, No, Yes, false)),
-                RecoveryAction::RequireFreshConfirmation,
+                RecoveryAction::DiscardStagingAndIdle,
                 "{phase:?}"
             );
             assert_eq!(
@@ -426,44 +403,5 @@ mod tests {
                 assert_ne!(action, RecoveryAction::ReportBrokenInstall);
             }
         }
-    }
-
-    #[test]
-    fn leftovers_of_another_attempt_at_the_same_version_are_never_adopted() {
-        use crate::update::paths::{expected_backup_name, expected_staged_name};
-        let mut current = journal(JournalPhase::Prepared, Some(true));
-        current.record_staged().unwrap();
-        let channel = current.channel;
-        let other = TxId::from_bytes([0x77; 16]).unwrap();
-        assert_ne!(other, current.tx_id);
-        let own_staged = current.staged.clone().unwrap();
-        let own_backup = current.backup.as_ref().unwrap().location.clone();
-        assert_eq!(
-            leftover_action(Some(&current), &own_staged),
-            LeftoverAction::Own
-        );
-        assert_eq!(
-            leftover_action(Some(&current), &own_backup),
-            LeftoverAction::Own
-        );
-        // Same channel, same versions, different attempt: foreign.
-        for stale in [
-            expected_staged_name(channel, &current.to_version, &other).unwrap(),
-            expected_backup_name(channel, &current.from_version, &other).unwrap(),
-        ] {
-            assert_eq!(
-                leftover_action(Some(&current), &stale),
-                LeftoverAction::DiscardNeverReuse
-            );
-            // Without any journal nothing is adoptable.
-            assert_eq!(
-                leftover_action(None, &stale),
-                LeftoverAction::DiscardNeverReuse
-            );
-        }
-        assert_eq!(
-            leftover_action(None, &own_staged),
-            LeftoverAction::DiscardNeverReuse
-        );
     }
 }

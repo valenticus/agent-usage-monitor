@@ -24,7 +24,7 @@
 //! The module is plain `std` so its parsing and process handling are tested on
 //! every platform; only macOS uses it in production. Used by the update
 //! service on macOS Direct Download installs.
-#![allow(dead_code)]
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;

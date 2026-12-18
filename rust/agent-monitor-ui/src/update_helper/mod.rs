@@ -3,8 +3,6 @@
 //!
 //! This module contains Windows-specific adapters around the shared
 //! transaction engine; the macOS helper imports that engine directly.
-//! Production activation remains controlled by release flags.
-#![allow(dead_code)]
 
 pub mod adapter;
 pub mod apply;
@@ -28,12 +26,6 @@ mod integration;
 use std::sync::Arc;
 
 use crate::update_service::{CoreEngine, Failure, InstallerAdapter, UnavailableInstaller};
-
-/// True for symlinks and junctions (reparse points).
-pub(crate) fn is_link(metadata: &std::fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    metadata.file_type().is_symlink() || metadata.file_attributes() & 0x400 != 0
-}
 
 /// Entry of `--apply-update` (see [`apply`]).
 pub fn run_apply_update(args: &[String]) -> i32 {

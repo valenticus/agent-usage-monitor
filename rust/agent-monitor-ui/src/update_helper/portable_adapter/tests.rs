@@ -216,7 +216,6 @@ struct Lab {
     exits: Arc<AtomicU32>,
     exit_requests: Arc<Mutex<Vec<ExitRequest>>>,
     launches: Arc<Mutex<Vec<Vec<String>>>>,
-    staging: WindowsStaging,
     before: BTreeMap<String, Vec<u8>>,
 }
 
@@ -240,14 +239,8 @@ impl Lab {
         )
         .unwrap();
         let area = UpdateArea::new(update);
-        let next = Arc::new(AtomicU32::new(1));
         let before = tree(&portable);
         Lab {
-            staging: WindowsStaging::with(
-                area.clone(),
-                Box::new(|| NOW),
-                Box::new(move || tx_id(next.fetch_add(1, Ordering::SeqCst))),
-            ),
             _dir: dir,
             portable,
             area,

@@ -467,11 +467,6 @@ impl TrustStore {
         ))
     }
 
-    /// True while the store still holds the generation `current` was read from.
-    pub fn is_current(&self, current: &Current) -> Result<bool, StoreError> {
-        Ok(self.load()?.generation == current.generation())
-    }
-
     /// Stores the state after a signature-verified key-status statement
     /// (monotonic; a strictly newer statement also recovers poisoned marks).
     /// `base` must be the [`Current`] the caller read; returns the new
@@ -844,10 +839,6 @@ mod tests {
         let g2 = store.commit_raw(g1, &accepted(6)).unwrap();
         assert_eq!(store.commit_raw(g1, &accepted(7)), Err(StoreError::Stale));
         assert_eq!(store.load().unwrap().generation, g2);
-        let current = cur(&store);
-        assert!(store.is_current(&current).unwrap());
-        store.commit_raw(g2, &accepted(7)).unwrap();
-        assert!(!store.is_current(&current).unwrap());
     }
 
     fn corrupt_cases() -> Vec<(&'static str, Vec<u8>, StoreError)> {

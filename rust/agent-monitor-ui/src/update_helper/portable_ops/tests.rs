@@ -893,7 +893,7 @@ fn assert_converged(fx: &Fx, label: &str) {
 fn recover_until_quiet(fx: &mut Fx, label: &str) {
     for _ in 0..4 {
         fx.faults = Faults::none();
-        match fx.engine().recover_on_start(false) {
+        match fx.engine().recover_on_start() {
             Ok(Outcome::Broken) => panic!("{label}: declared broken"),
             Ok(_) => {}
             Err(error) => panic!("{label}: recovery failed: {error:?}"),
@@ -1001,7 +1001,7 @@ fn an_unknown_live_file_is_never_overwritten_or_deleted_and_the_transaction_ends
     let before = tree(&fx.portable);
     for _ in 0..3 {
         fx.faults = Faults::none();
-        let _ = fx.engine().recover_on_start(false);
+        let _ = fx.engine().recover_on_start();
     }
     assert_eq!(tree(&fx.portable), before);
     fx.assert_others_untouched();

@@ -35,13 +35,18 @@ pub const EXIT_WAIT: Duration = Duration::from_secs(60);
 pub const GATE_WAIT: Duration = Duration::from_secs(3);
 const EXIT_POLL: Duration = Duration::from_millis(50);
 
+// The payloads marked below are only read by the macOS updater's messages.
 #[derive(Debug)]
 pub enum TxError {
     Journal(JournalError),
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Backup(String),
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Registry(String),
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Lock(RuntimeError),
     /// The fresh authorization (trust, channel, signature, SHA-256) failed.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     NotAuthorized(String),
     /// The offered version is not strictly newer than the installed one, or
     /// either cannot be parsed. Setup is never started (its own message box
@@ -50,6 +55,7 @@ pub enum TxError {
     /// AUM did not exit within the wait.
     AumStillRunning,
     /// The journal is not in a phase this step can handle.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     WrongPhase(JournalPhase),
     /// Another helper owns the transaction.
     HelperBusy,
@@ -82,6 +88,7 @@ impl Faults {
         Self::default()
     }
 
+    #[cfg(test)]
     pub fn crash_at(step: u32) -> Self {
         Self {
             crash_at: Some(step),
@@ -98,6 +105,7 @@ impl Faults {
         }
     }
 
+    #[cfg(test)]
     pub fn points_seen(&self) -> u32 {
         self.counter
     }
@@ -485,32 +493,6 @@ pub struct Engine<'a> {
     pub faults: &'a mut Faults,
 }
 
-impl crate::update_orchestration::HandoffEngine for Engine<'_> {
-    type Outcome = Outcome;
-    type Error = TxError;
-
-    fn prepare(&mut self) -> Result<Self::Outcome, Self::Error> {
-        Engine::prepare(self)
-    }
-
-    fn prepared_outcome(&self) -> Self::Outcome {
-        Outcome::Nothing
-    }
-
-    fn hand_over(&mut self) -> Result<(), Self::Error> {
-        Engine::hand_over(self)
-    }
-}
-
-impl Engine<'_> {
-    /// Shared application-side orchestration used by each platform adapter.
-    pub fn prepare_and_hand_over(
-        &mut self,
-    ) -> Result<(), crate::update_orchestration::HandoffError<Outcome, TxError>> {
-        crate::update_orchestration::prepare_and_hand_over(self)
-    }
-}
-
 /// How long the new version has to report that it started well: the 30 s of the
 /// core's recovery rules (`HEALTH_DEADLINE_SECONDS`, architecture 17), polled 5x a second.
 pub const HEALTH_SECONDS: u32 = 30;
@@ -626,6 +608,7 @@ pub fn report_health_result_with_process_in(
 /// Compatibility wrapper for platform adapters that only need to know whether
 /// a matching transaction accepted a report. Lifecycle owners should use the
 /// typed result so `Recorded` is never mistaken for final health acceptance.
+#[cfg(any(target_os = "macos", test))]
 pub fn report_health_in(area: &dyn EngineRuntime, running_version: &str) -> Result<bool, TxError> {
     report_health_result_in(area, running_version)
         .map(|result| !matches!(result, HealthReportResult::Deferred))
@@ -822,6 +805,7 @@ impl Engine<'_> {
     /// transaction on (`Installing` and later) is never overruled, and nothing
     /// of the installation is touched. When a live helper owns the gate the
     /// call times out with a lock error and changes nothing.
+    #[cfg(target_os = "macos")]
     pub fn abort_handoff(&mut self, tx_id: &TxId) -> Result<Outcome, TxError> {
         let session = Session::transaction(self.area)?;
         let mut journal = self
@@ -1211,12 +1195,11 @@ impl Engine<'_> {
     // --------------------------------------------------------------- recovery
 
     /// Start-up recovery of an interrupted transaction (idempotent).
-    pub fn recover_on_start(&mut self, running_is_new_version: bool) -> Result<Outcome, TxError> {
+    pub fn recover_on_start(&mut self) -> Result<Outcome, TxError> {
         let session = Session::transaction(self.area)?;
         let Some(journal) = self.load_in(&session)? else {
             return Ok(Outcome::Nothing);
         };
-        let _ = running_is_new_version;
         self.recover_journal(&session, journal)
     }
 
@@ -1254,9 +1237,7 @@ impl Engine<'_> {
         match recover(&journal, &facts) {
             RecoveryAction::Nothing => Ok(Outcome::Nothing),
             RecoveryAction::AwaitHealthReport => Ok(Outcome::AwaitHealth),
-            RecoveryAction::DiscardStagingAndIdle | RecoveryAction::RequireFreshConfirmation => {
-                self.discard(session, journal)
-            }
+            RecoveryAction::DiscardStagingAndIdle => self.discard(session, journal),
             RecoveryAction::RestoreBackupAndRelaunchOld => {
                 let mut journal = journal;
                 if journal.phase != JournalPhase::RollingBack {
@@ -1860,10 +1841,7 @@ mod tests {
                 "{label}"
             );
             assert!(
-                matches!(
-                    fx.engine().recover_on_start(false),
-                    Err(TxError::Journal(_))
-                ),
+                matches!(fx.engine().recover_on_start(), Err(TxError::Journal(_))),
                 "{label}"
             );
             assert_eq!(fx.setup.runs, 0, "{label}");
@@ -1981,7 +1959,7 @@ mod tests {
     fn recover_until_quiet(fx: &mut Fx, label: &str) {
         for _ in 0..4 {
             fx.faults = Faults::none();
-            match fx.engine().recover_on_start(false) {
+            match fx.engine().recover_on_start() {
                 Ok(Outcome::Broken) => panic!("{label}: declared broken"),
                 Ok(_) => {}
                 Err(error) => panic!("{label}: recovery failed: {error:?}"),
@@ -2181,7 +2159,7 @@ mod tests {
                         std::thread::yield_now();
                     }
                 });
-                struct Racing<'a>(&'a AtomicBool, &'a AtomicU32);
+                struct Racing<'a>(&'a AtomicBool);
                 impl Host for Racing<'_> {
                     fn now_unix(&self) -> i64 {
                         NOW
@@ -2196,7 +2174,7 @@ mod tests {
                         Fact::Yes
                     }
                 }
-                let host = Racing(&mutex, &violations);
+                let host = Racing(&mutex);
                 let mut reg = fx.reg.clone();
                 let mut engine = Engine {
                     area: &fx.area,
@@ -2279,10 +2257,7 @@ mod tests {
         assert_eq!(fx.engine().run_helper().unwrap(), Outcome::Broken);
         assert_eq!(fx.setup.runs, 2);
         for _ in 0..3 {
-            assert_eq!(
-                fx.engine().recover_on_start(false).unwrap(),
-                Outcome::Broken
-            );
+            assert_eq!(fx.engine().recover_on_start().unwrap(), Outcome::Broken);
         }
         assert_eq!(fx.setup.runs, 2, "no infinite recovery loop");
         assert!(fx.area.journal_path().is_file(), "the journal is preserved");
@@ -2329,10 +2304,7 @@ mod tests {
         // The default trait implementation invokes the existing Windows
         // channel's best-effort cleanup and authorizes Engine to persist the
         // completed metadata transition even if the backup was already gone.
-        assert_eq!(
-            fx.engine().recover_on_start(false).unwrap(),
-            Outcome::Nothing
-        );
+        assert_eq!(fx.engine().recover_on_start().unwrap(), Outcome::Nothing);
         let cleaned = Journal::read(&fx.area.journal_path()).unwrap().unwrap();
         assert_eq!(cleaned.phase, JournalPhase::Healthy);
         assert!(cleaned.backup.is_none());

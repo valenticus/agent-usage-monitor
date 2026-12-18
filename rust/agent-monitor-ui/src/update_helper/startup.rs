@@ -163,7 +163,7 @@ fn close_before_hand_over(env: &AdapterEnv) {
             launcher: &mut launcher,
             faults: &mut faults,
         };
-        let _ = engine.recover_on_start(false);
+        let _ = engine.recover_on_start();
     });
     if let Some(after) = read_journal(&env.area) {
         portable_adapter::cleanup(env, &after);

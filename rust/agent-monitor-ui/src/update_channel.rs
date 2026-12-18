@@ -7,6 +7,9 @@
 //!
 //! The UI classifies the running installation only when the update service may
 //! run (`APP_UPDATES_ENABLED`, not in QA isolation or demo mode).
+//!
+//! The Windows and the macOS halves both compile everywhere (so both are tested
+//! everywhere); a production build uses only its own half.
 #![allow(dead_code)]
 
 use std::path::{Component, Path, PathBuf};

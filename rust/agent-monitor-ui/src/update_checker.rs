@@ -12,10 +12,6 @@
 /// installer upgrades do not depend on this switch.
 pub const APP_UPDATES_ENABLED: bool = true;
 
-/// Scheduling policy moved to the platform-independent core (F9.2), with its tests.
-#[allow(unused_imports)]
-pub use agent_usage_monitor_core::update::automatic_check_due;
-
 fn unpackaged_distribution(has_inno_uninstaller: bool) -> Distribution {
     if has_inno_uninstaller {
         Distribution::GitHubInstaller

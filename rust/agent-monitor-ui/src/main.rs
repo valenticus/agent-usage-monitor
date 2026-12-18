@@ -51,7 +51,6 @@ mod update_checker;
 #[cfg(windows)]
 mod update_helper;
 
-pub mod update_orchestration;
 // Compile the same transaction Engine on non-Windows targets so the shared
 // policy cannot silently acquire a Windows-only dependency.
 #[cfg(any(target_os = "macos", test))]
@@ -3822,12 +3821,7 @@ fn threshold_legend(
 static PREVIEW_STARTUP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 #[cfg(all(windows, debug_assertions))]
-fn cursor_position() -> Option<(i32, i32)> {
-    use windows_sys::Win32::Foundation::POINT;
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
-    let mut point = POINT { x: 0, y: 0 };
-    (unsafe { GetCursorPos(&mut point) } != 0).then_some((point.x, point.y))
-}
+use tray::cursor_position;
 
 #[cfg(windows)]
 struct SingleInstance(windows_sys::Win32::Foundation::HANDLE);

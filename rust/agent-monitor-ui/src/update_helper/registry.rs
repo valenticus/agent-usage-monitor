@@ -104,11 +104,13 @@ pub trait Registry {
 }
 
 /// In-memory registry used by the tests (and as a model of the semantics).
+#[cfg(test)]
 #[derive(Debug, Default, Clone)]
 pub struct MemoryRegistry {
     pub keys: BTreeMap<String, KeySnapshot>,
 }
 
+#[cfg(test)]
 impl Registry for MemoryRegistry {
     fn export_key(&self, key: &str) -> Result<Option<KeySnapshot>, RegError> {
         Ok(self.keys.get(key).cloned())
@@ -403,6 +405,7 @@ impl Registry for CurrentUserRegistry {
 }
 
 /// A `REG_SZ` value (UTF-16, NUL terminated) for tests and fixtures.
+#[cfg(test)]
 pub fn sz(text: &str) -> RegValue {
     let mut bytes = Vec::new();
     for unit in text.encode_utf16().chain(std::iter::once(0)) {

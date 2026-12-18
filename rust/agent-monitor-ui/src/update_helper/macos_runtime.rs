@@ -31,7 +31,7 @@ use crate::macos_recovery::{
 };
 use crate::shared_update_engine::{
     Authorizer, ChannelOps, EngineRuntime, Faults, OwnedGate, RuntimeError, RuntimeLock,
-    SetupRequest, TxError, acquire_gate,
+    SetupRequest, TxError, acquire_gate, unix_now,
 };
 use crate::update_service::{
     Failure, InstallError, InstallEvent, InstallerAdapter, OfferInfo, SignedBundle, StagingPolicy,
@@ -1110,11 +1110,8 @@ impl MacDmgStaging {
         &self,
         identity: MacInstallIdentity,
     ) -> Result<crate::macos_update_handoff::ReadyHelper, HandoffFailure> {
-        use crate::macos_update_handoff::{
-            AppHandoff, AppProcess, HelperPin, ProcessSpawner, ReadyHelper,
-        };
+        use crate::macos_update_handoff::{AppHandoff, AppProcess, HelperPin, ProcessSpawner};
         use crate::shared_update_engine::{Engine, Faults, Host, Outcome};
-        use crate::update_orchestration::{HandoffEngine, HandoffError};
 
         struct AppHost;
         impl Host for AppHost {
@@ -1132,58 +1129,11 @@ impl MacDmgStaging {
             }
         }
 
-        #[derive(Debug)]
-        enum CoordinatorError {
-            Engine(TxError),
-            Helper(crate::macos_update_handoff::HandoffError),
-        }
-
-        impl std::fmt::Display for CoordinatorError {
-            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                match self {
-                    Self::Engine(error) => write!(formatter, "Engine handoff failed: {error:?}"),
-                    Self::Helper(error) => write!(formatter, "helper launch failed: {error:?}"),
-                }
-            }
-        }
-
-        struct Coordinator<'a, 'e, 'r> {
-            engine: &'a mut Engine<'e>,
-            runtime: &'r MacUpdateRuntime,
-            spawner: &'r dyn crate::macos_update_handoff::HelperSpawner,
-            helper_authorizer: &'a mut dyn Authorizer,
-            app: AppProcess,
-            tx_id: TxId,
-            ready: Option<ReadyHelper>,
-        }
-
-        impl HandoffEngine for Coordinator<'_, '_, '_> {
-            type Outcome = Outcome;
-            type Error = CoordinatorError;
-
-            fn prepare(&mut self) -> Result<Self::Outcome, Self::Error> {
-                self.engine.prepare().map_err(CoordinatorError::Engine)
-            }
-
-            fn prepared_outcome(&self) -> Self::Outcome {
-                Outcome::Nothing
-            }
-
-            fn hand_over(&mut self) -> Result<(), Self::Error> {
-                self.engine.hand_over().map_err(CoordinatorError::Engine)?;
-                let mut handoff = AppHandoff {
-                    area: self.runtime,
-                    spawner: self.spawner,
-                    auth: self.helper_authorizer,
-                    ready_wait: crate::macos_update_handoff::HELPER_READY_WAIT,
-                };
-                self.ready = Some(
-                    handoff
-                        .launch_and_await_ready(&self.tx_id, &self.app)
-                        .map_err(CoordinatorError::Helper)?,
-                );
-                Ok(())
-            }
+        /// How the application-side sequence ended before the helper was ready.
+        enum Failed {
+            Prepare(TxError),
+            UnexpectedOutcome(Outcome),
+            Handoff(String),
         }
 
         let stage_gate = acquire_gate(self.runtime.as_ref(), Duration::from_secs(3))
@@ -1248,39 +1198,43 @@ impl MacDmgStaging {
             faults: &mut faults,
         };
         let mut helper_authorization = helper_authorization;
-        let mut coordinator = Coordinator {
-            engine: &mut engine,
-            runtime: self.runtime.as_ref(),
-            spawner: &spawner,
-            helper_authorizer: &mut helper_authorization,
-            app,
-            tx_id: journal.tx_id.clone(),
-            ready: None,
-        };
-        let result = crate::update_orchestration::prepare_and_hand_over(&mut coordinator);
-        let ready = coordinator.ready.take();
-        drop(coordinator);
+        // A non-success prepare outcome never advances the journal to
+        // `WaitingForExit` and never launches a helper.
+        let result = (|| {
+            match engine.prepare() {
+                Ok(Outcome::Nothing) => {}
+                Ok(outcome) => return Err(Failed::UnexpectedOutcome(outcome)),
+                Err(error) => return Err(Failed::Prepare(error)),
+            }
+            engine
+                .hand_over()
+                .map_err(|error| Failed::Handoff(format!("{error:?}")))?;
+            AppHandoff {
+                area: self.runtime.as_ref(),
+                spawner: &spawner,
+                auth: &mut helper_authorization,
+                ready_wait: crate::macos_update_handoff::HELPER_READY_WAIT,
+            }
+            .launch_and_await_ready(&journal.tx_id, &app)
+            .map_err(|error| Failed::Handoff(format!("{error:?}")))
+        })();
         match result {
-            Ok(()) => ready.ok_or_else(|| {
-                HandoffFailure::Unconfirmed(
-                    "helper handoff completed without readiness proof".into(),
-                )
-            }),
-            Err(HandoffError::Prepare(error)) => {
+            Ok(ready) => Ok(ready),
+            Err(Failed::Prepare(error)) => {
                 #[cfg(feature = "macos-qa")]
                 eprintln!("MACOS_UPDATE_QA_HANDOFF: preparation failed: {error:?}");
                 Err(HandoffFailure::Reverted(format!(
                     "update preparation failed: {error:?}"
                 )))
             }
-            Err(HandoffError::UnexpectedOutcome(outcome)) => {
+            Err(Failed::UnexpectedOutcome(outcome)) => {
                 #[cfg(feature = "macos-qa")]
                 eprintln!("MACOS_UPDATE_QA_HANDOFF: unexpected prepare outcome: {outcome:?}");
                 Err(HandoffFailure::Unconfirmed(format!(
                     "unexpected update preparation outcome: {outcome:?}"
                 )))
             }
-            Err(HandoffError::Handoff(error)) => {
+            Err(Failed::Handoff(error)) => {
                 let abort = engine.abort_handoff(&journal.tx_id);
                 #[cfg(feature = "macos-qa")]
                 eprintln!("MACOS_UPDATE_QA_HANDOFF: abort_handoff result={abort:?}");
@@ -1288,19 +1242,19 @@ impl MacDmgStaging {
                     Ok(Outcome::Failed(FailureKind::Prepare)) => {
                         #[cfg(feature = "macos-qa")]
                         eprintln!(
-                            "MACOS_UPDATE_QA_HANDOFF: handoff failed after confirmed abort: {error:?}"
+                            "MACOS_UPDATE_QA_HANDOFF: handoff failed after confirmed abort: {error}"
                         );
                         Err(HandoffFailure::Reverted(format!(
-                            "update helper handoff failed after confirmed abort: {error:?}"
+                            "update helper handoff failed after confirmed abort: {error}"
                         )))
                     }
                     result => {
                         #[cfg(feature = "macos-qa")]
                         eprintln!(
-                            "MACOS_UPDATE_QA_HANDOFF: handoff state unconfirmed; error={error:?}; abort={result:?}"
+                            "MACOS_UPDATE_QA_HANDOFF: handoff state unconfirmed; error={error}; abort={result:?}"
                         );
                         Err(HandoffFailure::Unconfirmed(format!(
-                            "update helper handoff failed: {error:?}; abort_handoff failed: {result:?}"
+                            "update helper handoff failed: {error}; abort_handoff failed: {result:?}"
                         )))
                     }
                 }
@@ -1464,13 +1418,6 @@ fn random_tx_id() -> io::Result<TxId> {
         bytes[0] = 1;
     }
     TxId::from_bytes(bytes).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))
-}
-
-fn unix_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 fn entry_exists(directory: &File, name: &str) -> io::Result<bool> {
@@ -2424,8 +2371,9 @@ enum StartupRecoveryAction {
     KeepStaged,
     CleanupTerminal,
     ReportHealth,
+    /// `Prepared`: the application died before `hand_over`; no helper was started.
+    ClosePrepared,
     Handoff,
-    Block,
 }
 
 fn startup_recovery_action(
@@ -2447,18 +2395,27 @@ fn startup_recovery_action(
         StartupRecoveryAction::KeepStaged
     } else if journal.phase == JournalPhase::Installed && journal.to_version == running_version {
         StartupRecoveryAction::ReportHealth
-    } else if matches!(
-        journal.phase,
-        JournalPhase::Prepared
-            | JournalPhase::WaitingForExit
-            | JournalPhase::Installing
-            | JournalPhase::Installed
-            | JournalPhase::RollingBack
-    ) {
-        StartupRecoveryAction::Handoff
+    } else if journal.phase == JournalPhase::Prepared {
+        StartupRecoveryAction::ClosePrepared
     } else {
-        StartupRecoveryAction::Block
+        // WaitingForExit, Installing, Installed (not yet the running version)
+        // or RollingBack: a helper has to finish or undo the replacement.
+        StartupRecoveryAction::Handoff
     }
+}
+
+/// Ends a `Prepared` transaction as `Failed(Prepare)`: nothing was replaced
+/// and no helper exists, so (as on Windows) it must not block every later start.
+/// `None` when the journal changed meanwhile or cannot be written.
+fn close_prepared(runtime: &MacUpdateRuntime, journal: &Journal) -> Option<Journal> {
+    let _gate = runtime.lock_gate(Duration::from_secs(3)).ok()?;
+    if runtime.read_journal().ok().flatten().as_ref() != Some(journal) {
+        return None;
+    }
+    let mut closed = journal.clone();
+    closed.fail(FailureKind::Prepare, unix_now()).ok()?;
+    runtime.write_journal(&closed).ok()?;
+    Some(closed)
 }
 
 impl Authorizer for StartupRecoveryAuthorizer {
@@ -2475,8 +2432,7 @@ impl Authorizer for StartupRecoveryAuthorizer {
         if journal.tx_id != self.tx_id
             || !matches!(
                 journal.phase,
-                JournalPhase::Prepared
-                    | JournalPhase::WaitingForExit
+                JournalPhase::WaitingForExit
                     | JournalPhase::Installing
                     | JournalPhase::Installed
                     | JournalPhase::RollingBack
@@ -2516,10 +2472,19 @@ pub fn macos_startup_recovery_gate(update_dir: &Path, running_version: &str) -> 
         StartupRecoveryAction::Proceed
         | StartupRecoveryAction::KeepStaged
         | StartupRecoveryAction::ReportHealth => return true,
-        StartupRecoveryAction::Block => return false,
-        StartupRecoveryAction::CleanupTerminal | StartupRecoveryAction::Handoff => {}
+        StartupRecoveryAction::ClosePrepared
+        | StartupRecoveryAction::CleanupTerminal
+        | StartupRecoveryAction::Handoff => {}
     }
-    let Some(journal) = journal else { return true };
+    let Some(mut journal) = journal else {
+        return true;
+    };
+    if journal.phase == JournalPhase::Prepared {
+        match close_prepared(&runtime, &journal) {
+            Some(closed) => journal = closed,
+            None => return false,
+        }
+    }
     if journal.phase.is_terminal() {
         let Ok(_gate) = runtime.lock_gate(Duration::from_secs(3)) else {
             return false;
@@ -2562,16 +2527,6 @@ pub fn macos_startup_recovery_gate(update_dir: &Path, running_version: &str) -> 
             return false;
         }
         return true;
-    }
-    if !matches!(
-        journal.phase,
-        JournalPhase::Prepared
-            | JournalPhase::WaitingForExit
-            | JournalPhase::Installing
-            | JournalPhase::Installed
-            | JournalPhase::RollingBack
-    ) {
-        return false;
     }
 
     let Ok(executable) = std::env::current_exe().and_then(std::fs::canonicalize) else {
@@ -2739,7 +2694,7 @@ pub fn run_macos_helper(args: &[String]) -> i32 {
             }
             host.sleep(Duration::from_millis(100));
         }
-        engine.recover_on_start(false)
+        engine.recover_on_start()
     } else {
         engine.run_helper()
     };
@@ -4644,18 +4599,7 @@ fn recheck_private_dmg(
 
 fn hash_matches(file: &mut File, metadata: &VerifiedDmgMetadata) -> io::Result<()> {
     let mut hasher = Sha256::new();
-    let mut size = 0u64;
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        size = size
-            .checked_add(read as u64)
-            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
-        hasher.update(&buffer[..read]);
-    }
+    let size = io::copy(file, &mut hasher)?;
     if size != metadata.size || hasher.finalize().as_slice() != metadata.sha256 {
         return Err(io::Error::from(io::ErrorKind::InvalidData));
     }
@@ -5960,14 +5904,7 @@ fn capture_recovery_helper(
     }
     executable.rewind()?;
     let mut digest = Sha256::new();
-    let mut buffer = [0; 32 * 1024];
-    loop {
-        let count = executable.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        digest.update(&buffer[..count]);
-    }
+    io::copy(&mut executable, &mut digest)?;
     let digest: [u8; 32] = digest.finalize().into();
     let metadata = executable.metadata()?;
     let file_id = identity(&executable)?;
@@ -9743,12 +9680,10 @@ mod integration_tests {
             })
         }
 
-        fn prepare_and_hand_over(
-            &self,
-            ops: &SharedOps,
-        ) -> Result<(), crate::update_orchestration::HandoffError<Outcome, TxError>> {
+        fn prepare_and_hand_over(&self, ops: &SharedOps) -> Result<(), TxError> {
             self.run(Box::new(ops.clone()), Faults::none(), NOW + 1, |engine| {
-                engine.prepare_and_hand_over()
+                assert_eq!(engine.prepare()?, Outcome::Nothing);
+                engine.hand_over()
             })
         }
 
@@ -9783,7 +9718,7 @@ mod integration_tests {
 
         fn recover(&self, faults: Faults, now: i64) -> Result<Outcome, TxError> {
             self.run_recovery(self.recovery_ops(), faults, now, |engine| {
-                engine.recover_on_start(false)
+                engine.recover_on_start()
             })
         }
 
@@ -9929,7 +9864,7 @@ mod integration_tests {
         let scoped = MacChannelOps::for_recovery_scoped(journal, &fx.tx_dir()).unwrap();
         let outcome =
             fx.run_recovery_with_cleanup(Box::new(scoped), Faults::none(), now, true, |engine| {
-                engine.recover_on_start(caller_is_new)
+                engine.recover_on_start()
             });
         drop(running);
         outcome
@@ -9981,7 +9916,7 @@ mod integration_tests {
         );
         let scoped = MacChannelOps::for_recovery_scoped(journal, &fx.tx_dir()).unwrap();
         let outcome = fx.run_recovery(Box::new(scoped), faults, now, |engine| {
-            engine.recover_on_start(caller_is_new)
+            engine.recover_on_start()
         });
         drop(running);
         outcome
@@ -10074,6 +10009,52 @@ mod integration_tests {
     }
 
     #[test]
+    fn a_prepared_transaction_closed_at_startup_is_cleaned_up_and_a_retry_is_harmless() {
+        let fx = Fixture::new();
+        let ops = fx.stage();
+        assert_eq!(fx.prepare(&ops, Faults::none()).unwrap(), Outcome::Nothing);
+        let prepared = fx.journal();
+        assert_eq!(
+            startup_recovery_action(Some(&prepared), "0.0.0"),
+            StartupRecoveryAction::ClosePrepared
+        );
+
+        // A journal that changed meanwhile is never closed.
+        let mut changed = prepared.clone();
+        changed.updated_unix += 1;
+        assert!(close_prepared(&fx.runtime(), &changed).is_none());
+        assert_eq!(fx.journal(), prepared);
+
+        let closed = close_prepared(&fx.runtime(), &prepared).unwrap();
+        assert_eq!(closed.phase, JournalPhase::Failed);
+        assert_eq!(fx.journal(), closed);
+
+        // The next start sees a terminal journal: cleanup removes the
+        // transaction folder, and repeating it (a crash in between) is harmless.
+        assert_eq!(
+            startup_recovery_action(Some(&closed), "0.0.0"),
+            StartupRecoveryAction::CleanupTerminal
+        );
+        let work = open_private_root(&fx.tx_dir()).unwrap();
+        let record = read_recovery_identity(&work, &closed).unwrap();
+        let _running = RunningIdentityEvidence::set(
+            BUNDLE_ID,
+            TEAM_ID,
+            DESIGNATED_REQUIREMENT,
+            &record.old_helper.cdhash,
+        );
+        let cleanup = MacChannelOps::for_recovery_scoped(&closed, &fx.tx_dir()).unwrap();
+        assert_eq!(
+            cleanup.cleanup_finished(&closed).unwrap(),
+            CleanupOutcome::Removed
+        );
+        assert_eq!(
+            cleanup.cleanup_finished(&closed).unwrap(),
+            CleanupOutcome::NotPresent
+        );
+    }
+
+    #[test]
     fn scoped_prepared_recovery_runs_engine_inspection_and_records_expected_outcome() {
         let fx = Fixture::new();
         let ops = fx.stage();
@@ -10101,7 +10082,7 @@ mod integration_tests {
         assert!(denied.to_string().contains("OperationDenied"));
 
         let outcome = fx.run_recovery(Box::new(scoped), Faults::none(), NOW + 2, |engine| {
-            engine.recover_on_start(false)
+            engine.recover_on_start()
         });
         assert_eq!(outcome.unwrap(), Outcome::Failed(FailureKind::Prepare));
         assert_eq!(fx.journal().phase, JournalPhase::Failed);
@@ -10113,7 +10094,7 @@ mod integration_tests {
         let terminal = MacChannelOps::for_recovery_scoped(&failed, &fx.tx_dir()).unwrap();
         let terminal_outcome =
             fx.run_recovery(Box::new(terminal), Faults::none(), NOW + 3, |engine| {
-                engine.recover_on_start(false)
+                engine.recover_on_start()
             });
         assert_eq!(terminal_outcome.unwrap(), Outcome::Nothing);
         let terminal = MacChannelOps::for_recovery_scoped(&failed, &fx.tx_dir()).unwrap();
@@ -10138,7 +10119,7 @@ mod integration_tests {
         );
         let scoped = MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir()).unwrap();
         let outcome = fx.run_recovery(Box::new(scoped), Faults::none(), NOW + 2, |engine| {
-            engine.recover_on_start(false)
+            engine.recover_on_start()
         });
         assert_eq!(outcome.unwrap(), Outcome::Failed(FailureKind::Prepare));
         assert_eq!(fx.journal().phase, JournalPhase::Failed);
@@ -10164,7 +10145,7 @@ mod integration_tests {
         );
         let scoped = MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir()).unwrap();
         let outcome = fx.run_recovery(Box::new(scoped), Faults::none(), NOW + 2, |engine| {
-            engine.recover_on_start(false)
+            engine.recover_on_start()
         });
         assert_eq!(outcome.unwrap(), Outcome::RolledBack);
         assert_eq!(fx.journal().phase, JournalPhase::RolledBack);
@@ -10191,7 +10172,7 @@ mod integration_tests {
             Box::new(scoped),
             Faults::none(),
             WITHIN_HEALTH_WINDOW,
-            |engine| engine.recover_on_start(true),
+            |engine| engine.recover_on_start(),
         );
         assert_eq!(outcome.unwrap(), Outcome::AwaitHealth);
         assert_eq!(fx.journal().phase, JournalPhase::Installed);
@@ -10223,7 +10204,7 @@ mod integration_tests {
             // rejected by recovery; point 4 leaves the root durably ledgered.
             Faults::crash_at(4),
             AFTER_HEALTH_WINDOW,
-            |engine| engine.recover_on_start(false),
+            |engine| engine.recover_on_start(),
         );
         assert!(matches!(interrupted, Err(TxError::Crashed)));
         assert_eq!(fx.journal().phase, JournalPhase::RollingBack);
@@ -10235,7 +10216,7 @@ mod integration_tests {
             Box::new(scoped),
             Faults::none(),
             AFTER_HEALTH_WINDOW + 1,
-            |engine| engine.recover_on_start(false),
+            |engine| engine.recover_on_start(),
         );
         assert_eq!(resumed.unwrap(), Outcome::RolledBack);
         assert_eq!(fx.journal().phase, JournalPhase::RolledBack);
@@ -10244,7 +10225,7 @@ mod integration_tests {
         let journal = fx.journal();
         let terminal = MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir()).unwrap();
         let terminal_outcome = fx.run(Box::new(terminal), Faults::none(), NOW + 200, |engine| {
-            engine.recover_on_start(false)
+            engine.recover_on_start()
         });
         assert_eq!(terminal_outcome.unwrap(), Outcome::Nothing);
     }
@@ -10284,7 +10265,7 @@ mod integration_tests {
             Box::new(scoped),
             Faults::none(),
             AFTER_HEALTH_WINDOW,
-            |engine| engine.recover_on_start(false),
+            |engine| engine.recover_on_start(),
         );
         assert_eq!(outcome.unwrap(), Outcome::RolledBack);
         assert_eq!(fx.journal().phase, JournalPhase::RolledBack);
@@ -10456,7 +10437,7 @@ mod integration_tests {
                     terminal_ops,
                     Faults::none(),
                     AFTER_HEALTH_WINDOW + 2,
-                    |engine| engine.recover_on_start(false)
+                    |engine| engine.recover_on_start()
                 )
                 .unwrap(),
                 Outcome::Nothing
@@ -10552,7 +10533,7 @@ mod integration_tests {
             }),
             Faults::none(),
             AFTER_HEALTH_WINDOW,
-            |engine| engine.recover_on_start(false),
+            |engine| engine.recover_on_start(),
         );
         drop(guard);
         let mut abandoned = AbandonedCopierGuard(test_support::take_abandoned_ditto_pid());
@@ -12270,7 +12251,7 @@ mod integration_tests {
                 Box::new(InertRecoveryOps),
                 Faults::none(),
                 AFTER_HEALTH_WINDOW + 1,
-                |engine| engine.recover_on_start(false)
+                |engine| engine.recover_on_start()
             )
             .unwrap(),
             Outcome::Nothing
@@ -12295,7 +12276,7 @@ mod integration_tests {
             .unwrap()
             .with_homebrew_probe(fx.homebrew_probe());
         let outcome = fx.run_recovery(Box::new(scoped), Faults::none(), now, |engine| {
-            engine.recover_on_start(true)
+            engine.recover_on_start()
         });
         drop(running);
         outcome
@@ -12648,7 +12629,7 @@ mod integration_tests {
                 Box::new(scoped),
                 Faults::none(),
                 AFTER_HEALTH_WINDOW,
-                |engine| engine.recover_on_start(true),
+                |engine| engine.recover_on_start(),
             );
             assert_eq!(outcome.unwrap(), Outcome::Broken, "{fact:?}");
             assert_eq!(digest(&fx.target), target_before, "{fact:?}: live data");
@@ -12713,7 +12694,7 @@ mod integration_tests {
                 Box::new(scoped),
                 Faults::none(),
                 AFTER_HEALTH_WINDOW,
-                |engine| engine.recover_on_start(true),
+                |engine| engine.recover_on_start(),
             );
             assert!(
                 !matches!(outcome, Ok(Outcome::RolledBack)),
@@ -12777,7 +12758,7 @@ mod integration_tests {
         );
         let scoped = MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir()).unwrap();
         let outcome = fx.run_recovery(Box::new(scoped), Faults::none(), NOW + 20, |engine| {
-            engine.recover_on_start(true)
+            engine.recover_on_start()
         });
         assert_eq!(outcome.unwrap(), Outcome::Nothing);
         let journal = fx.journal();
@@ -12790,7 +12771,7 @@ mod integration_tests {
         // recovery again; Healthy/backup=None is a no-op, then cleanup repeats.
         let scoped = MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir()).unwrap();
         let again = fx.run_recovery(Box::new(scoped), Faults::none(), NOW + 21, |engine| {
-            engine.recover_on_start(true)
+            engine.recover_on_start()
         });
         assert_eq!(again.unwrap(), Outcome::Nothing);
         let ops = MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir()).unwrap();
@@ -12813,7 +12794,7 @@ mod integration_tests {
             MacChannelOps::for_recovery(&journal, fx.identity.clone(), fx.authorizer()).unwrap();
         assert_eq!(
             fx.run_recovery(Box::new(ops), Faults::none(), NOW + 40, |engine| {
-                engine.recover_on_start(true)
+                engine.recover_on_start()
             })
             .unwrap(),
             Outcome::Nothing
@@ -12828,7 +12809,7 @@ mod integration_tests {
             MacChannelOps::for_recovery(&cleaned, fx.identity.clone(), fx.authorizer()).unwrap();
         assert_eq!(
             fx.run_recovery(Box::new(ops), Faults::none(), NOW + 41, |engine| {
-                engine.recover_on_start(true)
+                engine.recover_on_start()
             })
             .unwrap(),
             Outcome::Nothing
@@ -12888,7 +12869,7 @@ mod integration_tests {
             );
             assert_eq!(
                 fx.run_recovery(Box::new(ops), Faults::none(), NOW + 40, |engine| {
-                    engine.recover_on_start(true)
+                    engine.recover_on_start()
                 })
                 .unwrap(),
                 Outcome::Nothing
@@ -13110,7 +13091,7 @@ mod integration_tests {
             MacChannelOps::for_recovery(&journal, fx.identity.clone(), fx.authorizer()).unwrap();
         assert_eq!(
             fx.run_recovery(Box::new(first), Faults::none(), NOW + 40, |engine| {
-                engine.recover_on_start(false)
+                engine.recover_on_start()
             })
             .unwrap(),
             Outcome::Nothing
@@ -13127,7 +13108,7 @@ mod integration_tests {
             MacChannelOps::for_recovery(&journal, fx.identity.clone(), fx.authorizer()).unwrap();
         assert_eq!(
             fx.run_recovery(Box::new(retry), Faults::none(), NOW + 41, |engine| {
-                engine.recover_on_start(false)
+                engine.recover_on_start()
             })
             .unwrap(),
             Outcome::Nothing
@@ -13728,7 +13709,7 @@ mod integration_tests {
                 Box::new(recovery_ops.clone()),
                 Faults::none(),
                 WITHIN_HEALTH_WINDOW,
-                |engine| engine.recover_on_start(false),
+                |engine| engine.recover_on_start(),
             );
             assert!(matches!(outcome, Ok(Outcome::Broken)), "{outcome:?}");
             assert_eq!(digest(&fx.target), foreign_digest);
@@ -13770,7 +13751,7 @@ mod integration_tests {
                 Box::new(recovery_ops.clone()),
                 Faults::none(),
                 AFTER_HEALTH_WINDOW,
-                |engine| engine.recover_on_start(false),
+                |engine| engine.recover_on_start(),
             );
             assert!(matches!(outcome, Ok(Outcome::Broken)), "{outcome:?}");
             assert_eq!(digest(&fx.target), installed);
@@ -15596,7 +15577,7 @@ mod gate_ownership_tests {
                         let mut ops = FakeOps::new(&counters);
                         ops.restore_hold = Duration::from_millis(300);
                         barrier.wait();
-                        run(&runtime, ops, |engine| engine.recover_on_start(false)).unwrap()
+                        run(&runtime, ops, |engine| engine.recover_on_start()).unwrap()
                     })
                 })
                 .collect();
@@ -15633,9 +15614,7 @@ mod gate_ownership_tests {
             "{hand_over:?}"
         );
         assert!(started.elapsed() >= Duration::from_secs(2));
-        let recover = run(&runtime, FakeOps::new(&counters), |e| {
-            e.recover_on_start(false)
-        });
+        let recover = run(&runtime, FakeOps::new(&counters), |e| e.recover_on_start());
         assert!(
             matches!(recover, Err(TxError::Lock(RuntimeError::Busy))),
             "{recover:?}"
@@ -15969,7 +15948,7 @@ mod gate_ownership_tests {
         for (phase, expected) in [
             (JournalPhase::Downloading, StartupRecoveryAction::KeepStaged),
             (JournalPhase::Verified, StartupRecoveryAction::KeepStaged),
-            (JournalPhase::Prepared, StartupRecoveryAction::Handoff),
+            (JournalPhase::Prepared, StartupRecoveryAction::ClosePrepared),
             (JournalPhase::WaitingForExit, StartupRecoveryAction::Handoff),
             (JournalPhase::Installing, StartupRecoveryAction::Handoff),
             (JournalPhase::Installed, StartupRecoveryAction::ReportHealth),

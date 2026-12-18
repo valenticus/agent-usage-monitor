@@ -27,7 +27,7 @@ use agent_usage_monitor_core::update::{Channel, Journal, JournalPhase, TxId};
 use super::apply;
 use super::backup::{Faults, Layout};
 use super::engine::{
-    Authorizer, ChannelOps, EXIT_WAIT, Engine, Host, NotReady, recovery_marked_broken,
+    Authorizer, ChannelOps, EXIT_WAIT, Engine, Host, NotReady, Outcome, recovery_marked_broken,
 };
 use super::fsx::PinnedDir;
 use super::installer_ops::InnoOps;
@@ -85,6 +85,7 @@ impl ExitRequest {
         }
     }
 
+    #[cfg(test)]
     pub fn tx_id(&self) -> &TxId {
         &self.tx_id
     }
@@ -217,6 +218,7 @@ impl WindowsInstallerAdapter {
     }
 
     /// Tests (and the isolated QA harness) enable the adapter explicitly.
+    #[cfg(test)]
     pub fn with_ready(env: AdapterEnv, ready: bool) -> Self {
         WindowsInstallerAdapter { env, ready }
     }
@@ -497,7 +499,11 @@ impl WindowsInstallerAdapter {
                 launcher: &mut launcher,
                 faults: &mut faults,
             };
-            engine.prepare_and_hand_over().map_err(|_| ())
+            // A non-success prepare outcome never reaches `WaitingForExit` nor a helper.
+            if engine.prepare().map_err(|_| ())? != Outcome::Nothing {
+                return Err(());
+            }
+            engine.hand_over().map_err(|_| ())
         })
     }
 }

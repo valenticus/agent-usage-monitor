@@ -904,16 +904,7 @@ pub enum Step {
 
 pub fn hash_reader(reader: &mut impl Read) -> Result<(u64, String), FsxError> {
     let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; 256 * 1024];
-    let mut length = 0u64;
-    loop {
-        let read = reader.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-        length += read as u64;
-    }
+    let length = std::io::copy(reader, &mut hasher)?;
     Ok((length, hex(&hasher.finalize())))
 }
 

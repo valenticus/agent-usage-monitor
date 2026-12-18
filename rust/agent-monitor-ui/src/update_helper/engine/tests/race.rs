@@ -283,10 +283,6 @@ impl Proc {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
-
-    fn finished(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(Some(_)))
-    }
 }
 
 impl Drop for Proc {

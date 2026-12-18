@@ -10,10 +10,12 @@ _Handoff file for this branch, in the Agent Kit `handoff` skill format. Only thi
 
 ## Done
 - Stage 0 (Foundation): LOC baseline with one reproducible method, subsystem split, test baseline, contract coverage review, 6 golden checks (5 new tests + 1 extended) + 4 byte fixtures. No production code changed (production LOC identical before/after).
+- Stage 0 committed as `83c8880`, CI 4/4 green.
+- Stage 1 (Safe Code Reduction), uncommitted, awaiting owner acceptance: dead `UpdateState` machine + `update_orchestration` + dead policy/recovery/store items removed; `Prepared` journal on macOS startup is now closed (F-01); duplicate helpers/hash loops merged; all `allow(dead_code)` narrowed or removed. Full report: `C:\Users\fetis\AUM-archive\AUM-v0.6.0-stage1.md`. Production non-blank 47 774 -> 47 171, tests 43 716 -> 43 263.
 - Baseline v0.5.0 (= `rust/` at HEAD, non-blank lines): production Rust 47 774 + QA-only Rust 2 024, test Rust 43 539, Slint 2 620, total 95 957 (independent `git grep` check: 95 953).
 
 ## Git state
-- Branch `feat/v0.6.0-optimization`, created from `main`; HEAD `4c07349801a294ba03d325993a88e56407e162f2` (= origin/main). Stage 0 changes are uncommitted.
+- Branch `feat/v0.6.0-optimization`; HEAD `83c88804c6ab4b907f5d410c90d8929a89e5a4fb` (Stage 0, pushed). Stage 1 changes are uncommitted.
 
 ## Changed files
 - Tests only: `journal.rs`, `store.rs`, `trust_tests.rs` (core); `settings.rs`, `update_helper/engine.rs`, `update_helper/macos_handoff.rs` (ui): +194 lines, all inside `#[cfg(test)]`.
@@ -25,6 +27,9 @@ _Handoff file for this branch, in the Agent Kit `handoff` skill format. Only thi
 - One earlier cold-build run failed `codex::tests::cancellation_kills_child_and_returns_cancelled_error` ("mock app-server descendant did not start"); it passes alone and in two later full runs: a pre-existing timing flake, unchanged code.
 - NOT RUN (limitations): macOS jobs (`macos-intel`, `macos-arm64`), so the new macOS-only test `protocol_1_files_keep_their_names_and_wire_shape` is unverified; `windows-packaging` (Inno, MSIX); Python packaging tests (no Python on this machine).
 
+- Stage 1 checks: fmt OK; clippy -D warnings OK on x86_64-pc-windows-msvc, aarch64-apple-darwin and x86_64-apple-darwin (cross `cargo clippy --all-targets`, compile only); `cargo test --workspace` on Windows OK (core 326, UI 531 + 4 ignored, doctests 18); `git diff --check` OK.
+- Stage 1 limitation: macOS code (F-01 fix + its test, hash dedup, HandoffStep flattening) is only compiled/linted locally via cross-check, NOT run; macOS tests need CI after an owner-approved push.
+
 ## Decisions (and why)
 - D1–D9 as listed under constraints; profile = groups 1+2+3a, group 3b not implemented.
 - Golden tests use the real published v0.5.0 documents (verified under production anchors) instead of synthetic ones, because a synthetic document cannot catch a drift from what installed v0.5.0 clients actually read and wrote.
@@ -33,7 +38,6 @@ _Handoff file for this branch, in the Agent Kit `handoff` skill format. Only thi
 - Stage 0 acceptance by the owner. macOS CI for the new macOS test needs a push (owner decision).
 
 ## Next actions
-1. Owner accepts Stage 0 (and decides commit/push so macOS CI can confirm the new test).
-2. Stage 1: X1, X2, F-09, F-23, F-24, F-01, F-25, unused code, redundant tests (each removed test group with reason and remaining coverage).
+1. Owner accepts Stage 1 and decides commit/push (macOS CI confirms F-01 test and macOS-only edits).
 3. Stage 2: F-14, F-12, F-19, F-26, F-11, F-27, F-13, test reduction, Windows regression QA N1/B1/P1.
 4. Stage 3: M12 → M5 → M6 + M4 → M3, one Intel Gate X. Final: regression, performance, QA, release.

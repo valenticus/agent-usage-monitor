@@ -19,11 +19,45 @@ use super::paths::{
     PathError, TxId, TxName, expected_backup_name, expected_staged_name, validate_version,
 };
 use super::policy::retry_blocked;
-use super::state::FailureKind;
 
 pub const JOURNAL_SCHEMA: u32 = 1;
 /// A journal is a few hundred bytes; anything larger is rejected unread.
 pub const MAX_JOURNAL_BYTES: u64 = 64 * 1024;
+
+/// What failed. Each phase accepts exactly one kind (see
+/// [`JournalPhase::permitted_failures`]); a mismatching report is a bug in the
+/// caller and is rejected instead of being recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureKind {
+    Check,
+    Download,
+    Verify,
+    Prepare,
+    Install,
+    Relaunch,
+}
+
+impl FailureKind {
+    /// Failures that block a new attempt of the same version for 24 hours (and,
+    /// after `MAX_ATTEMPTS`, until a newer version exists). A failed check
+    /// belongs to no version, and a failed download is a transient network
+    /// condition: both are governed by the automatic-check schedule only.
+    pub fn blocks_version(self) -> bool {
+        matches!(
+            self,
+            FailureKind::Verify
+                | FailureKind::Prepare
+                | FailureKind::Install
+                | FailureKind::Relaunch
+        )
+    }
+
+    /// Failures after the replacement began lead to a rollback.
+    pub fn requires_rollback(self) -> bool {
+        matches!(self, FailureKind::Install | FailureKind::Relaunch)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -322,17 +356,6 @@ impl Journal {
         self.failure = Some(kind);
         self.updated_unix = now_unix;
         Ok(())
-    }
-
-    /// True only for the staging and backup folders of **this** attempt. Any
-    /// other folder is a leftover of another transaction and must never be
-    /// adopted, resumed or restored from.
-    pub fn owns(&self, name: &TxName) -> bool {
-        self.staged.as_ref() == Some(name)
-            || self
-                .backup
-                .as_ref()
-                .is_some_and(|record| record.location == *name)
     }
 
     pub fn backup_complete(&self) -> bool {
@@ -960,10 +983,6 @@ mod tests {
                 .as_str()
                 .ends_with(first.tx_id.as_str())
         );
-        // Each attempt owns only its own folders.
-        assert!(first.owns(first.staged.as_ref().unwrap()));
-        assert!(!first.owns(second.staged.as_ref().unwrap()));
-        assert!(!second.owns(first.backup.as_ref().map(|b| &b.location).unwrap()));
     }
 
     #[test]

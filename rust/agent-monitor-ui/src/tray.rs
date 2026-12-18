@@ -670,7 +670,7 @@ unsafe extern "system" fn tray_window_proc(
 }
 
 #[cfg(windows)]
-fn cursor_position() -> Option<(i32, i32)> {
+pub(crate) fn cursor_position() -> Option<(i32, i32)> {
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
     let mut point = POINT { x: 0, y: 0 };

@@ -1,6 +1,6 @@
 //! Platform-independent core of the application updater (F-9 Phase 2).
 //!
-//! Channel classification, the update state machine, the automatic-check policy,
+//! Channel classification, the automatic-check policy,
 //! the transaction journal and recovery, signed-manifest trust verification, the
 //! typed authorization chain, the persistent `TrustStore`, and the transport
 //! contract with the download orchestration. The core uses no Windows or AppKit
@@ -28,7 +28,6 @@ pub mod policy;
 pub mod recovery;
 pub mod rollback;
 pub mod secure_fs;
-pub mod state;
 pub mod store;
 pub mod transport;
 pub mod trust;
@@ -64,7 +63,8 @@ pub use download::{
     reauthorize_staged_package,
 };
 pub use journal::{
-    BackupRecord, Journal, JournalError, JournalPhase, MAX_JOURNAL_BYTES, can_begin_transaction,
+    BackupRecord, FailureKind, Journal, JournalError, JournalPhase, MAX_JOURNAL_BYTES,
+    can_begin_transaction,
 };
 pub use macos_consent::{
     AUM_MACOS_BUNDLE_ID, MacIdentityError, MacInstallIdentity, MacUpdateManagementConsent,
@@ -87,13 +87,11 @@ pub use paths::{
 };
 pub use policy::{
     AUTOMATIC_CHECK_INTERVAL, CheckBlocked, MAX_ATTEMPTS, StorageHealth, automatic_check_delay,
-    automatic_check_due, automatic_check_gate, retry_blocked, run_automatic_check,
-    version_retry_blocked,
+    automatic_check_due, automatic_check_gate, retry_blocked, version_retry_blocked,
 };
-pub use recovery::{LeftoverAction, RecoveryAction, RecoveryFacts, leftover_action, recover};
+pub use recovery::{RecoveryAction, RecoveryFacts, recover};
 pub use rollback::{OfferInputs, OfferRejected, TrustState, evaluate_offer};
 pub use secure_fs::{FsError, PartFile, StagingDir};
-pub use state::{FailureKind, TransitionError, UpdateEvent, UpdateState, transition};
 pub use store::{Loaded, StoreError, TrustStore};
 pub use transport::{
     CancelFlag, Fetcher, Limits, MAX_REDIRECTS, REDIRECT_HOSTS, REQUEST_HOSTS, Response, Timeouts,

@@ -130,13 +130,6 @@ impl TrustCheck for CoreTrust {
         package
             .ensure_current(&after)
             .map_err(|error| error.to_string())?;
-        if !store
-            .is_current(&current)
-            .map_err(|error| error.to_string())?
-        {
-            // A newer generation was accepted meanwhile; `ensure_current` above
-            // decides whether that still permits this package.
-        }
         installer.set_verified_package(&package);
         Ok(())
     }
