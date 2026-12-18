@@ -5,19 +5,18 @@
 //! the relaunched application, and the environment measurements that cannot be provoked
 //! on a CI disk (free space, hash waits, disk full).
 
+use super::super::engine::test_doubles::{AllowAll, IdleHost};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use agent_usage_monitor_core::update::{Channel, Fact, FailureKind, Journal, JournalPhase, TxId};
+use agent_usage_monitor_core::update::{Channel, FailureKind, Journal, JournalPhase, TxId};
 use sha2::{Digest as _, Sha256};
 
 use super::super::backup::Faults;
-use super::super::engine::{
-    Authorizer, Engine, Host, Outcome, Relauncher, TxError, report_health_in,
-};
+use super::super::engine::{Engine, Outcome, Relauncher, TxError, report_health_in};
 use super::super::fsx::{FsxError, PinnedDir, Step, make_junction};
 use super::super::lock::UpdateArea;
 use super::*;
@@ -190,27 +189,6 @@ impl PortableChecks for FakeChecks {
     }
 }
 
-struct FakeAuth;
-impl Authorizer for FakeAuth {
-    fn recheck(&mut self) -> Result<(), String> {
-        Ok(())
-    }
-}
-
-struct FakeHost;
-impl Host for FakeHost {
-    fn now_unix(&self) -> i64 {
-        NOW
-    }
-    fn aum_running(&self) -> bool {
-        false
-    }
-    fn sleep(&self, _duration: Duration) {}
-    fn staged_intact(&self) -> Fact {
-        Fact::Yes
-    }
-}
-
 #[derive(Clone, Copy)]
 enum Health {
     Immediately,
@@ -252,8 +230,8 @@ struct Fx {
     area: UpdateArea,
     package: FakePackage,
     checks: FakeChecks,
-    auth: FakeAuth,
-    host: FakeHost,
+    auth: AllowAll,
+    host: IdleHost,
     launcher: FakeRelauncher,
     faults: Faults,
     old: BTreeMap<String, Vec<u8>>,
@@ -317,8 +295,8 @@ impl Fx {
                 full_after_chunks: Cell::new(None),
                 chunks: Cell::new(0),
             },
-            auth: FakeAuth,
-            host: FakeHost,
+            auth: AllowAll,
+            host: IdleHost(NOW),
             launcher: FakeRelauncher {
                 mode: health,
                 area: area.clone_for_test(),
@@ -1085,8 +1063,8 @@ fn two_helpers_at_once_run_exactly_one_transaction() {
             full_after_chunks: Cell::new(None),
             chunks: Cell::new(0),
         };
-        let mut auth = FakeAuth;
-        let host = FakeHost;
+        let mut auth = AllowAll;
+        let host = IdleHost(NOW);
         let mut launcher = FakeRelauncher {
             mode: health,
             area: UpdateArea::new(update.clone()),

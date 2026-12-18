@@ -41,3 +41,9 @@ _Handoff file for this branch, in the Agent Kit `handoff` skill format. Only thi
 1. Owner accepts Stage 1 and decides commit/push (macOS CI confirms F-01 test and macOS-only edits).
 3. Stage 2: F-14, F-12, F-19, F-26, F-11, F-27, F-13, test reduction, Windows regression QA N1/B1/P1.
 4. Stage 3: M12 → M5 → M6 + M4 → M3, one Intel Gate X. Final: regression, performance, QA, release.
+
+## Stage 2 (uncommitted, independent audit PASS WITH CONDITIONS; finalized, CI pending)
+- Done: F-14 (shared discovery cache), F-12 (RecordingTransport removed; `AuthorizedOffer.documents()`), PENDING_UPDATE duplicate removed, shared test doubles/helpers. F-11, F-26, `Distribution`/`Channel` merge deliberately NOT done (reasons in `C:\Users\fetis\AUM-archive\AUM-v0.6.0-stage2.md`).
+- Finalization: F-19 codex setups merged via `install_extension`; F-11/F-26/F-13/Distribution↔Channel reviewed and deferred (reasons in the report).
+- D8: prod 47 018, tests 43 044, QA 2 015 (total Rust+Slint 94 697; -1 260 vs v0.5.0).
+- Limitations: macOS tests not run (cross-clippy only); known Codex flake failed once in the full Windows run, passes alone; Windows N1/B1/P1 pending.

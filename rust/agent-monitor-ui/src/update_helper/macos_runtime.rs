@@ -9534,6 +9534,36 @@ mod integration_tests {
             self.apps.join(format!(".aum-{TX}"))
         }
 
+        /// The running-helper identity of the old or new application and a scoped
+        /// recovery context for `journal` (the evidence lives while the guard does).
+        fn scoped_as(
+            &self,
+            journal: &Journal,
+            new_helper: bool,
+        ) -> (RunningIdentityEvidence, MacChannelOps) {
+            let work = open_private_root(&self.tx_dir()).unwrap();
+            let record = read_recovery_identity(&work, journal).unwrap();
+            let helper = if new_helper {
+                &record.new_helper
+            } else {
+                &record.old_helper
+            };
+            let running = RunningIdentityEvidence::set(
+                BUNDLE_ID,
+                TEAM_ID,
+                DESIGNATED_REQUIREMENT,
+                &helper.cdhash,
+            );
+            let scoped = MacChannelOps::for_recovery_scoped(journal, &self.tx_dir()).unwrap();
+            (running, scoped)
+        }
+
+        fn recover_scoped(&self, ops: MacChannelOps, now: i64) -> Result<Outcome, TxError> {
+            self.run_recovery(Box::new(ops), Faults::none(), now, |engine| {
+                engine.recover_on_start()
+            })
+        }
+
         fn slot(&self) -> PathBuf {
             self.tx_dir().join("Agent Usage Monitor.app")
         }
@@ -10035,15 +10065,7 @@ mod integration_tests {
             startup_recovery_action(Some(&closed), "0.0.0"),
             StartupRecoveryAction::CleanupTerminal
         );
-        let work = open_private_root(&fx.tx_dir()).unwrap();
-        let record = read_recovery_identity(&work, &closed).unwrap();
-        let _running = RunningIdentityEvidence::set(
-            BUNDLE_ID,
-            TEAM_ID,
-            DESIGNATED_REQUIREMENT,
-            &record.old_helper.cdhash,
-        );
-        let cleanup = MacChannelOps::for_recovery_scoped(&closed, &fx.tx_dir()).unwrap();
+        let (_running, cleanup) = fx.scoped_as(&closed, false);
         assert_eq!(
             cleanup.cleanup_finished(&closed).unwrap(),
             CleanupOutcome::Removed
@@ -10061,15 +10083,7 @@ mod integration_tests {
         assert_eq!(fx.prepare(&ops, Faults::none()).unwrap(), Outcome::Nothing);
         let journal = fx.journal();
         assert_eq!(journal.phase, JournalPhase::Prepared);
-        let work = open_private_root(&fx.tx_dir()).unwrap();
-        let record = read_recovery_identity(&work, &journal).unwrap();
-        let _running = RunningIdentityEvidence::set(
-            BUNDLE_ID,
-            TEAM_ID,
-            DESIGNATED_REQUIREMENT,
-            &record.old_helper.cdhash,
-        );
-        let scoped = MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir()).unwrap();
+        let (_running, scoped) = fx.scoped_as(&journal, false);
         assert!(
             scoped
                 .authorize_recovery_operation(&journal, RecoveryOperation::Inspect)
@@ -10081,9 +10095,7 @@ mod integration_tests {
         assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
         assert!(denied.to_string().contains("OperationDenied"));
 
-        let outcome = fx.run_recovery(Box::new(scoped), Faults::none(), NOW + 2, |engine| {
-            engine.recover_on_start()
-        });
+        let outcome = fx.recover_scoped(scoped, NOW + 2);
         assert_eq!(outcome.unwrap(), Outcome::Failed(FailureKind::Prepare));
         assert_eq!(fx.journal().phase, JournalPhase::Failed);
         fx.assert_original("Prepared recovery inspection");
@@ -10092,10 +10104,7 @@ mod integration_tests {
         // terminal cleanup under a newly reconstructed scoped context.
         let failed = fx.journal();
         let terminal = MacChannelOps::for_recovery_scoped(&failed, &fx.tx_dir()).unwrap();
-        let terminal_outcome =
-            fx.run_recovery(Box::new(terminal), Faults::none(), NOW + 3, |engine| {
-                engine.recover_on_start()
-            });
+        let terminal_outcome = fx.recover_scoped(terminal, NOW + 3);
         assert_eq!(terminal_outcome.unwrap(), Outcome::Nothing);
         let terminal = MacChannelOps::for_recovery_scoped(&failed, &fx.tx_dir()).unwrap();
         assert_eq!(
@@ -10109,18 +10118,8 @@ mod integration_tests {
         let fx = Fixture::new();
         let _prepared = fx.waiting_for_exit();
         let journal = fx.journal();
-        let work = open_private_root(&fx.tx_dir()).unwrap();
-        let record = read_recovery_identity(&work, &journal).unwrap();
-        let _running = RunningIdentityEvidence::set(
-            BUNDLE_ID,
-            TEAM_ID,
-            DESIGNATED_REQUIREMENT,
-            &record.old_helper.cdhash,
-        );
-        let scoped = MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir()).unwrap();
-        let outcome = fx.run_recovery(Box::new(scoped), Faults::none(), NOW + 2, |engine| {
-            engine.recover_on_start()
-        });
+        let (_running, scoped) = fx.scoped_as(&journal, false);
+        let outcome = fx.recover_scoped(scoped, NOW + 2);
         assert_eq!(outcome.unwrap(), Outcome::Failed(FailureKind::Prepare));
         assert_eq!(fx.journal().phase, JournalPhase::Failed);
         fx.assert_original("WaitingForExit scoped recovery");
@@ -10135,18 +10134,8 @@ mod integration_tests {
             .advance(JournalPhase::Installing, journal.updated_unix + 1)
             .unwrap();
         fx.runtime().write_journal(&journal).unwrap();
-        let work = open_private_root(&fx.tx_dir()).unwrap();
-        let record = read_recovery_identity(&work, &journal).unwrap();
-        let _running = RunningIdentityEvidence::set(
-            BUNDLE_ID,
-            TEAM_ID,
-            DESIGNATED_REQUIREMENT,
-            &record.old_helper.cdhash,
-        );
-        let scoped = MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir()).unwrap();
-        let outcome = fx.run_recovery(Box::new(scoped), Faults::none(), NOW + 2, |engine| {
-            engine.recover_on_start()
-        });
+        let (_running, scoped) = fx.scoped_as(&journal, false);
+        let outcome = fx.recover_scoped(scoped, NOW + 2);
         assert_eq!(outcome.unwrap(), Outcome::RolledBack);
         assert_eq!(fx.journal().phase, JournalPhase::RolledBack);
         fx.assert_original("Installing before swap");
@@ -10159,15 +10148,7 @@ mod integration_tests {
         fx.crashed_helper_with_ops(&prepared, 6);
         let journal = fx.journal();
         assert_eq!(journal.phase, JournalPhase::Installed);
-        let work = open_private_root(&fx.tx_dir()).unwrap();
-        let record = read_recovery_identity(&work, &journal).unwrap();
-        let _running = RunningIdentityEvidence::set(
-            BUNDLE_ID,
-            TEAM_ID,
-            DESIGNATED_REQUIREMENT,
-            &record.new_helper.cdhash,
-        );
-        let scoped = MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir()).unwrap();
+        let (_running, scoped) = fx.scoped_as(&journal, true);
         let outcome = fx.run(
             Box::new(scoped),
             Faults::none(),
@@ -10189,15 +10170,7 @@ mod integration_tests {
             .fail(FailureKind::Install, journal.updated_unix + 1)
             .unwrap();
         fx.runtime().write_journal(&journal).unwrap();
-        let work = open_private_root(&fx.tx_dir()).unwrap();
-        let record = read_recovery_identity(&work, &journal).unwrap();
-        let _running = RunningIdentityEvidence::set(
-            BUNDLE_ID,
-            TEAM_ID,
-            DESIGNATED_REQUIREMENT,
-            &record.old_helper.cdhash,
-        );
-        let scoped = MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir()).unwrap();
+        let (_running, scoped) = fx.scoped_as(&journal, false);
         let interrupted = fx.run(
             Box::new(scoped),
             // Point 3 intentionally leaves an unregistered mkdir and is
@@ -10212,12 +10185,7 @@ mod integration_tests {
 
         let journal = fx.journal();
         let scoped = MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir()).unwrap();
-        let resumed = fx.run_recovery(
-            Box::new(scoped),
-            Faults::none(),
-            AFTER_HEALTH_WINDOW + 1,
-            |engine| engine.recover_on_start(),
-        );
+        let resumed = fx.recover_scoped(scoped, AFTER_HEALTH_WINDOW + 1);
         assert_eq!(resumed.unwrap(), Outcome::RolledBack);
         assert_eq!(fx.journal().phase, JournalPhase::RolledBack);
         fx.assert_original("resumed reverse swap");
@@ -10261,12 +10229,7 @@ mod integration_tests {
         assert_eq!(record.old_helper.cdhash, before_record.old_helper.cdhash);
         // The same injected old caller is now in the staged slot after swap.
         let scoped = MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir()).unwrap();
-        let outcome = fx.run_recovery(
-            Box::new(scoped),
-            Faults::none(),
-            AFTER_HEALTH_WINDOW,
-            |engine| engine.recover_on_start(),
-        );
+        let outcome = fx.recover_scoped(scoped, AFTER_HEALTH_WINDOW);
         assert_eq!(outcome.unwrap(), Outcome::RolledBack);
         assert_eq!(fx.journal().phase, JournalPhase::RolledBack);
         fx.assert_original("same scoped caller after reverse swap");
@@ -10514,15 +10477,7 @@ mod integration_tests {
         fx.crashed_helper(4);
         let guard = script_fault("ditto", 0, FaultMode::AbandonDittoChild, false);
         let rolling = fx.journal();
-        let work = open_private_root(&fx.tx_dir()).unwrap();
-        let record = read_recovery_identity(&work, &rolling).unwrap();
-        let _running = RunningIdentityEvidence::set(
-            BUNDLE_ID,
-            TEAM_ID,
-            DESIGNATED_REQUIREMENT,
-            &record.old_helper.cdhash,
-        );
-        let scoped = MacChannelOps::for_recovery_scoped(&rolling, &fx.tx_dir()).unwrap();
+        let (_running, scoped) = fx.scoped_as(&rolling, false);
         let restore_errors = Rc::new(RefCell::new(Vec::new()));
         let interrupted = fx.run(
             Box::new(RecoveryDiagnosticOps {
@@ -12275,9 +12230,7 @@ mod integration_tests {
         let scoped = MacChannelOps::for_recovery_scoped(journal, &fx.tx_dir())
             .unwrap()
             .with_homebrew_probe(fx.homebrew_probe());
-        let outcome = fx.run_recovery(Box::new(scoped), Faults::none(), now, |engine| {
-            engine.recover_on_start()
-        });
+        let outcome = fx.recover_scoped(scoped, now);
         drop(running);
         outcome
     }
@@ -12625,12 +12578,7 @@ mod integration_tests {
             );
             // No `with_homebrew_probe`: the constructor wires the probe itself.
             let scoped = MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir()).unwrap();
-            let outcome = fx.run_recovery(
-                Box::new(scoped),
-                Faults::none(),
-                AFTER_HEALTH_WINDOW,
-                |engine| engine.recover_on_start(),
-            );
+            let outcome = fx.recover_scoped(scoped, AFTER_HEALTH_WINDOW);
             assert_eq!(outcome.unwrap(), Outcome::Broken, "{fact:?}");
             assert_eq!(digest(&fx.target), target_before, "{fact:?}: live data");
             assert_eq!(digest(&fx.backup()), backup_before, "{fact:?}: backup kept");
@@ -12690,12 +12638,7 @@ mod integration_tests {
         // Recovery is refused either when its context is rebuilt (the backup
         // no longer is the object the journal recorded) or by the restore.
         if let Ok(scoped) = MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir()) {
-            let outcome = fx.run_recovery(
-                Box::new(scoped),
-                Faults::none(),
-                AFTER_HEALTH_WINDOW,
-                |engine| engine.recover_on_start(),
-            );
+            let outcome = fx.recover_scoped(scoped, AFTER_HEALTH_WINDOW);
             assert!(
                 !matches!(outcome, Ok(Outcome::RolledBack)),
                 "a foreign backup must not be restored: {outcome:?}"
@@ -12748,18 +12691,8 @@ mod integration_tests {
         fx.runtime().write_journal(&journal).unwrap();
         assert!(journal.backup.is_some());
 
-        let work = open_private_root(&fx.tx_dir()).unwrap();
-        let record = read_recovery_identity(&work, &journal).unwrap();
-        let _running = RunningIdentityEvidence::set(
-            BUNDLE_ID,
-            TEAM_ID,
-            DESIGNATED_REQUIREMENT,
-            &record.new_helper.cdhash,
-        );
-        let scoped = MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir()).unwrap();
-        let outcome = fx.run_recovery(Box::new(scoped), Faults::none(), NOW + 20, |engine| {
-            engine.recover_on_start()
-        });
+        let (_running, scoped) = fx.scoped_as(&journal, true);
+        let outcome = fx.recover_scoped(scoped, NOW + 20);
         assert_eq!(outcome.unwrap(), Outcome::Nothing);
         let journal = fx.journal();
         assert_eq!(journal.phase, JournalPhase::Healthy);
@@ -12770,9 +12703,7 @@ mod integration_tests {
         // Reconstruct from the legitimate Engine post-cleanup state and run
         // recovery again; Healthy/backup=None is a no-op, then cleanup repeats.
         let scoped = MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir()).unwrap();
-        let again = fx.run_recovery(Box::new(scoped), Faults::none(), NOW + 21, |engine| {
-            engine.recover_on_start()
-        });
+        let again = fx.recover_scoped(scoped, NOW + 21);
         assert_eq!(again.unwrap(), Outcome::Nothing);
         let ops = MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir()).unwrap();
         assert_eq!(
@@ -12792,13 +12723,7 @@ mod integration_tests {
         let target_before = digest(&fx.target);
         let ops =
             MacChannelOps::for_recovery(&journal, fx.identity.clone(), fx.authorizer()).unwrap();
-        assert_eq!(
-            fx.run_recovery(Box::new(ops), Faults::none(), NOW + 40, |engine| {
-                engine.recover_on_start()
-            })
-            .unwrap(),
-            Outcome::Nothing
-        );
+        assert_eq!(fx.recover_scoped(ops, NOW + 40).unwrap(), Outcome::Nothing);
         let cleaned = fx.journal();
         assert_eq!(cleaned.phase, JournalPhase::Healthy);
         assert!(cleaned.backup.is_none());
@@ -12807,13 +12732,7 @@ mod integration_tests {
 
         let ops =
             MacChannelOps::for_recovery(&cleaned, fx.identity.clone(), fx.authorizer()).unwrap();
-        assert_eq!(
-            fx.run_recovery(Box::new(ops), Faults::none(), NOW + 41, |engine| {
-                engine.recover_on_start()
-            })
-            .unwrap(),
-            Outcome::Nothing
-        );
+        assert_eq!(fx.recover_scoped(ops, NOW + 41).unwrap(), Outcome::Nothing);
         assert_eq!(digest(&fx.target), target_before);
     }
 
@@ -12867,13 +12786,7 @@ mod integration_tests {
                 !ops.remove_backup_checked(&journal).unwrap(),
                 "unverified cleanup must be deferred"
             );
-            assert_eq!(
-                fx.run_recovery(Box::new(ops), Faults::none(), NOW + 40, |engine| {
-                    engine.recover_on_start()
-                })
-                .unwrap(),
-                Outcome::Nothing
-            );
+            assert_eq!(fx.recover_scoped(ops, NOW + 40).unwrap(), Outcome::Nothing);
             assert_eq!(digest(&fx.target), target_before);
             assert_eq!(digest(&fx.backup()), backup_before);
             assert_eq!(
@@ -13090,10 +13003,7 @@ mod integration_tests {
         let first =
             MacChannelOps::for_recovery(&journal, fx.identity.clone(), fx.authorizer()).unwrap();
         assert_eq!(
-            fx.run_recovery(Box::new(first), Faults::none(), NOW + 40, |engine| {
-                engine.recover_on_start()
-            })
-            .unwrap(),
+            fx.recover_scoped(first, NOW + 40).unwrap(),
             Outcome::Nothing
         );
         assert_eq!(
@@ -13107,10 +13017,7 @@ mod integration_tests {
         let retry =
             MacChannelOps::for_recovery(&journal, fx.identity.clone(), fx.authorizer()).unwrap();
         assert_eq!(
-            fx.run_recovery(Box::new(retry), Faults::none(), NOW + 41, |engine| {
-                engine.recover_on_start()
-            })
-            .unwrap(),
+            fx.recover_scoped(retry, NOW + 41).unwrap(),
             Outcome::Nothing
         );
         assert!(!fx.backup().exists());
@@ -15305,13 +15212,7 @@ mod gate_ownership_tests {
         }
     }
 
-    struct AllowAll;
-
-    impl Authorizer for AllowAll {
-        fn recheck(&mut self) -> Result<(), String> {
-            Ok(())
-        }
-    }
+    use crate::shared_update_engine::test_doubles::AllowAll;
 
     struct TestHost(Cell<i64>);
 

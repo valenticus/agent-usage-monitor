@@ -46,7 +46,7 @@ mod trust_tests;
 pub use artifact::{SelectError, artifact_key_for};
 pub use attempt::{AttemptLedger, Reservation, ReserveError};
 pub use authorization::{
-    AuthorizationError, AuthorizedArtifact, AuthorizedOffer, Current, VerifiedPackage,
+    AuthorizationError, AuthorizedArtifact, AuthorizedOffer, Current, SignedBundle, VerifiedPackage,
 };
 #[cfg(feature = "macos-qa")]
 pub use channel::classify_macos_qa;

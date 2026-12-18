@@ -5643,18 +5643,12 @@ struct UpdateEventContext {
     notifier: Option<tray::TrayNotifier>,
 }
 
-/// The version of the update waiting for the user, for the tray item.
-static PENDING_UPDATE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-
 #[cfg_attr(
     not(windows),
     allow(dead_code, reason = "read by the Windows tray menu")
 )]
 fn pending_update_version() -> Option<String> {
-    PENDING_UPDATE
-        .lock()
-        .ok()
-        .and_then(|pending| pending.clone())
+    UPDATE_UI.lock().ok().and_then(|ui| ui.pending.clone())
 }
 
 /// Runs on the UI thread.
@@ -5665,9 +5659,6 @@ fn apply_update_event(event: update_service::Event, context: &UpdateEventContext
             if let Ok(mut ui) = UPDATE_UI.lock() {
                 ui.phase = phase;
                 ui.pending = pending.clone();
-            }
-            if let Ok(mut slot) = PENDING_UPDATE.lock() {
-                *slot = pending.clone();
             }
             #[cfg(target_os = "macos")]
             macos_menu_bar::MacosMenuBar::installed_set_update(

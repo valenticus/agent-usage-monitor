@@ -1301,6 +1301,36 @@ impl Engine<'_> {
     }
 }
 
+/// Doubles every channel's transaction tests need: a host whose clock stands
+/// still and whose application is never running, and an authorizer that always agrees.
+#[cfg(test)]
+pub(crate) mod test_doubles {
+    use super::*;
+
+    pub struct IdleHost(pub i64);
+
+    impl Host for IdleHost {
+        fn now_unix(&self) -> i64 {
+            self.0
+        }
+        fn aum_running(&self) -> bool {
+            false
+        }
+        fn sleep(&self, _: Duration) {}
+        fn staged_intact(&self) -> Fact {
+            Fact::Yes
+        }
+    }
+
+    pub struct AllowAll;
+
+    impl Authorizer for AllowAll {
+        fn recheck(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use std::cell::{Cell, RefCell};

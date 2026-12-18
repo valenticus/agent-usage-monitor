@@ -255,6 +255,17 @@ impl Binding {
     }
 }
 
+/// The four signed documents an offer was verified from, byte for byte. They
+/// travel with the staged package so the helper can verify the very same
+/// chain again in its own process (it never trusts the application's word).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedBundle {
+    pub manifest: Vec<u8>,
+    pub manifest_sig: Vec<u8>,
+    pub status: Vec<u8>,
+    pub status_sig: Vec<u8>,
+}
+
 /// The result of a successful `evaluate_offer`: an update may be offered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthorizedOffer {
@@ -262,6 +273,7 @@ pub struct AuthorizedOffer {
     artifacts: Vec<Artifact>,
     current_revoked: bool,
     next_state: TrustState,
+    documents: Option<SignedBundle>,
 }
 
 /// The facts `evaluate_offer` hands to the issuing constructor.
@@ -296,7 +308,19 @@ impl AuthorizedOffer {
             artifacts: facts.artifacts,
             current_revoked: facts.current_revoked,
             next_state: facts.next_state,
+            documents: None,
         }
+    }
+
+    /// The documents of the check this offer came from (set by the check only).
+    pub(super) fn with_documents(mut self, documents: SignedBundle) -> Self {
+        self.documents = Some(documents);
+        self
+    }
+
+    /// The signed documents this offer was verified from, when a check made it.
+    pub fn documents(&self) -> Option<&SignedBundle> {
+        self.documents.as_ref()
     }
 
     pub fn target(&self) -> &Version {

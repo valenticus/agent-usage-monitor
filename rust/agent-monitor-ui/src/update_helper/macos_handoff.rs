@@ -1483,7 +1483,7 @@ mod tests {
     fn abort(lab: &Lab, tx_id: &TxId) -> Result<Outcome, TxError> {
         let runtime = lab.runtime();
         let counters = Arc::new(Counters::default());
-        let host = TestHost;
+        let host = crate::shared_update_engine::test_doubles::IdleHost(NOW + 10);
         let mut launcher = NewApp(&runtime);
         let mut auth = Allow;
         let mut faults = Faults::none();
@@ -1496,21 +1496,6 @@ mod tests {
             faults: &mut faults,
         };
         engine.abort_handoff(tx_id)
-    }
-
-    struct TestHost;
-
-    impl Host for TestHost {
-        fn now_unix(&self) -> i64 {
-            NOW + 10
-        }
-        fn aum_running(&self) -> bool {
-            false
-        }
-        fn sleep(&self, _: Duration) {}
-        fn staged_intact(&self) -> Fact {
-            Fact::Yes
-        }
     }
 
     // ------------------------------------------------------------ arguments

@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use super::attempt::{AttemptLedger, Reservation, ReserveError};
 use super::authorization::{
-    AuthorizationError, AuthorizedArtifact, AuthorizedOffer, VerifiedPackage,
+    AuthorizationError, AuthorizedArtifact, AuthorizedOffer, SignedBundle, VerifiedPackage,
 };
 use super::channel::Channel;
 use super::clock::Clock;
@@ -579,7 +579,13 @@ fn check_once(
         status: Some(&status),
         state: base.state(),
         now_unix: now,
-    })?;
+    })?
+    .with_documents(SignedBundle {
+        status: status_doc,
+        status_sig,
+        manifest: manifest_doc,
+        manifest_sig,
+    });
     env.store.record_offer(&base, &offer)?;
     Ok(offer)
 }
@@ -1143,6 +1149,31 @@ mod tests {
             assert_eq!(transport.requested(), vec![first.clone()]);
             assert_eq!(f.store.load().unwrap().generation, 0);
         }
+    }
+
+    #[test]
+    fn the_offer_carries_the_exact_documents_it_was_verified_from() {
+        let f = fixture();
+        let transport = release_routes(MockTransport::new(), 5);
+        let source = || conditions(WIN);
+        let offer =
+            check_for_update(&f.env(&transport), auto_permit(&f), &source, "0.5.0").unwrap();
+        let mut status = status_value();
+        status["statement_id"] = json!(5);
+        let (status_doc, status_sig) = signed_status(&status);
+        let mut manifest = manifest_value();
+        manifest["key_status_id"] = json!(5);
+        manifest["sequence"] = json!(10);
+        let (manifest_doc, manifest_sig) = signed_manifest(&manifest);
+        assert_eq!(
+            offer.documents(),
+            Some(&SignedBundle {
+                status: status_doc,
+                status_sig,
+                manifest: manifest_doc,
+                manifest_sig,
+            })
+        );
     }
 
     #[test]

@@ -7,8 +7,9 @@ use std::fs;
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
@@ -336,4 +337,172 @@ fn terminate_group(child: &mut std::process::Child, pid: u32) {
         }
     }
     let _ = child.wait();
+}
+
+pub(super) const DISCOVERY_DEADLINE: Duration = Duration::from_secs(120);
+pub(super) const CLEANUP_GRACE: Duration = Duration::from_secs(2);
+pub(super) const FAILURE_RETRY_DELAY: Duration = Duration::from_secs(30);
+
+/// Where a provider looks for its CLI (GUI launches have a minimal `PATH`).
+#[derive(Debug, Clone)]
+pub(super) struct SearchContext {
+    pub home: Option<PathBuf>,
+    pub path: Option<std::ffi::OsString>,
+    pub extensions: Option<PathBuf>,
+    pub cwd: PathBuf,
+}
+
+impl SearchContext {
+    pub fn from_environment() -> Self {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        Self {
+            extensions: home.as_ref().map(|home| home.join(".vscode/extensions")),
+            home,
+            path: std::env::var_os("PATH"),
+            cwd: std::env::current_dir().unwrap_or_default(),
+        }
+    }
+}
+
+/// Why a running discovery has to stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Interrupt {
+    Cancelled,
+    Timeout,
+}
+
+#[derive(Clone)]
+pub(super) struct DiscoveryControl {
+    pub cancellation: CancellationToken,
+    pub deadline: Instant,
+}
+
+impl DiscoveryControl {
+    pub fn check(&self) -> Result<(), Interrupt> {
+        if self.cancellation.is_cancelled() {
+            Err(Interrupt::Cancelled)
+        } else if Instant::now() >= self.deadline {
+            Err(Interrupt::Timeout)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// The failure type of one provider's discovery.
+pub(super) trait DiscoveryFailure:
+    Copy + PartialEq + Send + From<Interrupt> + 'static
+{
+    /// The blocking discovery task panicked or was lost.
+    fn internal() -> Self;
+    /// The executable or extension metadata changed during discovery.
+    fn changed() -> Self;
+}
+
+/// A discovered executable that can say whether what it was verified against still holds.
+pub(super) trait CachedExecutable: Clone + Send + 'static {
+    fn still_current(&self) -> bool;
+}
+
+pub(super) struct CacheState<T, E> {
+    pub executable: Option<T>,
+    pub failure: Option<E>,
+    pub retry_at: Option<Instant>,
+}
+
+/// Remembers the verified executable (while it is still current) and a recent
+/// failure (for `FAILURE_RETRY_DELAY`). Cancellation is never remembered.
+pub(super) struct DiscoveryCache<T, E> {
+    pub state: Mutex<CacheState<T, E>>,
+}
+
+impl<T, E> Default for DiscoveryCache<T, E> {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(CacheState {
+                executable: None,
+                failure: None,
+                retry_at: None,
+            }),
+        }
+    }
+}
+
+impl<T: CachedExecutable, E: DiscoveryFailure> DiscoveryCache<T, E> {
+    pub async fn resolve(
+        &self,
+        cancellation: CancellationToken,
+        now: Instant,
+        discover: impl FnOnce(DiscoveryControl) -> Result<T, E> + Send + 'static,
+    ) -> Result<T, E> {
+        if cancellation.is_cancelled() {
+            return Err(Interrupt::Cancelled.into());
+        }
+        {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(executable) = &state.executable {
+                if executable.still_current() {
+                    return Ok(executable.clone());
+                }
+                state.executable = None;
+                state.failure = None;
+                state.retry_at = None;
+            }
+            if let (Some(failure), Some(retry_at)) = (state.failure, state.retry_at) {
+                if now < retry_at {
+                    return Err(failure);
+                }
+            }
+        }
+
+        let discovery_cancellation = CancellationToken::new();
+        let control = DiscoveryControl {
+            cancellation: discovery_cancellation.clone(),
+            deadline: Instant::now() + DISCOVERY_DEADLINE,
+        };
+        let task = tokio::task::spawn_blocking(move || discover(control));
+        tokio::pin!(task);
+        let result = tokio::select! {
+            _ = cancellation.cancelled() => {
+                discovery_cancellation.cancel();
+                let _ = tokio::time::timeout(CLEANUP_GRACE, &mut task).await;
+                return Err(Interrupt::Cancelled.into());
+            }
+            result = tokio::time::timeout(DISCOVERY_DEADLINE + CLEANUP_GRACE, &mut task) => {
+                match result {
+                    Ok(Ok(result)) => result,
+                    Ok(Err(_)) => Err(E::internal()),
+                    Err(_) => {
+                        discovery_cancellation.cancel();
+                        let _ = tokio::time::timeout(CLEANUP_GRACE, &mut task).await;
+                        Err(Interrupt::Timeout.into())
+                    }
+                }
+            }
+        };
+
+        let result = result.and_then(|executable| {
+            executable
+                .still_current()
+                .then_some(executable)
+                .ok_or_else(E::changed)
+        });
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        match result {
+            Ok(executable) => {
+                state.executable = Some(executable.clone());
+                state.failure = None;
+                state.retry_at = None;
+                Ok(executable)
+            }
+            Err(failure) => {
+                if failure != Interrupt::Cancelled.into() {
+                    state.executable = None;
+                    state.failure = Some(failure);
+                    state.retry_at = Some(Instant::now() + FAILURE_RETRY_DELAY);
+                }
+                Err(failure)
+            }
+        }
+    }
 }
