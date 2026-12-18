@@ -25,3 +25,7 @@ rust/agent-monitor-ui/assets/providers/*
 !rust/agent-monitor-ui/assets/providers/OAI_OpenAI-Blossom_White.svg
 !rust/agent-monitor-ui/assets/providers/OAI_OpenAI-Blossom_Black.svg
 !rust/agent-monitor-ui/assets/providers/Claude Spark - Clay.svg
+
+# Internal agent instructions stay local (kept on disk, not tracked).
+/AGENTS.md
+/CLAUDE.md
