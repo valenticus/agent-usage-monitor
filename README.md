@@ -66,7 +66,7 @@ AUM 0.5.0 and later can keep itself current on the GitHub installer, GitHub port
 
 - **Check:** automatic every 24 hours (on by default for new profiles; profiles from earlier versions are asked once) or manually in **Settings → Updates**.
 - **Notify:** a notification (once per version) and a tray / menu bar entry open **Settings → Updates**.
-- **Update:** press **Update** once. AUM downloads the package, verifies the signed release metadata, package size and SHA-256, installs it, restarts, and keeps your settings. If anything fails, the previous version is restored automatically.
+- **Update:** press **Update** once (on macOS, first switch on **Allow update installation** in **Settings → Updates**; it is tied to that copy of the app). AUM downloads the package, verifies the signed release metadata, package size and SHA-256, installs it, restarts, and keeps your settings. If anything fails, the previous version is restored automatically.
 - **Not self-updating by design:** Microsoft Store installs are updated by the Store, Homebrew installs by `brew upgrade --cask valenticus/tap/agent-usage-monitor`, and copies AUM cannot prove it manages (for example a read-only folder) only show a notice.
 - **First step from v0.4.1 or earlier:** install v0.5.0 manually once ([Download and install](#download-and-install)).
 

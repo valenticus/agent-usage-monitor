@@ -11,7 +11,7 @@ are enabled.
 | --- | --- | --- |
 | Windows installer (Inno Setup) | Yes | Yes, after you press **Update** |
 | Windows portable ZIP | Yes | Yes, after you press **Update** |
-| macOS DMG, Intel and Apple Silicon | Yes | Yes, after you press **Update** |
+| macOS DMG, Intel and Apple Silicon | Yes | Yes, after you allow update installation once and press **Update** |
 | Microsoft Store (MSIX) | No (no network request) | No: the Store updates it |
 | Homebrew cask | Notice only | No: use `brew upgrade --cask valenticus/tap/agent-usage-monitor` |
 | Unmanaged copy (developer build, read-only folder, copied executable) | Notice only | No |

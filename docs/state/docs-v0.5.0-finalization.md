@@ -39,6 +39,8 @@ Verdict: **PASS WITH CONDITIONS** (no production defect found).
 - **Live Windows confirmation (owner-reported, 2026-12-18): PASS.** The installed v0.5.0 shows "up to date" ("Використовується остання версія"), the channel is correctly classified as GitHub Installer, and automatic checks are on. This closes condition 1 of the post-release QA; no retest needed.
 - **Status:** v0.5.0 is published and complete. Production QA PASS (the live Windows condition is closed; physical macOS verification stays an accepted limitation); accepted limitations (Developer ID/notarization, physical Apple Silicon QA, Store/MSIX) are owner-approved and out of scope.
 
+- **GitHub presentation (2026-12-18):** release body replaced with the full four-language notes (English, Українська, Polski, Русский; identical structure, same text as `docs/release-notes/v0.5.0.md`), including the macOS "Allow update installation" opt-in; repository About description, homepage (latest release) and topics updated; README/translations and `docs/update-checker.md` aligned. Tag, assets and signed metadata untouched.
+
 ## Next actions
 
 - (done) Live Windows check confirmed by the owner, see "Live Windows confirmation".
