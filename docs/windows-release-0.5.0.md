@@ -1,3 +1,5 @@
+<!-- HISTORICAL — completed for v0.5.0, published 2026-12-18 (see docs/release-notes/v0.5.0.md and docs/state/docs-v0.5.0-finalization.md). Kept as the record of the Windows release gate; not current instructions. -->
+
 # v0.5.0: what remains on Windows
 
 Owner decision: Windows Installer and Portable support full self-update in v0.5.0. Code state at the final commit: production root `B` installed, version 0.5.0, `APP_UPDATES_ENABLED`, `WINDOWS_ADAPTER_READY`, `PORTABLE_ADAPTER_READY`, `NATIVE_MACOS_SELF_UPDATE` all `true`. Microsoft Store (MSIX), Homebrew, Unmanaged and Unknown never self-replace (channel classified at run time; MSIX and Unknown never contact the server). **Do not publish before the physical Windows QA below passes.** Keys stay on the Mac; do not copy `B`/`P` seeds to Windows.
