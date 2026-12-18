@@ -21,7 +21,7 @@ i nie usuwaj quarantine. Pakiety Windows nie są podpisane kodem (SmartScreen).
 ## Aktualizacje
 
 Od v0.5.0 AUM ma wbudowane aktualizacje dla GitHub Installer, Portable ZIP i macOS
-DMG (Intel i Apple Silicon): automatyczne sprawdzanie co 24 godziny (domyślnie
+DMG (Intel i Apple Silicon; w macOS trzeba raz włączyć „Zezwól na instalowanie aktualizacji”): automatyczne sprawdzanie co 24 godziny (domyślnie
 włączone w nowych profilach, wyłączane w **Ustawienia → Aktualizacje**),
 powiadomienie o nowej wersji i aktualizacja jednym kliknięciem z weryfikacją
 podpisu i SHA-256, automatycznym restartem, zachowaniem ustawień i cofnięciem

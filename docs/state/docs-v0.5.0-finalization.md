@@ -1,6 +1,6 @@
 # v0.5.0 finalization state
 
-Branch `docs/v0.5.0-finalization` (from `origin/main` `3d4e380`). Documentation, release notes and the Homebrew cask only; no application code, package, tag, signature or published asset was changed.
+Branch `docs/v0.5.0-finalization` (from `origin/main` `3d4e380`), merged as PR #34 (`beb547b`); final state recorded below. Documentation, release notes and the Homebrew cask only; no application code, package, tag, signature or published asset was changed.
 
 ## Release facts (verified 2026-12-18)
 
@@ -30,11 +30,19 @@ Verdict: **PASS WITH CONDITIONS** (no production defect found).
 
 - Windows packages unsigned (SmartScreen unknown-publisher warning observed); macOS DMGs ad-hoc signed, not notarized; Developer ID signing/notarization is an owner step.
 - NOT RUN: physical Apple Silicon runtime, downloaded-app Gatekeeper first launch on every configuration, Microsoft Store/MSIX runtime, physical Homebrew takeover/uninstall.
-- External tap `valenticus/homebrew-tap` is a separate repository; see "Next actions".
+
+## Final state of v0.5.0 (2026-12-18)
+
+- **Merged:** PR #34 → `main` `beb547b`; application code, packaging scripts, tag and assets are identical to `v0.5.0` (`6c9d586`) apart from the documentation and cask changes of that PR. CI green on the PR: windows-x64, windows-packaging, macos-intel, macos-arm64, homebrew-cask-intel and -arm64.
+- **Homebrew tap:** `valenticus/homebrew-tap` `main` `bfae905` carries the v0.5.0 cask, byte-identical to `packaging/homebrew/Casks/agent-usage-monitor.rb` (version 0.5.0; SHA-256 (checked against `SHA256SUMS.txt`): Apple Silicon `d93406ab610a40b376024d597f14488f8d794c3fc46c534a79a4a28c7356e9bc`, Intel `a4ee80b73622c88a135770118a00e670f51f98c8ca9ae61e6985cbe94894c8ed`). Both DMG URLs return HTTP 200 and their downloaded SHA-256 matches. The tap previously lacked the `install-channel` marker hooks; they are now present. `brew` itself was not run locally (not available on Windows); the same cask passed strict audit and install/upgrade/uninstall in CI.
+- **Branches:** deleted (fully in `main`): `docs/readme-assets-v0.5.2`, `docs/readme-image-alignment`, `feat/v0.5.0-updater`, `docs/v0.5.0-finalization` (local and remote) and remote `fix/claude-reset-countdown`. Kept for the general cleanup: `feat/tray-icon-refresh` (active worktree; content already in `main`), `fix/v0.3.0-about-native-fit` (active worktree), `feat/v0.3.0-compact-installer`, `fix/v0.3.0-about-layout`, `test/v0.3.0-installer-isolation`, `feat/v0.3.0-smart-installer-phase-a` and `-b` (unmerged commits).
+- **Live Windows confirmation (owner-reported, 2026-12-18): PASS.** The installed v0.5.0 shows "up to date" ("Використовується остання версія"), the channel is correctly classified as GitHub Installer, and automatic checks are on. This closes condition 1 of the post-release QA; no retest needed.
+- **Status:** v0.5.0 is published and complete. Production QA PASS (the live Windows condition is closed; physical macOS verification stays an accepted limitation); accepted limitations (Developer ID/notarization, physical Apple Silicon QA, Store/MSIX) are owner-approved and out of scope.
+
+- **GitHub presentation (2026-12-18):** release body replaced with the full four-language notes (English, Українська, Polski, Русский; identical structure, same text as `docs/release-notes/v0.5.0.md`), including the macOS "Allow update installation" opt-in; repository About description, homepage (latest release) and topics updated; README/translations and `docs/update-checker.md` aligned. Tag, assets and signed metadata untouched.
 
 ## Next actions
 
-- After this PR's CI (including the Homebrew Cask job) is green and merged, copy the merged cask to `valenticus/homebrew-tap` (its cask is still 0.4.0) and verify `brew audit`/install.
-- Re-check the installed Windows app after 2026-12-19 07:11Z or with a manual check.
-- Physical macOS QA on Apple Silicon and a Gatekeeper first-launch pass; Store/MSIX release is out of scope.
-- Do not start v0.6.0 work from this branch.
+- (done) Live Windows check confirmed by the owner, see "Live Windows confirmation".
+
+- General branch/worktree cleanup, Store/MSIX and v0.6.0 each need a separate task.
