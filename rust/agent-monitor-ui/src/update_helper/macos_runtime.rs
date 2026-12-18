@@ -26,8 +26,8 @@ use libc::{c_char, c_int, c_uint, c_void};
 use sha2::{Digest, Sha256};
 
 use crate::macos_recovery::{
-    ContextError, FileIdentity as RecoveryFileIdentity, PersistedHelperIdentity, RecoveryContext,
-    RecoveryOperation, VerifiedHelperIdentity,
+    ContextError, FileIdentity, PersistedHelperIdentity, RecoveryContext, RecoveryOperation,
+    VerifiedHelperIdentity,
 };
 use crate::shared_update_engine::{
     Authorizer, ChannelOps, EngineRuntime, Faults, OwnedGate, RuntimeError, RuntimeLock,
@@ -2840,13 +2840,6 @@ enum NodeKind {
     File,
     Dir,
     Link,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FileIdentity {
-    device: u64,
-    inode: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -6794,7 +6787,7 @@ impl MacChannelOps {
             persisted.new_helper,
             swap_fingerprint,
             helper.version().to_owned(),
-            RecoveryFileIdentity {
+            FileIdentity {
                 device: helper.device(),
                 inode: helper.inode(),
             },

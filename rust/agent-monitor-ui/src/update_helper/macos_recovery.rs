@@ -17,17 +17,7 @@ use agent_usage_monitor_core::update::{
 /// and constructible only by the macOS verification module; persisted records
 /// use `PersistedHelperIdentity` in that module instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct VerifiedHelperIdentity {
-    bundle_id: String,
-    team_id: String,
-    designated_requirement: String,
-    version: String,
-    architecture: String,
-    device: u64,
-    inode: u64,
-    sha256: [u8; 32],
-    cdhash: Vec<u8>,
-}
+pub(super) struct VerifiedHelperIdentity(PersistedHelperIdentity);
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,7 +39,7 @@ impl VerifiedHelperIdentity {
 
     #[cfg(target_os = "macos")]
     pub(super) fn verified(facts: VerifiedHelperFacts) -> Self {
-        Self {
+        Self(PersistedHelperIdentity {
             bundle_id: facts.bundle_id().to_owned(),
             team_id: facts.team_id().to_owned(),
             designated_requirement: facts.designated_requirement().to_owned(),
@@ -59,48 +49,31 @@ impl VerifiedHelperIdentity {
             inode: facts.inode(),
             sha256: *facts.sha256(),
             cdhash: facts.cdhash().to_vec(),
-        }
+        })
     }
 
     pub(super) fn to_persisted(&self) -> PersistedHelperIdentity {
-        PersistedHelperIdentity {
-            bundle_id: self.bundle_id.clone(),
-            team_id: self.team_id.clone(),
-            designated_requirement: self.designated_requirement.clone(),
-            version: self.version.clone(),
-            architecture: self.architecture.clone(),
-            device: self.device,
-            inode: self.inode,
-            sha256: self.sha256,
-            cdhash: self.cdhash.clone(),
-        }
+        self.0.clone()
     }
 
     /// Compare stable content/code identity. Bundle path is a mutable location
     /// and is validated separately against the journal-derived authorized slot.
     pub(super) fn same_executable(&self, record: &PersistedHelperIdentity) -> bool {
-        self.bundle_id == record.bundle_id
-            && self.team_id == record.team_id
-            && self.designated_requirement == record.designated_requirement
-            && self.version == record.version
-            && self.architecture == record.architecture
-            && self.device == record.device
-            && self.inode == record.inode
-            && self.sha256 == record.sha256
-            && self.cdhash == record.cdhash
+        self.0 == *record
     }
 
     /// Stable code identity for the authorized backup copy used by reverse
     /// recovery. Its inode is expected to differ because Engine restores a
     /// verified copy; callers still bind location through swap state/digest.
     pub(super) fn same_code_identity(&self, record: &PersistedHelperIdentity) -> bool {
-        self.bundle_id == record.bundle_id
-            && self.team_id == record.team_id
-            && self.designated_requirement == record.designated_requirement
-            && self.version == record.version
-            && self.architecture == record.architecture
-            && self.sha256 == record.sha256
-            && self.cdhash == record.cdhash
+        let own = &self.0;
+        own.bundle_id == record.bundle_id
+            && own.team_id == record.team_id
+            && own.designated_requirement == record.designated_requirement
+            && own.version == record.version
+            && own.architecture == record.architecture
+            && own.sha256 == record.sha256
+            && own.cdhash == record.cdhash
     }
 
     pub(super) fn validate_for(
@@ -114,17 +87,18 @@ impl VerifiedHelperIdentity {
             Channel::MacDmgArm64 => "arm64",
             _ => return Err(ContextError::WrongChannel),
         };
+        let own = &self.0;
         if bundle_identity.inode == 0
-            || self.bundle_id != install.bundle_id()
-            || self.team_id != install.team_id()
-            || self.designated_requirement != install.designated_requirement()
-            || (self.version != journal.from_version && self.version != journal.to_version)
-            || self.architecture != expected_arch
-            || self.device == 0
-            || self.inode == 0
-            || self.sha256 == [0; 32]
-            || self.cdhash.is_empty()
-            || self.cdhash.len() > 64
+            || own.bundle_id != install.bundle_id()
+            || own.team_id != install.team_id()
+            || own.designated_requirement != install.designated_requirement()
+            || (own.version != journal.from_version && own.version != journal.to_version)
+            || own.architecture != expected_arch
+            || own.device == 0
+            || own.inode == 0
+            || own.sha256 == [0; 32]
+            || own.cdhash.is_empty()
+            || own.cdhash.len() > 64
         {
             return Err(ContextError::HelperMismatch);
         }
@@ -133,15 +107,15 @@ impl VerifiedHelperIdentity {
 
     #[cfg(target_os = "macos")]
     pub(super) fn version(&self) -> &str {
-        &self.version
+        &self.0.version
     }
     #[cfg(target_os = "macos")]
     pub(super) fn device(&self) -> u64 {
-        self.device
+        self.0.device
     }
     #[cfg(target_os = "macos")]
     pub(super) fn inode(&self) -> u64 {
-        self.inode
+        self.0.inode
     }
 }
 
@@ -230,10 +204,10 @@ impl RecoveryContext {
         installation: MacInstallIdentity,
         helper: VerifiedHelperIdentity,
     ) -> Result<Self, ContextError> {
-        let caller_version = helper.version.clone();
+        let caller_version = helper.0.version.clone();
         let caller_bundle_identity = FileIdentity {
-            device: helper.device,
-            inode: helper.inode,
+            device: helper.0.device,
+            inode: helper.0.inode,
         };
         Self::reconstruct_for_transaction(
             journal,
@@ -425,10 +399,12 @@ pub(super) enum RecoveryOperation {
     Cleanup,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct FileIdentity {
-    pub(super) device: u64,
-    pub(super) inode: u64,
+/// Device and inode of one filesystem object (also the persisted form).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FileIdentity {
+    pub(crate) device: u64,
+    pub(crate) inode: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -492,7 +468,7 @@ mod tests {
     }
 
     fn helper(version: &str) -> VerifiedHelperIdentity {
-        VerifiedHelperIdentity {
+        VerifiedHelperIdentity(PersistedHelperIdentity {
             bundle_id: BUNDLE_ID.into(),
             team_id: TEAM.into(),
             designated_requirement: REQUIREMENT.into(),
@@ -502,7 +478,7 @@ mod tests {
             inode: 2,
             sha256: [7; 32],
             cdhash: vec![7; 20],
-        }
+        })
     }
 
     fn swap_fingerprint() -> [u8; 32] {
@@ -547,8 +523,8 @@ mod tests {
         let mut journal = journal();
         let install = install();
         let mut old = helper("0.4.1");
-        old.inode = 3;
-        old.sha256 = [8; 32];
+        old.0.inode = 3;
+        old.0.sha256 = [8; 32];
         let new = helper("0.4.2");
         let context = RecoveryContext::reconstruct_for_transaction(
             &journal,
@@ -680,9 +656,9 @@ mod tests {
         let base = journal(); // WaitingForExit
         let install = install();
         let mut old = helper("0.4.1");
-        old.inode = 3;
-        old.sha256 = [8; 32];
-        old.cdhash = vec![8; 20];
+        old.0.inode = 3;
+        old.0.sha256 = [8; 32];
+        old.0.cdhash = vec![8; 20];
         let new = helper("0.4.2");
         let context = RecoveryContext::reconstruct_for_transaction(
             &base,
@@ -871,8 +847,8 @@ mod tests {
             journal.validate().unwrap();
             let install = install();
             let mut old = helper("0.4.1");
-            old.inode = 3;
-            old.sha256 = [8; 32];
+            old.0.inode = 3;
+            old.0.sha256 = [8; 32];
             let new = helper("0.4.2");
             let current = if terminal == JournalPhase::RolledBack {
                 old.clone()
@@ -888,10 +864,10 @@ mod tests {
                 old.to_persisted(),
                 new.to_persisted(),
                 swap_fingerprint(),
-                current.version.clone(),
+                current.0.version.clone(),
                 FileIdentity {
                     device: 1,
-                    inode: current.inode,
+                    inode: current.0.inode,
                 },
             )
             .unwrap();
@@ -935,7 +911,7 @@ mod tests {
             9,
             install,
             helper,
-            &helper.version,
+            &helper.0.version,
             operation,
             swap_fingerprint(),
         )
@@ -1053,7 +1029,7 @@ mod tests {
     #[test]
     fn substituted_or_unrelated_helper_cannot_resume() {
         let (journal, install, mut helper, context) = context();
-        helper.inode += 1;
+        helper.0.inode += 1;
         assert_eq!(
             context.authorize_resume(&journal, 4, 9, &install, &helper, swap_fingerprint(),),
             Err(ContextError::HelperMismatch)
@@ -1093,11 +1069,11 @@ mod tests {
         for mutate in 0..5 {
             let mut helper = helper("0.4.2");
             match mutate {
-                0 => helper.sha256 = [0; 32],
-                1 => helper.bundle_id = "org.example.unrelated".into(),
-                2 => helper.architecture = "x86_64".into(),
-                3 => helper.version = "0.4.3".into(),
-                _ => helper.designated_requirement = "identifier \"forged\"".into(),
+                0 => helper.0.sha256 = [0; 32],
+                1 => helper.0.bundle_id = "org.example.unrelated".into(),
+                2 => helper.0.architecture = "x86_64".into(),
+                3 => helper.0.version = "0.4.3".into(),
+                _ => helper.0.designated_requirement = "identifier \"forged\"".into(),
             }
             assert_eq!(
                 RecoveryContext::reconstruct(&journal, 4, 9, install.clone(), helper),

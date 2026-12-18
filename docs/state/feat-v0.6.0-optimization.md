@@ -47,3 +47,8 @@ _Handoff file for this branch, in the Agent Kit `handoff` skill format. Only thi
 - Finalization: F-19 codex setups merged via `install_extension`; F-11/F-26/F-13/Distribution↔Channel reviewed and deferred (reasons in the report).
 - D8: prod 47 018, tests 43 044, QA 2 015 (total Rust+Slint 94 697; -1 260 vs v0.5.0).
 - Limitations: macOS tests not run (cross-clippy only); known Codex flake failed once in the full Windows run, passes alone; Windows N1/B1/P1 pending.
+
+## Stage 3 (uncommitted, awaiting acceptance)
+- Done: 3.1 M12 (VerifiedHelperIdentity wraps PersistedHelperIdentity; single FileIdentity in macos_recovery). Prod -30 (D8 prod 46 988; total 94 667; -1 290 vs v0.5.0).
+- Not done, needs native macOS evidence or owner decision: M5 private record (schema-2 sidecars are cross-version; legacy reader cancels the saving), M6/M4 RENAME_SWAP slot, M3 copyfile vs ditto (ditto kept), F-11/F-13/F-26 (no net gain). Experiments and acceptance criteria: C:\Users\fetis\AUM-archive\AUM-v0.6.0-stage3.md.
+- Limitations: no macOS tests run locally (cross-clippy only); nothing pushed.
