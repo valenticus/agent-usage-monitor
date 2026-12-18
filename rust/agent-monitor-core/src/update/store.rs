@@ -1424,4 +1424,40 @@ mod tests {
         std::fs::remove_file(store.floor_file()).unwrap();
         assert_eq!(store.load().unwrap().generation, 0);
     }
+
+    #[test]
+    fn a_v0_5_0_state_file_is_loaded_and_written_back_byte_for_byte() {
+        // `trust-state.json` after v0.5.0 accepted the published key-status statement.
+        const STATE_FILE_V0_5_0: &str = r#"{
+  "schema": 1,
+  "generation": 1,
+  "state": {
+    "statement_id": 1,
+    "statement_issued_at": 1797553305,
+    "statement_digest": "d5a3f075cc0aaa6700f54ba9505a05f14eaa557da984f3537eb7d361f9696f37",
+    "last_seen_unix": 1797639705,
+    "sequence_high": 0,
+    "manifest_digest": null,
+    "version_high": null,
+    "revoked_versions": [],
+    "revoked_key_ids": []
+  },
+  "sha256": "1d8633e42eb6c883b69194715c555d67948d9b2e5f0d34f4eba66df2571553d4"
+}"#;
+
+        let (dir, store) = store();
+        std::fs::write(
+            dir.path().join("update").join(STATE_FILE),
+            STATE_FILE_V0_5_0,
+        )
+        .unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.generation, 1);
+        assert_eq!(loaded.state.statement_id, 1);
+        assert_eq!(loaded.state.last_seen_unix, 1_797_639_705);
+        assert_eq!(
+            encode(&loaded.state, loaded.generation).unwrap(),
+            STATE_FILE_V0_5_0.as_bytes()
+        );
+    }
 }

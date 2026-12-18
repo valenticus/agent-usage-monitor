@@ -2391,6 +2391,18 @@ mod tests {
     }
 
     #[test]
+    fn recovery_state_compatibility_fixture_keeps_its_wire_shape() {
+        // `recovery-<tx>.json`, written by the (older) helper and read by the new application.
+        const RECOVERY_V1: &str = r#"{"tx_id":"00000000000000000000000000000001","restore_runs":1,"installer_retry_used":true,"broken":false}"#;
+
+        let state: RecoveryState = serde_json::from_str(RECOVERY_V1).unwrap();
+        assert_eq!(state.tx_id, "00000000000000000000000000000001");
+        assert_eq!(state.restore_runs, 1);
+        assert!(state.installer_retry_used && !state.broken);
+        assert_eq!(serde_json::to_string(&state).unwrap(), RECOVERY_V1);
+    }
+
+    #[test]
     fn a_forged_or_foreign_health_report_does_not_count() {
         let mut fx = Fx::new(vec![Act::Install]);
         fx.launcher.mode = Health::Never;

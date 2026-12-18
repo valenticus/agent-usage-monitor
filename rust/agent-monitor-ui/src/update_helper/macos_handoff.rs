@@ -1067,6 +1067,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn protocol_1_files_keep_their_names_and_wire_shape() {
+        // The application (older build) writes the record and reads the acknowledgement.
+        const APP_RECORD: &str = r#"{"tx_id":"123e4567e89b42d3a456426614174001","protocol":1,"app":{"pid":4242,"start_sec":1700000000,"start_usec":5},"executable":"/Applications/Agent Usage Monitor.app/Contents/MacOS/agent-usage-monitor"}"#;
+        const READY_ACK: &str = r#"{"tx_id":"123e4567e89b42d3a456426614174001","protocol":1,"helper":{"pid":4343,"start_sec":1700000001,"start_usec":7}}"#;
+
+        assert_eq!(app_file(&tx(TX_A)), format!("handoff-app-{TX_A}.json"));
+        assert_eq!(ready_file(&tx(TX_A)), format!("handoff-ready-{TX_A}.json"));
+        let record: AppRecord = serde_json::from_str(APP_RECORD).unwrap();
+        assert_eq!(
+            (record.tx_id.as_str(), record.protocol, record.app.pid),
+            (TX_A, 1, 4242)
+        );
+        assert_eq!(serde_json::to_string(&record).unwrap(), APP_RECORD);
+        let ack: ReadyAck = serde_json::from_str(READY_ACK).unwrap();
+        assert_eq!(
+            (ack.tx_id.as_str(), ack.protocol, ack.helper.pid),
+            (TX_A, 1, 4343)
+        );
+        assert_eq!(serde_json::to_string(&ack).unwrap(), READY_ACK);
+        assert!(
+            serde_json::from_str::<AppRecord>(
+                &APP_RECORD.replace("\"protocol\"", "\"future\":1,\"protocol\"")
+            )
+            .is_err()
+        );
+    }
+
     struct Lab {
         _temp: tempfile::TempDir,
         root: PathBuf,

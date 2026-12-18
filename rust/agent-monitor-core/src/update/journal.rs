@@ -667,6 +667,19 @@ mod tests {
         assert_eq!(journal.channel, Channel::WindowsInstaller);
         assert_eq!(journal.phase, JournalPhase::Downloading);
         assert_eq!(journal.to_version, "0.5.1");
+
+        // Every field populated, as v0.5.0 writes a rolled-back macOS transaction.
+        const JOURNAL_SCHEMA_1_ROLLED_BACK: &str = r#"{"schema_version":1,"channel":"mac_dmg_intel","tx_id":"123e4567e89b42d3a456426614174001","from_version":"0.5.0","to_version":"0.5.1","phase":"rolled_back","attempt":2,"started_unix":1000,"updated_unix":2000,"staged":"staged-mac_dmg_intel-0.5.1-123e4567e89b42d3a456426614174001","backup":{"location":"backup-mac_dmg_intel-0.5.0-123e4567e89b42d3a456426614174001","complete":true},"failure":"install"}"#;
+
+        let journal = Journal::parse(JOURNAL_SCHEMA_1_ROLLED_BACK.as_bytes()).unwrap();
+        assert_eq!(journal.channel, Channel::MacDmgIntel);
+        assert_eq!(journal.phase, JournalPhase::RolledBack);
+        assert_eq!(journal.failure, Some(FailureKind::Install));
+        assert!(journal.backup_complete());
+        assert_eq!(
+            serde_json::to_string(&journal).unwrap(),
+            JOURNAL_SCHEMA_1_ROLLED_BACK
+        );
     }
 
     #[test]
