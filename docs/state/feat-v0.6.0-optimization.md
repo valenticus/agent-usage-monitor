@@ -102,6 +102,21 @@ R1 alone removes about 3 percent of the total; the 40k hypothesis is not support
 4. Codex audit of the slot restore path and of the relaxed validator finds no guarantee lost against the threat model.
 5. Replaced code (legacy copy, dead restore helpers) is deleted only after 1-4; CI 4/4 and G1-G6 stay green after deletion. A disposable QA signer needs separate owner approval.
 
+## R2 audit finalization (Codex audit: PASS WITH CONDITIONS)
+- Condition 1 fixed in `2f8d542`: `legacy_copy_required` now uses the existing strict SemVer parser (`parse_release_version`, no new dependency). Legacy (copy kept) for: below 0.6, any 0.6.0 pre-release, and everything the parser rejects (`0.6`, `v0.6.0`, ` 0.6.0`, `0.6.0+build`, `00.6.0`, empty, garbage). Not legacy: `0.6.0`, `0.6.1`, `0.6.1-beta`, `0.10.0`, `1.0.0`. The rest of the rollback architecture is unchanged. Regression test: `legacy_copy_is_required_only_for_versions_a_v0_5_app_can_recover` (extended).
+- Local checks: fmt, `git diff --check`, clippy `--workspace --all-targets` and cross-clippy for both macOS targets clean. The Windows test suite was not re-run (only macOS-only code changed).
+- CI run 50470203504 on `2f8d542`: **4/4 PASS**. The extended test ran and passed natively on macos-intel and macos-arm64 (632 passed, 2 ignored per job).
+- Physical Intel QA protocol prepared (not run): `docs/qa/r2-intel-physical-qa-protocol.md`. One session, merged E1-complete, E3 R1/R3, E4, E5 and Gate X (scenarios S1-S6).
+- QA signer blocker, proposal awaiting owner approval (details in the protocol, section 2): disposable per-session seeds created outside the repository, signing with the existing `release_signer ... test` channel, disposable public key put into QA builds either by a new `macos-qa`-only `option_env!` seam (small code change, needs approval) or by per-session byte patching. Production B/P keys and existing seed files are not touched. Labels are strict: REL-0.5.0 (published, unmodified, production root only, cannot take a test feed) is never mixed up with QA-0.5.0 (exact tag `v0.5.0` plus one test-trust-root patch; must be described as "derived from v0.5.0 with a test trust root"). The QA hooks (`aum-qa-suppress-health`, `aum-qa-crash-helper-before-install`) are not in the tag but act in the new app's helper, so 0.5.0 to 0.6.0 transactions can still use them.
+- D8 at `2f8d542` (prod 46 516, tests 42 128, QA 2 015, Slint 2 620): total **93 279**, -2 678 vs v0.5.0 (95 957), -1 092 vs WP2 `7de86b7`.
+- Cross-version compatibility is still NOT confirmed (needs S3/S4/S6 with a v0.5.0-derived binary, and S6 with the published REL-0.5.0). The relaxed recorded-pair validator was part of the audit scope; no further finding beyond condition 1 was passed to me.
+
+## Remaining blockers
+1. Owner approval of the disposable QA signer procedure and of the seam-versus-patch choice.
+2. The physical Intel session itself (a Mac and a person): E1-complete, E3 R1/R3, E4, E5, Gate X. Until it passes, R1 stays a candidate, no replaced code is deleted and no fence/ledger code is removed.
+3. Limitations that this protocol does not close: Apple Silicon GUI runtime, downloaded-app Gatekeeper/notarization, Windows installer and Store runtime, visible banners, logout/login, admin-install variant.
+
 ## Next actions (current)
-1. R2 as above. Do not start R3 before R2 results and owner approval.
-2. Commit/push only on owner request; version bump, merge, release only by separate approval.
+1. Owner: approve (or change) section 2 of the QA protocol; then run the Intel session.
+2. After the session: Codex re-check of evidence, deletion of replaced code only if all scenarios pass.
+3. R3 not started; version bump, merge and release only by separate approval.
