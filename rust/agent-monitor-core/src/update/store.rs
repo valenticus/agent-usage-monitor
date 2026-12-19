@@ -672,7 +672,6 @@ mod tests {
     use crate::update::clock::ManualClock;
     use crate::update::lockfile::FileLock;
     use crate::update::testkit::*;
-    use crate::update::trust::verify_key_status;
     use std::sync::Arc;
 
     fn store() -> (tempfile::TempDir, TrustStore) {
@@ -681,16 +680,9 @@ mod tests {
         (dir, store)
     }
 
-    fn status(id: u64) -> VerifiedKeyStatus {
-        let mut value = status_value();
-        value["statement_id"] = serde_json::json!(id);
-        let (doc, sig) = signed_status(&value);
-        verify_key_status(&doc, &sig, &anchors(), NOW, &TrustState::default()).unwrap()
-    }
-
     fn accepted(id: u64) -> TrustState {
         TrustState::default()
-            .accept_status(&status(id), NOW)
+            .accept_status(&statement(id), NOW)
             .unwrap()
     }
 
@@ -721,7 +713,7 @@ mod tests {
     fn typed_transitions_persist_and_replay_is_rejected_after_a_restart() {
         use crate::update::rollback::{OfferInputs, evaluate_offer};
         let (dir, store) = store();
-        let n = status(5);
+        let n = statement(5);
         let m = {
             let (doc, sig) = signed_manifest(&manifest_value());
             crate::update::trust::verify_manifest(&doc, &sig, &n, &anchors(), NOW).unwrap()
@@ -733,7 +725,7 @@ mod tests {
         store.record_offer(&base, &offer).unwrap();
         assert_eq!(store.load().unwrap().state, *offer.next_state());
         // The next statement.
-        store.accept_status(&cur(&store), &status(6)).unwrap();
+        store.accept_status(&cur(&store), &statement(6)).unwrap();
         drop(store);
         let after_restart = TrustStore::open(&dir.path().join("update")).unwrap();
         let loaded = after_restart.load().unwrap();
@@ -752,12 +744,12 @@ mod tests {
     #[test]
     fn typed_writes_are_compare_and_swap_and_check_the_offer() {
         let (_dir, store) = store();
-        let n = status(5);
+        let n = statement(5);
         let base = cur(&store);
         store.accept_status(&base, &n).unwrap();
         // The same base twice: the second writer lost.
         assert_eq!(
-            store.accept_status(&base, &status(6)),
+            store.accept_status(&base, &statement(6)),
             Err(StoreError::Stale)
         );
         // An offer whose statement is superseded is refused.
@@ -767,7 +759,7 @@ mod tests {
         };
         let base = cur(&store);
         let offer = offer_for(&n, &m, base.state()).unwrap();
-        store.accept_status(&base, &status(6)).unwrap();
+        store.accept_status(&base, &statement(6)).unwrap();
         let moved = cur(&store);
         assert_eq!(
             store.record_offer(&moved, &offer),
@@ -823,10 +815,10 @@ mod tests {
         lowered.sequence_high = 1;
         assert_eq!(store.commit_raw(g, &lowered), Err(StoreError::Regression));
         // The same statement again changes nothing and lowers nothing.
-        let same = store.accept_status(&cur(&store), &status(5)).unwrap();
+        let same = store.accept_status(&cur(&store), &statement(5)).unwrap();
         assert_eq!(store.load().unwrap().state.sequence_high, 9_000_000);
         // The strictly newer, signed statement recovers.
-        let g = store.accept_status(&cur(&store), &status(6)).unwrap();
+        let g = store.accept_status(&cur(&store), &statement(6)).unwrap();
         assert!(g > same);
         let loaded = store.load().unwrap();
         assert_eq!((loaded.generation, loaded.state.sequence_high), (g, 0));
@@ -910,7 +902,7 @@ mod tests {
                 store
                     .accept_status(
                         &Current::for_test(&TrustState::default(), NOW, Channel::WindowsInstaller),
-                        &status(5)
+                        &statement(5)
                     )
                     .is_err(),
                 "{name}"
@@ -987,7 +979,7 @@ mod tests {
             .map(|id| {
                 let path = path.clone();
                 std::thread::spawn(move || {
-                    let status = status(id);
+                    let status = statement(id);
                     loop {
                         let store = TrustStore::open(&path).unwrap();
                         let base = cur(&store);
@@ -1168,7 +1160,7 @@ mod tests {
         std::fs::remove_file(store.file()).unwrap();
         assert_eq!(store.load().err(), Some(lost(6, g2)));
         assert_eq!(
-            store.recover(&status(6), NOW),
+            store.recover(&statement(6), NOW),
             Err(StoreError::RecoveryRefused)
         );
     }
@@ -1245,10 +1237,10 @@ mod tests {
         assert_eq!(store.recovery_floor().unwrap().state, new);
         // A statement that is not newer than it cannot recover.
         assert_eq!(
-            store.recover(&status(5), NOW),
+            store.recover(&statement(5), NOW),
             Err(StoreError::RecoveryRefused)
         );
-        let g2 = store.recover(&status(6), NOW).unwrap();
+        let g2 = store.recover(&statement(6), NOW).unwrap();
         assert_eq!(g2, g + 2);
         let loaded = store.load().unwrap();
         assert_eq!(loaded.state.statement_id, 6);
@@ -1267,7 +1259,7 @@ mod tests {
         // Both damaged: nothing trustworthy, the error, never a first run.
         std::fs::write(store.floor_file(), b"damaged").unwrap();
         assert_eq!(store.load().err(), Some(StoreError::Corrupt));
-        assert!(store.recover(&status(9), NOW).is_err());
+        assert!(store.recover(&statement(9), NOW).is_err());
         // State missing, floor damaged: the same.
         std::fs::remove_file(store.file()).unwrap();
         assert_eq!(store.load().err(), Some(StoreError::Corrupt));
@@ -1293,7 +1285,7 @@ mod tests {
         let g1 = store.commit_raw(0, &accepted(5)).unwrap();
         let g = store.commit_raw(g1, &state).unwrap();
         std::fs::remove_file(store.file()).unwrap();
-        let recovered_at = store.recover(&status(6), NOW).unwrap();
+        let recovered_at = store.recover(&statement(6), NOW).unwrap();
         assert_eq!(recovered_at, g + 1);
         let after = store.load().unwrap().state;
         assert_eq!(after.revoked_versions, state.revoked_versions);
@@ -1310,22 +1302,22 @@ mod tests {
         std::fs::remove_file(store.file()).unwrap();
         for id in [1, 5, 6] {
             assert_eq!(
-                store.recover(&status(id), NOW),
+                store.recover(&statement(id), NOW),
                 Err(StoreError::RecoveryRefused),
                 "{id}"
             );
         }
         assert_eq!(store.load().err(), Some(lost(6, g)));
-        store.recover(&status(7), NOW).unwrap();
+        store.recover(&statement(7), NOW).unwrap();
         // Healthy again: a second recovery has nothing to recover from, and the
         // used statements are replays.
         assert_eq!(
-            store.recover(&status(8), NOW),
+            store.recover(&statement(8), NOW),
             Err(StoreError::RecoveryRefused)
         );
         for id in [5, 6] {
             assert_eq!(
-                store.accept_status(&cur(&store), &status(id)).err(),
+                store.accept_status(&cur(&store), &statement(id)).err(),
                 Some(StoreError::Rejected(OfferRejected::StatusReplay)),
                 "{id}"
             );
@@ -1333,10 +1325,10 @@ mod tests {
         // Lost again later: the floor is the recovered state, 7 is used now.
         std::fs::remove_file(store.file()).unwrap();
         assert_eq!(
-            store.recover(&status(7), NOW),
+            store.recover(&statement(7), NOW),
             Err(StoreError::RecoveryRefused)
         );
-        store.recover(&status(8), NOW).unwrap();
+        store.recover(&statement(8), NOW).unwrap();
         assert_eq!(store.load().unwrap().state.statement_id, 8);
     }
 
@@ -1352,7 +1344,7 @@ mod tests {
             .map(|id| {
                 let path = path.clone();
                 std::thread::spawn(move || {
-                    let status = status(id);
+                    let status = statement(id);
                     for _ in 0..400 {
                         let store = TrustStore::open(&path).unwrap();
                         let clock = ManualClock::new(NOW);

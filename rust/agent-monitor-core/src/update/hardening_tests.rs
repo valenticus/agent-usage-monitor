@@ -4,7 +4,6 @@
 
 use serde_json::{Value, json};
 
-use super::authorization::AuthorizedOffer;
 use super::channel::Channel;
 use super::package::{PackageError, PackageVerifier, verify_reader};
 use super::rollback::{OfferInputs, OfferRejected, TrustState, evaluate_offer};
@@ -160,32 +159,6 @@ fn a_new_valid_status_restores_updates_after_expiry() {
 
 // ------------------------------------------------------- TrustState monotonic
 
-fn statement(id: u64) -> VerifiedKeyStatus {
-    verify(&with_id(id), NOW, &TrustState::default()).unwrap()
-}
-
-fn manifest_for(status: &VerifiedKeyStatus) -> VerifiedManifest {
-    let mut value = manifest_value();
-    value["key_status_id"] = json!(status.status().statement_id);
-    let (doc, sig) = signed_manifest(&value);
-    verify_manifest(&doc, &sig, status, &anchors(), NOW).unwrap()
-}
-
-fn offer(
-    state: &TrustState,
-    status: &VerifiedKeyStatus,
-    manifest: &VerifiedManifest,
-) -> Result<AuthorizedOffer, OfferRejected> {
-    evaluate_offer(OfferInputs {
-        current: "0.5.0",
-        channel: Channel::WindowsInstaller,
-        manifest: Some(manifest),
-        status: Some(status),
-        state,
-        now_unix: NOW,
-    })
-}
-
 #[test]
 fn an_older_verified_status_cannot_be_reused_after_a_newer_one() {
     let n = statement(5);
@@ -205,12 +178,12 @@ fn an_older_verified_status_cannot_be_reused_after_a_newer_one() {
         Err(OfferRejected::StatusReplay)
     );
     assert_eq!(
-        offer(&after_n1, &n, &manifest_n).err(),
+        offer_for(&n, &manifest_n, &after_n1).err(),
         Some(OfferRejected::StatusReplay)
     );
     // The state itself was not changed by the failed calls.
     assert_eq!(after_n1.statement_id, 6);
-    assert!(offer(&after_n1, &n1, &manifest_n1).is_ok());
+    assert!(offer_for(&n1, &manifest_n1, &after_n1).is_ok());
 }
 
 #[test]
@@ -234,7 +207,7 @@ fn the_same_statement_id_needs_the_same_digest() {
     );
     let manifest = manifest_for(&different);
     assert_eq!(
-        offer(&state, &different, &manifest).err(),
+        offer_for(&different, &manifest, &state).err(),
         Some(OfferRejected::StatusReplay)
     );
 }
@@ -325,7 +298,7 @@ fn a_revoked_key_is_never_trusted_again() {
 
     // The pre-revocation statement and manifest can no longer be evaluated.
     assert_eq!(
-        offer(&state, &old, &manifest).err(),
+        offer_for(&old, &manifest, &state).err(),
         Some(OfferRejected::StatusReplay)
     );
     // A later statement that authorises P1 again is rejected by verification
@@ -344,7 +317,7 @@ fn a_revoked_key_is_never_trusted_again() {
     // statement that revoked it (the manifest was verified earlier, with P1
     // listed in a statement whose digest differs, so the digests disagree).
     assert_eq!(
-        offer(&state, &revoking, &manifest).err(),
+        offer_for(&revoking, &manifest, &state).err(),
         Some(OfferRejected::StatusMismatch)
     );
 }
@@ -386,7 +359,7 @@ fn statement_id_boundaries() {
 fn high_water_marks_never_go_down_and_failures_change_nothing() {
     let status = statement(5);
     let manifest = manifest_for(&status);
-    let first = offer(&TrustState::default(), &status, &manifest).unwrap();
+    let first = offer_for(&status, &manifest, &TrustState::default()).unwrap();
     let state = first.next_state().clone();
     assert_eq!(state.sequence_high, 10);
     assert_eq!(state.version_high.as_deref(), Some("0.5.1"));
@@ -404,7 +377,7 @@ fn high_water_marks_never_go_down_and_failures_change_nothing() {
     let (doc, sig) = signed_manifest(&lower);
     let lower = verify_manifest(&doc, &sig, &status, &anchors(), NOW).unwrap();
     assert_eq!(
-        offer(&state, &status, &lower).err(),
+        offer_for(&status, &lower, &state).err(),
         Some(OfferRejected::SequenceRollback)
     );
     assert_eq!(state, snapshot);
