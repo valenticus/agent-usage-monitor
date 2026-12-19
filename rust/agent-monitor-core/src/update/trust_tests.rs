@@ -473,6 +473,54 @@ fn malformed_weak_and_duplicate_trust_anchors_fail_closed_without_shrinking_the_
     );
 }
 
+#[test]
+fn a_qa_root_override_is_one_valid_non_production_key_or_fails_closed() {
+    let (doc, sig) = signed_status(&status_value());
+    let hex = |key: [u8; 32]| {
+        key.iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let good = TrustAnchors::from_qa_override(&hex(public(ROOT)));
+    assert_eq!(good.channel(), TrustChannel::Test);
+    assert!(verify_key_status(&doc, &sig, &good, NOW, &TrustState::default()).is_ok());
+    assert!(
+        TrustAnchors::from_qa_override(&hex(public(ROOT)).to_uppercase()).root_key_ids()
+            == good.root_key_ids()
+    );
+    let production = TrustAnchors::production_root_hex();
+    let bad = [
+        String::new(),
+        "zz".repeat(32),
+        hex(public(ROOT))[..62].to_owned(),
+        format!("{}00", hex(public(ROOT))),
+        format!(" {}", &hex(public(ROOT))[..63]),
+        hex([0; 32]),
+        production,
+    ];
+    for candidate in bad {
+        let anchors = TrustAnchors::from_qa_override(&candidate);
+        assert!(
+            !anchors.is_empty(),
+            "{candidate:?} must not look like an empty set"
+        );
+        assert_eq!(
+            verify_key_status(&doc, &sig, &anchors, NOW, &TrustState::default()),
+            Err(TrustError::InvalidTrustAnchors),
+            "{candidate:?}"
+        );
+    }
+}
+
+#[cfg(not(feature = "macos-qa"))]
+#[test]
+fn without_the_qa_feature_the_test_channel_has_no_root_and_production_keeps_its_key() {
+    assert!(TrustAnchors::for_channel(TrustChannel::Test).is_empty());
+    let production = TrustAnchors::production();
+    assert_eq!(production.channel(), TrustChannel::Production);
+    assert_eq!(production.root_key_ids(), ["750c0e542ff0ff4a"]);
+}
+
 // ------------------------------------------------------- manifest parsing
 
 #[test]

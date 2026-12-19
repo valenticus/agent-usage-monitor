@@ -111,12 +111,16 @@ R1 alone removes about 3 percent of the total; the 40k hypothesis is not support
 - D8 at `2f8d542` (prod 46 516, tests 42 128, QA 2 015, Slint 2 620): total **93 279**, -2 678 vs v0.5.0 (95 957), -1 092 vs WP2 `7de86b7`.
 - Cross-version compatibility is still NOT confirmed (needs S3/S4/S6 with a v0.5.0-derived binary, and S6 with the published REL-0.5.0). The relaxed recorded-pair validator was part of the audit scope; no further finding beyond condition 1 was passed to me.
 
+## QA trust seam and final Intel protocol (owner-approved)
+- Implemented in `trust.rs` (core): under the `macos-qa` feature only, `option_env!("AUM_MACOS_QA_ROOT_PUBLIC_HEX")` (compile-time, 64 hex digits) replaces the fixed QA root; unset keeps the old key (existing fixtures unchanged). `from_qa_override` rejects, fail-closed (never an empty/shrunk set): wrong length, non-hex, malformed or weak key, and a value equal to the production root. No runtime override, no new dependency, production roots untouched; without the feature the variable is not read. Tests: `a_qa_root_override_is_one_valid_non_production_key_or_fails_closed` (always) and `without_the_qa_feature_the_test_channel_has_no_root_and_production_keeps_its_key` (default features). Checked locally with and without `--features macos-qa` (core tests 328, clippy clean).
+- QA-0.5.0 = scratch copy (`git archive`, not a worktree) of the exact tag `v0.5.0` with a source-only replacement of the 32 QA-root bytes; documented as "derived from v0.5.0 with a test trust root", never as the unchanged release. REL-0.5.0 (published bytes) can only be used for observation (S7); updater scenarios are BLOCKED for it by design.
+- Protocol `docs/qa/r2-intel-physical-qa-protocol.md` finalized: PASS/FAIL/NOT RUN/BLOCKED vocabulary, S0-S7 and Gate X, admin install added to E1-complete (S1a, BLOCKED if it cannot be reached without touching production AUM), disposable per-session seeds, backup of local `AGENTS.md`/`CLAUDE.md` before the first pull, results sheet defaulting to NOT RUN. All scenarios are currently NOT RUN; cross-version compatibility remains unconfirmed.
+
 ## Remaining blockers
-1. Owner approval of the disposable QA signer procedure and of the seam-versus-patch choice.
-2. The physical Intel session itself (a Mac and a person): E1-complete, E3 R1/R3, E4, E5, Gate X. Until it passes, R1 stays a candidate, no replaced code is deleted and no fence/ledger code is removed.
-3. Limitations that this protocol does not close: Apple Silicon GUI runtime, downloaded-app Gatekeeper/notarization, Windows installer and Store runtime, visible banners, logout/login, admin-install variant.
+1. The physical Intel session (a Mac and a person): S0-S7, Gate X. Until it passes R1 stays a candidate; no replaced code is deleted and no fence/ledger code is removed.
+2. Limitations the session does not close: Apple Silicon GUI runtime, downloaded-app Gatekeeper/notarization, Windows installer and Store runtime, visible banners, logout/login.
 
 ## Next actions (current)
-1. Owner: approve (or change) section 2 of the QA protocol; then run the Intel session.
-2. After the session: Codex re-check of evidence, deletion of replaced code only if all scenarios pass.
+1. Run the Intel session per the protocol and fill the results sheet.
+2. Codex re-check of the evidence; delete replaced code only if all scenarios pass.
 3. R3 not started; version bump, merge and release only by separate approval.
