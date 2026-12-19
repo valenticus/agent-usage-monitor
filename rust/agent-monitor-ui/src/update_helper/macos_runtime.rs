@@ -3645,13 +3645,18 @@ fn clear_registered_root(directory: &File, root: FileIdentity) -> io::Result<boo
 /// True while the installed (old) version is a 0.5.x or older build, whose own
 /// recovery needs the copied backup. Unparsable versions take the safe side.
 fn legacy_copy_required(old_version: &str) -> bool {
-    let mut parts = old_version.split('.').map(|part| part.parse::<u64>());
-    match (parts.next(), parts.next()) {
-        (Some(Ok(major)), Some(Ok(minor))) => (major, minor) < (0, 6),
-        _ => true,
+    // Strict SemVer (the release parser); anything it does not accept is
+    // doubtful and takes the safe, legacy side. A 0.6.0 pre-release sorts
+    // before 0.6.0 and is therefore also treated as legacy.
+    match agent_usage_monitor_core::update::parse_release_version(old_version) {
+        Ok(version) => {
+            version.major == 0
+                && (version.minor < 6
+                    || (version.minor == 6 && version.patch == 0 && !version.pre.is_empty()))
+        }
+        Err(_) => true,
     }
 }
-
 fn copy_bundle_to_registered_root(
     transaction: &File,
     tx_id: &TxId,
@@ -12136,10 +12141,25 @@ mod integration_tests {
 
     #[test]
     fn legacy_copy_is_required_only_for_versions_a_v0_5_app_can_recover() {
-        for version in ["0.4.1", "0.5.0", "0.5.9", "garbage", ""] {
+        for version in [
+            "0.4.1",
+            "0.5.0",
+            "0.5.9",
+            "0.6.0-beta",
+            "0.6.0-rc.1",
+            "0.6",
+            "0.6.x",
+            "v0.6.0",
+            " 0.6.0",
+            "0.6.0+build",
+            "00.6.0",
+            "-1.0.0",
+            "garbage",
+            "",
+        ] {
             assert!(legacy_copy_required(version), "{version}");
         }
-        for version in ["0.6.0", "0.6.1", "0.10.0", "1.0.0"] {
+        for version in ["0.6.0", "0.6.1", "0.6.1-beta", "0.10.0", "1.0.0"] {
             assert!(!legacy_copy_required(version), "{version}");
         }
     }
