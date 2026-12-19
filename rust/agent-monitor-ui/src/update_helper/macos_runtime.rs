@@ -2048,7 +2048,6 @@ impl MacOps {
                 &metadata.tx_id,
                 stage_name,
                 &source_bundle,
-                CopySourceValidation::MountedDirectory,
             )?;
             verify_bundle_contents(&stage_path, install_identity, metadata)?;
             if quarantine_xattr(&stage_path)? != source_quarantine
@@ -2826,15 +2825,6 @@ const LEDGER_FILE: &str = "artifacts.ledger";
 const MAX_LEDGER_BYTES: u64 = 4 << 20;
 const MAX_TREE_NODES: usize = 200_000;
 
-fn cleanup_deferred(tx_id: &TxId, reason: &'static str) {
-    eprintln!(
-        "MAC_UPDATE_RECOVERY cleanup_deferred tx_id={} reason={reason}",
-        tx_id.as_str()
-    );
-    #[cfg(test)]
-    test_support::record_cleanup_diagnostic(reason);
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 enum NodeKind {
     File,
@@ -3567,31 +3557,6 @@ fn remove_stale_root_variants(
     Ok(true)
 }
 
-fn remove_backup_with_ledger(tx: &File, tx_id: &TxId, backup_name: &str) -> io::Result<bool> {
-    let ledger =
-        ledger_read_bound(tx, tx_id)?.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-    let Some(backup) = ledger
-        .entries
-        .iter()
-        .find(|entry| entry.name == backup_name)
-    else {
-        return Ok(false);
-    };
-    if !remove_recorded_entry(tx, tx_id, backup_name, backup)? {
-        return Ok(false);
-    }
-    let ledger =
-        ledger_read_bound(tx, tx_id)?.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-    match ledger
-        .entries
-        .iter()
-        .find(|entry| entry.name == BACKUP_DIGEST_FILE)
-    {
-        Some(digest) => remove_recorded_entry(tx, tx_id, BACKUP_DIGEST_FILE, digest),
-        None => Ok(stat_at(tx.as_raw_fd(), &c_name(BACKUP_DIGEST_FILE)?)?.is_none()),
-    }
-}
-
 fn root_quarantine_name(name: &str, id: FileIdentity) -> String {
     format!(".aum-quarantine-{name}-{}-{}", id.device, id.inode)
 }
@@ -3677,16 +3642,13 @@ fn clear_registered_root(directory: &File, root: FileIdentity) -> io::Result<boo
     clear_registered_root_inner(directory, root)
 }
 
-#[derive(Clone, Copy)]
-enum CopySourceValidation {
-    MountedDirectory,
-    PrivateRoot,
-}
-
-fn open_copy_source(source: &Path, validation: CopySourceValidation) -> io::Result<File> {
-    match validation {
-        CopySourceValidation::MountedDirectory => open_directory_no_follow(source),
-        CopySourceValidation::PrivateRoot => open_private_root(source),
+/// True while the installed (old) version is a 0.5.x or older build, whose own
+/// recovery needs the copied backup. Unparsable versions take the safe side.
+fn legacy_copy_required(old_version: &str) -> bool {
+    let mut parts = old_version.split('.').map(|part| part.parse::<u64>());
+    match (parts.next(), parts.next()) {
+        (Some(Ok(major)), Some(Ok(minor))) => (major, minor) < (0, 6),
+        _ => true,
     }
 }
 
@@ -3695,9 +3657,8 @@ fn copy_bundle_to_registered_root(
     tx_id: &TxId,
     destination_name: &str,
     source: &Path,
-    source_validation: CopySourceValidation,
 ) -> io::Result<()> {
-    let source_dir = open_copy_source(source, source_validation)?;
+    let source_dir = open_directory_no_follow(source)?;
     let destination_dir = create_private_dir_exclusive_at(transaction, destination_name)?;
     let destination_id = identity(&destination_dir)?;
     #[cfg(test)]
@@ -3715,7 +3676,6 @@ fn copy_bundle_to_registered_root(
     copy_bundle_descriptor_bound(
         source,
         &source_dir,
-        source_validation,
         &destination_path,
         &destination_dir,
         destination_id,
@@ -3726,7 +3686,6 @@ fn copy_bundle_to_registered_root(
 fn copy_bundle_descriptor_bound(
     source: &Path,
     source_dir: &File,
-    source_validation: CopySourceValidation,
     destination_path: &Path,
     destination_dir: &File,
     expected_root: FileIdentity,
@@ -3748,32 +3707,12 @@ fn copy_bundle_descriptor_bound(
         return Err(io::Error::last_os_error());
     }
     if identity(destination_dir)? != expected_root
-        || identity(&open_copy_source(source, source_validation)?)? != source_id
+        || identity(&open_directory_no_follow(source)?)? != source_id
         || identity(&open_private_root(destination_path)?)? != expected_root
     {
         return Err(io::Error::from(io::ErrorKind::Interrupted));
     }
     Ok(())
-}
-
-fn copy_private_bundle_into_registered_root(
-    source: &Path,
-    destination: &Path,
-    expected_root: FileIdentity,
-) -> io::Result<()> {
-    let destination_dir = open_private_root(destination)?;
-    if identity(&destination_dir)? != expected_root {
-        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
-    }
-    let source_dir = open_private_root(source)?;
-    copy_bundle_descriptor_bound(
-        source,
-        &source_dir,
-        CopySourceValidation::PrivateRoot,
-        destination,
-        &destination_dir,
-        expected_root,
-    )
 }
 
 fn preflight_registered_root(
@@ -6834,7 +6773,8 @@ impl MacChannelOps {
         cleanup_finished_transaction(&self.target_bundle_path, journal)
     }
 
-    fn backup_name(&self, journal: &Journal) -> Result<TxName, TxError> {
+    /// The journal belongs to this transaction, version and channel.
+    fn bound_to(&self, journal: &Journal) -> Result<(), TxError> {
         if journal.tx_id != self.tx_id
             || journal.from_version != self.old_version
             || self.metadata.as_ref().is_some_and(|metadata| {
@@ -6843,16 +6783,16 @@ impl MacChannelOps {
         {
             return Err(TxError::WrongPhase(journal.phase));
         }
-        expected_backup_name(journal.channel, &journal.from_version, &journal.tx_id)
-            .map_err(|error| TxError::Journal(JournalError::Path(error)))
+        Ok(())
     }
 
-    fn backup_path(&self, journal: &Journal) -> Result<PathBuf, TxError> {
-        // Security.framework recognizes a bundle by its `.app` extension, so
-        // the backup is kept under the journal-derived name plus that suffix.
-        Ok(self
-            .transaction_dir
-            .join(format!("{}.app", self.backup_name(journal)?.as_str())))
+    /// Identities of what the target and the transaction slot hold now.
+    fn pair_identities(&self) -> Option<(FileIdentity, FileIdentity)> {
+        let target = identity(&open_directory_no_follow(&self.target_bundle_path).ok()?).ok()?;
+        let slot =
+            identity(&open_dir_at(self.work.as_raw_fd(), &c_name(STAGED_BUNDLE).ok()?).ok()?)
+                .ok()?;
+        Some((target, slot))
     }
 
     fn verify_signed_bundle(&self, path: &Path, version: &str) -> io::Result<()> {
@@ -6888,32 +6828,6 @@ impl MacChannelOps {
                 .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
         }
         Ok(Some(digest))
-    }
-
-    fn copy_bundle(&self, source: &Path, destination: &Path) -> io::Result<()> {
-        if destination.parent() != Some(self.transaction_dir.as_path()) {
-            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
-        }
-        let name = destination
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-        copy_bundle_to_registered_root(
-            &self.work,
-            &self.tx_id,
-            name,
-            source,
-            CopySourceValidation::PrivateRoot,
-        )
-    }
-
-    fn copy_bundle_into_registered_root(
-        &self,
-        source: &Path,
-        destination: &Path,
-        expected_root: FileIdentity,
-    ) -> io::Result<()> {
-        copy_private_bundle_into_registered_root(source, destination, expected_root)
     }
 }
 
@@ -7028,7 +6942,7 @@ impl ChannelOps for MacChannelOps {
     fn create_backup(&mut self, journal: &Journal, faults: &mut Faults) -> Result<(), TxError> {
         faults.point()?;
         homebrew_allows_aum_write(&self.homebrew).map_err(TxError::NotAuthorized)?;
-        let backup = self.backup_path(journal)?;
+        self.bound_to(journal)?;
         let staged_name = c_name("Agent Usage Monitor.app")
             .map_err(|error| TxError::Backup(error.to_string()))?;
         let initial_target = identity(
@@ -7044,35 +6958,47 @@ impl ChannelOps for MacChannelOps {
         if self.installed_version()?.as_deref() != Some(self.old_version.as_str()) {
             return Err(TxError::VersionRefused);
         }
+        // There is no second copy of the old application: the installed bundle
+        // itself is the rollback copy. The exchange moves that very object into
+        // the transaction slot, where it is verified again before any restore.
         self.verify_signed_bundle(&self.target_bundle_path, &self.old_version)
             .map_err(|error| TxError::Backup(error.to_string()))?;
         let source_digest = bundle_digest(&self.target_bundle_path)
             .map_err(|error| TxError::Backup(error.to_string()))?;
-        self.copy_bundle(&self.target_bundle_path, &backup)
-            .map_err(|error| TxError::Backup(error.to_string()))?;
-        self.verify_signed_bundle(&backup, &self.old_version)
-            .map_err(|error| TxError::Backup(error.to_string()))?;
-        if bundle_digest(&backup).map_err(|error| TxError::Backup(error.to_string()))?
-            != source_digest
-        {
-            return Err(TxError::Backup("bundle backup did not match source".into()));
-        }
-        // Record what this transaction created (M4): the backup tree, and the
-        // installed tree that a later swap moves behind the staged name.
         let tx_id = journal.tx_id.clone();
-        let backup_file = backup
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| TxError::Backup("backup name is invalid".into()))?
-            .to_string();
-        let record = |name: &str, variant: Variant| {
-            ledger_add(&self.work, &tx_id, name, variant)
-                .map_err(|error| TxError::Backup(error.to_string()))
-        };
-        record(
-            &backup_file,
-            snapshot_variant(&backup).map_err(|error| TxError::Backup(error.to_string()))?,
-        )?;
+        if legacy_copy_required(&self.old_version) {
+            // Transitional (removed once 0.5.x is out of support): until the
+            // exchange, a v0.5.x app can still be the one that recovers this
+            // transaction, and its recovery only understands the copied backup
+            // plus its digest. After the exchange the slot is authoritative.
+            let backup_name = expected_backup_name(journal.channel, &journal.from_version, &tx_id)
+                .map_err(|error| TxError::Journal(JournalError::Path(error)))?;
+            let backup_file = format!("{}.app", backup_name.as_str());
+            let backup = self.transaction_dir.join(&backup_file);
+            copy_bundle_to_registered_root(
+                &self.work,
+                &tx_id,
+                &backup_file,
+                &self.target_bundle_path,
+            )
+            .map_err(|error| TxError::Backup(error.to_string()))?;
+            self.verify_signed_bundle(&backup, &self.old_version)
+                .map_err(|error| TxError::Backup(error.to_string()))?;
+            if bundle_digest(&backup).map_err(|error| TxError::Backup(error.to_string()))?
+                != source_digest
+            {
+                return Err(TxError::Backup("bundle backup did not match source".into()));
+            }
+            ledger_add(
+                &self.work,
+                &tx_id,
+                &backup_file,
+                snapshot_variant(&backup).map_err(|error| TxError::Backup(error.to_string()))?,
+            )
+            .map_err(|error| TxError::Backup(error.to_string()))?;
+        }
+        // Record what this transaction will hold behind the staged name after
+        // the exchange (M4), so that cleanup can prove ownership of it.
         let installed = snapshot_variant(&self.target_bundle_path)
             .map_err(|error| TxError::Backup(error.to_string()))?;
         if installed.root != initial_target {
@@ -7080,7 +7006,8 @@ impl ChannelOps for MacChannelOps {
                 "installed bundle changed during backup".into(),
             ));
         }
-        record("Agent Usage Monitor.app", installed)?;
+        ledger_add(&self.work, &tx_id, "Agent Usage Monitor.app", installed)
+            .map_err(|error| TxError::Backup(error.to_string()))?;
         let state = RecoverySwapState {
             schema: 2,
             tx_id: journal.tx_id.as_str().to_owned(),
@@ -7135,231 +7062,46 @@ impl ChannelOps for MacChannelOps {
         Ok(())
     }
 
-    fn remove_backup(&self, journal: &Journal) {
-        // `remove_backup` is also used by the shared Engine for failed
-        // preparation, where its established contract is best effort. Healthy
-        // recovery uses `remove_backup_checked` below and does not advance the
-        // journal if cleanup cannot be proven complete.
-        if self.recovery_context.is_some() || journal.phase == JournalPhase::Healthy {
-            let _ = self.remove_backup_checked(journal);
-            return;
-        }
-        if self
-            .authorize_recovery_operation(journal, RecoveryOperation::RemoveBackup)
-            .is_err()
-        {
-            return;
-        }
-        if let Ok(path) = self.backup_path(journal) {
-            let backup_name = path.file_name().and_then(|name| name.to_str());
-            let Some(backup_name) = backup_name else {
-                return;
-            };
-            if !matches!(
-                remove_backup_with_ledger(&self.work, &journal.tx_id, backup_name),
-                Ok(true)
-            ) {
-                cleanup_deferred(&journal.tx_id, "backup_removal_deferred");
-            }
-        }
-    }
-
-    fn remove_backup_checked(&self, journal: &Journal) -> Result<bool, TxError> {
-        if journal.phase != JournalPhase::Healthy || journal.tx_id != self.tx_id {
-            return Err(TxError::WrongPhase(journal.phase));
-        }
-        self.authorize_recovery_operation(journal, RecoveryOperation::RemoveBackup)
-            .map_err(|error| TxError::Backup(error.to_string()))?;
-        let strict_scoped = self.recovery_context.is_some();
-        let persisted = match read_recovery_identity(&self.work, journal) {
-            Ok(persisted) => persisted,
-            Err(error) if !strict_scoped => {
-                cleanup_deferred(
-                    &journal.tx_id,
-                    match error.kind() {
-                        io::ErrorKind::NotFound => "recovery_identity_missing",
-                        io::ErrorKind::InvalidData => "recovery_identity_malformed",
-                        _ => "recovery_identity_unreadable_or_foreign",
-                    },
-                );
-                return Ok(false);
-            }
-            Err(error) => return Err(TxError::Backup(error.to_string())),
-        };
-
-        let ledger = match ledger_read_bound(&self.work, &journal.tx_id) {
-            Ok(Some(ledger)) => ledger,
-            Ok(None) if !strict_scoped => {
-                cleanup_deferred(&journal.tx_id, "ledger_missing");
-                return Ok(false);
-            }
-            Err(error) if !strict_scoped => {
-                let ledger_is_private =
-                    std::fs::symlink_metadata(self.transaction_dir.join(LEDGER_FILE))
-                        .is_ok_and(|metadata| is_private_file(&metadata));
-                cleanup_deferred(
-                    &journal.tx_id,
-                    match error.kind() {
-                        io::ErrorKind::InvalidData => "ledger_malformed",
-                        io::ErrorKind::PermissionDenied if ledger_is_private => "ledger_foreign",
-                        _ => "ledger_unreadable",
-                    },
-                );
-                return Ok(false);
-            }
-            Ok(None) => {
-                return Err(TxError::Backup(
-                    "transaction cleanup ledger is missing".into(),
-                ));
-            }
-            Err(error) => return Err(TxError::Backup(error.to_string())),
-        };
-
-        if let Err(error) =
-            validate_recorded_bundle_pair(&self.work, journal, &self.target_bundle_path, &persisted)
-        {
-            if !strict_scoped {
-                // Legacy Healthy transactions may predate the identity record
-                // or ledger. Keep their artifacts, leave journal metadata
-                // intact, and let the terminal journal admit later updates.
-                cleanup_deferred(&journal.tx_id, "bundle_pair_validation_failed");
-                return Ok(false);
-            }
-            return Err(TxError::Backup(error.to_string()));
-        }
-
-        let backup_name = format!("{}.app", self.backup_name(journal)?.as_str());
-        let backup_stat = stat_at(
-            self.work.as_raw_fd(),
-            &c_name(&backup_name).map_err(|error| TxError::Backup(error.to_string()))?,
-        )
-        .map_err(|error| TxError::Backup(error.to_string()))?;
-        let digest_stat = stat_at(
-            self.work.as_raw_fd(),
-            &c_name(BACKUP_DIGEST_FILE).map_err(|error| TxError::Backup(error.to_string()))?,
-        )
-        .map_err(|error| TxError::Backup(error.to_string()))?;
-
-        // A None record is only valid after both artifacts are gone. This
-        // prevents cleanup authority from adopting a leftover/substituted tree.
-        if journal.backup.is_none() && (backup_stat.is_some() || digest_stat.is_some()) {
-            return Err(TxError::Backup(
-                "Healthy backup=None has residual cleanup artifacts".into(),
-            ));
-        }
-
-        if let Some((kind, _)) = backup_stat {
-            if kind != NodeKind::Dir {
-                return Err(TxError::Backup(
-                    "backup artifact is not the recorded directory".into(),
-                ));
-            }
-            let entry = ledger
-                .entries
-                .iter()
-                .find(|entry| entry.name == backup_name)
-                .ok_or_else(|| {
-                    TxError::Backup("backup is absent from transaction ledger".into())
-                })?;
-            if !remove_recorded_entry(&self.work, &journal.tx_id, &backup_name, entry)
-                .map_err(|error| TxError::Backup(error.to_string()))?
-            {
-                return Err(TxError::Backup(
-                    "backup contains an unknown or substituted object".into(),
-                ));
-            }
-        }
-
-        if let Some((kind, _)) = digest_stat {
-            if kind != NodeKind::File {
-                return Err(TxError::Backup(
-                    "backup digest is not the recorded regular file".into(),
-                ));
-            }
-            let entry = ledger
-                .entries
-                .iter()
-                .find(|entry| entry.name == BACKUP_DIGEST_FILE)
-                .ok_or_else(|| {
-                    TxError::Backup("backup digest is absent from transaction ledger".into())
-                })?;
-            if !remove_recorded_entry(&self.work, &journal.tx_id, BACKUP_DIGEST_FILE, entry)
-                .map_err(|error| TxError::Backup(error.to_string()))?
-            {
-                return Err(TxError::Backup(
-                    "backup digest is substituted or not transaction-owned".into(),
-                ));
-            }
-        }
-        Ok(true)
+    fn remove_backup(&self, _journal: &Journal) {
+        // Nothing separate to remove: the rollback copy is the old bundle in the
+        // transaction slot, which `cleanup_finished` removes with the directory.
     }
 
     fn backup_loadable(&self, journal: &Journal) -> Result<bool, TxError> {
         self.authorize_recovery_operation(journal, RecoveryOperation::Inspect)
             .map_err(|error| TxError::Backup(error.to_string()))?;
-        let Ok(backup) = self.backup_path(journal) else {
-            return Ok(false);
-        };
+        self.bound_to(journal)?;
         let expected = match self.backup_digest() {
             Ok(Some(digest)) => digest,
             Ok(None) | Err(_) => return Ok(false),
         };
-        if self
-            .verify_signed_bundle(&backup, &journal.from_version)
-            .is_err()
-        {
-            return Ok(false);
-        }
-        // A crash after the recovery swap but before the terminal journal
-        // write leaves a fresh restore inode. Its verified bundle fingerprint
-        // is the idempotent completion signal; no further swap is needed.
+        // A crash after the reverse exchange but before the terminal journal
+        // write leaves the verified old bundle installed: nothing to restore.
         match self.matches_backup(journal) {
-            Ok(true) => {
-                return Ok(bundle_digest(&backup).is_ok_and(|actual| actual == expected));
-            }
+            Ok(true) => return Ok(true),
             Ok(false) | Err(TxError::Backup(_)) => {}
             Err(error) => return Err(error),
         }
         let state = read_recovery_swap_state(&self.work, journal)
             .map_err(|error| TxError::Backup(error.to_string()))?;
-        let old_identity = state.old;
-        let staged_identity = state.staged;
-        let target_file = match open_directory_no_follow(&self.target_bundle_path) {
-            Ok(file) => file,
-            Err(_) => return Ok(false),
+        let Some((target_id, slot_id)) = self.pair_identities() else {
+            return Ok(false);
         };
-        let target_id = match identity(&target_file) {
-            Ok(id) => id,
-            Err(_) => return Ok(false),
-        };
-        let slot = match open_dir_at(
-            self.work.as_raw_fd(),
-            &c_name("Agent Usage Monitor.app")
-                .map_err(|error| TxError::Backup(error.to_string()))?,
-        ) {
-            Ok(file) => file,
-            Err(_) => return Ok(false),
-        };
-        let slot_id = match identity(&slot) {
-            Ok(id) => id,
-            Err(_) => return Ok(false),
-        };
-        if !((target_id == old_identity && slot_id == staged_identity)
-            || (target_id == staged_identity && slot_id == old_identity))
-        {
+        // Only the forward-swapped pair has the old bundle in the slot.
+        if target_id != state.staged || slot_id != state.old {
             return Ok(false);
         }
-        Ok(bundle_digest(&backup).is_ok_and(|actual| actual == expected))
+        let slot = self.transaction_dir.join(STAGED_BUNDLE);
+        Ok(self
+            .verify_signed_bundle(&slot, &journal.from_version)
+            .is_ok()
+            && bundle_digest(&slot).is_ok_and(|actual| actual == expected))
     }
 
     fn restore_backup(&mut self, journal: &Journal, faults: &mut Faults) -> Result<(), TxError> {
         self.authorize_recovery_operation(journal, RecoveryOperation::Restore)
             .map_err(|error| TxError::Backup(error.to_string()))?;
         faults.point()?;
-        // Validate the full target/stage/restore topology before touching any
-        // transaction object. In particular, a completed reverse exchange is
-        // identified by stable IDs plus the verified backup digest and ledger,
-        // not merely by the presence of restore.app.
         if self.matches_backup(journal)? {
             return Ok(());
         }
@@ -7367,7 +7109,7 @@ impl ChannelOps for MacChannelOps {
         homebrew_allows_aum_write(&self.homebrew).map_err(TxError::Backup)?;
         if !self.backup_loadable(journal)? {
             return Err(TxError::Backup(
-                "macOS bundle backup is not loadable".into(),
+                "the old macOS bundle is not restorable".into(),
             ));
         }
         let persisted = read_recovery_identity(&self.work, journal)
@@ -7376,274 +7118,49 @@ impl ChannelOps for MacChannelOps {
             .map_err(|error| TxError::Backup(error.to_string()))?;
         let state = read_recovery_swap_state(&self.work, journal)
             .map_err(|error| TxError::Backup(error.to_string()))?;
-        let target = open_directory_no_follow(&self.target_bundle_path)
-            .map_err(|error| TxError::Backup(error.to_string()))?;
-        let target_identity =
-            identity(&target).map_err(|error| TxError::Backup(error.to_string()))?;
-        let staged_slot = open_dir_at(
-            self.work.as_raw_fd(),
-            &c_name(STAGED_BUNDLE).map_err(|error| TxError::Backup(error.to_string()))?,
+        // The old bundle in the slot must be the recorded object and carry the
+        // recorded old executable provenance.
+        let (old_helper, slot_root, _) = capture_recovery_helper(
+            journal,
+            &self.identity,
+            &self.transaction_dir.join(STAGED_BUNDLE),
         )
         .map_err(|error| TxError::Backup(error.to_string()))?;
-        let slot_identity =
-            identity(&staged_slot).map_err(|error| TxError::Backup(error.to_string()))?;
-        if target_identity != state.staged || slot_identity != state.old {
+        if slot_root != state.old || !old_helper.same_code_identity(&persisted.old_helper) {
             return Err(TxError::Backup(
-                "target and transaction slot are not the verified forward-swapped pair".into(),
+                "the slot does not hold the recorded old executable".into(),
             ));
         }
-
-        let backup = self.backup_path(journal)?;
-        let restore = self.transaction_dir.join(RESTORE_BUNDLE_NAME);
-        let mut restore_stat = stat_at(
-            self.work.as_raw_fd(),
-            &c_name(RESTORE_BUNDLE_NAME).map_err(|error| TxError::Backup(error.to_string()))?,
-        )
-        .map_err(|error| TxError::Backup(error.to_string()))?;
-        // Resume an interrupted same-parent quarantine before creating or
-        // trusting a restore root. The ledger maps the deterministic quarantine
-        // name to the same root inode and transaction directory identity.
-        if let Some(ledger) = ledger_read_bound(&self.work, &journal.tx_id)
-            .map_err(|error| TxError::Backup(error.to_string()))?
-        {
-            for entry in &ledger.entries {
-                if let Some(variant) = entry.variants.iter().find(|variant| {
-                    variant.root_owned
-                        && entry.name == root_quarantine_name(RESTORE_BUNDLE_NAME, variant.root)
-                }) {
-                    if !resume_root_quarantine(
-                        &self.work,
-                        &journal.tx_id,
-                        &entry.name,
-                        variant.root,
-                    )
-                    .map_err(|error| TxError::Backup(error.to_string()))?
-                    {
-                        return Err(TxError::Backup(
-                            "registered restore quarantine is substituted or unsafe".into(),
-                        ));
-                    }
-                }
-            }
-            restore_stat = stat_at(
-                self.work.as_raw_fd(),
-                &c_name(RESTORE_BUNDLE_NAME).map_err(|error| TxError::Backup(error.to_string()))?,
-            )
-            .map_err(|error| TxError::Backup(error.to_string()))?;
-        }
-        let mut verified_existing_restore = false;
-        if let Some((kind, root_id)) = restore_stat {
-            if kind != NodeKind::Dir {
-                return Err(TxError::Backup("restore object is not a directory".into()));
-            }
-            let ledger = ledger_read_bound(&self.work, &journal.tx_id)
-                .map_err(|error| TxError::Backup(error.to_string()))?
-                .ok_or_else(|| TxError::Backup("transaction cleanup ledger is missing".into()))?;
-            if identity(&self.work).map_err(|error| TxError::Backup(error.to_string()))?
-                != ledger.directory
-            {
-                return Err(TxError::Backup(
-                    "transaction root identity changed during recovery".into(),
-                ));
-            }
-            if ledger.tx_id != journal.tx_id.as_str()
-                || ledger.directory
-                    != identity(&self.work).map_err(|error| TxError::Backup(error.to_string()))?
-            {
-                return Err(TxError::Backup(
-                    "transaction cleanup ledger identity mismatch".into(),
-                ));
-            }
-            let entry = ledger
-                .entries
-                .iter()
-                .find(|entry| entry.name == RESTORE_BUNDLE_NAME)
-                .ok_or_else(|| {
-                    TxError::Backup("restore object is absent from transaction ledger".into())
-                })?;
-            let variant = entry
-                .variants
-                .iter()
-                .find(|variant| variant.kind == NodeKind::Dir && variant.root == root_id)
-                .ok_or_else(|| TxError::Backup("restore root is substituted".into()))?;
-            let quarantine_name = root_quarantine_name(RESTORE_BUNDLE_NAME, root_id);
-            let quarantined = ledger.entries.iter().any(|entry| {
-                entry.name == quarantine_name
-                    && entry.variants.iter().any(|known| {
-                        known.kind == NodeKind::Dir && known.root == root_id && known.root_owned
-                    })
-            });
-            if quarantined {
-                if !resume_root_quarantine(&self.work, &journal.tx_id, &quarantine_name, root_id)
-                    .map_err(|error| TxError::Backup(error.to_string()))?
-                {
-                    return Err(TxError::Backup(
-                        "registered restore quarantine is substituted or unsafe".into(),
-                    ));
-                }
-                return Err(TxError::Backup(
-                    "restore root was quarantined; retry recovery to recreate it".into(),
-                ));
-            }
-            let restore_dir = open_dir_at(
-                self.work.as_raw_fd(),
-                &c_name(RESTORE_BUNDLE_NAME).map_err(|error| TxError::Backup(error.to_string()))?,
-            )
-            .map_err(|error| TxError::Backup(error.to_string()))?;
-            if identity(&restore_dir).map_err(|error| TxError::Backup(error.to_string()))?
-                != root_id
-            {
-                return Err(TxError::Backup(
-                    "restore root changed during recovery".into(),
-                ));
-            }
-            if variant.root_owned {
-                if !clear_registered_root(&restore_dir, root_id)
-                    .map_err(|error| TxError::Backup(error.to_string()))?
-                {
-                    return Err(TxError::Backup(
-                        "registered partial restore contains an unsafe entry".into(),
-                    ));
-                }
-            } else {
-                let expected = self
-                    .backup_digest()
-                    .map_err(|error| TxError::Backup(error.to_string()))?
-                    .ok_or_else(|| TxError::Backup("backup digest is missing".into()))?;
-                let verified = self
-                    .verify_signed_bundle(&restore, &journal.from_version)
-                    .and_then(|()| {
-                        if bundle_digest(&restore)? != expected {
-                            return Err(io::Error::from(io::ErrorKind::InvalidData));
-                        }
-                        let (helper, captured_root, _) =
-                            capture_recovery_helper(journal, &self.identity, &restore)?;
-                        if captured_root != root_id
-                            || !helper.same_code_identity(&persisted.old_helper)
-                        {
-                            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
-                        }
-                        Ok(())
-                    });
-                if verified.is_ok() {
-                    verified_existing_restore = true;
-                } else if !remove_recorded_entry(
-                    &self.work,
-                    &journal.tx_id,
-                    RESTORE_BUNDLE_NAME,
-                    entry,
-                )
-                .map_err(|error| TxError::Backup(error.to_string()))?
-                {
-                    return Err(TxError::Backup(
-                        "restore object is unverified and cannot be safely removed".into(),
-                    ));
-                }
-            }
-        }
-        if !verified_existing_restore {
-            let root = match stat_at(
-                self.work.as_raw_fd(),
-                &c_name(RESTORE_BUNDLE_NAME).map_err(|error| TxError::Backup(error.to_string()))?,
-            )
-            .map_err(|error| TxError::Backup(error.to_string()))?
-            {
-                Some((NodeKind::Dir, id)) => id,
-                Some(_) => {
-                    return Err(TxError::Backup("restore root is not a directory".into()));
-                }
-                None => {
-                    faults.point()?; // crash boundary A: before mkdirat
-                    let created = create_private_dir_exclusive_at(&self.work, RESTORE_BUNDLE_NAME)
-                        .map_err(|error| TxError::Backup(error.to_string()))?;
-                    let id =
-                        identity(&created).map_err(|error| TxError::Backup(error.to_string()))?;
-                    faults.point()?; // boundary B: created, not yet ledgered
-                    ledger_register_root_marker(
-                        &self.work,
-                        &journal.tx_id,
-                        RESTORE_BUNDLE_NAME,
-                        &created,
-                    )
-                    .map_err(|error| TxError::Backup(error.to_string()))?;
-                    faults.point()?; // boundary C: marker durable, ditto not started
-                    id
-                }
-            };
-            self.copy_bundle_into_registered_root(&backup, &restore, root)
-                .map_err(|error| TxError::Backup(error.to_string()))?;
-            // E: complete copy, marker still makes an interrupted verify
-            // restart deterministic; recovery clears and recopies it.
-            faults.point()?;
-        }
-        self.verify_signed_bundle(&restore, &journal.from_version)
-            .map_err(|error| TxError::Backup(error.to_string()))?;
-        let expected = self
-            .backup_digest()
-            .map_err(|error| TxError::Backup(error.to_string()))?
-            .ok_or_else(|| TxError::Backup("macOS bundle backup digest is missing".into()))?;
-        if bundle_digest(&restore).map_err(|error| TxError::Backup(error.to_string()))? != expected
-        {
-            return Err(TxError::Backup("restore copy differs from backup".into()));
-        }
-        let restore_root = identity(
-            &open_dir_at(
-                self.work.as_raw_fd(),
-                &c_name(RESTORE_BUNDLE_NAME).map_err(|error| TxError::Backup(error.to_string()))?,
-            )
-            .map_err(|error| TxError::Backup(error.to_string()))?,
-        )
-        .map_err(|error| TxError::Backup(error.to_string()))?;
-        let (restore_helper, captured_root, _) =
-            capture_recovery_helper(journal, &self.identity, &restore)
-                .map_err(|error| TxError::Backup(error.to_string()))?;
-        if captured_root != restore_root
-            || !restore_helper.same_code_identity(&persisted.old_helper)
-        {
-            return Err(TxError::Backup(
-                "restore copy does not match the recorded old executable provenance".into(),
-            ));
-        }
-        ledger_register(
-            &self.work,
-            &journal.tx_id,
-            &self.transaction_dir,
-            RESTORE_BUNDLE_NAME,
-        )
-        .map_err(|error| TxError::Backup(error.to_string()))?;
-        faults.point()?; // F: copied, verified and fully snapshotted in ledger
-        validate_recorded_bundle_pair(&self.work, journal, &self.target_bundle_path, &persisted)
-            .map_err(|error| TxError::Backup(error.to_string()))?;
         let target_parent = self
             .target_bundle_path
             .parent()
             .ok_or_else(|| TxError::Backup("target parent is missing".into()))?;
-        // Record the exact new bundle object under its post-exchange name
-        // before the rename. Recovery can then prove restore.app after a
-        // crash immediately following RENAME_SWAP.
-        let future_restore = snapshot_variant(&self.target_bundle_path)
+        // Record the new bundle's present tree under the slot name it will have
+        // after the exchange, so cleanup can prove ownership of it.
+        let new_tree = snapshot_variant(&self.target_bundle_path)
             .map_err(|error| TxError::Backup(error.to_string()))?;
-        if future_restore.root != state.staged {
+        if new_tree.root != state.staged {
             return Err(TxError::Backup(
                 "new target changed before reverse swap preparation".into(),
             ));
         }
-        ledger_add(
-            &self.work,
-            &journal.tx_id,
-            RESTORE_BUNDLE_NAME,
-            future_restore,
-        )
-        .map_err(|error| TxError::Backup(error.to_string()))?;
-        let mut restore_ops = MacOps::prepare(
+        ledger_add(&self.work, &journal.tx_id, STAGED_BUNDLE, new_tree)
+            .map_err(|error| TxError::Backup(error.to_string()))?;
+        let mut reverse = MacOps::prepare(
             target_parent,
             "Agent Usage Monitor.app",
             &self.transaction_dir,
-            RESTORE_BUNDLE_NAME,
+            STAGED_BUNDLE,
         )
         .map_err(|error| TxError::Backup(error.to_string()))?;
+        // `prepare` pins what is there now; it must be exactly the forward pair.
+        if reverse.target_before != state.staged || reverse.staged_before != state.old {
+            return Err(TxError::Backup(
+                "target and transaction slot are not the verified forward-swapped pair".into(),
+            ));
+        }
         faults.point()?;
-        restore_ops
+        reverse
             .commit(|| Ok(()))
             .map_err(|error| TxError::Backup(error.to_string()))?;
         faults.point()?;
@@ -7653,6 +7170,7 @@ impl ChannelOps for MacChannelOps {
     fn matches_backup(&self, journal: &Journal) -> Result<bool, TxError> {
         self.authorize_recovery_operation(journal, RecoveryOperation::Inspect)
             .map_err(|error| TxError::Backup(error.to_string()))?;
+        self.bound_to(journal)?;
         let persisted = read_recovery_identity(&self.work, journal)
             .map_err(|error| TxError::Backup(error.to_string()))?;
         validate_recorded_bundle_pair(&self.work, journal, &self.target_bundle_path, &persisted)
@@ -7663,21 +7181,10 @@ impl ChannelOps for MacChannelOps {
         else {
             return Ok(false);
         };
-        let backup = self.backup_path(journal)?;
-        if self
-            .verify_signed_bundle(&backup, &journal.from_version)
-            .is_err()
-            || !bundle_digest(&backup).is_ok_and(|actual| actual == expected)
-        {
-            return Ok(false);
-        }
-        if self
+        Ok(self
             .verify_signed_bundle(&self.target_bundle_path, &journal.from_version)
-            .is_err()
-        {
-            return Ok(false);
-        }
-        Ok(bundle_digest(&self.target_bundle_path).is_ok_and(|actual| actual == expected))
+            .is_ok()
+            && bundle_digest(&self.target_bundle_path).is_ok_and(|actual| actual == expected))
     }
 
     fn installed_matches_old(&self, journal: &Journal) -> Fact {
@@ -8418,7 +7925,6 @@ mod test_support {
     }
 
     thread_local! {
-        static CLEANUP_DIAGNOSTIC: Cell<Option<&'static str>> = const { Cell::new(None) };
         static FULL_SYNC_KINDS: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
     }
 
@@ -8428,14 +7934,6 @@ mod test_support {
 
     pub(super) fn take_full_sync_kinds() -> Vec<bool> {
         FULL_SYNC_KINDS.with(|calls| std::mem::take(&mut *calls.borrow_mut()))
-    }
-
-    pub(super) fn record_cleanup_diagnostic(reason: &'static str) {
-        CLEANUP_DIAGNOSTIC.with(|slot| slot.set(Some(reason)));
-    }
-
-    pub(super) fn take_cleanup_diagnostic() -> Option<&'static str> {
-        CLEANUP_DIAGNOSTIC.with(|slot| slot.replace(None))
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9032,8 +8530,10 @@ mod integration_tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, OnceLock};
 
-    const OLD_VERSION: &str = "0.4.1";
-    const NEW_VERSION: &str = "0.4.2";
+    const OLD_VERSION: &str = "0.6.0";
+    const NEW_VERSION: &str = "0.6.1";
+    /// An installed version that a v0.5.x app can still recover.
+    const LEGACY_OLD_VERSION: &str = "0.5.0";
     const TX: &str = "123e4567e89b42d3a456426614174000";
     const NOW: i64 = 1_800_000_000;
     /// The helper starts the install at `NOW + 3` (see `Fixture::helper`).
@@ -9363,6 +8863,7 @@ mod integration_tests {
         tx: TxId,
         identity: MacInstallIdentity,
         original_digest: [u8; 32],
+        old_version: &'static str,
         consent: Arc<AtomicBool>,
         authorizer_available: Arc<AtomicBool>,
         consent_corrupted: Arc<AtomicBool>,
@@ -9374,6 +8875,10 @@ mod integration_tests {
 
     impl Fixture {
         fn new() -> Self {
+            Self::with_old_version(OLD_VERSION)
+        }
+
+        fn with_old_version(old_version: &'static str) -> Self {
             let serial = serialize_native_tools();
             let trust = AdHocTrust::enable();
             let temp = canonical_tempdir();
@@ -9381,7 +8886,7 @@ mod integration_tests {
             std::fs::create_dir(&apps).unwrap();
             std::fs::set_permissions(&apps, std::fs::Permissions::from_mode(0o700)).unwrap();
             let target = apps.join("Agent Usage Monitor.app");
-            build_test_app(&target, OLD_VERSION, "old");
+            build_test_app(&target, old_version, "old");
             let update = temp.path().join("update");
             let (runtime, staging) = MacUpdateRuntime::create_update_tree(&update).unwrap();
             let (channel, arch) = if cfg!(target_arch = "aarch64") {
@@ -9391,7 +8896,7 @@ mod integration_tests {
             };
             let tx = TxId::new(TX).unwrap();
             let mut journal =
-                Journal::new(channel, OLD_VERSION, NEW_VERSION, tx.clone(), NOW).unwrap();
+                Journal::new(channel, old_version, NEW_VERSION, tx.clone(), NOW).unwrap();
             journal.record_staged().unwrap();
             journal.advance(JournalPhase::Verified, NOW).unwrap();
             runtime.write_journal(&journal).unwrap();
@@ -9453,6 +8958,7 @@ mod integration_tests {
                 tx,
                 identity,
                 original_digest,
+                old_version,
                 consent: Arc::new(AtomicBool::new(true)),
                 authorizer_available: Arc::new(AtomicBool::new(true)),
                 consent_corrupted: Arc::new(AtomicBool::new(false)),
@@ -9557,13 +9063,16 @@ mod integration_tests {
             })
         }
 
-        fn slot(&self) -> PathBuf {
-            self.tx_dir().join("Agent Usage Monitor.app")
+        /// A registered, empty `restore.app` root as an older helper could leave
+        /// it: the cleanup of such roots must stay safe.
+        fn plant_registered_restore_root(&self) {
+            let work = open_private_root(&self.tx_dir()).unwrap();
+            let created = create_private_dir_exclusive_at(&work, RESTORE_BUNDLE_NAME).unwrap();
+            ledger_register_root_marker(&work, &self.tx, RESTORE_BUNDLE_NAME, &created).unwrap();
         }
 
-        fn backup(&self) -> PathBuf {
-            let name = expected_backup_name(self.channel, OLD_VERSION, &self.tx).unwrap();
-            self.tx_dir().join(format!("{}.app", name.as_str()))
+        fn slot(&self) -> PathBuf {
+            self.tx_dir().join("Agent Usage Monitor.app")
         }
 
         fn staged_path(&self) -> PathBuf {
@@ -9636,7 +9145,7 @@ mod integration_tests {
             )?;
             let ops = MacChannelOps::from_prepared(
                 prepared,
-                OLD_VERSION.into(),
+                self.old_version.into(),
                 self.identity.clone(),
                 self.authorizer(),
             )?;
@@ -9653,7 +9162,7 @@ mod integration_tests {
             .unwrap();
             let ops = MacChannelOps::from_prepared(
                 prepared,
-                OLD_VERSION.into(),
+                self.old_version.into(),
                 self.identity.clone(),
                 self.authorizer_base(),
             )
@@ -9842,7 +9351,7 @@ mod integration_tests {
             assert_eq!(marker(&self.target), "old", "{label}");
             assert_eq!(
                 plist_string(&self.target, "CFBundleShortVersionString").unwrap(),
-                OLD_VERSION,
+                self.old_version,
                 "{label}"
             );
         }
@@ -9958,7 +9467,7 @@ mod integration_tests {
             "{reason}: target changed"
         );
         assert_eq!(
-            digest(&fx.backup()),
+            digest(&fx.slot()),
             backup_before,
             "{reason}: backup changed"
         );
@@ -9981,7 +9490,7 @@ mod integration_tests {
         assert_eq!(outcome, Outcome::Failed(FailureKind::Prepare));
         assert_eq!(fx.journal().phase, JournalPhase::Failed);
         assert_eq!(digest(&fx.target), untrusted_target);
-        assert!(!fx.backup().exists());
+        assert!(!fx.tx_dir().join(SWAP_STATE_FILE).exists());
     }
 
     #[test]
@@ -10166,9 +9675,8 @@ mod integration_tests {
         let (_running, scoped) = fx.scoped_as(&journal, false);
         let interrupted = fx.run(
             Box::new(scoped),
-            // Point 3 intentionally leaves an unregistered mkdir and is
-            // rejected by recovery; point 4 leaves the root durably ledgered.
-            Faults::crash_at(4),
+            // Point 2 is the last one before the reverse exchange.
+            Faults::crash_at(2),
             AFTER_HEALTH_WINDOW,
             |engine| engine.recover_on_start(),
         );
@@ -10228,20 +9736,15 @@ mod integration_tests {
         fx.assert_original("same scoped caller after reverse swap");
         let rolled_back = fx.journal();
         let record = read_recovery_identity(&work, &rolled_back).unwrap();
-        assert_ne!(
+        // The rollback is the exchange back: the very old object returns to the
+        // target name and the new one is behind the slot name again.
+        assert_eq!(
             identity(&open_directory_no_follow(&fx.target).unwrap()).unwrap(),
             record.old_bundle
         );
         assert_eq!(
             identity(&open_dir_at(work.as_raw_fd(), &c_name(STAGED_BUNDLE).unwrap()).unwrap())
                 .unwrap(),
-            record.old_bundle
-        );
-        assert_eq!(
-            identity(
-                &open_dir_at(work.as_raw_fd(), &c_name(RESTORE_BUNDLE_NAME).unwrap()).unwrap()
-            )
-            .unwrap(),
             record.staged_bundle
         );
         validate_recorded_bundle_pair(&work, &rolled_back, &fx.target, &record).unwrap();
@@ -10251,9 +9754,8 @@ mod integration_tests {
 
     #[test]
     fn scoped_reverse_swap_crash_resume_is_idempotent_for_the_same_old_caller() {
-        // Restore boundaries 1, 2, 4-8 are resumed below. Point 3 deliberately
-        // leaves an unregistered root and is tested as a denial separately.
-        for point in [1, 2, 4, 5, 6, 7, 8] {
+        // Restore boundaries: 1 start, 2 before the exchange, 3 after it.
+        for point in [1, 2, 3] {
             let fx = Fixture::new();
             fx.crashed_helper(4); // forward swap; leave Installing journal
             let interrupted = scoped_recover_with_faults(
@@ -10275,61 +9777,20 @@ mod integration_tests {
             let target_before_resume =
                 identity(&open_directory_no_follow(&fx.target).unwrap()).unwrap();
             assert!(
-                fx.backup().exists(),
-                "restore fault {point}: backup vanished before resume; phase={:?}, backup={:?}, tx entries={:?}",
-                rolling_back.phase,
-                rolling_back.backup,
-                std::fs::read_dir(fx.tx_dir())
-                    .unwrap()
-                    .filter_map(Result::ok)
-                    .map(|entry| entry.file_name())
-                    .collect::<Vec<_>>(),
+                fx.slot().exists(),
+                "restore fault {point}: the transaction slot vanished before resume"
             );
-            let _backup_digest_before_resume = bundle_digest(&fx.backup()).unwrap();
-            if let Some((NodeKind::Dir, restore_root)) =
-                stat_at(work.as_raw_fd(), &c_name(RESTORE_BUNDLE_NAME).unwrap()).unwrap()
-            {
-                assert!(
-                    ledger_contains_identity(
-                        &work,
-                        &rolling_back.tx_id,
-                        RESTORE_BUNDLE_NAME,
-                        NodeKind::Dir,
-                        restore_root
-                    )
-                    .unwrap()
-                );
-                let ledger = ledger_read(&work).unwrap().unwrap();
-                let marker = ledger
-                    .entries
-                    .iter()
-                    .find(|entry| entry.name == RESTORE_BUNDLE_NAME)
-                    .unwrap()
-                    .variants
-                    .iter()
-                    .find(|variant| variant.root == restore_root)
-                    .unwrap();
-                assert_eq!(marker.root_owned, point == 4 || point == 5);
-            }
-            if point == 8 {
-                // RENAME_SWAP completed. The old helper is still the caller;
-                // the reverse topology must validate without replacing any
+            if point == 3 {
+                // The exchange completed. The old helper is still the caller;
+                // the reverted topology must validate without replacing any
                 // of its objects on resume.
-                assert_ne!(
+                assert_eq!(
                     identity(&open_directory_no_follow(&fx.target).unwrap()).unwrap(),
                     record.old_bundle
                 );
                 assert_eq!(
                     identity(
                         &open_dir_at(work.as_raw_fd(), &c_name(STAGED_BUNDLE).unwrap()).unwrap()
-                    )
-                    .unwrap(),
-                    record.old_bundle
-                );
-                assert_eq!(
-                    identity(
-                        &open_dir_at(work.as_raw_fd(), &c_name(RESTORE_BUNDLE_NAME).unwrap())
-                            .unwrap()
                     )
                     .unwrap(),
                     record.staged_bundle
@@ -10363,7 +9824,7 @@ mod integration_tests {
             let rolled_back = fx.journal();
             assert_eq!(rolled_back.phase, JournalPhase::RolledBack);
             fx.assert_original(&format!("scoped resume after restore fault {point}"));
-            if point != 8 {
+            if point != 3 {
                 assert_ne!(
                     target_before_resume,
                     identity(&open_directory_no_follow(&fx.target).unwrap()).unwrap()
@@ -10376,10 +9837,6 @@ mod integration_tests {
             }
             let target_bytes = digest(&fx.target);
             let journal_bytes = std::fs::read(fx.update.join(JOURNAL)).unwrap();
-            assert!(
-                !fx.backup().exists(),
-                "restore fault {point}: terminal rollback cleanup retained its backup"
-            );
             assert!(
                 !fx.tx_dir().exists(),
                 "restore fault {point}: terminal rollback cleanup retained its transaction"
@@ -10405,207 +9862,6 @@ mod integration_tests {
             );
             assert!(!fx.tx_dir().exists());
         }
-    }
-
-    #[test]
-    fn scoped_recovery_rejects_unregistered_restore_root_and_resumes_real_partial_ditto() {
-        let _native = test_support::serialize_native_tools();
-        // B: the directory exists but the ledger marker was not committed.
-        let fx = Fixture::new();
-        fx.crashed_helper(4);
-        let denied = scoped_recover_with_faults(
-            &fx,
-            &fx.journal(),
-            false,
-            Faults::crash_at(3),
-            AFTER_HEALTH_WINDOW,
-        );
-        assert!(matches!(denied, Err(TxError::Crashed)));
-        let rolling = fx.journal();
-        assert_eq!(rolling.phase, JournalPhase::RollingBack);
-        let before_target = digest(&fx.target);
-        let before_backup = digest(&fx.backup());
-        let before_journal = std::fs::read(fx.update.join(JOURNAL)).unwrap();
-        let work = open_private_root(&fx.tx_dir()).unwrap();
-        let unregistered_id = identity(
-            &open_dir_at(work.as_raw_fd(), &c_name(RESTORE_BUNDLE_NAME).unwrap()).unwrap(),
-        )
-        .unwrap();
-        assert!(
-            !ledger_contains_identity(
-                &work,
-                &rolling.tx_id,
-                RESTORE_BUNDLE_NAME,
-                NodeKind::Dir,
-                unregistered_id,
-            )
-            .unwrap()
-        );
-        let _running = RunningIdentityEvidence::set(
-            BUNDLE_ID,
-            TEAM_ID,
-            DESIGNATED_REQUIREMENT,
-            &read_recovery_identity(&work, &rolling)
-                .unwrap()
-                .old_helper
-                .cdhash,
-        );
-        let error = MacChannelOps::for_recovery_scoped(&rolling, &fx.tx_dir())
-            .err()
-            .unwrap();
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(digest(&fx.target), before_target);
-        assert_eq!(digest(&fx.backup()), before_backup);
-        assert_eq!(
-            std::fs::read(fx.update.join(JOURNAL)).unwrap(),
-            before_journal
-        );
-
-        // D/M-1: the real production-launched ditto is deliberately abandoned
-        // after partial output; recovery must fence it, clear its root, recopy,
-        // verify, and complete rollback.
-        let mut fx = Fixture::new();
-        add_interruption_payload(&fx.target);
-        fx.original_digest = digest(&fx.target);
-        fx.crashed_helper(4);
-        let guard = script_fault("ditto", 0, FaultMode::AbandonDittoChild, false);
-        let rolling = fx.journal();
-        let (_running, scoped) = fx.scoped_as(&rolling, false);
-        let restore_errors = Rc::new(RefCell::new(Vec::new()));
-        let interrupted = fx.run(
-            Box::new(RecoveryDiagnosticOps {
-                inner: Box::new(scoped),
-                restore_errors: Rc::clone(&restore_errors),
-                stop_after_restore_error: true,
-                forward_terminal_cleanup: false,
-            }),
-            Faults::none(),
-            AFTER_HEALTH_WINDOW,
-            |engine| engine.recover_on_start(),
-        );
-        drop(guard);
-        let mut abandoned = AbandonedCopierGuard(test_support::take_abandoned_ditto_pid());
-        assert!(
-            matches!(interrupted, Err(TxError::Crashed)),
-            "partial ditto interruption: {interrupted:?}"
-        );
-        assert_eq!(
-            restore_errors.borrow().as_slice(),
-            &["Backup(\"injected abandonment of real ditto child\")".to_owned()]
-        );
-        let rolling = fx.journal();
-        assert_eq!(rolling.phase, JournalPhase::RollingBack);
-        let work = open_private_root(&fx.tx_dir()).unwrap();
-        let record = read_recovery_identity(&work, &rolling).unwrap();
-        let restore_dir =
-            open_dir_at(work.as_raw_fd(), &c_name(RESTORE_BUNDLE_NAME).unwrap()).unwrap();
-        let restore_id = identity(&restore_dir).unwrap();
-        let root_path = fd_path(&restore_dir).unwrap();
-        // T2 mutation: replacing the real child interruption with a synthetic
-        // error must fail because there is no real partial payload/process.
-        let orphan = scan_registered_root_processes(restore_id, &root_path)
-            .unwrap()
-            .into_iter()
-            .next()
-            .expect("abandoned production ditto must still use the registered root");
-        let orphan_pid = orphan.pid;
-        assert_eq!(abandoned.0, Some(orphan_pid));
-        let cleanup_sentinel = fx
-            .tx_dir()
-            .join(RESTORE_BUNDLE_NAME)
-            .join("Contents/Resources/aum-m1-cleanup-sentinel");
-        std::fs::write(&cleanup_sentinel, b"must be removed before recopy").unwrap();
-        let partial_items = std::fs::read_dir(
-            fx.tx_dir()
-                .join(RESTORE_BUNDLE_NAME)
-                .join("Contents/Resources"),
-        )
-        .unwrap()
-        .flatten()
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with("aum-copy-"))
-        .count();
-        assert!(partial_items > 0 && partial_items < INTERRUPTED_COPY_FILES);
-        assert!(
-            ledger_contains_identity(
-                &work,
-                &rolling.tx_id,
-                RESTORE_BUNDLE_NAME,
-                NodeKind::Dir,
-                restore_id,
-            )
-            .unwrap()
-        );
-        let ledger = ledger_read(&work).unwrap().unwrap();
-        assert!(
-            ledger
-                .entries
-                .iter()
-                .find(|entry| entry.name == RESTORE_BUNDLE_NAME)
-                .unwrap()
-                .variants
-                .iter()
-                .find(|variant| variant.root == restore_id)
-                .unwrap()
-                .root_owned
-        );
-        assert_ne!(
-            identity(&open_directory_no_follow(&fx.target).unwrap()).unwrap(),
-            record.old_bundle
-        );
-        assert_eq!(
-            bundle_digest(&fx.backup()).unwrap(),
-            read_recovery_swap_state(&work, &rolling)
-                .unwrap()
-                .backup_digest
-        );
-
-        assert_eq!(
-            scoped_recover(&fx, &rolling, false, AFTER_HEALTH_WINDOW + 1).unwrap(),
-            Outcome::RolledBack
-        );
-        assert_eq!(fx.journal().phase, JournalPhase::RolledBack);
-        assert!(
-            !cleanup_sentinel.exists(),
-            "partial root was not cleared before recopy"
-        );
-        assert!(
-            scan_registered_root_processes(restore_id, &root_path)
-                .unwrap()
-                .is_empty(),
-            "recovery did not fence the abandoned production ditto"
-        );
-        let orphan_status = abandoned.reap();
-        assert!(libc::WIFSIGNALED(orphan_status));
-        assert!(matches!(
-            libc::WTERMSIG(orphan_status),
-            libc::SIGTERM | libc::SIGKILL
-        ));
-        fx.assert_original("resume after partial ditto");
-        let target_id = identity(&open_directory_no_follow(&fx.target).unwrap()).unwrap();
-        let restore_id = identity(
-            &open_dir_at(work.as_raw_fd(), &c_name(RESTORE_BUNDLE_NAME).unwrap()).unwrap(),
-        )
-        .unwrap();
-        let journal_bytes = std::fs::read(fx.update.join(JOURNAL)).unwrap();
-        assert_eq!(
-            scoped_recover(&fx, &fx.journal(), false, AFTER_HEALTH_WINDOW + 2).unwrap(),
-            Outcome::Nothing
-        );
-        assert_eq!(
-            identity(&open_directory_no_follow(&fx.target).unwrap()).unwrap(),
-            target_id
-        );
-        assert_eq!(
-            identity(
-                &open_dir_at(work.as_raw_fd(), &c_name(RESTORE_BUNDLE_NAME).unwrap()).unwrap()
-            )
-            .unwrap(),
-            restore_id
-        );
-        assert_eq!(
-            std::fs::read(fx.update.join(JOURNAL)).unwrap(),
-            journal_bytes
-        );
     }
 
     fn lightweight_transaction() -> (CanonicalTemp, PathBuf, File, TxId) {
@@ -10847,7 +10103,7 @@ mod integration_tests {
     }
 
     #[test]
-    fn d3_staging_and_backup_destinations_are_exclusive_and_fd_bound() {
+    fn d3_staging_destination_is_exclusive_and_fd_bound() {
         let _native = test_support::serialize_native_tools();
         let (_temp, parent, tx, tx_id) = lightweight_transaction();
         let tx_path = parent.join(format!(".aum-{TX}"));
@@ -10861,16 +10117,7 @@ mod integration_tests {
         std::os::unix::fs::symlink(&outside, tx_path.join("stage.app")).unwrap();
         // Mutation: replacing exclusive mkdir with the permissive helper would
         // adopt this planted directory and the assertion below would fail.
-        assert!(
-            copy_bundle_to_registered_root(
-                &tx,
-                &tx_id,
-                "stage.app",
-                &source,
-                CopySourceValidation::MountedDirectory,
-            )
-            .is_err()
-        );
+        assert!(copy_bundle_to_registered_root(&tx, &tx_id, "stage.app", &source,).is_err());
         assert_eq!(
             std::fs::read(outside.join("sentinel")).unwrap(),
             b"unchanged"
@@ -10881,30 +10128,14 @@ mod integration_tests {
             std::fs::Permissions::from_mode(0o700),
         )
         .unwrap();
-        assert!(
-            copy_bundle_to_registered_root(
-                &tx,
-                &tx_id,
-                "backup.app",
-                &source,
-                CopySourceValidation::PrivateRoot,
-            )
-            .is_err()
-        );
+        assert!(copy_bundle_to_registered_root(&tx, &tx_id, "backup.app", &source,).is_err());
         assert!(
             std::fs::read_dir(tx_path.join("backup.app"))
                 .unwrap()
                 .next()
                 .is_none()
         );
-        copy_bundle_to_registered_root(
-            &tx,
-            &tx_id,
-            "backup-ok.app",
-            &source,
-            CopySourceValidation::PrivateRoot,
-        )
-        .unwrap();
+        copy_bundle_to_registered_root(&tx, &tx_id, "backup-ok.app", &source).unwrap();
         assert_eq!(
             std::fs::read(tx_path.join("backup-ok.app/payload")).unwrap(),
             b"same bytes"
@@ -10925,13 +10156,8 @@ mod integration_tests {
         }
         let partial_destination = tx_path.join("partial.app");
         let guard = script_fault("ditto", 0, FaultMode::InterruptDittoChild, false);
-        let interrupted = copy_bundle_to_registered_root(
-            &tx,
-            &tx_id,
-            "partial.app",
-            &partial_source,
-            CopySourceValidation::PrivateRoot,
-        );
+        let interrupted =
+            copy_bundle_to_registered_root(&tx, &tx_id, "partial.app", &partial_source);
         drop(guard);
         assert!(interrupted.is_err());
         let partial_entry = ledger_read_bound(&tx, &tx_id)
@@ -10954,7 +10180,7 @@ mod integration_tests {
     }
 
     #[test]
-    fn d3_stage_and_backup_mkdir_crashes_leave_unmarked_roots_unadopted() {
+    fn d3_stage_mkdir_crash_leaves_unmarked_root_unadopted() {
         let _native = test_support::serialize_native_tools();
         let (_temp, parent, tx, tx_id) = lightweight_transaction();
         let source = parent.join("source.app");
@@ -10962,13 +10188,10 @@ mod integration_tests {
         std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(source.join("payload"), b"source").unwrap();
 
-        for (name, source_validation) in [
-            ("stage-crash.app", CopySourceValidation::MountedDirectory),
-            ("backup-crash.app", CopySourceValidation::PrivateRoot),
-        ] {
+        let name = "stage-crash.app";
+        {
             let crash = test_support::CopyRootMarkerCrashGuard::set(name);
-            let interrupted =
-                copy_bundle_to_registered_root(&tx, &tx_id, name, &source, source_validation);
+            let interrupted = copy_bundle_to_registered_root(&tx, &tx_id, name, &source);
             drop(crash);
             assert_eq!(
                 interrupted.unwrap_err().to_string(),
@@ -10990,57 +10213,10 @@ mod integration_tests {
 
             // Mutation: moving root_owned registration before the crash seam
             // adopts this root; removing mkdirat exclusivity reuses it on retry.
-            let retry =
-                copy_bundle_to_registered_root(&tx, &tx_id, name, &source, source_validation);
+            let retry = copy_bundle_to_registered_root(&tx, &tx_id, name, &source);
             assert_eq!(retry.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
             assert!(std::fs::read_dir(&root_path).unwrap().next().is_none());
         }
-    }
-
-    #[test]
-    fn backup_and_restore_copy_sources_require_private_root_validation() {
-        let _native = test_support::serialize_native_tools();
-        let (_temp, parent, tx, tx_id) = lightweight_transaction();
-        let source = parent.join("writable-source.app");
-        std::fs::create_dir(&source).unwrap();
-        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o777)).unwrap();
-        std::fs::write(source.join("payload"), b"must not be copied").unwrap();
-
-        // Backup path: reject before creating or registering its destination.
-        let backup = copy_bundle_to_registered_root(
-            &tx,
-            &tx_id,
-            "invalid-backup.app",
-            &source,
-            CopySourceValidation::PrivateRoot,
-        )
-        .unwrap_err();
-        assert_eq!(backup.kind(), io::ErrorKind::PermissionDenied);
-        assert!(
-            !parent
-                .join(format!(".aum-{TX}"))
-                .join("invalid-backup.app")
-                .exists()
-        );
-
-        // Restore path: the pre-registered destination remains unchanged when
-        // the backup source violates open_private_root's owner/mode rule.
-        let destination_path = parent.join(format!(".aum-{TX}/restore.app"));
-        std::fs::create_dir(&destination_path).unwrap();
-        std::fs::set_permissions(&destination_path, std::fs::Permissions::from_mode(0o700))
-            .unwrap();
-        let destination = open_private_root(&destination_path).unwrap();
-        let destination_id = identity(&destination).unwrap();
-        let restore =
-            copy_private_bundle_into_registered_root(&source, &destination_path, destination_id)
-                .unwrap_err();
-        assert_eq!(restore.kind(), io::ErrorKind::PermissionDenied);
-        assert!(
-            std::fs::read_dir(&destination_path)
-                .unwrap()
-                .next()
-                .is_none()
-        );
     }
 
     #[test]
@@ -11087,14 +10263,7 @@ mod integration_tests {
             acl_status.success(),
             "could not set test ACL on APFS fixture"
         );
-        copy_bundle_to_registered_root(
-            &tx,
-            &tx_id,
-            "metadata-copy.app",
-            &source,
-            CopySourceValidation::MountedDirectory,
-        )
-        .unwrap();
+        copy_bundle_to_registered_root(&tx, &tx_id, "metadata-copy.app", &source).unwrap();
         let destination = parent.join(format!(".aum-{TX}/metadata-copy.app"));
         assert_eq!(
             bundle_digest(&destination).unwrap(),
@@ -11506,81 +10675,10 @@ mod integration_tests {
     }
 
     #[test]
-    fn r6_ledger_bound_backup_removal_deletes_digest_only_after_bundle() {
-        let (_temp, parent, tx, tx_id) = lightweight_transaction();
-        let tx_path = parent.join(format!(".aum-{TX}"));
-        let backup_name = "backup.app";
-        let backup = tx_path.join(backup_name);
-        std::fs::create_dir(&backup).unwrap();
-        std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::write(backup.join("owned"), b"recorded").unwrap();
-        let digest_path = tx_path.join(BACKUP_DIGEST_FILE);
-        std::fs::write(&digest_path, b"digest").unwrap();
-        ledger_add(&tx, &tx_id, backup_name, snapshot_variant(&backup).unwrap()).unwrap();
-        ledger_register(&tx, &tx_id, &tx_path, BACKUP_DIGEST_FILE).unwrap();
-        assert!(remove_backup_with_ledger(&tx, &tx_id, backup_name).unwrap());
-        assert!(!backup.exists());
-        assert!(!digest_path.exists());
-    }
-
-    #[test]
-    fn r6_substituted_backup_is_kept_with_digest() {
-        let (_temp, parent, tx, tx_id) = lightweight_transaction();
-        let tx_path = parent.join(format!(".aum-{TX}"));
-        let backup_name = "backup.app";
-        let backup = tx_path.join(backup_name);
-        std::fs::create_dir(&backup).unwrap();
-        std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::write(backup.join("original"), b"recorded").unwrap();
-        let digest_path = tx_path.join(BACKUP_DIGEST_FILE);
-        std::fs::write(&digest_path, b"digest").unwrap();
-        ledger_add(&tx, &tx_id, backup_name, snapshot_variant(&backup).unwrap()).unwrap();
-        ledger_register(&tx, &tx_id, &tx_path, BACKUP_DIGEST_FILE).unwrap();
-        std::fs::rename(&backup, tx_path.join("displaced-backup")).unwrap();
-        std::fs::create_dir(&backup).unwrap();
-        std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::write(backup.join("foreign"), b"untouched").unwrap();
-        assert!(!remove_backup_with_ledger(&tx, &tx_id, backup_name).unwrap());
-        assert_eq!(std::fs::read(backup.join("foreign")).unwrap(), b"untouched");
-        assert_eq!(std::fs::read(digest_path).unwrap(), b"digest");
-    }
-
-    #[test]
-    fn r6_partial_backup_removal_failure_preserves_digest_and_bundle_root() {
-        let (_temp, parent, tx, tx_id) = lightweight_transaction();
-        let tx_path = parent.join(format!(".aum-{TX}"));
-        let backup_name = "backup.app";
-        let backup = tx_path.join(backup_name);
-        std::fs::create_dir(&backup).unwrap();
-        std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let locked = backup.join("locked");
-        std::fs::create_dir(&locked).unwrap();
-        std::fs::write(locked.join("keep"), b"backup evidence").unwrap();
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let digest_path = tx_path.join(BACKUP_DIGEST_FILE);
-        std::fs::write(&digest_path, b"digest").unwrap();
-        ledger_add(&tx, &tx_id, backup_name, snapshot_variant(&backup).unwrap()).unwrap();
-        ledger_register(&tx, &tx_id, &tx_path, BACKUP_DIGEST_FILE).unwrap();
-        let result = remove_backup_with_ledger(&tx, &tx_id, backup_name);
-        assert!(!matches!(result, Ok(true)));
-        assert!(backup.exists());
-        assert_eq!(std::fs::read(digest_path).unwrap(), b"digest");
-    }
-
-    #[test]
     fn registered_root_cleanup_quarantines_same_parent_and_resumes_after_rename_crash() {
         let fx = Fixture::new();
         fx.crashed_helper(4);
-        assert!(matches!(
-            scoped_recover_with_faults(
-                &fx,
-                &fx.journal(),
-                false,
-                Faults::crash_at(4),
-                AFTER_HEALTH_WINDOW,
-            ),
-            Err(TxError::Crashed)
-        ));
+        fx.plant_registered_restore_root();
         let journal = fx.journal();
         let work = open_private_root(&fx.tx_dir()).unwrap();
         let restore_id = identity(
@@ -11640,16 +10738,7 @@ mod integration_tests {
     fn root_rename_between_identity_check_and_quarantine_is_rejected() {
         let fx = Fixture::new();
         fx.crashed_helper(4);
-        assert!(matches!(
-            scoped_recover_with_faults(
-                &fx,
-                &fx.journal(),
-                false,
-                Faults::crash_at(4),
-                AFTER_HEALTH_WINDOW,
-            ),
-            Err(TxError::Crashed)
-        ));
+        fx.plant_registered_restore_root();
         let work = open_private_root(&fx.tx_dir()).unwrap();
         let restore = fx.tx_dir().join(RESTORE_BUNDLE_NAME);
         let moved = fx.tx_dir().join("restore-moved-by-racer.app");
@@ -11706,16 +10795,7 @@ mod integration_tests {
     fn root_rename_back_fails_safely_when_original_name_is_retaken() {
         let fx = Fixture::new();
         fx.crashed_helper(4);
-        assert!(matches!(
-            scoped_recover_with_faults(
-                &fx,
-                &fx.journal(),
-                false,
-                Faults::crash_at(4),
-                AFTER_HEALTH_WINDOW,
-            ),
-            Err(TxError::Crashed)
-        ));
+        fx.plant_registered_restore_root();
         let work = open_private_root(&fx.tx_dir()).unwrap();
         let restore = fx.tx_dir().join(RESTORE_BUNDLE_NAME);
         let moved = fx.tx_dir().join("restore-original-moved.app");
@@ -11778,16 +10858,7 @@ mod integration_tests {
         for kind in ["symlink", "hardlink", "fifo"] {
             let fx = Fixture::new();
             fx.crashed_helper(4);
-            assert!(matches!(
-                scoped_recover_with_faults(
-                    &fx,
-                    &fx.journal(),
-                    false,
-                    Faults::crash_at(4),
-                    AFTER_HEALTH_WINDOW,
-                ),
-                Err(TxError::Crashed)
-            ));
+            fx.plant_registered_restore_root();
             let work = open_private_root(&fx.tx_dir()).unwrap();
             let root =
                 open_dir_at(work.as_raw_fd(), &c_name(RESTORE_BUNDLE_NAME).unwrap()).unwrap();
@@ -12081,69 +11152,6 @@ mod integration_tests {
     }
 
     #[test]
-    fn scoped_recovery_denies_substituted_registered_restore_root_without_mutation() {
-        let fx = Fixture::new();
-        fx.crashed_helper(4);
-        assert!(matches!(
-            scoped_recover_with_faults(
-                &fx,
-                &fx.journal(),
-                false,
-                Faults::crash_at(4),
-                AFTER_HEALTH_WINDOW,
-            ),
-            Err(TxError::Crashed)
-        ));
-        let journal = fx.journal();
-        assert_eq!(journal.phase, JournalPhase::RollingBack);
-        let restore = fx.tx_dir().join(RESTORE_BUNDLE_NAME);
-        let original_root = identity(&open_directory_no_follow(&restore).unwrap()).unwrap();
-        let displaced = fx.tx_dir().join("restore-original.app");
-        std::fs::rename(&restore, &displaced).unwrap();
-        let outside = fx.root().join("outside-restore-substitution");
-        std::fs::create_dir(&outside).unwrap();
-        std::fs::write(outside.join("keep"), b"outside data").unwrap();
-        std::os::unix::fs::symlink(&outside, &restore).unwrap();
-
-        let target_before = digest(&fx.target);
-        let backup_before = digest(&fx.backup());
-        let journal_before = std::fs::read(fx.update.join(JOURNAL)).unwrap();
-        let work = open_private_root(&fx.tx_dir()).unwrap();
-        let record = read_recovery_identity(&work, &journal).unwrap();
-        let _running = RunningIdentityEvidence::set(
-            BUNDLE_ID,
-            TEAM_ID,
-            DESIGNATED_REQUIREMENT,
-            &record.old_helper.cdhash,
-        );
-        let error = MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir())
-            .err()
-            .unwrap();
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(
-            std::fs::read(outside.join("keep")).unwrap(),
-            b"outside data"
-        );
-        assert_eq!(
-            identity(&open_directory_no_follow(&displaced).unwrap()).unwrap(),
-            original_root
-        );
-        assert!(
-            std::fs::symlink_metadata(&restore)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-        assert_live_artifacts_unchanged(
-            &fx,
-            target_before,
-            backup_before,
-            &journal_before,
-            "substituted registered restore root",
-        );
-    }
-
-    #[test]
     fn scoped_new_caller_recovers_post_forward_installing_topology() {
         let fx = Fixture::new();
         let waiting = fx.waiting_for_exit();
@@ -12163,15 +11171,12 @@ mod integration_tests {
         let work = open_private_root(&fx.tx_dir()).unwrap();
         let record = read_recovery_identity(&work, &fx.journal()).unwrap();
         assert_eq!(
-            identity(&open_dir_at(work.as_raw_fd(), &c_name(STAGED_BUNDLE).unwrap()).unwrap())
-                .unwrap(),
+            identity(&open_directory_no_follow(&fx.target).unwrap()).unwrap(),
             record.old_bundle
         );
         assert_eq!(
-            identity(
-                &open_dir_at(work.as_raw_fd(), &c_name(RESTORE_BUNDLE_NAME).unwrap()).unwrap()
-            )
-            .unwrap(),
+            identity(&open_dir_at(work.as_raw_fd(), &c_name(STAGED_BUNDLE).unwrap()).unwrap())
+                .unwrap(),
             record.staged_bundle
         );
     }
@@ -12329,13 +11334,13 @@ mod integration_tests {
             ));
             fx.assert_new_installed("helper killed after the swap");
             let target_before = digest(&fx.target);
-            let backup_before = digest(&fx.backup());
+            let backup_before = digest(&fx.slot());
             fx.set_homebrew(fact);
             let journal = fx.journal();
             let outcome = scoped_recover_with_homebrew(&fx, &journal, AFTER_HEALTH_WINDOW);
             assert_eq!(outcome.unwrap(), Outcome::Broken, "{fact:?}");
             assert_eq!(digest(&fx.target), target_before, "{fact:?}: live data");
-            assert_eq!(digest(&fx.backup()), backup_before, "{fact:?}: backup kept");
+            assert_eq!(digest(&fx.slot()), backup_before, "{fact:?}: backup kept");
             fx.assert_new_installed("nothing was restored over Homebrew's installation");
             assert_ne!(fx.journal().phase, JournalPhase::RolledBack);
         }
@@ -12431,7 +11436,7 @@ mod integration_tests {
             let ops = fx.waiting_for_exit();
             assert_eq!(digest(&fx.target), fx.original_digest);
             let target_before = digest(&fx.target);
-            let backup_before = digest(&fx.backup());
+            let backup_before = digest(&fx.slot());
             let seen = Rc::new(RefCell::new((0, 0, None)));
             let probe = fx.homebrew.clone();
             let value = if fact == Fact::Yes { 1 } else { 2 };
@@ -12455,7 +11460,7 @@ mod integration_tests {
                 "{fact:?}: {outcome:?}"
             );
             assert_eq!(digest(&fx.target), target_before, "{fact:?}: bundle");
-            assert_eq!(digest(&fx.backup()), backup_before, "{fact:?}: backup");
+            assert_eq!(digest(&fx.slot()), backup_before, "{fact:?}: backup");
             fx.assert_original("Homebrew took over right before the install step");
         }
     }
@@ -12532,7 +11537,10 @@ mod integration_tests {
                 Outcome::Failed(FailureKind::Prepare),
                 "{fact:?}"
             );
-            assert!(!fx.backup().exists(), "{fact:?}: no backup was written");
+            assert!(
+                !fx.tx_dir().join(SWAP_STATE_FILE).exists(),
+                "{fact:?}: no swap state was written"
+            );
             fx.assert_original("production constructors under Homebrew evidence");
         }
         // Control: the same production path with no Homebrew evidence prepares.
@@ -12558,7 +11566,7 @@ mod integration_tests {
                 Err(TxError::Crashed)
             ));
             let target_before = digest(&fx.target);
-            let backup_before = digest(&fx.backup());
+            let backup_before = digest(&fx.slot());
             super::test_support::set_homebrew_environment(roots, marker_dir);
             let journal = fx.journal();
             let work = open_private_root(&fx.tx_dir()).unwrap();
@@ -12574,7 +11582,7 @@ mod integration_tests {
             let outcome = fx.recover_scoped(scoped, AFTER_HEALTH_WINDOW);
             assert_eq!(outcome.unwrap(), Outcome::Broken, "{fact:?}");
             assert_eq!(digest(&fx.target), target_before, "{fact:?}: live data");
-            assert_eq!(digest(&fx.backup()), backup_before, "{fact:?}: backup kept");
+            assert_eq!(digest(&fx.slot()), backup_before, "{fact:?}: backup kept");
         }
     }
 
@@ -12616,7 +11624,7 @@ mod integration_tests {
         ));
         fx.assert_new_installed("helper killed after the swap");
         let target_before = digest(&fx.target);
-        let backup = fx.backup();
+        let backup = fx.slot();
         std::fs::remove_dir_all(&backup).unwrap();
         build_test_app(&backup, OLD_VERSION, "foreign");
         let journal = fx.journal();
@@ -12690,8 +11698,6 @@ mod integration_tests {
         let journal = fx.journal();
         assert_eq!(journal.phase, JournalPhase::Healthy);
         assert!(journal.backup.is_none());
-        assert!(!fx.backup().exists());
-        assert!(!fx.tx_dir().join(BACKUP_DIGEST_FILE).exists());
 
         // Reconstruct from the legitimate Engine post-cleanup state and run
         // recovery again; Healthy/backup=None is a no-op, then cleanup repeats.
@@ -12720,304 +11726,11 @@ mod integration_tests {
         let cleaned = fx.journal();
         assert_eq!(cleaned.phase, JournalPhase::Healthy);
         assert!(cleaned.backup.is_none());
-        assert!(!fx.backup().exists());
-        assert!(!fx.tx_dir().join(BACKUP_DIGEST_FILE).exists());
 
         let ops =
             MacChannelOps::for_recovery(&cleaned, fx.identity.clone(), fx.authorizer()).unwrap();
         assert_eq!(fx.recover_scoped(ops, NOW + 41).unwrap(), Outcome::Nothing);
         assert_eq!(digest(&fx.target), target_before);
-    }
-
-    #[test]
-    fn non_scoped_legacy_healthy_cleanup_retains_unverifiable_artifacts() {
-        enum Corruption {
-            MissingRecord,
-            MalformedRecord,
-            ForeignLedger,
-        }
-
-        for corruption in [
-            Corruption::MissingRecord,
-            Corruption::MalformedRecord,
-            Corruption::ForeignLedger,
-        ] {
-            let fx = Fixture::new();
-            let journal = fx.healthy();
-            let target_before = digest(&fx.target);
-            let backup_before = digest(&fx.backup());
-            let journal_before = std::fs::read(fx.update.join(JOURNAL)).unwrap();
-            match corruption {
-                Corruption::MissingRecord => {
-                    unlink_name(
-                        &open_private_root(&fx.tx_dir()).unwrap(),
-                        RECOVERY_IDENTITY_FILE,
-                    )
-                    .unwrap();
-                }
-                Corruption::MalformedRecord => {
-                    use std::io::Write as _;
-                    let mut record = std::fs::OpenOptions::new()
-                        .write(true)
-                        .truncate(true)
-                        .open(fx.tx_dir().join(RECOVERY_IDENTITY_FILE))
-                        .unwrap();
-                    record.write_all(b"{").unwrap();
-                    record.sync_all().unwrap();
-                }
-                Corruption::ForeignLedger => {
-                    let work = open_private_root(&fx.tx_dir()).unwrap();
-                    let mut ledger = ledger_read(&work).unwrap().unwrap();
-                    ledger.tx_id = "ffffffffffffffffffffffffffffffff".into();
-                    let encoded = serde_json::to_vec(&ledger).unwrap();
-                    write_file_at(&work, LEDGER_FILE, &encoded).unwrap();
-                }
-            }
-            let ops = MacChannelOps::for_recovery(&journal, fx.identity.clone(), fx.authorizer())
-                .unwrap_or_else(|error| panic!("legacy Healthy construction: {error}"));
-            assert!(
-                !ops.remove_backup_checked(&journal).unwrap(),
-                "unverified cleanup must be deferred"
-            );
-            assert_eq!(fx.recover_scoped(ops, NOW + 40).unwrap(), Outcome::Nothing);
-            assert_eq!(digest(&fx.target), target_before);
-            assert_eq!(digest(&fx.backup()), backup_before);
-            assert_eq!(
-                std::fs::read(fx.update.join(JOURNAL)).unwrap(),
-                journal_before
-            );
-            assert!(fx.backup().exists());
-            let next_tx = TxId::new("0123456789abcdef0123456789abcdef").unwrap();
-            assert!(
-                Journal::begin(
-                    Some(&fx.journal()),
-                    journal.channel,
-                    &journal.to_version,
-                    "0.5.2",
-                    next_tx,
-                    NOW + 50,
-                )
-                .is_ok(),
-                "a retained terminal cleanup must not block a new transaction"
-            );
-        }
-    }
-
-    #[test]
-    fn scoped_healthy_cleanup_resumes_after_backup_removed_before_journal_update() {
-        let fx = Fixture::new();
-        let journal = fx.healthy();
-        let target_before = std::fs::read(fx.target.join("Contents/Resources/marker.txt")).unwrap();
-        std::fs::remove_dir_all(fx.backup()).unwrap();
-        assert!(fx.tx_dir().join(BACKUP_DIGEST_FILE).exists());
-        assert_eq!(
-            scoped_recover(&fx, &journal, true, NOW + 30).unwrap(),
-            Outcome::Nothing
-        );
-        let recovered = fx.journal();
-        assert_eq!(recovered.phase, JournalPhase::Healthy);
-        assert!(recovered.backup.is_none());
-        assert_eq!(
-            std::fs::read(fx.target.join("Contents/Resources/marker.txt")).unwrap(),
-            target_before
-        );
-        assert!(!fx.backup().exists());
-        assert!(!fx.tx_dir().join(BACKUP_DIGEST_FILE).exists());
-    }
-
-    #[test]
-    fn scoped_healthy_cleanup_resumes_when_digest_was_removed_first() {
-        let fx = Fixture::new();
-        let journal = fx.healthy();
-        let target_before = digest(&fx.target);
-        let work = open_private_root(&fx.tx_dir()).unwrap();
-        unlink_name(&work, BACKUP_DIGEST_FILE).unwrap();
-        assert!(fx.backup().exists());
-        assert_eq!(
-            scoped_recover(&fx, &journal, true, NOW + 30).unwrap(),
-            Outcome::Nothing
-        );
-        assert_eq!(digest(&fx.target), target_before);
-        assert!(!fx.backup().exists());
-        assert!(!fx.tx_dir().join(BACKUP_DIGEST_FILE).exists());
-        assert!(fx.journal().backup.is_none());
-    }
-
-    #[test]
-    fn scoped_healthy_cleanup_finishes_a_ledger_proven_partial_backup_removal() {
-        let fx = Fixture::new();
-        let journal = fx.healthy();
-        let target_before = digest(&fx.target);
-        let backup_marker = fx.backup().join("Contents/Resources/marker.txt");
-        std::fs::remove_file(backup_marker).unwrap();
-        assert!(fx.backup().is_dir());
-        assert!(fx.tx_dir().join(BACKUP_DIGEST_FILE).is_file());
-        assert_eq!(
-            scoped_recover(&fx, &journal, true, NOW + 30).unwrap(),
-            Outcome::Nothing
-        );
-        assert_eq!(digest(&fx.target), target_before);
-        assert!(!fx.backup().exists());
-        assert!(!fx.tx_dir().join(BACKUP_DIGEST_FILE).exists());
-        assert!(fx.journal().backup.is_none());
-    }
-
-    #[test]
-    fn scoped_healthy_backup_none_without_artifacts_is_repeatable() {
-        let fx = Fixture::new();
-        let mut journal = fx.healthy();
-        let target_before = digest(&fx.target);
-        std::fs::remove_dir_all(fx.backup()).unwrap();
-        let work = open_private_root(&fx.tx_dir()).unwrap();
-        unlink_name(&work, BACKUP_DIGEST_FILE).unwrap();
-        journal.backup = None;
-        fx.runtime().write_journal(&journal).unwrap();
-
-        assert_eq!(
-            scoped_recover(&fx, &journal, true, NOW + 30).unwrap(),
-            Outcome::Nothing
-        );
-        let recovered = fx.journal();
-        assert_eq!(recovered.phase, JournalPhase::Healthy);
-        assert!(recovered.backup.is_none());
-        assert_eq!(digest(&fx.target), target_before);
-        assert!(!fx.backup().exists());
-        assert!(!fx.tx_dir().join(BACKUP_DIGEST_FILE).exists());
-        assert_eq!(
-            scoped_recover(&fx, &recovered, true, NOW + 31).unwrap(),
-            Outcome::Nothing
-        );
-    }
-
-    #[test]
-    fn scoped_healthy_cleanup_failure_preserves_backup_and_journal() {
-        let fx = Fixture::new();
-        let journal = fx.healthy();
-        let foreign = fx.backup().join("unrecorded-after-prepare.bin");
-        std::fs::write(&foreign, b"foreign").unwrap();
-        let target_before = digest(&fx.target);
-        let backup_before = digest(&fx.backup());
-        let journal_before = std::fs::read(fx.update.join(JOURNAL)).unwrap();
-
-        let result = scoped_recover(&fx, &journal, true, NOW + 30);
-        let error = result.unwrap_err();
-        assert!(matches!(error, TxError::Backup(_)));
-        assert!(format!("{error:?}").contains("unknown or substituted object"));
-        assert_live_artifacts_unchanged(
-            &fx,
-            target_before,
-            backup_before,
-            &journal_before,
-            "unledgered backup child denial",
-        );
-        assert!(foreign.exists());
-        assert!(fx.journal().backup.is_some());
-    }
-
-    #[test]
-    fn legacy_healthy_cleanup_deferrals_are_diagnosed_and_retryable() {
-        for (defect, expected_reason) in [
-            ("missing-identity", "recovery_identity_missing"),
-            ("malformed-identity", "recovery_identity_malformed"),
-            (
-                "unreadable-identity",
-                "recovery_identity_unreadable_or_foreign",
-            ),
-            ("missing-ledger", "ledger_missing"),
-            ("malformed-ledger", "ledger_malformed"),
-            ("unreadable-ledger", "ledger_unreadable"),
-            ("foreign-ledger", "ledger_foreign"),
-            ("invalid-pair", "bundle_pair_validation_failed"),
-        ] {
-            let fx = Fixture::new();
-            let journal = fx.healthy();
-            let work = open_private_root(&fx.tx_dir()).unwrap();
-            let ops = MacChannelOps::for_recovery(&journal, fx.identity.clone(), fx.authorizer())
-                .expect("legacy recovery operations before injected artifact defect");
-            match defect {
-                "missing-identity" => {
-                    std::fs::remove_file(fx.tx_dir().join(RECOVERY_IDENTITY_FILE)).unwrap()
-                }
-                "malformed-identity" => {
-                    write_file_at(&work, RECOVERY_IDENTITY_FILE, b"{").unwrap();
-                }
-                "unreadable-identity" => {
-                    std::fs::set_permissions(
-                        fx.tx_dir().join(RECOVERY_IDENTITY_FILE),
-                        std::fs::Permissions::from_mode(0o644),
-                    )
-                    .unwrap();
-                }
-                "missing-ledger" => std::fs::remove_file(fx.tx_dir().join(LEDGER_FILE)).unwrap(),
-                "malformed-ledger" => {
-                    write_file_at(&work, LEDGER_FILE, b"{").unwrap();
-                }
-                "unreadable-ledger" => {
-                    std::fs::set_permissions(
-                        fx.tx_dir().join(LEDGER_FILE),
-                        std::fs::Permissions::from_mode(0o644),
-                    )
-                    .unwrap();
-                }
-                "foreign-ledger" => {
-                    let mut ledger = ledger_read(&work).unwrap().unwrap();
-                    ledger.tx_id = "223e4567e89b42d3a456426614174000".into();
-                    write_file_at(&work, LEDGER_FILE, &serde_json::to_vec(&ledger).unwrap())
-                        .unwrap();
-                }
-                "invalid-pair" => std::fs::remove_dir_all(fx.slot()).unwrap(),
-                _ => unreachable!(),
-            }
-            let backup_before = digest(&fx.backup());
-            let journal_before = std::fs::read(fx.update.join(JOURNAL)).unwrap();
-            assert!(!ops.remove_backup_checked(&journal).unwrap(), "{defect}");
-            assert_eq!(
-                test_support::take_cleanup_diagnostic(),
-                Some(expected_reason),
-                "{defect} diagnostic"
-            );
-            assert_eq!(digest(&fx.backup()), backup_before, "{defect} backup");
-            assert_eq!(
-                std::fs::read(fx.update.join(JOURNAL)).unwrap(),
-                journal_before,
-                "{defect} journal"
-            );
-        }
-
-        // A missing identity does not block startup or consume backup state.
-        // Restoring the valid record lets the next startup complete cleanup.
-        let fx = Fixture::new();
-        let journal = fx.healthy();
-        let work = open_private_root(&fx.tx_dir()).unwrap();
-        let identity_bytes = read_file_at(&work, RECOVERY_IDENTITY_FILE, MAX_PRIVATE_FILE)
-            .unwrap()
-            .unwrap();
-        std::fs::remove_file(fx.tx_dir().join(RECOVERY_IDENTITY_FILE)).unwrap();
-        let first =
-            MacChannelOps::for_recovery(&journal, fx.identity.clone(), fx.authorizer()).unwrap();
-        assert_eq!(
-            fx.recover_scoped(first, NOW + 40).unwrap(),
-            Outcome::Nothing
-        );
-        assert_eq!(
-            test_support::take_cleanup_diagnostic(),
-            Some("recovery_identity_missing")
-        );
-        assert!(fx.backup().exists());
-        assert_eq!(fx.journal().backup, journal.backup);
-
-        write_file_at(&work, RECOVERY_IDENTITY_FILE, &identity_bytes).unwrap();
-        let retry =
-            MacChannelOps::for_recovery(&journal, fx.identity.clone(), fx.authorizer()).unwrap();
-        assert_eq!(
-            fx.recover_scoped(retry, NOW + 41).unwrap(),
-            Outcome::Nothing
-        );
-        assert!(!fx.backup().exists());
-        assert!(!fx.tx_dir().join(BACKUP_DIGEST_FILE).exists());
-        assert!(fx.journal().backup.is_none());
-        assert_eq!(fx.journal().phase, JournalPhase::Healthy);
-        fx.journal().validate().unwrap();
     }
 
     #[test]
@@ -13075,7 +11788,7 @@ mod integration_tests {
         );
         assert!(MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir()).is_ok());
         let target_before = digest(&fx.target);
-        let backup_before = digest(&fx.backup());
+        let backup_before = digest(&fx.slot());
         let journal_before = std::fs::read(fx.update.join(JOURNAL)).unwrap();
         std::fs::remove_dir_all(fx.slot()).unwrap();
         let error = MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir())
@@ -13111,7 +11824,7 @@ mod integration_tests {
             );
             assert!(MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir()).is_ok());
             let target_before = digest(&fx.target);
-            let backup_before = digest(&fx.backup());
+            let backup_before = digest(&fx.slot());
             let journal_before = std::fs::read(fx.update.join(JOURNAL)).unwrap();
             let helper = fx.slot().join("Contents/MacOS/agent-usage-monitor");
             let old_helper = fx.target.join("Contents/MacOS/agent-usage-monitor");
@@ -13163,7 +11876,7 @@ mod integration_tests {
             );
             assert!(MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir()).is_ok());
             let target_before = digest(&fx.target);
-            let backup_before = digest(&fx.backup());
+            let backup_before = digest(&fx.slot());
             let journal_before = std::fs::read(fx.update.join(JOURNAL)).unwrap();
             if replace_root {
                 let moved = fx.apps.join("replaced-original.app");
@@ -13209,7 +11922,7 @@ mod integration_tests {
             );
             assert!(MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir()).is_ok());
             let target_before = digest(&fx.target);
-            let backup_before = digest(&fx.backup());
+            let backup_before = digest(&fx.slot());
             let journal_before = std::fs::read(fx.update.join(JOURNAL)).unwrap();
             let identity_path = fx.tx_dir().join(RECOVERY_IDENTITY_FILE);
             if multiple_links {
@@ -13254,7 +11967,7 @@ mod integration_tests {
         );
         assert!(MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir()).is_ok());
         let target_before = digest(&fx.target);
-        let backup_before = digest(&fx.backup());
+        let backup_before = digest(&fx.slot());
         let journal_before = std::fs::read(fx.update.join(JOURNAL)).unwrap();
         let path = fx.tx_dir().join(RECOVERY_IDENTITY_FILE);
         let metadata = std::fs::metadata(&path).unwrap();
@@ -13323,7 +12036,7 @@ mod integration_tests {
         let mut ops = MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir()).unwrap();
         let target_before = digest(&fx.target);
         let journal_before = std::fs::read(fx.update.join(JOURNAL)).unwrap();
-        let backup_before = digest(&fx.backup());
+        let backup_before = digest(&fx.slot());
         let denied_restore = ops
             .authorize_recovery_operation(&journal, RecoveryOperation::Restore)
             .unwrap_err();
@@ -13359,7 +12072,7 @@ mod integration_tests {
             &journal_before,
             "denied recovery mutations",
         );
-        assert!(fx.backup().exists());
+        assert!(fx.slot().exists());
         assert!(fx.target.exists());
         let retry = SetupRequest {
             from_version: OLD_VERSION.into(),
@@ -13382,8 +12095,8 @@ mod integration_tests {
         let fx = Fixture::new();
         let ops = fx.waiting_for_exit().with_terminal_cleanup();
         assert_eq!(digest(&fx.target), fx.original_digest);
-        // The verified backup, its digest and the swap state exist and match.
-        assert_eq!(digest(&fx.backup()), fx.original_digest);
+        // The old bundle's digest and the swap state exist; the old bundle itself
+        // is still the installed one (it is the rollback copy, not copied).
         assert!(fx.tx_dir().join(BACKUP_DIGEST_FILE).is_file());
         assert!(fx.tx_dir().join(SWAP_STATE_FILE).is_file());
         assert!(fx.journal().backup.is_some_and(|backup| backup.complete));
@@ -13394,7 +12107,6 @@ mod integration_tests {
         assert_eq!(fx.journal().phase, JournalPhase::Healthy);
         // F6 terminal cleanup runs through the already validated ChannelOps
         // context while the Engine still owns the gate.
-        assert!(!fx.backup().exists());
         assert!(!fx.tx_dir().exists());
         assert!(matches!(
             fx.recover(Faults::none(), NOW + 50),
@@ -13415,6 +12127,201 @@ mod integration_tests {
         ));
     }
 
+    fn legacy_backup_path(fx: &Fixture) -> PathBuf {
+        let name = expected_backup_name(fx.channel, fx.old_version, &fx.tx).unwrap();
+        fx.tx_dir().join(format!("{}.app", name.as_str()))
+    }
+
+    #[test]
+    fn legacy_copy_is_required_only_for_versions_a_v0_5_app_can_recover() {
+        for version in ["0.4.1", "0.5.0", "0.5.9", "garbage", ""] {
+            assert!(legacy_copy_required(version), "{version}");
+        }
+        for version in ["0.6.0", "0.6.1", "0.10.0", "1.0.0"] {
+            assert!(!legacy_copy_required(version), "{version}");
+        }
+    }
+
+    #[test]
+    fn a_transaction_from_v0_6_keeps_no_second_copy_of_the_old_app() {
+        let fx = Fixture::new();
+        let _ops = fx.waiting_for_exit();
+        assert!(!legacy_backup_path(&fx).exists());
+        assert_eq!(
+            names(&fx.tx_dir())
+                .iter()
+                .filter(|n| n.ends_with(".app"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_transaction_from_v0_5_also_holds_the_verified_copy_a_v0_5_recovery_needs() {
+        // Before the exchange the app on disk is still v0.5.x, and its own
+        // recovery requires the signed backup copy plus the recorded digest.
+        let fx = Fixture::with_old_version(LEGACY_OLD_VERSION);
+        let _ops = fx.waiting_for_exit();
+        let backup = legacy_backup_path(&fx);
+        assert_eq!(digest(&backup), fx.original_digest);
+        MacOps::verify_bundle_identity(&backup, BUNDLE_ID, TEAM_ID, DESIGNATED_REQUIREMENT)
+            .unwrap();
+        let work = open_private_root(&fx.tx_dir()).unwrap();
+        let journal = fx.journal();
+        let backup_file = backup.file_name().unwrap().to_str().unwrap();
+        let ledger = ledger_read(&work).unwrap().unwrap();
+        assert!(ledger.entries.iter().any(|entry| entry.name == backup_file));
+        assert_eq!(
+            std::fs::read_to_string(fx.tx_dir().join(BACKUP_DIGEST_FILE)).unwrap(),
+            hex_digest(&fx.original_digest)
+        );
+        assert_eq!(
+            read_recovery_swap_state(&work, &journal)
+                .unwrap()
+                .backup_digest,
+            fx.original_digest
+        );
+        fx.assert_original("legacy prepare");
+    }
+
+    #[test]
+    fn a_v0_5_transaction_interrupted_before_the_swap_is_recoverable_by_either_version() {
+        for point in [1u32, 2] {
+            let fx = Fixture::with_old_version(LEGACY_OLD_VERSION);
+            let ops = fx.stage();
+            let result = fx.prepare(&ops, Faults::crash_at(point));
+            assert!(
+                matches!(result, Err(TxError::Crashed)),
+                "point {point}: {result:?}"
+            );
+            drop(ops);
+            fx.assert_original(&format!("legacy prepare crash {point}"));
+            // The copy is only trusted once complete: it exists together with
+            // the swap state at point 2 (the last point of create_backup).
+            assert_eq!(
+                legacy_backup_path(&fx).exists(),
+                point == 2,
+                "point {point}"
+            );
+            let outcome = fx.recover(Faults::none(), NOW + 5);
+            assert!(
+                matches!(outcome, Ok(Outcome::Failed(FailureKind::Prepare))),
+                "point {point}: {outcome:?}"
+            );
+            fx.assert_original(&format!("legacy prepare recovery {point}"));
+            assert!(matches!(
+                cleanup_finished_transaction(&fx.target, &fx.journal()),
+                Ok(CleanupOutcome::Removed)
+            ));
+            assert!(!fx.tx_dir().exists(), "point {point}");
+            fx.assert_original(&format!("legacy prepare cleanup {point}"));
+        }
+    }
+
+    #[test]
+    fn a_v0_5_transaction_rolls_back_through_the_slot_and_cleanup_removes_the_copy() {
+        for point in [4u32, 5, 6] {
+            let fx = Fixture::with_old_version(LEGACY_OLD_VERSION);
+            fx.crashed_helper(point);
+            fx.assert_new_installed(&format!("legacy crash {point}"));
+            assert_eq!(digest(&legacy_backup_path(&fx)), fx.original_digest);
+            let first = fx.recover(Faults::none(), AFTER_HEALTH_WINDOW);
+            assert!(
+                matches!(first, Ok(Outcome::RolledBack)),
+                "point {point}: {first:?}"
+            );
+            fx.assert_original(&format!("legacy restored {point}"));
+            // A v0.5 app relaunching after the rollback finds the exact state
+            // it expects: the original bundle and its untouched backup copy.
+            assert_eq!(digest(&legacy_backup_path(&fx)), fx.original_digest);
+            assert!(matches!(
+                fx.recover(Faults::none(), AFTER_HEALTH_WINDOW + 1),
+                Ok(Outcome::Nothing)
+            ));
+            assert!(matches!(
+                cleanup_finished_transaction(&fx.target, &fx.journal()),
+                Ok(CleanupOutcome::Removed)
+            ));
+            assert!(!fx.tx_dir().exists(), "point {point}");
+            assert_eq!(names(&fx.apps), ["Agent Usage Monitor.app"]);
+            fx.assert_original(&format!("legacy cleanup {point}"));
+        }
+    }
+
+    #[test]
+    fn an_abandoned_ditto_in_the_legacy_backup_copy_is_fenced_before_the_root_is_cleared() {
+        // E4 scenario kept for the transitional copy: the production-launched
+        // ditto is stopped with partial output and its parent process is gone.
+        let fx = Fixture::with_old_version(LEGACY_OLD_VERSION);
+        add_interruption_payload(&fx.target);
+        let ops = fx.stage();
+        let guard = script_fault("ditto", 0, FaultMode::AbandonDittoChild, false);
+        let result = fx.prepare(&ops, Faults::none());
+        drop(guard);
+        let mut abandoned = AbandonedCopierGuard(test_support::take_abandoned_ditto_pid());
+        assert!(abandoned.0.is_some(), "no abandoned ditto: {result:?}");
+        drop(ops);
+        let work = open_private_root(&fx.tx_dir()).unwrap();
+        let backup = legacy_backup_path(&fx);
+        let backup_name = backup.file_name().unwrap().to_str().unwrap().to_owned();
+        let root = open_dir_at(work.as_raw_fd(), &c_name(&backup_name).unwrap()).unwrap();
+        let root_id = identity(&root).unwrap();
+        let root_path = fd_path(&root).unwrap();
+        let orphan = scan_registered_root_processes(root_id, &root_path)
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("abandoned production ditto must still use the registered root");
+        assert_eq!(abandoned.0, Some(orphan.pid));
+        let partial = std::fs::read_dir(backup.join("Contents/Resources"))
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("aum-copy-"))
+            .count();
+        assert!(partial > 0 && partial < INTERRUPTED_COPY_FILES);
+        assert!(
+            ledger_contains_identity(&work, &fx.tx, &backup_name, NodeKind::Dir, root_id).unwrap()
+        );
+        fx.assert_original("abandoned legacy backup copy");
+
+        let outcome = fx.recover(Faults::none(), NOW + 5);
+        assert!(
+            matches!(outcome, Ok(Outcome::Failed(FailureKind::Prepare))),
+            "{outcome:?}"
+        );
+        assert!(matches!(
+            cleanup_finished_transaction(&fx.target, &fx.journal()),
+            Ok(CleanupOutcome::Removed)
+        ));
+        assert!(!fx.tx_dir().exists());
+        assert!(
+            scan_registered_root_processes(root_id, &root_path)
+                .unwrap()
+                .is_empty(),
+            "cleanup did not fence the abandoned production ditto"
+        );
+        let status = abandoned.reap();
+        assert!(libc::WIFSIGNALED(status));
+        assert!(matches!(
+            libc::WTERMSIG(status),
+            libc::SIGTERM | libc::SIGKILL
+        ));
+        fx.assert_original("abandoned legacy backup cleanup");
+    }
+
+    #[test]
+    fn a_v0_5_transaction_that_becomes_healthy_removes_the_copy_with_the_slot() {
+        let fx = Fixture::with_old_version(LEGACY_OLD_VERSION);
+        let journal = fx.healthy();
+        assert!(legacy_backup_path(&fx).exists());
+        assert!(matches!(
+            cleanup_finished_transaction(&fx.target, &journal),
+            Ok(CleanupOutcome::Removed)
+        ));
+        assert!(!fx.tx_dir().exists());
+        fx.assert_new_installed("legacy healthy cleanup");
+    }
+
     #[test]
     fn prepare_crash_before_and_after_the_backup_leaves_the_target_untouched() {
         // Point 1: before the backup. Point 2: backup, digest and swap state
@@ -13430,7 +12337,11 @@ mod integration_tests {
             drop(ops);
             assert_eq!(fx.journal().phase, JournalPhase::Verified, "point {point}");
             fx.assert_original(&format!("prepare crash {point}"));
-            assert_eq!(fx.backup().exists(), point == 2, "point {point}");
+            assert_eq!(
+                fx.tx_dir().join(SWAP_STATE_FILE).exists(),
+                point == 2,
+                "point {point}"
+            );
 
             let first = fx.recover(Faults::none(), NOW + 5);
             assert!(
@@ -13497,7 +12408,7 @@ mod integration_tests {
             fx.crashed_helper(point);
             fx.assert_new_installed(&format!("crash {point}"));
             assert_eq!(marker(&fx.slot()), "old", "point {point}: old bundle kept");
-            assert_eq!(digest(&fx.backup()), fx.original_digest);
+            assert_eq!(digest(&fx.slot()), fx.original_digest);
             let swapped_digest = digest(&fx.target);
 
             // Inside the health window recovery changes nothing, repeatedly.
@@ -13555,41 +12466,6 @@ mod integration_tests {
     }
 
     #[test]
-    fn restore_killed_at_every_step_resumes_and_finishes() {
-        // Legacy Engine fixture for pre-validation, pre-create, post-ledger,
-        // post-copy, post-verification and both swap boundaries. The native
-        // scoped matrix above owns the security-coverage assertions.
-        for point in [1u32, 2, 4, 5, 6, 7, 8] {
-            let fx = Fixture::new();
-            fx.crashed_helper(4);
-            let crashed = fx.recover(Faults::crash_at(point), AFTER_HEALTH_WINDOW);
-            assert!(
-                matches!(crashed, Err(TxError::Crashed)),
-                "restore point {point}: {crashed:?}"
-            );
-            assert_eq!(fx.journal().phase, JournalPhase::RollingBack);
-            if point < 8 {
-                fx.assert_new_installed(&format!("restore {point} before the swap"));
-            } else {
-                fx.assert_original("restore 3 after the swap");
-            }
-            let resumed = fx.recover(Faults::none(), AFTER_HEALTH_WINDOW + 1);
-            assert!(
-                matches!(resumed, Ok(Outcome::RolledBack)),
-                "restore point {point}: {resumed:?}"
-            );
-            fx.assert_original(&format!("restore resumed {point}"));
-            assert_eq!(digest(&fx.backup()), fx.original_digest);
-            for _ in 0..2 {
-                assert!(matches!(
-                    fx.recover(Faults::none(), AFTER_HEALTH_WINDOW + 2),
-                    Ok(Outcome::Nothing)
-                ));
-            }
-        }
-    }
-
-    #[test]
     fn an_ambiguous_target_is_broken_and_nothing_foreign_is_touched() {
         let fx = Fixture::new();
         fx.crashed_helper(4);
@@ -13615,7 +12491,6 @@ mod integration_tests {
             assert_eq!(digest(&fx.target), foreign_digest);
             assert_eq!(digest(&displaced), displaced_digest);
             assert_eq!(digest(&fx.slot()), slot_digest);
-            assert_eq!(digest(&fx.backup()), fx.original_digest);
         }
         assert_eq!(
             std::fs::read(fx.target.join("intruder.txt")).unwrap(),
@@ -13628,7 +12503,6 @@ mod integration_tests {
             cleanup_finished_transaction(&fx.target, &fx.journal()),
             Ok(CleanupOutcome::KeptNonTerminal)
         ));
-        assert_eq!(digest(&fx.backup()), fx.original_digest);
         assert_eq!(digest(&fx.slot()), slot_digest);
     }
 
@@ -13639,11 +12513,7 @@ mod integration_tests {
         // Keep the valid transaction authority captured before introducing the
         // intentionally corrupted backup; fresh construction must reject it.
         let recovery_ops = fx.trusted_recovery_ops();
-        std::fs::write(
-            fx.backup().join("Contents/Resources/marker.txt"),
-            b"tampered",
-        )
-        .unwrap();
+        std::fs::write(fx.slot().join("Contents/Resources/marker.txt"), b"tampered").unwrap();
         let installed = digest(&fx.target);
         let slot = digest(&fx.slot());
         for _ in 0..2 {
@@ -14005,7 +12875,7 @@ mod integration_tests {
             cleanup_finished_transaction(&fx.target, &fx.journal()),
             Ok(CleanupOutcome::KeptNonTerminal)
         ));
-        assert_eq!(digest(&fx.backup()), fx.original_digest);
+        assert_eq!(digest(&fx.slot()), fx.original_digest);
         assert_eq!(marker(&fx.slot()), "old");
         // Recovery after the refused cleanup still restores from that backup.
         let outcome = fx.recover(Faults::none(), AFTER_HEALTH_WINDOW);

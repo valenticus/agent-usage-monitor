@@ -376,9 +376,6 @@ impl RecoveryContext {
                 JournalPhase::Installed => caller_new,
                 _ => false,
             },
-            // Shared Engine removes a backup only on Healthy completion or
-            // Healthy recovery cleanup. RolledBack/Failed return without it.
-            RecoveryOperation::RemoveBackup => journal.phase == JournalPhase::Healthy,
             RecoveryOperation::Cleanup => journal.phase.is_terminal(),
         };
         let caller_is_recorded = helper.same_code_identity(&self.old_helper)
@@ -395,7 +392,6 @@ impl RecoveryContext {
 pub(super) enum RecoveryOperation {
     Inspect,
     Restore,
-    RemoveBackup,
     Cleanup,
 }
 
@@ -568,10 +564,6 @@ mod tests {
             authorize(&journal, &old, "0.4.1", RecoveryOperation::Restore),
             Err(ContextError::OperationDenied)
         );
-        assert_eq!(
-            authorize(&journal, &new, "0.4.2", RecoveryOperation::RemoveBackup),
-            Err(ContextError::OperationDenied)
-        );
 
         journal
             .advance(JournalPhase::Installing, journal.updated_unix + 1)
@@ -597,10 +589,6 @@ mod tests {
             .unwrap();
         assert!(authorize(&journal, &old, "0.4.1", RecoveryOperation::Cleanup).is_ok());
         assert!(authorize(&journal, &new, "0.4.2", RecoveryOperation::Cleanup).is_ok());
-        assert_eq!(
-            authorize(&journal, &new, "0.4.2", RecoveryOperation::RemoveBackup),
-            Err(ContextError::OperationDenied)
-        );
     }
 
     #[test]
@@ -739,7 +727,6 @@ mod tests {
                 P::Installed => new_caller,
                 _ => false,
             },
-            RecoveryOperation::RemoveBackup => phase == P::Healthy,
             RecoveryOperation::Cleanup => matches!(phase, P::Healthy | P::RolledBack | P::Failed),
         };
         let mut checked = 0;
@@ -748,7 +735,6 @@ mod tests {
                 for operation in [
                     RecoveryOperation::Inspect,
                     RecoveryOperation::Restore,
-                    RecoveryOperation::RemoveBackup,
                     RecoveryOperation::Cleanup,
                 ] {
                     let result = context.authorize_operation(
@@ -784,7 +770,6 @@ mod tests {
             for operation in [
                 RecoveryOperation::Inspect,
                 RecoveryOperation::Restore,
-                RecoveryOperation::RemoveBackup,
                 RecoveryOperation::Cleanup,
             ] {
                 assert!(
@@ -804,7 +789,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(checked, 10 * 2 * 4);
+        assert_eq!(checked, 10 * 2 * 3);
     }
 
     #[test]
