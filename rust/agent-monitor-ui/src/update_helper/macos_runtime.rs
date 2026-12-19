@@ -6381,11 +6381,15 @@ fn validate_swap_slots(
             }
         }
     } else {
-        if journal.backup.is_none() || backup_id.is_none() || digest_bytes.is_none() {
+        // The copied backup exists only for transactions a v0.5.x app can
+        // still recover; otherwise the old bundle in the transaction slot is
+        // the rollback copy and is verified against this digest at restore.
+        if journal.backup.is_none() || digest_bytes.is_none() {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
-        let id = backup_id.expect("checked above");
-        if !ledger_contains_identity(work, &journal.tx_id, &backup_name, NodeKind::Dir, id)? {
+        if let Some(id) = backup_id
+            && !ledger_contains_identity(work, &journal.tx_id, &backup_name, NodeKind::Dir, id)?
+        {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
         parse_backup_digest(digest_bytes.as_ref().expect("checked above"))?
@@ -12252,8 +12256,9 @@ mod integration_tests {
     fn an_abandoned_ditto_in_the_legacy_backup_copy_is_fenced_before_the_root_is_cleared() {
         // E4 scenario kept for the transitional copy: the production-launched
         // ditto is stopped with partial output and its parent process is gone.
-        let fx = Fixture::with_old_version(LEGACY_OLD_VERSION);
+        let mut fx = Fixture::with_old_version(LEGACY_OLD_VERSION);
         add_interruption_payload(&fx.target);
+        fx.original_digest = digest(&fx.target);
         let ops = fx.stage();
         let guard = script_fault("ditto", 0, FaultMode::AbandonDittoChild, false);
         let result = fx.prepare(&ops, Faults::none());
