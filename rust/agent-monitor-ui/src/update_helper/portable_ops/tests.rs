@@ -6,6 +6,7 @@
 //! on a CI disk (free space, hash waits, disk full).
 
 use super::super::engine::test_doubles::{AllowAll, IdleHost};
+use super::super::testkit::{FakeRelauncher, Health, NEW, NOW, OLD, tree};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::os::windows::fs::OpenOptionsExt;
@@ -16,14 +17,11 @@ use agent_usage_monitor_core::update::{Channel, FailureKind, Journal, JournalPha
 use sha2::{Digest as _, Sha256};
 
 use super::super::backup::Faults;
-use super::super::engine::{Engine, Outcome, Relauncher, TxError, report_health_in};
+use super::super::engine::{Engine, Outcome, TxError};
 use super::super::fsx::{FsxError, PinnedDir, Step, make_junction};
 use super::super::lock::UpdateArea;
 use super::*;
 
-const OLD: &str = "0.4.1";
-const NEW: &str = "0.5.0";
-const NOW: i64 = 1_000_000;
 const TX: &str = "0123456789abcdef0123456789abcdef";
 
 fn sha(bytes: &[u8]) -> String {
@@ -189,35 +187,6 @@ impl PortableChecks for FakeChecks {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Health {
-    Immediately,
-    Never,
-}
-
-struct FakeRelauncher {
-    mode: Health,
-    area: UpdateArea,
-    launches: u32,
-    stops: u32,
-}
-
-impl Relauncher for FakeRelauncher {
-    fn launch(&mut self) -> Result<(), String> {
-        self.launches += 1;
-        if self.launches == 1 && matches!(self.mode, Health::Immediately) {
-            report_health_in(&self.area, NEW).map_err(|e| format!("{e:?}"))?;
-        }
-        Ok(())
-    }
-    fn alive(&mut self) -> bool {
-        true
-    }
-    fn stop(&mut self) {
-        self.stops += 1;
-    }
-}
-
 fn tx() -> TxId {
     TxId::new(TX).unwrap()
 }
@@ -236,32 +205,6 @@ struct Fx {
     faults: Faults,
     old: BTreeMap<String, Vec<u8>>,
     new: BTreeMap<String, Vec<u8>>,
-}
-
-/// Everything in a folder (names and bytes of regular files, recursively with relative names).
-fn tree(dir: &Path) -> BTreeMap<String, Vec<u8>> {
-    fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
-        let Ok(read) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in read.flatten() {
-            let path = entry.path();
-            let name = path
-                .strip_prefix(base)
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/");
-            if path.is_dir() {
-                out.insert(format!("{name}/"), Vec::new());
-                walk(base, &path, out);
-            } else {
-                out.insert(name, std::fs::read(&path).unwrap_or_default());
-            }
-        }
-    }
-    let mut out = BTreeMap::new();
-    walk(dir, dir, &mut out);
-    out
 }
 
 impl Fx {
@@ -297,12 +240,7 @@ impl Fx {
             },
             auth: AllowAll,
             host: IdleHost(NOW),
-            launcher: FakeRelauncher {
-                mode: health,
-                area: area.clone_for_test(),
-                launches: 0,
-                stops: 0,
-            },
+            launcher: FakeRelauncher::new(health, area.clone_for_test()),
             area,
             faults: Faults::none(),
             old,
@@ -1065,12 +1003,7 @@ fn two_helpers_at_once_run_exactly_one_transaction() {
         };
         let mut auth = AllowAll;
         let host = IdleHost(NOW);
-        let mut launcher = FakeRelauncher {
-            mode: health,
-            area: UpdateArea::new(update.clone()),
-            launches: 0,
-            stops: 0,
-        };
+        let mut launcher = FakeRelauncher::new(health, UpdateArea::new(update.clone()));
         let mut faults = Faults::none();
         let mut engine = Engine {
             area: &area,

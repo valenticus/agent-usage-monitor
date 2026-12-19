@@ -22,6 +22,7 @@ use super::super::adapter::{
     AdapterEnv, ExitRequest, PortableTarget, RealClock, Target, WaitPolicy, WindowsInstallerAdapter,
 };
 use super::super::backup::Faults;
+use super::super::engine::test_doubles::AllowAll;
 use super::super::engine::{
     Authorizer, Engine, Host, NotReady, Outcome, Relauncher, TxError, recovery_marked_broken,
     report_health_in,
@@ -35,42 +36,10 @@ use super::super::portable_ops::{
 use super::super::setup_runner::HeldInstaller;
 use super::super::staging::{STAGING_DIR, WindowsStaging};
 use super::super::startup::{self, Startup};
+use super::super::testkit::{Health, NEW, NOW, OLD, bundle, offer, tree, tx_id};
 use super::*;
 use crate::portable_channel::APP_EXE;
-use crate::update_service::{
-    Failure, InstallError, InstallEvent, InstallerAdapter, OfferInfo, SignedBundle, StagingPolicy,
-};
-
-const OLD: &str = "0.4.1";
-const NEW: &str = "0.5.0";
-const NOW: i64 = 1_000_000;
-
-fn offer() -> OfferInfo {
-    OfferInfo {
-        version: NEW.to_string(),
-        current_revoked: false,
-    }
-}
-
-fn bundle() -> SignedBundle {
-    SignedBundle {
-        manifest: b"{manifest}".to_vec(),
-        manifest_sig: b"manifest-signature".to_vec(),
-        status: b"{status}".to_vec(),
-        status_sig: b"status-signature".to_vec(),
-    }
-}
-
-fn tx_id(counter: u32) -> TxId {
-    TxId::new(&format!("{counter:032x}")).unwrap()
-}
-
-struct Allow;
-impl Authorizer for Allow {
-    fn recheck(&mut self) -> Result<(), String> {
-        Ok(())
-    }
-}
+use crate::update_service::{Failure, InstallError, InstallEvent, InstallerAdapter, StagingPolicy};
 
 struct Lost;
 impl Authorizer for Lost {
@@ -146,12 +115,6 @@ impl PortableChecks for RealChecks {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Health {
-    Immediately,
-    Never,
-}
-
 /// Starts the "application": the first start after an installation is the NEW version.
 struct LabLauncher {
     mode: Health,
@@ -176,31 +139,6 @@ impl Relauncher for LabLauncher {
         true
     }
     fn stop(&mut self) {}
-}
-
-fn tree(dir: &Path) -> BTreeMap<String, Vec<u8>> {
-    fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
-        let Ok(read) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in read.flatten() {
-            let path = entry.path();
-            let name = path
-                .strip_prefix(base)
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/");
-            if path.is_dir() {
-                out.insert(format!("{name}/"), Vec::new());
-                walk(base, &path, out);
-            } else {
-                out.insert(name, std::fs::read(&path).unwrap_or_default());
-            }
-        }
-    }
-    let mut out = BTreeMap::new();
-    walk(dir, dir, &mut out);
-    out
 }
 
 struct Lab {
@@ -319,7 +257,7 @@ impl Lab {
                     held.lock()
                         .unwrap()
                         .set_test_verified_artifact(journal.channel, journal.to_version.clone());
-                    Box::new(Allow)
+                    Box::new(AllowAll)
                 } else {
                     Box::new(Lost)
                 }
@@ -386,7 +324,7 @@ impl Lab {
     /// gone, then works (the same `Engine::run_helper`; only the authorization is a stand-in).
     fn run_helper(&self, health: Health, faults: Faults) -> (Result<Outcome, TxError>, u32) {
         let package = TestPackage(zip_of(&self.new));
-        let mut auth = Allow;
+        let mut auth = AllowAll;
         self.run_helper_with(health, faults, &package, &mut auth)
     }
 

@@ -22,11 +22,7 @@ use agent_usage_monitor_core::update::{
 use serde::{Deserialize, Serialize};
 
 #[cfg(all(test, windows))]
-use super::{
-    backup::Layout,
-    lock::UpdateArea,
-    registry::{RegError, Registry},
-};
+use super::{backup::Layout, lock::UpdateArea, registry::Registry};
 
 /// At most this many restore attempts per transaction before it is declared broken.
 pub const MAX_RESTORE_RUNS: u32 = 3;
@@ -1333,201 +1329,22 @@ pub(crate) mod test_doubles {
 
 #[cfg(all(test, windows))]
 mod tests {
-    use std::cell::{Cell, RefCell};
-    use std::collections::{BTreeMap, VecDeque};
+    use std::cell::Cell;
+    use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
-    use std::rc::Rc;
 
     use agent_usage_monitor_core::update::Channel;
 
     use super::super::installer_ops::InnoOps;
     use super::super::lock::{self, Entry};
-    use super::super::registry::{KeySnapshot, MemoryRegistry, RegValue, sz};
+    use super::super::registry::sz;
+    use super::super::testkit::{
+        Act, EXE, FakeRelauncher, FakeSetup, Health, InstallerTree, NEW, NOW, OLD, Shared,
+        UNINSTALL, files_of,
+    };
     use super::*;
 
-    const OLD: &str = "0.4.1";
-    const NEW: &str = "0.5.0";
     const TX: &str = "0123456789abcdef0123456789abcdef";
-    const UNINSTALL: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\AUM_is1";
-    const NOW: i64 = 1_000_000;
-
-    /// A registry shared between the engine and the fake Setup.
-    #[derive(Clone, Default)]
-    struct SharedReg(Rc<RefCell<MemoryRegistry>>);
-
-    impl Registry for SharedReg {
-        fn export_key(&self, key: &str) -> Result<Option<KeySnapshot>, RegError> {
-            self.0.borrow().export_key(key)
-        }
-        fn restore_key(
-            &mut self,
-            key: &str,
-            snapshot: Option<&KeySnapshot>,
-        ) -> Result<(), RegError> {
-            self.0.borrow_mut().restore_key(key, snapshot)
-        }
-        fn read_value(&self, key: &str, name: &str) -> Result<Option<RegValue>, RegError> {
-            self.0.borrow().read_value(key, name)
-        }
-        fn set_value(&mut self, key: &str, name: &str, value: &RegValue) -> Result<(), RegError> {
-            self.0.borrow_mut().set_value(key, name, value)
-        }
-        fn delete_value(&mut self, key: &str, name: &str) -> Result<(), RegError> {
-            self.0.borrow_mut().delete_value(key, name)
-        }
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    enum Act {
-        /// A complete, successful installation.
-        Install,
-        /// Replaces part of the files, leaves stray temp files, then exits with the code.
-        Partial(i32),
-        /// Same partial state, but the installer process is killed.
-        PartialKilled,
-        /// Same partial state, and the helper itself is killed meanwhile.
-        PartialHelperDies,
-        /// Exits with the code without touching anything (second instance, mutex held).
-        Exit(i32),
-        /// Reports success and the new version, but the executable is gone.
-        SuccessWithoutExecutable,
-    }
-
-    struct FakeSetup {
-        reg: SharedReg,
-        app: PathBuf,
-        script: VecDeque<Act>,
-        runs: u32,
-        /// Cross-process tests: how long the "installer" takes, or that it hangs.
-        delay_ms: u64,
-        hang: bool,
-    }
-
-    impl SetupRunner for FakeSetup {
-        fn run(&mut self, _request: &SetupRequest) -> Result<i32, TxError> {
-            self.runs += 1;
-            if self.hang {
-                std::thread::sleep(Duration::from_secs(600));
-            }
-            if self.delay_ms > 0 {
-                std::thread::sleep(Duration::from_millis(self.delay_ms));
-            }
-            let act = self.script.pop_front().unwrap_or(Act::Exit(1));
-            let write = |name: &str, text: &str| std::fs::write(self.app.join(name), text).unwrap();
-            match act {
-                Act::Install => {
-                    write("AgentUsageMonitor.exe", "new-exe");
-                    write("unins000.exe", "new-uninstaller");
-                    write("extra.dll", "new-dll");
-                    write("added.dll", "new-added");
-                    self.reg
-                        .clone()
-                        .set_value(UNINSTALL, "DisplayVersion", &sz(NEW))
-                        .unwrap();
-                    Ok(0)
-                }
-                Act::Exit(code) => Ok(code),
-                Act::SuccessWithoutExecutable => {
-                    let _ = std::fs::remove_file(self.app.join("AgentUsageMonitor.exe"));
-                    self.reg
-                        .clone()
-                        .set_value(UNINSTALL, "DisplayVersion", &sz(NEW))
-                        .unwrap();
-                    Ok(0)
-                }
-                Act::Partial(code) => {
-                    self.partial();
-                    Ok(code)
-                }
-                Act::PartialKilled => {
-                    self.partial();
-                    Err(TxError::SetupKilled)
-                }
-                Act::PartialHelperDies => {
-                    self.partial();
-                    Err(TxError::Crashed)
-                }
-            }
-        }
-    }
-
-    impl FakeSetup {
-        fn partial(&self) {
-            std::fs::write(self.app.join("AgentUsageMonitor.exe"), "half-new").unwrap();
-            let _ = std::fs::remove_file(self.app.join("extra.dll"));
-            std::fs::write(self.app.join("is-ABC12.tmp"), "junk").unwrap();
-            std::fs::write(self.app.join("unins000.exe.aum-tmp"), "junk").unwrap();
-            self.reg
-                .clone()
-                .set_value(UNINSTALL, "Partial", &sz("yes"))
-                .unwrap();
-        }
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    enum Health {
-        /// The new version reports as soon as it is started.
-        Immediately,
-        /// ... after this many liveness polls.
-        AfterPolls(u32),
-        /// It runs but never reports.
-        Never,
-        /// It exits at once.
-        Dies,
-        /// It cannot be started.
-        LaunchFails,
-    }
-
-    struct FakeRelauncher {
-        mode: Health,
-        area: UpdateArea,
-        launches: u32,
-        stops: u32,
-        polls: u32,
-    }
-
-    impl FakeRelauncher {
-        fn new(mode: Health, area: UpdateArea) -> Self {
-            FakeRelauncher {
-                mode,
-                area,
-                launches: 0,
-                stops: 0,
-                polls: 0,
-            }
-        }
-    }
-
-    impl Relauncher for FakeRelauncher {
-        fn launch(&mut self) -> Result<(), String> {
-            self.launches += 1;
-            // The first start is the NEW version; later ones are the old one again.
-            if self.launches == 1 {
-                match self.mode {
-                    Health::LaunchFails => return Err("cannot start".to_string()),
-                    Health::Immediately => {
-                        report_health_in(&self.area, NEW).map_err(|e| format!("{e:?}"))?;
-                    }
-                    _ => {}
-                }
-            }
-            Ok(())
-        }
-        fn alive(&mut self) -> bool {
-            self.polls += 1;
-            match self.mode {
-                Health::Dies => false,
-                Health::AfterPolls(count) if self.polls == count => {
-                    let _ = report_health_in(&self.area, NEW);
-                    true
-                }
-                _ => true,
-            }
-        }
-        fn stop(&mut self) {
-            self.stops += 1;
-        }
-    }
 
     struct FakeAuth {
         calls: u32,
@@ -1577,7 +1394,7 @@ mod tests {
         root: PathBuf,
         layout: Layout,
         area: UpdateArea,
-        reg: SharedReg,
+        reg: Shared,
         setup: FakeSetup,
         launcher: FakeRelauncher,
         auth: FakeAuth,
@@ -1588,19 +1405,6 @@ mod tests {
         user_before: BTreeMap<String, Vec<u8>>,
     }
 
-    fn files_of(dir: &Path) -> BTreeMap<String, Vec<u8>> {
-        let mut map = BTreeMap::new();
-        for entry in std::fs::read_dir(dir).unwrap().flatten() {
-            if entry.path().is_file() {
-                map.insert(
-                    entry.file_name().to_string_lossy().into_owned(),
-                    std::fs::read(entry.path()).unwrap(),
-                );
-            }
-        }
-        map
-    }
-
     fn tx() -> TxId {
         TxId::new(TX).unwrap()
     }
@@ -1609,49 +1413,19 @@ mod tests {
         fn new(script: Vec<Act>) -> Fx {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().to_path_buf();
-            let app = root.join("app");
-            let update = root.join("data").join("update");
-            let user = root.join("data");
-            let programs = root.join("programs");
-            for folder in [&app, &update, &programs] {
-                std::fs::create_dir_all(folder).unwrap();
-            }
-            std::fs::write(app.join("AgentUsageMonitor.exe"), "old-exe").unwrap();
-            std::fs::write(app.join("unins000.exe"), "old-uninstaller").unwrap();
-            std::fs::write(app.join("extra.dll"), "old-dll").unwrap();
-            std::fs::write(programs.join("Agent Usage Monitor.lnk"), "old-shortcut").unwrap();
-            std::fs::write(user.join("settings.json"), "{\"language\":\"uk\"}").unwrap();
-            std::fs::write(user.join("update-trust.json"), "trust").unwrap();
-            std::fs::write(user.join("provider-icon.png"), "icon").unwrap();
-            let reg = SharedReg::default();
-            {
-                let mut reg = reg.clone();
-                reg.set_value(UNINSTALL, "DisplayVersion", &sz(OLD))
-                    .unwrap();
-                reg.set_value(UNINSTALL, "InstallLocation", &sz("old-location"))
-                    .unwrap();
-                reg.set_value("Software\\Run", "AgentUsageMonitor", &sz("old-run"))
-                    .unwrap();
-            }
-            let layout = Fx::layout_for(&root);
-            let files_before = files_of(&app);
-            let reg_before = format!("{:?}", reg.0.borrow().keys);
-            let user_before = files_of(&user);
+            let seeded = InstallerTree::seed(&root, false);
+            let layout = InstallerTree::layout_for(&root);
+            let files_before = files_of(&seeded.app);
+            let reg_before = seeded.reg.dump();
+            let user_before = files_of(&seeded.user);
             let launcher =
-                FakeRelauncher::new(Health::Immediately, UpdateArea::new(update.clone()));
+                FakeRelauncher::new(Health::Immediately, UpdateArea::new(seeded.update.clone()));
             Fx {
                 _dir: dir,
                 root,
-                area: UpdateArea::new(update),
-                setup: FakeSetup {
-                    reg: reg.clone(),
-                    app,
-                    script: script.into(),
-                    runs: 0,
-                    delay_ms: 0,
-                    hang: false,
-                },
-                reg,
+                area: UpdateArea::new(seeded.update),
+                setup: FakeSetup::new(seeded.reg.clone(), seeded.app, script),
+                reg: seeded.reg,
                 layout,
                 launcher,
                 auth: FakeAuth {
@@ -1666,20 +1440,6 @@ mod tests {
                 files_before,
                 reg_before,
                 user_before,
-            }
-        }
-
-        /// The layout of a fixture tree (also rebuilt by cross-process children).
-        fn layout_for(root: &Path) -> Layout {
-            Layout {
-                app_dir: root.join("app"),
-                update_dir: root.join("data").join("update"),
-                shortcut: root.join("programs").join("Agent Usage Monitor.lnk"),
-                registry_keys: vec![UNINSTALL.to_string()],
-                run_key: "Software\\Run".to_string(),
-                run_value: "AgentUsageMonitor".to_string(),
-                uninstall_key: UNINSTALL.to_string(),
-                app_exe: "AgentUsageMonitor.exe".to_string(),
             }
         }
 
@@ -1743,20 +1503,13 @@ mod tests {
                 self.files_before,
                 "files are the old ones"
             );
-            assert_eq!(
-                format!("{:?}", self.reg.0.borrow().keys),
-                self.reg_before,
-                "registry is the old one"
-            );
+            assert_eq!(self.reg.dump(), self.reg_before, "registry is the old one");
             assert_eq!(self.version(), OLD);
         }
 
         fn assert_new(&self) {
             assert_eq!(self.version(), NEW);
-            assert_eq!(
-                self.app_files().get("AgentUsageMonitor.exe").unwrap(),
-                b"new-exe"
-            );
+            assert_eq!(self.app_files().get(EXE).unwrap(), b"new-exe");
             assert!(self.app_files().contains_key("added.dll"));
         }
 
@@ -1919,7 +1672,7 @@ mod tests {
     fn f8_an_unreadable_file_is_a_prepare_failure_and_setup_never_runs() {
         let mut fx = Fx::new(vec![Act::Install]);
         fx.seed();
-        fx.faults.unreadable_file = Some("AgentUsageMonitor.exe".to_string());
+        fx.faults.unreadable_file = Some(EXE.to_string());
         assert_eq!(
             fx.engine().prepare().unwrap(),
             Outcome::Failed(FailureKind::Prepare)
@@ -1966,11 +1719,7 @@ mod tests {
     fn assert_converged(fx: &Fx, label: &str) {
         let old = fx.app_files() == fx.files_before && fx.version() == OLD;
         let new = fx.version() == NEW
-            && fx
-                .app_files()
-                .get("AgentUsageMonitor.exe")
-                .map(Vec::as_slice)
-                == Some(b"new-exe")
+            && fx.app_files().get(EXE).map(Vec::as_slice) == Some(b"new-exe")
             && fx.app_files().contains_key("added.dll");
         assert!(
             old || new,
@@ -1978,11 +1727,7 @@ mod tests {
             fx.version()
         );
         if old {
-            assert_eq!(
-                format!("{:?}", fx.reg.0.borrow().keys),
-                fx.reg_before,
-                "{label}"
-            );
+            assert_eq!(fx.reg.dump(), fx.reg_before, "{label}");
         }
     }
 
@@ -2090,7 +1835,7 @@ mod tests {
             fx.reg
                 .set_value(UNINSTALL, "DisplayVersion", &sz(installed))
                 .unwrap();
-            let before = format!("{:?}", fx.reg.0.borrow().keys);
+            let before = fx.reg.dump();
             let mut journal = Journal::new(Channel::WindowsInstaller, OLD, NEW, tx(), NOW).unwrap();
             journal.record_staged().unwrap();
             journal.advance(JournalPhase::Verified, NOW).unwrap();
@@ -2106,7 +1851,7 @@ mod tests {
                 "{installed}->{to}"
             );
             assert_eq!(fx.setup.runs, 0);
-            assert_eq!(format!("{:?}", fx.reg.0.borrow().keys), before);
+            assert_eq!(fx.reg.dump(), before);
         }
     }
 

@@ -9,6 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Instant;
 
+use super::super::super::engine::test_doubles::AllowAll;
 use super::super::super::fsx::{PinnedDir, make_junction};
 use super::super::super::host::SystemHost;
 use super::super::super::installer_ops::InnoOps;
@@ -304,7 +305,7 @@ pub(crate) fn child_entry() {
     };
     let root = PathBuf::from(std::env::var("AUM_TEST_ROOT").unwrap_or_default());
     let mutex = std::env::var("AUM_TEST_MUTEX").unwrap_or_default();
-    let layout = Fx::layout_for(&root);
+    let layout = InstallerTree::layout_for(&root);
     let area = UpdateArea::new(layout.update_dir.clone());
     let say = |text: String| {
         println!("RESULT {text}");
@@ -353,24 +354,15 @@ pub(crate) fn child_entry() {
             }
         }
         "helper" => {
-            let reg = SharedReg::default();
-            {
-                let mut writer = reg.clone();
-                writer
-                    .set_value(UNINSTALL, "DisplayVersion", &sz(OLD))
-                    .unwrap();
-            }
-            let mut setup = FakeSetup {
-                reg: reg.clone(),
-                app: layout.app_dir.clone(),
-                script: vec![Act::Install].into(),
-                runs: 0,
-                delay_ms: std::env::var("AUM_TEST_SETUP_DELAY_MS")
-                    .ok()
-                    .and_then(|text| text.parse().ok())
-                    .unwrap_or(0),
-                hang: std::env::var("AUM_TEST_SETUP_HANG").is_ok(),
-            };
+            let mut reg = Shared::default();
+            reg.set_value(UNINSTALL, "DisplayVersion", &sz(OLD))
+                .unwrap();
+            let mut setup = FakeSetup::new(reg.clone(), layout.app_dir.clone(), vec![Act::Install]);
+            setup.delay_ms = std::env::var("AUM_TEST_SETUP_DELAY_MS")
+                .ok()
+                .and_then(|text| text.parse().ok())
+                .unwrap_or(0);
+            setup.hang = std::env::var("AUM_TEST_SETUP_HANG").is_ok();
             let mut auth = FakeAuth {
                 calls: 0,
                 ok_calls: u32::MAX,
@@ -596,14 +588,6 @@ fn application_and_helper_never_overlap_across_processes() {
 
 // ------------------------------------------------- F9.4c: adapter -> real helper
 
-struct AlwaysAuthorized;
-
-impl Authorizer for AlwaysAuthorized {
-    fn recheck(&mut self) -> Result<(), String> {
-        Ok(())
-    }
-}
-
 /// The application side of the hand-over (`WindowsInstallerAdapter` in this
 /// process, holding the single-instance mutex) against the helper in a real
 /// child process: the helper must wait while the application owns the mutex and
@@ -611,16 +595,14 @@ impl Authorizer for AlwaysAuthorized {
 #[test]
 fn f9_4c_the_adapter_hands_over_to_a_real_helper_that_waits_for_the_application_to_go() {
     use crate::update_helper::adapter::{AdapterEnv, WindowsInstallerAdapter};
-    use crate::update_helper::integration::Shared;
     use crate::update_helper::staging::{STAGING_DIR, WindowsStaging};
-    use crate::update_service::{
-        InstallEvent, InstallerAdapter, OfferInfo, SignedBundle, StagingPolicy,
-    };
+    use crate::update_helper::testkit::{bundle, offer};
+    use crate::update_service::{InstallEvent, InstallerAdapter, StagingPolicy};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     let fx = Fx::new(vec![Act::Install]);
-    let layout = Fx::layout_for(&fx.root);
+    let layout = InstallerTree::layout_for(&fx.root);
     std::fs::create_dir_all(layout.update_dir.join(STAGING_DIR)).unwrap();
     let mutex = unique_mutex("adapter");
 
@@ -634,19 +616,7 @@ fn f9_4c_the_adapter_hands_over_to_a_real_helper_that_waits_for_the_application_
     let release_on_exit = Arc::new(AtomicBool::new(false));
     let exit_requested = Arc::new(AtomicBool::new(false));
 
-    let reg = Shared::default();
-    {
-        let mut writer = reg.clone();
-        writer
-            .set_value(UNINSTALL, "DisplayVersion", &sz(OLD))
-            .unwrap();
-        writer
-            .set_value(UNINSTALL, "InstallLocation", &sz("old-location"))
-            .unwrap();
-        writer
-            .set_value("Software\\Run", "AgentUsageMonitor", &sz("old-run"))
-            .unwrap();
-    }
+    let reg = fx.reg.clone();
     let helper: Arc<Mutex<Option<Proc>>> = Arc::new(Mutex::new(None));
     let area = UpdateArea::new(layout.update_dir.clone());
     let env = AdapterEnv {
@@ -662,7 +632,7 @@ fn f9_4c_the_adapter_hands_over_to_a_real_helper_that_waits_for_the_application_
             let mutex = mutex.clone();
             Box::new(move || Box::new(SystemHost::new(&mutex, Box::new(|| Fact::Yes))))
         },
-        authorizer: Box::new(|_, _| Box::new(AlwaysAuthorized)),
+        authorizer: Box::new(|_, _| Box::new(AllowAll)),
         spawn_helper: {
             let helper = helper.clone();
             let root = fx.root.clone();
@@ -693,24 +663,14 @@ fn f9_4c_the_adapter_hands_over_to_a_real_helper_that_waits_for_the_application_
 
     // The download's result: the transaction at `Verified`, package and documents staged.
     let staging = WindowsStaging::new(area.clone());
-    let offer = OfferInfo {
-        version: NEW.to_string(),
-        current_revoked: false,
-    };
+    let offer = offer();
     let name = staging.begin(&offer, OLD).unwrap();
     std::fs::write(
         layout.update_dir.join(STAGING_DIR).join(name.as_str()),
         b"installer bytes",
     )
     .unwrap();
-    staging
-        .verified(&SignedBundle {
-            manifest: b"m".to_vec(),
-            manifest_sig: b"ms".to_vec(),
-            status: b"s".to_vec(),
-            status_sig: b"ss".to_vec(),
-        })
-        .unwrap();
+    staging.verified(&bundle()).unwrap();
 
     let adapter = WindowsInstallerAdapter::with_ready(env, true);
     let mut events = Vec::new();

@@ -22,6 +22,8 @@ pub mod startup;
 
 #[cfg(test)]
 mod integration;
+#[cfg(test)]
+pub(crate) mod testkit;
 
 use std::sync::Arc;
 

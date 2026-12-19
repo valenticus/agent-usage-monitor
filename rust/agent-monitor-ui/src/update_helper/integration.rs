@@ -10,7 +10,7 @@
 //! Nothing here touches the installed application, the real registry or the
 //! user's settings: everything lives in a temporary folder.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,68 +27,20 @@ use super::adapter::{
 use super::authorizer::{ProductionAuthorizer, TrustCheck, bundle_names};
 use super::backup::{Faults, Layout};
 use super::engine::{
-    Authorizer, Engine, Host, NotReady, Outcome, Relauncher, SetupRequest, SetupRunner, TxError,
-    report_health_in,
+    Authorizer, Engine, Host, NotReady, Outcome, Relauncher, TxError, report_health_in,
 };
 use super::fsx::PinnedDir;
 use super::installer_ops::InnoOps;
 use super::lock::{self, Entry, UpdateArea};
-use super::registry::{KeySnapshot, MemoryRegistry, RegError, RegValue, Registry, sz};
+use super::registry::Registry;
 use super::setup_runner::HeldInstaller;
 use super::staging::{STAGING_DIR, WindowsStaging, helper_copy_name, setup_log_name};
 use super::startup::{self, Startup};
-use crate::update_service::{
-    Failure, InstallError, InstallEvent, InstallerAdapter, OfferInfo, SignedBundle, StagingPolicy,
+use super::testkit::{
+    Act, EXE, FakeSetup, Health, InstallerTree, NEW, NOW, OLD, Shared, UNINSTALL, bundle, files_of,
+    offer, tx_id,
 };
-
-const OLD: &str = "0.4.1";
-const NEW: &str = "0.5.0";
-const NOW: i64 = 1_000_000;
-const UNINSTALL: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\AUM_is1";
-const RUN_KEY: &str = "Software\\Run";
-const EXE: &str = "AgentUsageMonitor.exe";
-
-fn tx_id(counter: u32) -> TxId {
-    TxId::new(&format!("{counter:032x}")).unwrap()
-}
-
-fn offer() -> OfferInfo {
-    OfferInfo {
-        version: NEW.to_string(),
-        current_revoked: false,
-    }
-}
-
-fn bundle() -> SignedBundle {
-    SignedBundle {
-        manifest: b"{manifest}".to_vec(),
-        manifest_sig: b"manifest-signature".to_vec(),
-        status: b"{status}".to_vec(),
-        status_sig: b"status-signature".to_vec(),
-    }
-}
-
-/// A registry the application side and the helper side share.
-#[derive(Clone, Default)]
-pub(crate) struct Shared(pub(crate) Arc<Mutex<MemoryRegistry>>);
-
-impl Registry for Shared {
-    fn export_key(&self, key: &str) -> Result<Option<KeySnapshot>, RegError> {
-        self.0.lock().unwrap().export_key(key)
-    }
-    fn restore_key(&mut self, key: &str, snapshot: Option<&KeySnapshot>) -> Result<(), RegError> {
-        self.0.lock().unwrap().restore_key(key, snapshot)
-    }
-    fn read_value(&self, key: &str, name: &str) -> Result<Option<RegValue>, RegError> {
-        self.0.lock().unwrap().read_value(key, name)
-    }
-    fn set_value(&mut self, key: &str, name: &str, value: &RegValue) -> Result<(), RegError> {
-        self.0.lock().unwrap().set_value(key, name, value)
-    }
-    fn delete_value(&mut self, key: &str, name: &str) -> Result<(), RegError> {
-        self.0.lock().unwrap().delete_value(key, name)
-    }
-}
+use crate::update_service::{Failure, InstallError, InstallEvent, InstallerAdapter, StagingPolicy};
 
 /// What a scenario switches on the "outside world".
 #[derive(Default)]
@@ -170,58 +122,6 @@ impl TrustCheck for BundleCheck {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Act {
-    Install,
-    /// Exits with the code after replacing part of the files.
-    Partial(i32),
-    Exit(i32),
-}
-
-struct LabSetup {
-    reg: Shared,
-    app: PathBuf,
-    script: VecDeque<Act>,
-    runs: u32,
-}
-
-impl SetupRunner for LabSetup {
-    fn run(&mut self, _request: &SetupRequest) -> Result<i32, TxError> {
-        self.runs += 1;
-        let write = |name: &str, text: &str| std::fs::write(self.app.join(name), text).unwrap();
-        match self.script.pop_front().unwrap_or(Act::Exit(1)) {
-            Act::Install => {
-                write(EXE, "new-exe");
-                write("unins000.exe", "new-uninstaller");
-                write("extra.dll", "new-dll");
-                write("added.dll", "new-added");
-                self.reg
-                    .clone()
-                    .set_value(UNINSTALL, "DisplayVersion", &sz(NEW))
-                    .unwrap();
-                Ok(0)
-            }
-            Act::Partial(code) => {
-                write(EXE, "half-new");
-                let _ = std::fs::remove_file(self.app.join("extra.dll"));
-                write("is-ABC12.tmp", "junk");
-                self.reg
-                    .clone()
-                    .set_value(UNINSTALL, "Partial", &sz("yes"))
-                    .unwrap();
-                Ok(code)
-            }
-            Act::Exit(code) => Ok(code),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Health {
-    Immediately,
-    Never,
-}
-
 struct LabLauncher {
     mode: Health,
     area: UpdateArea,
@@ -242,19 +142,6 @@ impl Relauncher for LabLauncher {
         true
     }
     fn stop(&mut self) {}
-}
-
-fn files_of(dir: &Path) -> BTreeMap<String, Vec<u8>> {
-    let mut map = BTreeMap::new();
-    for entry in std::fs::read_dir(dir).unwrap().flatten() {
-        if entry.path().is_file() {
-            map.insert(
-                entry.file_name().to_string_lossy().into_owned(),
-                std::fs::read(entry.path()).unwrap(),
-            );
-        }
-    }
-    map
 }
 
 struct Lab {
@@ -280,39 +167,9 @@ impl Lab {
     fn new() -> Lab {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
-        let app = root.join("app");
-        let update = root.join("data").join("update");
-        let user = root.join("data");
-        let programs = root.join("programs");
-        for folder in [&app, &update.join(STAGING_DIR), &programs] {
-            std::fs::create_dir_all(folder).unwrap();
-        }
-        std::fs::write(app.join(EXE), "old-exe").unwrap();
-        std::fs::write(app.join("unins000.exe"), "old-uninstaller").unwrap();
-        std::fs::write(app.join("extra.dll"), "old-dll").unwrap();
-        std::fs::write(programs.join("Agent Usage Monitor.lnk"), "old-shortcut").unwrap();
-        std::fs::write(user.join("settings.json"), "{\"language\":\"uk\"}").unwrap();
-        std::fs::write(user.join("update-trust.json"), "trust").unwrap();
-        let reg = Shared::default();
-        {
-            let mut reg = reg.clone();
-            reg.set_value(UNINSTALL, "DisplayVersion", &sz(OLD))
-                .unwrap();
-            reg.set_value(UNINSTALL, "InstallLocation", &sz("old-location"))
-                .unwrap();
-            reg.set_value(RUN_KEY, "AgentUsageMonitor", &sz("old-run"))
-                .unwrap();
-        }
-        let layout = Layout {
-            app_dir: app.clone(),
-            update_dir: update.clone(),
-            shortcut: programs.join("Agent Usage Monitor.lnk"),
-            registry_keys: vec![UNINSTALL.to_string()],
-            run_key: RUN_KEY.to_string(),
-            run_value: "AgentUsageMonitor".to_string(),
-            uninstall_key: UNINSTALL.to_string(),
-            app_exe: EXE.to_string(),
-        };
+        let seeded = InstallerTree::seed(&root, true);
+        let (app, update, user, reg) = (seeded.app, seeded.update, seeded.user, seeded.reg);
+        let layout = InstallerTree::layout_for(&root);
         let area = UpdateArea::new(update);
         let next = Arc::new(AtomicU32::new(1));
         Lab {
@@ -322,7 +179,7 @@ impl Lab {
                 Box::new(move || tx_id(next.fetch_add(1, Ordering::SeqCst))),
             ),
             files_before: files_of(&app),
-            reg_before: format!("{:?}", reg.0.lock().unwrap().keys),
+            reg_before: reg.dump(),
             user_before: files_of(&user),
             _dir: dir,
             root,
@@ -460,12 +317,7 @@ impl Lab {
             Err(_) => Box::new(NotReady),
         };
         let mut reg = self.reg.clone();
-        let mut setup = LabSetup {
-            reg: self.reg.clone(),
-            app: self.layout.app_dir.clone(),
-            script: script.into(),
-            runs: 0,
-        };
+        let mut setup = FakeSetup::new(self.reg.clone(), self.layout.app_dir.clone(), script);
         let mut launcher = LabLauncher {
             mode: health,
             area: self.area.clone(),
@@ -511,11 +363,7 @@ impl Lab {
             self.files_before,
             "files are the old ones"
         );
-        assert_eq!(
-            format!("{:?}", self.reg.0.lock().unwrap().keys),
-            self.reg_before,
-            "registry is the old one"
-        );
+        assert_eq!(self.reg.dump(), self.reg_before, "registry is the old one");
         assert_eq!(self.version(), OLD);
     }
 
