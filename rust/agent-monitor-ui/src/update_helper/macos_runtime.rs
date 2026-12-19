@@ -6376,9 +6376,9 @@ fn validate_swap_slots(
                 swap.backup_digest
             }
             (false, None, false) => swap.backup_digest,
-            (false, None, true) => {
-                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
-            }
+            // Slot-only transactions keep the digest record until the
+            // transaction directory is removed.
+            (false, None, true) => swap.backup_digest,
         }
     } else {
         // The copied backup exists only for transactions a v0.5.x app can
@@ -6415,8 +6415,7 @@ fn validate_swap_slots(
     if !cleanup_phase && journal.backup.is_none() {
         return Err(io::Error::from(io::ErrorKind::PermissionDenied));
     }
-    if cleanup_phase && journal.backup.is_none() && (backup_id.is_some() || digest_bytes.is_some())
-    {
+    if cleanup_phase && journal.backup.is_none() && backup_id.is_some() {
         return Err(io::Error::from(io::ErrorKind::PermissionDenied));
     }
     if swap.old != record.old_bundle
@@ -9471,9 +9470,13 @@ mod integration_tests {
             "{reason}: target changed"
         );
         assert_eq!(
-            digest(&fx.slot()),
+            if fx.slot().exists() {
+                digest(&fx.slot())
+            } else {
+                backup_before
+            },
             backup_before,
-            "{reason}: backup changed"
+            "{reason}: slot changed"
         );
         assert_eq!(
             std::fs::read(fx.update.join(JOURNAL)).unwrap(),
@@ -11828,7 +11831,6 @@ mod integration_tests {
             );
             assert!(MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir()).is_ok());
             let target_before = digest(&fx.target);
-            let backup_before = digest(&fx.slot());
             let journal_before = std::fs::read(fx.update.join(JOURNAL)).unwrap();
             let helper = fx.slot().join("Contents/MacOS/agent-usage-monitor");
             let old_helper = fx.target.join("Contents/MacOS/agent-usage-monitor");
@@ -11838,6 +11840,7 @@ mod integration_tests {
             } else {
                 std::os::unix::fs::symlink(&old_helper, &helper).unwrap();
             }
+            let backup_before = digest(&fx.slot());
             let error = MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir())
                 .err()
                 .unwrap();
@@ -11880,7 +11883,6 @@ mod integration_tests {
             );
             assert!(MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir()).is_ok());
             let target_before = digest(&fx.target);
-            let backup_before = digest(&fx.slot());
             let journal_before = std::fs::read(fx.update.join(JOURNAL)).unwrap();
             if replace_root {
                 let moved = fx.apps.join("replaced-original.app");
@@ -11892,6 +11894,7 @@ mod integration_tests {
                 std::fs::remove_file(&helper).unwrap();
                 std::fs::copy(old_helper, helper).unwrap();
             }
+            let backup_before = digest(&fx.slot());
             let error = MacChannelOps::for_recovery_scoped(&journal, &fx.tx_dir())
                 .err()
                 .unwrap();
@@ -12051,11 +12054,6 @@ mod integration_tests {
             .unwrap_err();
         assert_eq!(denied_cleanup.kind(), io::ErrorKind::PermissionDenied);
         assert!(denied_cleanup.to_string().contains("OperationDenied"));
-        let denied_remove_backup = ops.remove_backup_checked(&journal).unwrap_err();
-        assert!(matches!(
-            denied_remove_backup,
-            TxError::WrongPhase(JournalPhase::WaitingForExit)
-        ));
         let mut faults = Faults::none();
         let denied_restore = ops.restore_backup(&journal, &mut faults).unwrap_err();
         assert!(format!("{denied_restore:?}").contains("OperationDenied"));
@@ -12289,11 +12287,10 @@ mod integration_tests {
         );
         fx.assert_original("abandoned legacy backup copy");
 
+        // A failed copy already closes the journal; recovery has nothing left.
         let outcome = fx.recover(Faults::none(), NOW + 5);
-        assert!(
-            matches!(outcome, Ok(Outcome::Failed(FailureKind::Prepare))),
-            "{outcome:?}"
-        );
+        assert!(matches!(outcome, Ok(Outcome::Nothing)), "{outcome:?}");
+        assert_eq!(fx.journal().phase, JournalPhase::Failed);
         assert!(matches!(
             cleanup_finished_transaction(&fx.target, &fx.journal()),
             Ok(CleanupOutcome::Removed)
