@@ -15,7 +15,7 @@ _Handoff file for this branch, in the Agent Kit `handoff` skill format. Only thi
 - Baseline v0.5.0 (= `rust/` at HEAD, non-blank lines): production Rust 47 774 + QA-only Rust 2 024, test Rust 43 539, Slint 2 620, total 95 957 (independent `git grep` check: 95 953).
 
 ## Git state
-- Branch `feat/v0.6.0-optimization`; HEAD `83c88804c6ab4b907f5d410c90d8929a89e5a4fb` (Stage 0, pushed). Stage 1 changes are uncommitted.
+- Branch `feat/v0.6.0-optimization`; see "Re-engineering plan (R1-R4)" below for the current commits (latest code commit `f1406c5`). The Stage 0-3 sections further down are historical; the re-engineering plan replaces Stage 3 and WP1-WP4.
 
 ## Changed files
 - Tests only: `journal.rs`, `store.rs`, `trust_tests.rs` (core); `settings.rs`, `update_helper/engine.rs`, `update_helper/macos_handoff.rs` (ui): +194 lines, all inside `#[cfg(test)]`.
@@ -52,3 +52,56 @@ _Handoff file for this branch, in the Agent Kit `handoff` skill format. Only thi
 - Done: 3.1 M12 (VerifiedHelperIdentity wraps PersistedHelperIdentity; single FileIdentity in macos_recovery). Prod -30 (D8 prod 46 988; total 94 667; -1 290 vs v0.5.0).
 - Not done, needs native macOS evidence or owner decision: M5 private record (schema-2 sidecars are cross-version; legacy reader cancels the saving), M6/M4 RENAME_SWAP slot, M3 copyfile vs ditto (ditto kept), F-11/F-13/F-26 (no net gain). Experiments and acceptance criteria: C:\Users\fetis\AUM-archive\AUM-v0.6.0-stage3.md.
 - Limitations: no macOS tests run locally (cross-clippy only); nothing pushed.
+
+## Re-engineering plan (R1-R4), replaces Stage 3 and WP1-WP4
+Source: `AUM-v0.6.0-updater-reengineering-plan.md` (owner, 19.12.2026). Goal: substantially reduce the updater's own production and test code while keeping every guarantee (auto-update on Windows Installer/Portable and macOS Intel/ARM64, Store/Homebrew isolation, consent, Gatekeeper, authenticity/integrity, anti-replay, downgrade protection, revocation, crash recovery, auto-rollback on a failed health check, threat model). 40k LOC is a hypothesis, not a quota. Frozen: manifest/key-status schema 1, journal schema 1, handoff protocol 1, `recovery-<tx>.json`, `macos_update_management_consent`, TrustStore files, DMG. Ledger, fence and ditto stay until E4/E5 equivalence is proven.
+- **R1** macOS single-slot rollback candidate: DONE as a candidate, see below. Not final.
+- **R2** verification: E1-complete, E3 R1/R3, E4/E5, Gate X on a physical Intel Mac in one session, Codex audit, then deletion of replaced code. A disposable QA signer needs separate approval.
+- **R3** rest of the updater, based on the real diff. NOT started.
+- **R4** final D8, CI 4/4, G1-G6, Gate X, B/P key migration before signing; version bump, merge and release only by separate approval.
+
+## R1 (candidate, verified by CI, not finally accepted)
+- Owner status: "R1 preliminarily accepted as a candidate; final acceptance after R2".
+- Design: no second copy of the old app. After the forward `RENAME_SWAP` the original old inode sits in the transaction slot (`Agent Usage Monitor.app` in the tx dir) and is the rollback copy; rollback is the reverse exchange. Restore verifies the slot (signed bundle, `bundle_digest == swap-state digest`, helper provenance vs `recovery-identity.json`) and that the pinned pair is exactly (staged, old). Homebrew guard kept. Removed from production: ditto backup copy, restore.app copy with quarantine/resume, `remove_backup_checked` deferral, `RecoveryOperation::RemoveBackup`, `CopySourceValidation::PrivateRoot`. Kept: ledger, fence, ditto for staging, schema-2 sidecars, legacy cleanup names.
+- Recorded-pair validation (`validate_swap_slots`) was relaxed on purpose: the copied backup is optional, and the digest file may remain after a Healthy cleanup without a backup (the digest still has to equal the swap-state digest). To be examined by the Codex audit in R2.
+- Commits on `feat/v0.6.0-optimization`: `daa0caa` WP1 (Windows fixtures), `7de86b7` WP2 (core fixtures), `7122fbd` R1, `7e6b095` and `f1406c5` (fixes found by the first native CI runs). No AI attribution.
+- CI: runs 50464305930 and 50465830575 failed on macOS (first R1 push: validator required the backup copy; second: 6 tests). Run **50467543936 on `f1406c5`: 4/4 PASS** (windows-x64, windows-packaging, macos-intel, macos-arm64). Native macOS tests that ran and passed on both architectures: `stale_crash_after_the_swap_restores_the_original_idempotently`, `one_scoped_old_caller_rolls_back_across_forward_and_reverse_swaps`, `scoped_interrupted_reverse_swap_resumes_to_rolled_back`, `homebrew_takeover_stops_rollback_without_mutating_live_data`, `a_corrupted_backup_is_broken_and_the_installed_bundle_is_left_alone`, `d1_abandoned_ditto_is_fenced_before_registered_root_clear`, the new legacy tests below. Counts per macOS job: core 328, UI 632 (+2 ignored), G1-G6 18 passed.
+- Local Windows checks before the last two fixes: fmt, clippy, `cargo test --workspace` (core 326, UI 527), G1-G6; the last two commits only touch macOS-only code (cross-clippy for both macOS targets clean, Windows CI green).
+
+## Transitional v0.5.0 mechanism (owner decision for D-A/D-C/D-G)
+- Problem: before the exchange the app on disk is still v0.5.x, and its own recovery needs the copied backup and its digest; without them it would fail and could block AUM start.
+- Mechanism: `legacy_copy_required(old_version)` (installed version below 0.6, unparsable counts as legacy) makes `create_backup` also write the verified ditto copy `<backup>.app` (signed-verified, digest-checked, ledger entry). v0.6 never restores from it; rollback always goes through the slot. The copy is removed with the transaction directory. One architecture, one extra branch (about +30 production lines). Remove it when 0.5.x is out of support.
+- Tests (native CI, both macOS): `legacy_copy_is_required_only_for_versions_a_v0_5_app_can_recover`, `a_transaction_from_v0_6_keeps_no_second_copy_of_the_old_app`, `a_transaction_from_v0_5_also_holds_the_verified_copy_a_v0_5_recovery_needs`, `a_v0_5_transaction_interrupted_before_the_swap_is_recoverable_by_either_version` (points 1, 2), `a_v0_5_transaction_rolls_back_through_the_slot_and_cleanup_removes_the_copy` (crash points 4, 5, 6), `a_v0_5_transaction_that_becomes_healthy_removes_the_copy_with_the_slot`.
+- **Cross-version compatibility is NOT finally confirmed.** These tests exercise the v0.6 code against artifacts shaped like v0.5; a real v0.5.0 binary recovering a transaction left by v0.6 (and the reverse) has not been run. That is an R2 item.
+- Abandoned ditto: protection kept. Fence before registered-root clear and its test are unchanged; the `AbandonDittoChild` fault mode is restored; new E2E test `an_abandoned_ditto_in_the_legacy_backup_copy_is_fenced_before_the_root_is_cleared` passes on both architectures. The old restore.app end-to-end test was removed with its mechanism. Protection must not be removed before E4 confirmation or proof that the scenario is gone.
+
+## D8 LOC (method: `loc.js WORKTREE`, code + comment non-blank)
+| | PROD | Tests | QA | Slint | Total |
+|---|---|---|---|---|---|
+| v0.5.0 | 47 774 | 43 539 | 2 024 | 2 620 | 95 957 |
+| after WP1 | 46 988 | 42 821 | 2 015 | 2 620 | 94 444 |
+| after WP2 (`7de86b7`) | 46 988 | 42 748 | 2 015 | 2 620 | 94 371 |
+| at `f1406c5` | 46 510 | 42 113 | 2 015 | 2 620 | **93 258** |
+| delta vs v0.5.0 | -1 264 | -1 426 | -9 | 0 | -2 699 |
+| delta vs `7de86b7` | -478 | -635 | 0 | 0 | -1 113 |
+R1 alone removes about 3 percent of the total; the 40k hypothesis is not supported by R1 alone.
+
+## Residual risks
+- Not verified physically: E3 R1/R3, E4/E5, Gate X on a physical Intel Mac, visible banners, real clicks, logout/login, downloaded-app Gatekeeper behaviour, Apple Silicon GUI runtime, Windows installer and Store runtime. These are explicit limitations, not claims.
+- Cross-version v0.5.0 <-> v0.6 recovery is untested with a real v0.5.0 binary (see above).
+- The relaxed recorded-pair validation (above) is a security-relevant change that the R2 audit must review.
+- The digest check (M4) is kept; replacing it with code signing alone was not attempted.
+- The legacy branch is temporary and has no removal date yet.
+- R1 is not activated for release: version stays 0.5.0, nothing merged, no tags, no production keys used.
+- Known Codex test flake (`cancellation_kills_child_and_returns_cancelled_error`) unchanged.
+
+## R2 acceptance criteria
+1. E1-complete and E3 R1/R3 pass on native macOS (Intel and ARM64) and Gate X passes on a physical Intel Mac in one session.
+2. E4 (abandoned/stalled ditto, crash at every journal phase and exchange point) and E5 pass, or the scenario is proven eliminated, before any fence/ledger code is removed.
+3. A real v0.5.0 build recovers a v0.6-created transaction before the exchange, and v0.6 recovers after it; relaunch of v0.5.0 after a v0.6 rollback is clean. Only then may compatibility be called confirmed.
+4. Codex audit of the slot restore path and of the relaxed validator finds no guarantee lost against the threat model.
+5. Replaced code (legacy copy, dead restore helpers) is deleted only after 1-4; CI 4/4 and G1-G6 stay green after deletion. A disposable QA signer needs separate owner approval.
+
+## Next actions (current)
+1. R2 as above. Do not start R3 before R2 results and owner approval.
+2. Commit/push only on owner request; version bump, merge, release only by separate approval.
