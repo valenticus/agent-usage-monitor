@@ -4,6 +4,8 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "$0")/../.." && pwd)"
 candidate="$repo_root/packaging/homebrew/Casks/agent-usage-monitor.rb"
 old_cask="$repo_root/packaging/homebrew/testdata/agent-usage-monitor-0.4.0.rb"
+candidate_version="$(sed -n 's/^  version "\(.*\)"$/\1/p' "$candidate")"
+test -n "$candidate_version"
 work="$(mktemp -d "${RUNNER_TEMP:-/tmp}/aum-homebrew-cask-${RUNNER_ARCH:-native}.XXXXXX")"
 runner_home="${HOME:?GitHub runner must provide its account HOME}"
 isolated_home="$work/home"
@@ -56,7 +58,7 @@ git -C "$tap_source" init -q
 git -C "$tap_source" config user.name "Homebrew Cask CI"
 git -C "$tap_source" config user.email "homebrew-cask-ci@example.invalid"
 git -C "$tap_source" add Casks/agent-usage-monitor.rb
-git -C "$tap_source" commit -qm "Test candidate 0.4.1 cask"
+git -C "$tap_source" commit -qm "Test candidate $candidate_version cask"
 brew tap valenticus/aum-ci "$tap_source"
 trust_test_cask brew
 brew audit --cask --strict --online "$cask_name"
@@ -77,14 +79,14 @@ brew uninstall --cask valenticus/aum-ci/agent-usage-monitor
 test ! -e "/Applications/Agent Usage Monitor.app"
 test ! -e "$marker"
 
-# Install 0.4.0 into a custom appdir, update the local tap to the 0.4.1
+# Install 0.4.0 into a custom appdir, update the local tap to the
 # candidate, and verify Homebrew upgrades and then removes the app and marker.
 cp "$old_cask" "$tap_clone/Casks/agent-usage-monitor.rb"
 brew install --cask --appdir="$work/upgrade-apps" valenticus/aum-ci/agent-usage-monitor
 test -d "$work/upgrade-apps/Agent Usage Monitor.app"
 cp "$candidate" "$tap_clone/Casks/agent-usage-monitor.rb"
 brew upgrade --cask --appdir="$work/upgrade-apps" valenticus/aum-ci/agent-usage-monitor
-test "$(brew list --cask --versions agent-usage-monitor)" = "agent-usage-monitor 0.4.1"
+test "$(brew list --cask --versions agent-usage-monitor)" = "agent-usage-monitor $candidate_version"
 test -d "$work/upgrade-apps/Agent Usage Monitor.app"
 test "$(cat "$marker")" = "channel=homebrew"
 brew uninstall --cask valenticus/aum-ci/agent-usage-monitor

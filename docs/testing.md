@@ -13,7 +13,7 @@ This page lists what is tested on each supported target, what has been confirmed
 | `macos-intel` | `macos-15-intel` (native x86_64) | `uname -m` assertion, `cargo fmt --check`, `cargo check --all-targets`, `cargo test --workspace --locked`, Python packaging tests, ad-hoc signed `.app` build and bundle validation |
 | `macos-arm64` | `macos-15` (native arm64) | the same steps on Apple Silicon, with an `arm64` assertion |
 
-Platform code is gated with `cfg(windows)` and `cfg(target_os = "macos")` so each platform's Clippy and tests stay clean. The platform rules are in `AGENTS.md`.
+Platform code is gated with `cfg(windows)` and `cfg(target_os = "macos")` so each platform's Clippy and tests stay clean. Native code lives in its own module (for example `tray`, `autostart`, `notifications` or `macos_*`), and the CI job of each platform checks it.
 
 ## Automated suites
 

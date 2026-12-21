@@ -1,4 +1,4 @@
-<!-- DRAFT / OWNER CHECKLIST — not instructions to publish or activate updater. -->
+<!-- HISTORICAL — completed for v0.5.0, published 2026-12-18. Kept as the record of the release gate; not current instructions. -->
 
 # v0.5.0 release bootstrap and installation notes
 

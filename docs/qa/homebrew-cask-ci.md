@@ -1,6 +1,6 @@
 # Homebrew Cask CI QA
 
-The native workflow runs Cask style, strict online audit, default-prefix install/uninstall, 0.4.0→0.4.1 upgrade, and custom `--appdir` checks on Intel and Apple Silicon. The structured hooks must create the exact `channel=homebrew` marker in Homebrew's isolated HOME and remove it on uninstall.
+The native workflow runs Cask style, strict online audit, default-prefix install/uninstall, 0.4.0→current-candidate upgrade, and custom `--appdir` checks on Intel and Apple Silicon. The structured hooks must create the exact `channel=homebrew` marker in Homebrew's isolated HOME and remove it on uninstall.
 
 ## Custom-prefix scenario
 

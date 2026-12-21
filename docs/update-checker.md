@@ -1,40 +1,42 @@
 # Update behavior
 
-## Current behavior in this branch
+## Current behavior (v0.5.0)
 
-Application update checks and self-update are disabled in production. The
-master switch `APP_UPDATES_ENABLED` is `false`; consequently startup, scheduled,
-and manual checks do not run, and the update controls are hidden. The application
-does not request GitHub release metadata or download update artifacts.
+AUM 0.5.0 contains a signed, one-click updater. The master switch
+`APP_UPDATES_ENABLED` is `true`; the production trust root is compiled in and the
+Windows Installer, Windows Portable and macOS (Intel and Apple Silicon) adapters
+are enabled.
 
-The saved automatic-check preference is dormant while this switch is off. A
-fresh profile currently stores that preference as enabled; this does not start
-network activity. Existing saved choices are preserved. No future default is
-implied by this implementation.
+| Distribution | Checks for updates | Installs updates |
+| --- | --- | --- |
+| Windows installer (Inno Setup) | Yes | Yes, after you press **Update** |
+| Windows portable ZIP | Yes | Yes, after you press **Update** |
+| macOS DMG, Intel and Apple Silicon | Yes | Yes, after you allow update installation once and press **Update** |
+| Microsoft Store (MSIX) | No (no network request) | No: the Store updates it |
+| Homebrew cask | Notice only | No: use `brew upgrade --cask valenticus/tap/agent-usage-monitor` |
+| Unmanaged copy (developer build, read-only folder, copied executable) | Notice only | No |
 
-The Windows Installer and Portable updater adapters are implemented but not
-ready for production (`WINDOWS_ADAPTER_READY` and
-`PORTABLE_ADAPTER_READY` are `false`). macOS self-update is disabled and the
-production update UI is hidden. Microsoft Store and Homebrew installations are
-updated through their respective distribution channels; AUM does not install
-updates for them. Direct-download macOS installs require a manual release
-update while AUM self-update remains disabled.
+- **Consent:** a new profile starts with automatic checks on. A profile saved by an
+  earlier version that never made a choice is asked once, and nothing is requested
+  until it answers. The choice can be changed at any time in **Settings → Updates**.
+- **Schedule:** an automatic check at most once per 24 hours (24 hours from the last
+  automatic attempt or success, whichever is later); manual checks are always
+  allowed.
+- **Flow:** check → notification (once per version) and tray / menu bar entry →
+  **Settings → Updates → Update** → download → verification of the signed manifest,
+  size and SHA-256 → install → automatic restart. Settings and opt-ins are kept.
+- **Safety:** signed `key-status.json` and `release-manifest.json`, downgrade,
+  replay and revocation protection, and automatic rollback to the previous version
+  if installation or the first start of the new version fails. A failed version is
+  not retried in a loop.
+- **First install:** versions before 0.5.0 have no updater; install 0.5.0 manually
+  once.
 
-## Planned activation
-
-The verified updater architecture is implemented behind the production gates.
-See the [F-9 updater architecture](f9-updater-architecture.md) for its design
-and release gates.
-Activating it requires a separate owner-approved release decision and security
-QA, including production trust metadata and signing preparation. This document
-does not activate those paths or set a future automatic-check default. Until
-that decision and gate are complete, users must obtain application updates
-through the distribution's published/manual process.
+The design is described in the [F-9 updater architecture](f9-updater-architecture.md)
+and key handling in [update key management](update-key-management.md).
 
 ## Privacy
 
-Because application update checks are disabled, the current production build
-makes no update-check network request and sends no update-check metadata to
-GitHub. If checks are activated in a future release, update transport, data
-handling, and the default preference must be documented against that release's
-approved behavior.
+Update requests go to public GitHub release endpoints over HTTPS and carry no
+provider usage, credentials, settings or account identifier. See
+[privacy](privacy.md).

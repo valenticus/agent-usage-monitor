@@ -9,22 +9,32 @@
 
 ## Поточний випуск
 
-Опублікована версія — [v0.4.1](https://github.com/valenticus/agent-usage-monitor/releases/tag/v0.4.1).
-Доступні Windows x64 (Installer і Portable ZIP), Microsoft Store та macOS 14+
-(Intel і Apple Silicon). [Повний README англійською](README.md) містить опис
-функцій, скриншоти й інструкції для кожної платформи.
+Опублікована версія — [v0.5.0](https://github.com/valenticus/agent-usage-monitor/releases/tag/v0.5.0). Доступні Windows x64 (Installer і Portable
+ZIP), Microsoft Store та macOS 14+ (Intel і Apple Silicon). [Повний README
+англійською](README.md) містить опис функцій, скриншоти й інструкції для кожної
+платформи.
 
-Завантажуйте тільки зі [сторінки релізу](https://github.com/valenticus/agent-usage-monitor/releases/tag/v0.4.1)
-та звіряйте SHA-256 із `SHA256SUMS.txt`. macOS-збірки не нотаризовані; не
-вимикайте Gatekeeper і не видаляйте quarantine.
+Завантажуйте тільки зі [сторінки релізу](https://github.com/valenticus/agent-usage-monitor/releases/tag/v0.5.0) та звіряйте SHA-256 із
+`SHA256SUMS.txt`. macOS-збірки не нотаризовані; не вимикайте Gatekeeper і не
+видаляйте quarantine. Пакети Windows не підписані кодом (SmartScreen).
 
-## Конфіденційність та оновлення
+## Оновлення
 
-У v0.4.1 перевірку оновлень програми та updater вимкнено. Це не вимикає
-оновлення локальних даних використання провайдерів. Інтеграції Claude
-необов’язкові й типово вимкнені; AUM не читає облікові дані або історію розмов.
-Деталі чотирма мовами — у [privacy note](docs/privacy.md).
+Із v0.5.0 AUM має вбудоване оновлення для GitHub Installer, Portable ZIP і macOS
+DMG (Intel та Apple Silicon; у macOS потрібно один раз увімкнути «Дозволити встановлення оновлень»): автоматична перевірка раз на 24 години (для нових
+профілів типово увімкнена, вимикається в **Налаштування → Оновлення**), сповіщення
+про нову версію й оновлення в один клік із перевіркою підпису та SHA-256,
+автоматичним перезапуском, збереженням налаштувань і відкатом у разі невдачі.
+Microsoft Store оновлюється через Store, Homebrew — через `brew`. Із v0.4.1 та
+старіших потрібно один раз встановити v0.5.0 вручну.
 
-Чернетки підготовки v0.5.0 не є релізом і не вмикають production updater.
-Читайте [чернеткові release notes](docs/release-notes/v0.5.0.md) та
-[інструкції bootstrap/install](docs/release-bootstrap-v0.5.0.md).
+## Конфіденційність
+
+Автоматична перевірка надсилає HTTPS-запити до публічних GitHub release
+endpoints не частіше ніж раз на 24 години; GitHub бачить IP-адресу та звичайні
+HTTP-метадані. AUM не надсилає використання провайдерів, облікові дані, дані
+розмов, налаштування чи ідентифікатор облікового запису. У збірці Microsoft
+Store запитів про оновлення немає. Інтеграції Claude необов’язкові й типово
+вимкнені; AUM не читає облікові дані або історію розмов. Деталі чотирма мовами —
+у [privacy note](docs/privacy.md); зміни випуску — у
+[release notes](docs/release-notes/v0.5.0.md).
