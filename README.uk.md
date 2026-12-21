@@ -9,12 +9,13 @@
 
 ## Поточний випуск
 
-Опублікована версія — [v0.5.0](https://github.com/valenticus/agent-usage-monitor/releases/tag/v0.5.0). Доступні Windows x64 (Installer і Portable
+Опублікована версія — [v0.5.1](https://github.com/valenticus/agent-usage-monitor/releases/tag/v0.5.1). Доступні Windows x64 (Installer і Portable
 ZIP), Microsoft Store та macOS 14+ (Intel і Apple Silicon). [Повний README
 англійською](README.md) містить опис функцій, скриншоти й інструкції для кожної
 платформи.
+v0.5.1 — виправлення для Windows: файли більше не потребують Microsoft Visual C++ Redistributable.
 
-Завантажуйте тільки зі [сторінки релізу](https://github.com/valenticus/agent-usage-monitor/releases/tag/v0.5.0) та звіряйте SHA-256 із
+Завантажуйте тільки зі [сторінки релізу](https://github.com/valenticus/agent-usage-monitor/releases/tag/v0.5.1) та звіряйте SHA-256 із
 `SHA256SUMS.txt`. macOS-збірки не нотаризовані; не вимикайте Gatekeeper і не
 видаляйте quarantine. Пакети Windows не підписані кодом (SmartScreen).
 
@@ -26,7 +27,7 @@ DMG (Intel та Apple Silicon; у macOS потрібно один раз уві�
 про нову версію й оновлення в один клік із перевіркою підпису та SHA-256,
 автоматичним перезапуском, збереженням налаштувань і відкатом у разі невдачі.
 Microsoft Store оновлюється через Store, Homebrew — через `brew`. Із v0.4.1 та
-старіших потрібно один раз встановити v0.5.0 вручну.
+старіших потрібно один раз встановити v0.5.1 вручну.
 
 ## Конфіденційність
 
@@ -37,4 +38,4 @@ HTTP-метадані. AUM не надсилає використання про
 Store запитів про оновлення немає. Інтеграції Claude необов’язкові й типово
 вимкнені; AUM не читає облікові дані або історію розмов. Деталі чотирма мовами —
 у [privacy note](docs/privacy.md); зміни випуску — у
-[release notes](docs/release-notes/v0.5.0.md).
+[release notes](docs/release-notes/v0.5.1.md).
