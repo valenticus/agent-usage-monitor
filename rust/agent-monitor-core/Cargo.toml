@@ -9,7 +9,7 @@ rust-version.workspace = true
 
 [features]
 default = []
-offline-signer = ["ed25519-dalek/zeroize", "dep:zeroize"]
+offline-signer = ["ed25519-dalek/zeroize", "dep:zeroize", "dep:age", "dep:rpassword"]
 macos-qa = []
 
 [dependencies]
@@ -25,6 +25,8 @@ ed25519-dalek.workspace = true
 zeroize = { version = "1", default-features = false, optional = true }
 semver = "1"
 sha2.workspace = true
+age = { version = "0.13", default-features = false, features = ["armor"], optional = true }
+rpassword = { version = "7", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

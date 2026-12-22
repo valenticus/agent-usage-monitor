@@ -1,24 +1,63 @@
 //! Explicitly invoked, offline release document signer.
 //!
-//! This binary is feature-gated and is not part of the shipped application or
-//! any CI workflow. Private keys are raw 32-byte Ed25519 seeds in owner-managed
-//! offline files; only detached signatures are written by this tool.
+//! This binary is feature-gated and is not part of the shipped application. CI
+//! only builds and tests it with throw-away test keys; it never signs anything
+//! there. A private key is a 32-byte Ed25519 seed held in an
+//! owner-managed offline file, in one of two forms:
+//!
+//! * an **age passphrase-encrypted** seed (`age -p` / `rage -p` format, binary
+//!   or armored), accepted on Windows, macOS and Linux. The passphrase is typed
+//!   hidden into the terminal (never an argument, the environment or a pipe) and
+//!   the seed is decrypted only in memory;
+//! * a **raw** 32-byte seed, accepted on Unix only (legacy files on encrypted
+//!   volumes, and the input of `seed-encrypt`). Raw seeds are refused on
+//!   Windows.
+//!
+//! Only detached signatures and, for `seed-encrypt`, an encrypted seed file are
+//! written; plaintext seeds are never written anywhere.
 
 use std::env;
-#[cfg(unix)]
 use std::fs;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use age::secrecy::{ExposeSecret, SecretString};
 use agent_usage_monitor_core::update::offline_signer::{
     sign_initial_key_status, sign_release_manifest, sign_rotated_key_status,
 };
+use agent_usage_monitor_core::update::seed_age::{
+    ENCRYPT_WORK_FACTOR, MAX_SEED_FILE_BYTES, SEED_LEN, decrypt_seed, encrypt_seed, looks_like_age,
+};
 use agent_usage_monitor_core::update::trust::{KeyId, TrustChannel};
 use ed25519_dalek::SigningKey;
-#[cfg(unix)]
 use zeroize::Zeroizing;
+
+/// Raw seed files are legacy material and exist only on Unix.
+const RAW_SEED_ALLOWED: bool = cfg!(unix);
+
+/// Where a passphrase comes from. Production has exactly one source: a hidden
+/// prompt on the controlling terminal.
+trait PassphraseSource {
+    fn passphrase(&mut self, prompt: &str) -> Result<SecretString, String>;
+}
+
+struct Terminal;
+
+impl PassphraseSource for Terminal {
+    fn passphrase(&mut self, prompt: &str) -> Result<SecretString, String> {
+        // `/dev/tty` on Unix and `CONIN$` on Windows, echo off. Not stdin, so a
+        // pipe or a redirect can never supply it.
+        rpassword::prompt_password(prompt)
+            .map(SecretString::from)
+            .map_err(|_| {
+                "cannot read the passphrase: a terminal is required (it is never taken from \
+             arguments, the environment or a pipe)"
+                    .to_owned()
+            })
+    }
+}
 
 fn main() {
     if let Err(error) = run() {
@@ -110,9 +149,18 @@ fn run() -> Result<(), String> {
             drop(key);
             write_new(&args[4], &signature)
         }
+        Some("seed-encrypt") if args.len() == 4 => seed_encrypt(
+            &args[1],
+            &args[2],
+            &args[3],
+            &mut Terminal,
+            ENCRYPT_WORK_FACTOR,
+        ),
         _ => Err(concat!(
             "usage:\n",
             "  release_signer public-key <private-seed-file> [public-key-output-file]\n",
+            "  release_signer seed-encrypt <raw-seed-file> <new-encrypted-seed-file> ",
+            "<expected-public-key-file>   (Unix only; migrates a raw seed to age format)\n",
             "  release_signer key-status bootstrap <production|test> <root-seed-file> ",
             "<key-status.json> <new-signature-file> <expected-root-public-key-file>\n",
             "  release_signer key-status rotate <production|test> <root-seed-file> ",
@@ -122,7 +170,9 @@ fn run() -> Result<(), String> {
             "<release-manifest.json> <new-signature-file> <key-status.json> ",
             "<key-status.json.sig> <root-public-key-file> ",
             "<authoritative-status-id> <trusted-minimum-id>\n",
-            "All key files are exactly 32 raw bytes. The output path must not exist."
+            "A <...-seed-file> is an age passphrase-encrypted seed (the passphrase is typed ",
+            "hidden into the terminal) or, on Unix only, a raw 32-byte seed. Public-key ",
+            "files are exactly 32 raw bytes. The output path must not exist."
         )
         .to_owned()),
     }
@@ -150,36 +200,202 @@ fn now_unix() -> Result<i64, String> {
     i64::try_from(seconds).map_err(|_| "system time is out of range".to_owned())
 }
 
-#[cfg(unix)]
 fn load_signing_key(path: &str) -> Result<SigningKey, String> {
-    let path_metadata =
-        fs::symlink_metadata(path).map_err(|_| "cannot inspect private-key file".to_owned())?;
-    validate_private_key_metadata(&path_metadata, unsafe { libc::geteuid() })?;
-    let mut options = OpenOptions::new();
-    options.read(true);
-    use std::os::unix::fs::OpenOptionsExt;
-    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let mut file = options
-        .open(path)
-        .map_err(|_| "cannot open private-key file".to_owned())?;
-    let metadata = file
+    load_signing_key_with(path, &mut Terminal)
+}
+
+/// Reads a private-key file and returns the signing key. Nothing is written;
+/// decrypted bytes live only in zeroizing buffers.
+fn load_signing_key_with(
+    path: &str,
+    source: &mut dyn PassphraseSource,
+) -> Result<SigningKey, String> {
+    key_from_file(read_key_file(path)?, source)
+}
+
+fn key_from_file(file: KeyFile, source: &mut dyn PassphraseSource) -> Result<SigningKey, String> {
+    match file {
+        KeyFile::Raw(seed) => Ok(SigningKey::from_bytes(&seed)),
+        KeyFile::Age(bytes) => {
+            let passphrase = source.passphrase("Passphrase for the encrypted private key: ")?;
+            let seed = decrypt_seed(&bytes, passphrase).map_err(|error| error.to_string())?;
+            Ok(SigningKey::from_bytes(&seed))
+        }
+    }
+}
+
+/// A key file after it was read and checked under the rules of its own kind.
+enum KeyFile {
+    /// A raw 32-byte seed that passed every raw-seed rule (Unix only).
+    Raw(Zeroizing<[u8; SEED_LEN]>),
+    /// An age file; its secrecy and authenticity rest on the age format.
+    Age(Zeroizing<Vec<u8>>),
+}
+
+/// Opens a key file once. The file is never inspected by path: every later
+/// check uses this open handle, so replacing the path (or a symlink) after the
+/// open cannot change what is checked or read.
+fn read_key_file(path: &str) -> Result<KeyFile, String> {
+    read_key_file_from(open_key_file(path)?)
+}
+
+/// Everything after the open, on the handle only (separate so tests can swap the path in between).
+fn read_key_file_from(mut file: File) -> Result<KeyFile, String> {
+    let before = file
         .metadata()
         .map_err(|_| "cannot inspect private-key file".to_owned())?;
-    validate_private_key_metadata(&metadata, unsafe { libc::geteuid() })?;
-    let mut bytes = Zeroizing::new(Vec::with_capacity(32));
-    Read::take(&mut file, 33)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "cannot read private-key file".to_owned())?;
-    if bytes.len() != 32 {
-        return Err("private-key file must contain exactly 32 bytes".to_owned());
+    // Rules shared by both kinds: a regular file of bounded size.
+    require_regular_bounded(&before)?;
+    let bytes = read_key_bytes(&mut file)?;
+    let after = file
+        .metadata()
+        .map_err(|_| "cannot inspect private-key file".to_owned())?;
+    if !same_file_state(&before, &after) {
+        return Err("private-key file changed while it was being read".to_owned());
     }
-    let seed: Zeroizing<[u8; 32]> = Zeroizing::new(
+    // The kind is decided from the bytes that were read from this handle.
+    let raw_rules = if looks_like_age(&bytes) {
+        Ok(())
+    } else {
+        raw_seed_rules(&after)
+    };
+    classify_key_bytes(bytes, raw_rules)
+}
+
+/// Platform-independent decision. `raw_rules` is the outcome of the raw-seed
+/// rules on the opened handle; it is looked at only for a file that is not
+/// age, so an age file never needs Unix ownership or permission bits (they are
+/// meaningless on exFAT, FAT, SMB or a Windows volume) and a raw seed can never
+/// be accepted through the age path: an age file must decrypt and
+/// authenticate, and a failed decryption never falls back to raw.
+fn classify_key_bytes(
+    bytes: Zeroizing<Vec<u8>>,
+    raw_rules: Result<(), String>,
+) -> Result<KeyFile, String> {
+    if looks_like_age(&bytes) {
+        return Ok(KeyFile::Age(bytes));
+    }
+    raw_rules?;
+    let seed: Zeroizing<[u8; SEED_LEN]> = Zeroizing::new(
         bytes
             .as_slice()
             .try_into()
             .map_err(|_| "private-key file must contain exactly 32 bytes".to_owned())?,
     );
-    Ok(SigningKey::from_bytes(&seed))
+    Ok(KeyFile::Raw(seed))
+}
+
+fn read_key_bytes(file: &mut File) -> Result<Zeroizing<Vec<u8>>, String> {
+    let mut bytes = Zeroizing::new(Vec::with_capacity(SEED_LEN));
+    Read::take(file, MAX_SEED_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "cannot read private-key file".to_owned())?;
+    if bytes.len() > MAX_SEED_FILE_BYTES {
+        return Err("private-key file exceeds its size limit".to_owned());
+    }
+    Ok(bytes)
+}
+
+fn require_regular_bounded(metadata: &fs::Metadata) -> Result<(), String> {
+    if !metadata.is_file() {
+        return Err("private-key file must be a regular file".to_owned());
+    }
+    // A raw seed is 32 bytes; an age-encrypted seed is a few hundred.
+    if metadata.len() == 0 || metadata.len() > MAX_SEED_FILE_BYTES as u64 {
+        return Err(
+            "private-key file must be a 32-byte seed or an age-encrypted seed (at most 4096 bytes)"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+/// Unix: open without following a final symlink and without blocking on a
+/// FIFO or device. The handle, not the path, is checked afterwards.
+#[cfg(unix)]
+fn open_key_file(path: &str) -> Result<File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|_| "cannot open private-key file".to_owned())
+}
+
+/// Windows: open the link itself rather than its target; a reparse point
+/// (symlink, junction) is then visible in the handle's attributes and refused.
+#[cfg(not(unix))]
+fn open_key_file(path: &str) -> Result<File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|_| "cannot open private-key file".to_owned())?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| "cannot inspect private-key file".to_owned())?;
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err("private-key file must be a regular file".to_owned());
+        }
+    }
+    Ok(file)
+}
+
+/// The file must be the same before and after it was read: same object, size,
+/// modification time and (Unix) mode, owner and change time.
+#[cfg(unix)]
+fn same_file_state(before: &fs::Metadata, after: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (
+        before.dev(),
+        before.ino(),
+        before.len(),
+        before.mode(),
+        before.uid(),
+    ) == (
+        after.dev(),
+        after.ino(),
+        after.len(),
+        after.mode(),
+        after.uid(),
+    ) && (
+        before.mtime(),
+        before.mtime_nsec(),
+        before.ctime(),
+        before.ctime_nsec(),
+    ) == (
+        after.mtime(),
+        after.mtime_nsec(),
+        after.ctime(),
+        after.ctime_nsec(),
+    )
+}
+
+#[cfg(not(unix))]
+fn same_file_state(before: &fs::Metadata, after: &fs::Metadata) -> bool {
+    before.len() == after.len() && before.modified().ok() == after.modified().ok()
+}
+
+/// Rules for a RAW seed, applied to the open handle's metadata (Unix): a
+/// regular file owned by the current user whose mode denies group and other.
+#[cfg(unix)]
+fn raw_seed_rules(metadata: &fs::Metadata) -> Result<(), String> {
+    validate_private_key_metadata(metadata, unsafe { libc::geteuid() })
+}
+
+/// Windows never accepts a raw seed.
+#[cfg(not(unix))]
+fn raw_seed_rules(_metadata: &fs::Metadata) -> Result<(), String> {
+    Err(concat!(
+        "unencrypted private-key files are not allowed on this platform; ",
+        "use an age passphrase-encrypted seed (see docs/update-key-management.md)"
+    )
+    .to_owned())
 }
 
 #[cfg(unix)]
@@ -197,18 +413,109 @@ fn validate_private_key_metadata(
     if metadata.permissions().mode() & 0o077 != 0 {
         return Err("private-key file permissions must deny group and other access".to_owned());
     }
-    if metadata.len() != 32 {
-        return Err("private-key file must contain exactly 32 bytes".to_owned());
-    }
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn load_signing_key(_path: &str) -> Result<SigningKey, String> {
-    Err(
-        "private-key signing is supported only on Unix until platform ACL checks are available"
-            .to_owned(),
-    )
+/// Migration of a raw seed to an age passphrase-encrypted seed, keeping the
+/// key (and so its key ID) unchanged. Reads the raw seed with the strict Unix
+/// loader; Windows never reads a plaintext seed.
+fn seed_encrypt(
+    input: &str,
+    output: &str,
+    expected_public_path: &str,
+    source: &mut dyn PassphraseSource,
+    work_factor: u8,
+) -> Result<(), String> {
+    if !RAW_SEED_ALLOWED {
+        return Err(
+            "seed-encrypt reads a raw seed and runs only where raw seeds already live (Unix)"
+                .to_owned(),
+        );
+    }
+    // The input must be a raw seed that passed every raw-seed rule; an age file is not
+    // accepted here (nothing to migrate) and is never re-read under looser rules.
+    let seed = match read_key_file(input)? {
+        KeyFile::Raw(seed) => seed,
+        KeyFile::Age(_) => return Err("the input is already an encrypted seed".to_owned()),
+    };
+    let expected = read_exact_key(expected_public_path)?;
+    encrypt_seed_to_file(&seed, output, &expected, source, work_factor)
+}
+
+/// The platform-neutral part of the migration: confirm the key, encrypt, write
+/// a new owner-only file, read it back and prove it decrypts to the same seed.
+fn encrypt_seed_to_file(
+    seed: &[u8; SEED_LEN],
+    output: &str,
+    expected_public: &[u8; 32],
+    source: &mut dyn PassphraseSource,
+    work_factor: u8,
+) -> Result<(), String> {
+    let key = SigningKey::from_bytes(seed);
+    let public = key.verifying_key().to_bytes();
+    drop(key);
+    if &public != expected_public {
+        return Err(
+            "the seed's public key does not match the expected public-key file; nothing written"
+                .to_owned(),
+        );
+    }
+    let passphrase = source.passphrase("New passphrase (at least 12 characters): ")?;
+    let again = source.passphrase("Repeat the passphrase: ")?;
+    if passphrase.expose_secret() != again.expose_secret() {
+        return Err("the two passphrases differ; nothing written".to_owned());
+    }
+    drop(again);
+    let encrypted =
+        encrypt_seed(seed, passphrase.clone(), work_factor).map_err(|error| error.to_string())?;
+    write_new_private(output, &encrypted)?;
+    // Prove the file on disk, not the buffer: read it back and decrypt it.
+    // The output is an age file: read under the age rules only (no Unix owner or mode, so
+    // a volume without Unix permissions such as exFAT works), and it must authenticate.
+    let verified = match read_key_file(output) {
+        Ok(KeyFile::Age(bytes)) => decrypt_seed(&bytes, passphrase)
+            .map_err(|error| error.to_string())
+            .map(|decrypted| *decrypted == *seed && public_of(&decrypted) == public),
+        Ok(KeyFile::Raw(_)) => Err("read back a non-age file".to_owned()),
+        Err(error) => Err(error),
+    };
+    if !matches!(verified, Ok(true)) {
+        let _ = fs::remove_file(output);
+        return Err(
+            "read-back verification of the encrypted file failed; it was removed".to_owned(),
+        );
+    }
+    let hex: String = public.iter().map(|byte| format!("{byte:02x}")).collect();
+    println!("public_key={hex}");
+    println!("key_id={}", KeyId::of_public_key(&public).as_str());
+    println!("encrypted_seed={output}");
+    println!("verified=decrypts to the same key");
+    Ok(())
+}
+
+fn public_of(seed: &[u8; SEED_LEN]) -> [u8; 32] {
+    SigningKey::from_bytes(seed).verifying_key().to_bytes()
+}
+
+/// Creates a new file readable by its owner only (never replaces one).
+fn write_new_private(path: &str, bytes: &[u8]) -> Result<(), String> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut output = options
+        .open(path)
+        .map_err(|_| "cannot create the encrypted seed file (it may already exist)".to_owned())?;
+    output
+        .write_all(bytes)
+        .and_then(|()| output.sync_all())
+        .map_err(|_| {
+            let _ = fs::remove_file(path);
+            "cannot persist the encrypted seed file; it was removed".to_owned()
+        })
 }
 
 fn read_exact_key(path: &str) -> Result<[u8; 32], String> {
@@ -316,5 +623,453 @@ mod loader_tests {
             let (_directory, path) = private_file(bytes);
             assert!(load_signing_key(path.to_str().unwrap()).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod age_tests {
+    use agent_usage_monitor_core::update::seed_age::{MIN_PASSPHRASE_CHARS, SeedFileError};
+    use ed25519_dalek::Signer;
+
+    use super::*;
+
+    /// Cheap scrypt cost for tests; the file format is identical.
+    const FAST: u8 = 10;
+    const PASS: &str = "correct horse battery staple";
+    const SEED: [u8; 32] = [0x5a; 32];
+
+    /// A scripted terminal: hands out the given passphrases in order and counts prompts.
+    struct Scripted {
+        answers: Vec<&'static str>,
+        prompts: Vec<String>,
+    }
+
+    impl Scripted {
+        fn new(answers: &[&'static str]) -> Self {
+            Scripted {
+                answers: answers.to_vec(),
+                prompts: Vec::new(),
+            }
+        }
+    }
+
+    impl PassphraseSource for Scripted {
+        fn passphrase(&mut self, prompt: &str) -> Result<SecretString, String> {
+            self.prompts.push(prompt.to_owned());
+            if self.answers.is_empty() {
+                return Err("no terminal".to_owned());
+            }
+            Ok(SecretString::from(self.answers.remove(0).to_owned()))
+        }
+    }
+
+    /// The decision on key-file bytes with the raw-seed rules passing or failing.
+    fn key_from_bytes(
+        bytes: &[u8],
+        raw_allowed: bool,
+        source: &mut dyn PassphraseSource,
+    ) -> Result<SigningKey, String> {
+        let raw_rules = if raw_allowed {
+            Ok(())
+        } else {
+            Err("unencrypted private-key files are not allowed on this platform".to_owned())
+        };
+        key_from_file(
+            classify_key_bytes(Zeroizing::new(bytes.to_vec()), raw_rules)?,
+            source,
+        )
+    }
+
+    fn public_of_seed(seed: &[u8; 32]) -> [u8; 32] {
+        SigningKey::from_bytes(seed).verifying_key().to_bytes()
+    }
+
+    fn encrypted() -> Vec<u8> {
+        encrypt_seed(&SEED, SecretString::from(PASS.to_owned()), FAST).unwrap()
+    }
+
+    #[test]
+    fn an_encrypted_seed_gives_the_same_key_and_the_same_signatures_as_the_raw_seed() {
+        let mut terminal = Scripted::new(&[PASS]);
+        let from_age = key_from_bytes(&encrypted(), false, &mut terminal).unwrap();
+        let from_raw = key_from_bytes(&SEED, true, &mut Scripted::new(&[])).unwrap();
+        assert_eq!(from_age.to_bytes(), SEED);
+        assert_eq!(from_age.verifying_key(), from_raw.verifying_key());
+        // Ed25519 is deterministic: the signature bytes do not depend on how the seed was stored.
+        let message = b"AUM-UPDATE-MANIFEST-v1 test message";
+        assert_eq!(
+            from_age.sign(message).to_bytes(),
+            from_raw.sign(message).to_bytes()
+        );
+        assert_eq!(terminal.prompts.len(), 1, "one passphrase prompt per key");
+    }
+
+    #[test]
+    fn the_key_id_of_a_migrated_seed_is_unchanged() {
+        let before = KeyId::of_public_key(&public_of_seed(&SEED));
+        let key = key_from_bytes(&encrypted(), false, &mut Scripted::new(&[PASS])).unwrap();
+        let after = KeyId::of_public_key(&key.verifying_key().to_bytes());
+        assert_eq!(before.as_str(), after.as_str());
+    }
+
+    #[test]
+    fn a_wrong_passphrase_is_refused() {
+        let error = key_from_bytes(
+            &encrypted(),
+            true,
+            &mut Scripted::new(&["not the right passphrase"]),
+        )
+        .unwrap_err();
+        assert_eq!(error, SeedFileError::WrongPassphraseOrAltered.to_string());
+    }
+
+    #[test]
+    fn a_damaged_file_is_refused_for_every_single_byte_change() {
+        let file = encrypted();
+        for index in 0..file.len() {
+            let mut changed = file.clone();
+            changed[index] ^= 0x80;
+            assert!(
+                key_from_bytes(&changed, true, &mut Scripted::new(&[PASS])).is_err(),
+                "byte {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_truncated_file_is_refused() {
+        let file = encrypted();
+        assert!(
+            key_from_bytes(&file[..file.len() - 1], true, &mut Scripted::new(&[PASS])).is_err()
+        );
+    }
+
+    #[test]
+    fn raw_seeds_are_refused_where_they_are_not_allowed_and_never_ask_for_a_passphrase() {
+        let mut terminal = Scripted::new(&[PASS]);
+        let error = key_from_bytes(&SEED, false, &mut terminal).unwrap_err();
+        assert!(
+            error.contains("unencrypted private-key files are not allowed"),
+            "{error}"
+        );
+        assert!(terminal.prompts.is_empty());
+        // Any other non-age content is refused as well, on every platform.
+        for bytes in [&[0x5a; 31][..], &[0x5a; 33][..], b"", &[0u8; 4096][..]] {
+            assert!(key_from_bytes(bytes, false, &mut Scripted::new(&[])).is_err());
+        }
+    }
+
+    #[test]
+    fn raw_seeds_stay_usable_where_allowed_and_wrong_sizes_are_still_refused() {
+        assert!(key_from_bytes(&SEED, true, &mut Scripted::new(&[])).is_ok());
+        for bytes in [&[0x5a; 31][..], &[0x5a; 33][..], b""] {
+            let error = key_from_bytes(bytes, true, &mut Scripted::new(&[])).unwrap_err();
+            assert_eq!(error, "private-key file must contain exactly 32 bytes");
+        }
+    }
+
+    #[test]
+    fn a_missing_terminal_fails_closed() {
+        let error = key_from_bytes(&encrypted(), true, &mut Scripted::new(&[])).unwrap_err();
+        assert_eq!(error, "no terminal");
+    }
+
+    fn temp_dir() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
+    }
+
+    #[test]
+    fn migration_writes_a_file_that_decrypts_to_the_same_key_and_never_replaces_one() {
+        let dir = temp_dir();
+        let output = dir.path().join("B.seed.age");
+        let output = output.to_str().unwrap();
+        let expected = public_of_seed(&SEED);
+        encrypt_seed_to_file(
+            &SEED,
+            output,
+            &expected,
+            &mut Scripted::new(&[PASS, PASS]),
+            FAST,
+        )
+        .unwrap();
+        let bytes = fs::read(output).unwrap();
+        assert!(looks_like_age(&bytes));
+        assert!(
+            !bytes.windows(32).any(|w| w == SEED),
+            "no plaintext seed in the file"
+        );
+        let key = load_signing_key_with(output, &mut Scripted::new(&[PASS])).unwrap();
+        assert_eq!(key.to_bytes(), SEED);
+        // A second run must not overwrite the first result.
+        let again = encrypt_seed_to_file(
+            &SEED,
+            output,
+            &expected,
+            &mut Scripted::new(&[PASS, PASS]),
+            FAST,
+        );
+        assert!(again.is_err());
+        assert_eq!(fs::read(output).unwrap(), bytes);
+    }
+
+    /// Manual volume check (exFAT and other file systems without Unix permissions):
+    /// `AUM_VOLUME_TEST_DIR=<existing dir> cargo test --features offline-signer --bin release_signer -- --ignored volume`.
+    /// It writes only one TEST file of its own into that directory and removes it again.
+    #[test]
+    #[ignore]
+    fn volume_check_encrypts_and_rereads_an_age_file_in_the_given_directory() {
+        let dir = std::path::PathBuf::from(std::env::var_os("AUM_VOLUME_TEST_DIR").unwrap());
+        let output = dir.join(format!("aum-volume-test-{}.seed.age", std::process::id()));
+        let out = output.to_str().unwrap();
+        let expected = public_of_seed(&SEED);
+        encrypt_seed_to_file(
+            &SEED,
+            out,
+            &expected,
+            &mut Scripted::new(&[PASS, PASS]),
+            FAST,
+        )
+        .unwrap();
+        let key = load_signing_key_with(out, &mut Scripted::new(&[PASS])).unwrap();
+        assert_eq!(key.to_bytes(), SEED);
+        assert!(
+            encrypt_seed_to_file(
+                &SEED,
+                out,
+                &expected,
+                &mut Scripted::new(&[PASS, PASS]),
+                FAST
+            )
+            .is_err()
+        );
+        fs::remove_file(&output).unwrap();
+    }
+
+    #[test]
+    fn migration_refuses_a_key_that_is_not_the_expected_one_and_writes_nothing() {
+        let dir = temp_dir();
+        let output = dir.path().join("out.age");
+        let wrong = public_of_seed(&[0x11; 32]);
+        let error = encrypt_seed_to_file(
+            &SEED,
+            output.to_str().unwrap(),
+            &wrong,
+            &mut Scripted::new(&[PASS, PASS]),
+            FAST,
+        )
+        .unwrap_err();
+        assert!(error.contains("does not match"), "{error}");
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn migration_refuses_mismatched_or_weak_passphrases_and_writes_nothing() {
+        let dir = temp_dir();
+        let expected = public_of_seed(&SEED);
+        for answers in [
+            vec![PASS, "a different passphrase!"],
+            vec!["short", "short"],
+        ] {
+            let output = dir.path().join(format!("o{}.age", answers[1].len()));
+            let result = encrypt_seed_to_file(
+                &SEED,
+                output.to_str().unwrap(),
+                &expected,
+                &mut Scripted::new(&answers),
+                FAST,
+            );
+            assert!(result.is_err(), "{answers:?}");
+            assert!(!output.exists());
+        }
+        assert!("short".chars().count() < MIN_PASSPHRASE_CHARS);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_migrated_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir();
+        let output = dir.path().join("p.age");
+        encrypt_seed_to_file(
+            &SEED,
+            output.to_str().unwrap(),
+            &public_of_seed(&SEED),
+            &mut Scripted::new(&[PASS, PASS]),
+            FAST,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::metadata(&output).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    // Raw-seed rules and age rules are separate: an age file needs no Unix owner or mode
+    // (exFAT, FAT, SMB report fixed bits), but must still be a regular, safely opened file.
+    #[cfg(unix)]
+    #[test]
+    fn age_files_need_no_unix_mode_or_owner_but_raw_seeds_still_do() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir();
+        for mode in [0o600, 0o644, 0o666, 0o777, 0o400] {
+            let path = dir.path().join(format!("m{mode:o}.age"));
+            fs::write(&path, encrypted()).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            let key =
+                load_signing_key_with(path.to_str().unwrap(), &mut Scripted::new(&[PASS])).unwrap();
+            assert_eq!(key.to_bytes(), SEED, "mode {mode:o}");
+        }
+        for mode in [0o644, 0o640, 0o604, 0o666, 0o777] {
+            let path = dir.path().join(format!("raw{mode:o}"));
+            fs::write(&path, SEED).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            let mut terminal = Scripted::new(&[PASS]);
+            let error = load_signing_key_with(path.to_str().unwrap(), &mut terminal).unwrap_err();
+            assert!(error.contains("permissions"), "mode {mode:o}: {error}");
+        }
+        let ok = dir.path().join("raw600");
+        fs::write(&ok, SEED).unwrap();
+        fs::set_permissions(&ok, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(load_signing_key_with(ok.to_str().unwrap(), &mut Scripted::new(&[])).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn age_files_are_still_opened_safely() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = temp_dir();
+        let target = dir.path().join("t.age");
+        fs::write(&target, encrypted()).unwrap();
+        let link = dir.path().join("link.age");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(
+            load_signing_key_with(link.to_str().unwrap(), &mut Scripted::new(&[PASS])).is_err()
+        );
+        let fifo = dir.path().join("pipe.age");
+        let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        let started = std::time::Instant::now();
+        assert!(
+            load_signing_key_with(fifo.to_str().unwrap(), &mut Scripted::new(&[PASS])).is_err()
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(
+            load_signing_key_with(dir.path().to_str().unwrap(), &mut Scripted::new(&[PASS]))
+                .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_checks_follow_the_open_handle_not_the_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir();
+        let path = dir.path().join("seed");
+        let loose = dir.path().join("loose");
+        let good = dir.path().join("good");
+        fs::write(&loose, SEED).unwrap();
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&good, SEED).unwrap();
+        fs::set_permissions(&good, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Open a loose file, then put a good one under the same path: still refused.
+        fs::rename(&loose, &path).unwrap();
+        let handle = open_key_file(path.to_str().unwrap()).unwrap();
+        fs::rename(&good, &path).unwrap();
+        assert!(read_key_file_from(handle).is_err());
+
+        // Open a good file, then loosen its mode before it is read: refused (mode is taken from the handle).
+        let handle = open_key_file(path.to_str().unwrap()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_key_file_from(handle).is_err());
+
+        // Open a good file, then replace the path by a loose one: the handle still decides.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let handle = open_key_file(path.to_str().unwrap()).unwrap();
+        fs::write(dir.path().join("other"), SEED).unwrap();
+        fs::set_permissions(dir.path().join("other"), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::rename(dir.path().join("other"), &path).unwrap();
+        assert!(matches!(read_key_file_from(handle), Ok(KeyFile::Raw(_))));
+    }
+
+    #[test]
+    fn a_changed_file_state_is_detected() {
+        let dir = temp_dir();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        fs::write(&a, [1u8; 32]).unwrap();
+        fs::write(&b, [1u8; 33]).unwrap();
+        let (ma, mb) = (fs::metadata(&a).unwrap(), fs::metadata(&b).unwrap());
+        assert!(same_file_state(&ma, &ma));
+        assert!(!same_file_state(&ma, &mb));
+    }
+
+    #[test]
+    fn a_raw_seed_cannot_pass_as_age_and_a_failed_age_never_falls_back_to_raw() {
+        // 32 bytes that start like an age file are classified as age and then fail to decrypt.
+        let mut disguised = b"age-encryption.org/v1\n".to_vec();
+        disguised.resize(32, 0x41);
+        let mut terminal = Scripted::new(&[PASS]);
+        assert!(key_from_bytes(&disguised, true, &mut terminal).is_err());
+        // Raw rules failing never matter to age bytes, and age bytes never become a raw seed.
+        let classified = classify_key_bytes(
+            Zeroizing::new(encrypted()),
+            Err("raw rules failed".to_owned()),
+        );
+        assert!(matches!(classified, Ok(KeyFile::Age(_))));
+        let classified = classify_key_bytes(
+            Zeroizing::new(SEED.to_vec()),
+            Err("raw rules failed".to_owned()),
+        );
+        assert_eq!(classified.err().as_deref(), Some("raw rules failed"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_reads_an_encrypted_seed_file_and_refuses_a_raw_one() {
+        let dir = temp_dir();
+        let good = dir.path().join("B.seed.age");
+        fs::write(&good, encrypted()).unwrap();
+        let key =
+            load_signing_key_with(good.to_str().unwrap(), &mut Scripted::new(&[PASS])).unwrap();
+        assert_eq!(key.to_bytes(), SEED);
+
+        let raw = dir.path().join("B.seed");
+        fs::write(&raw, SEED).unwrap();
+        let mut terminal = Scripted::new(&[PASS]);
+        let error = load_signing_key_with(raw.to_str().unwrap(), &mut terminal).unwrap_err();
+        assert!(
+            error.contains("unencrypted private-key files are not allowed"),
+            "{error}"
+        );
+        assert!(terminal.prompts.is_empty());
+
+        // The migration command never reads a plaintext seed on Windows.
+        let result = seed_encrypt(
+            raw.to_str().unwrap(),
+            dir.path().join("x.age").to_str().unwrap(),
+            dir.path().join("pub").to_str().unwrap(),
+            &mut Scripted::new(&[PASS, PASS]),
+            FAST,
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .contains("only where raw seeds already live")
+        );
+        assert!(!dir.path().join("x.age").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_refuses_directories_and_oversized_files() {
+        let dir = temp_dir();
+        assert!(
+            load_signing_key_with(dir.path().to_str().unwrap(), &mut Scripted::new(&[PASS]))
+                .is_err()
+        );
+        let big = dir.path().join("big");
+        fs::write(&big, vec![b'a'; MAX_SEED_FILE_BYTES + 1]).unwrap();
+        assert!(load_signing_key_with(big.to_str().unwrap(), &mut Scripted::new(&[PASS])).is_err());
     }
 }

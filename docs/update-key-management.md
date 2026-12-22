@@ -30,7 +30,7 @@ published signed status pair and the operator-maintained trusted minimum.
 - `P`: hardware token or encrypted drive kept offline; one encrypted backup copy in a different physical location.
 - `B`: two encrypted offline copies in two different physical locations; passphrase stored separately from the media (for example a sealed paper copy). Access is exceptional and logged on paper.
 - Passphrases are unique per key. A third person or sealed instruction ("break glass") is recommended so the project survives the owner being unavailable; that is an owner decision.
-- Keep key files in a private directory owned by the signing operator with mode `0700`; seed files must have mode `0600`. Store keys only on encrypted offline media and outside the repository. The signer does not decrypt encrypted containers or implement Windows ACL checks; Windows key loading fails closed.
+- Keep key files in a private directory owned by the signing operator with mode `0700`; seed files must have mode `0600`. Store keys only on encrypted offline media and outside the repository. The signer does not mount or decrypt encrypted volumes (APFS images, containers). Seed files themselves may be age passphrase-encrypted (see [offline-signer-age-seeds.md](offline-signer-age-seeds.md)); on Windows only such an encrypted seed is accepted and a raw seed is refused.
 - Before publication, inspect the exact candidate and upload paths and run the project's approved secret scanner over that file set. Also inspect `git status --short --ignored` and `git ls-files` for seed/private-key paths. Never print secret contents or include key files in an artifact upload. Ignore rules are a backstop, not a substitute for this check.
 
 ## 4. Signing a release (manual, offline, owner-approved)
@@ -69,16 +69,12 @@ cargo run --offline --locked --manifest-path rust/Cargo.toml \
   /offline/public/B.pub <authoritative-status-id> <trusted-minimum-id>
 ```
 
-The signer currently accepts private-key files only on Unix, where it enforces
-no-follow opens and restrictive file modes; Windows signing fails closed until
-the signer can verify Windows file ACLs. Use an offline macOS/Unix signing
-machine for this workflow.
+A private-key file is either an **age passphrase-encrypted seed** (standard `age -p` format; accepted on Windows, macOS and Linux; the passphrase is typed hidden into the terminal and the seed is decrypted only in memory) or a **raw 32-byte seed** (legacy; Unix only, where the signer enforces no-follow opens and restrictive file modes). Unencrypted private keys stay forbidden on Windows. See [offline-signer-age-seeds.md](offline-signer-age-seeds.md) for the format, the migration of existing keys and the Windows workflow.
 
 `public-key` prints only the public key and key ID. Compare the B public-key
 fingerprint with the separately recorded ceremony value before using it as the
-manifest checker's root. Private key inputs are raw 32-byte Ed25519 seeds in
-owner-managed files on encrypted offline media; the signer does not encrypt
-private-key files. Unix inputs must be regular files owned by the current user,
+manifest checker's root. Private key inputs are 32-byte Ed25519 seeds in
+owner-managed files on encrypted offline media, raw (Unix) or age-encrypted; `seed-encrypt` converts a raw seed to the encrypted form without changing the key. Unix inputs must be regular files owned by the current user,
 with mode denying group and other access; the loader checks metadata before and
 after opening and rejects symlinks and special files. Prepare and independently
 review the exact JSON document bytes before signing. `key-status bootstrap` only
@@ -131,7 +127,7 @@ Final owner decision (supersedes the earlier 120-day/quarterly plan):
 - **Every release creates a new `key-status.json`** with a new, monotonic `statement_id` (strictly higher than every earlier one) and `valid_until` = the moment of signing + **365 days** at most (`MAX_STATUS_VALIDITY_SECONDS`; 365 days exactly is accepted, one second more is rejected by the verifier). There is no separate periodic re-signing.
 - An expired statement **blocks installing updates only**; AUM itself keeps working. A new valid statement (the next release, or an incident statement) restores updating without reinstalling.
 - Signing the statement is part of the **mandatory release ceremony**; the private keys `B` and `P` stay local with the owner and never enter CI, the repository, chat or cloud storage.
-- The feature-gated signer validates and signs caller-prepared exact document bytes; it does not generate or serialize status/manifest documents, assets, production keys, or encryption. Operators must retain the authoritative latest signed status pair and trusted minimum statement ID in protected offline history; the signer cannot independently discover globally latest publication state. Signatures are reverified by the helper, but the normal production verifier still fails closed until an owner-approved production root is installed. Signing must be offline and separate from public CI.
+- The feature-gated signer validates and signs caller-prepared exact document bytes; it does not generate or serialize status/manifest documents, assets or production keys (its only encryption is `seed-encrypt`, which wraps an existing seed in an age passphrase file). Operators must retain the authoritative latest signed status pair and trusted minimum statement ID in protected offline history; the signer cannot independently discover globally latest publication state. Signatures are reverified by the helper, but the normal production verifier still fails closed until an owner-approved production root is installed. Signing must be offline and separate from public CI.
 
 ## 6. Rotation
 
