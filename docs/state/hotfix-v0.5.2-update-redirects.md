@@ -1,8 +1,8 @@
 # State: hotfix/v0.5.2-update-redirects
 
 ## Goal and constraints
-- Prepare v0.5.2 with the updater redirect recording fix.
-- User authorized commit, push, Draft PR, and native macOS DMG workflow for this branch. Do not merge, tag, publish a Release, or use production signing/keys. Keep v0.6.0 and working AUM/settings untouched.
+- v0.5.2 is published; bring release documentation and package-manager metadata current.
+- Keep the published v0.5.2 tag and signed assets unchanged. Do not touch the v0.6.0 branch. PR #39 remains open until the agreed production Windows and Intel Mac updater smoke tests pass.
 - Do not include temporary sleep/resume diagnostics or make unsupported Claude parser/cooldown changes.
 
 ## Done
@@ -19,7 +19,7 @@
 
 ## Git state
 - Branch: `hotfix/v0.5.2-update-redirects`; base HEAD `512c57c1da9f9dcaa984d174305802b460e488e8`.
-- Prepared change set: redirect fix, v0.5.2 metadata, scoped import, and this state file. Commit/push/PR authorization is active; no commit existed before this continuation.
+- Prepared change set: redirect fix, v0.5.2 metadata, scoped import, release documentation, Homebrew Cask update, and this state file.
 
 ## Changed files
 - `rust/agent-monitor-ui/src/update_service.rs`: bounded redirect-hop capture and redirect/unknown-URL regression tests.
@@ -43,16 +43,20 @@
 - SHA-256 production release artifacts: app EXE `450D56A76C105B62C1D3D5BB0BBCF3C3E967060C9BA8F5F7DA16CA83189AFF35`; Claude bridge `74BBB0A8874F23F6F9AB947F8823455B08C7573AC27D37E1ACCC6D457DF1F216`; setup `ED06AF001ABF5C15455631EEE0B379E109CB73D40C1F9415BD06B8F52B58CD96`; Portable ZIP `E76164C1527A6C4596844338345663462B4C0C6A22FA6746C4279FB367516CF4`.
 - SHA-256 AUMLab test installers in final redirect run: 0.5.2 `AF9B7610DB3447C70965C7B561C583D81DFAA8115F775DC222EB52DCB03C317B`; 0.5.3 `8EC96658A3AB40E7C11369AA331D8A19A027B408A107907EBDB373911E051905`.
 - The 302 responses in AUMLab were injected at its test transport boundary; the signed bodies and packages came from a local test-key feed. No live GitHub/CDN TCP retrieval was performed. Core Fetcher/redirect tests independently passed.
-- Not run: full platform CI, installer against the production AppId, signing, production-key operations, publication, or tags.
-- macOS continuation is BLOCKED: Windows QA used this uncommitted worktree, so no hotfix commit exists to identify as the shared Windows/macOS source. The hotfix ref is absent from `origin`; only `github.com` is in SSH known-hosts and no native Mac/SSH builder is configured here.
-- No macOS DMGs or macOS update/rollback QA were produced. The repository workflow needs native Intel and Apple Silicon GitHub runners; the Intel physical updater fixture and test keys described in `docs/qa/macos-update-health-timeout-qa.md` are on an unavailable Mac and cannot be inferred from this Windows checkout.
+- PASS: Rust CI and native macOS DMG CI on source commit a087716163703087a47e6210ca7ed0996f77012e.
+- PASS: production verifier v0.5.1 (`statement_id=2`) and v0.5.2 (`statement_id=3`, `sequence=3`, version 0.5.2); both detached signatures and trust chain verified.
+- PASS: public v0.5.2 Release is Latest, tagged to a087716163703087a47e6210ca7ed0996f77012e; all nine published files were re-downloaded and matched local size/SHA-256.
+- PASS: v0.5.2 release notes, README links and package checksums are current in the release view. Local docs include four-language CHANGELOG, release notes and Store listing draft.
+- PASS: MSIX 0.5.2.0 from CI run 51100329050; Identity Name and Publisher match the previous Store manifest; package content and SHA-256 checked. No signing or Partner Center submission performed.
+- Not run: production update smoke test on the installed Windows AUM. The Windows Computer Use native pipe failed to connect twice, so the app and user settings were not touched. Production updater smoke test on Intel Mac remains pending.
 
 ## Blockers
-- The requested install/update/rollback QA is no longer blocked: AUMLab safely substituted for VM/Sandbox with a distinct test AppId and test-only trust.
-- Residual limitation: no live GitHub/CDN network redirect was exercised; the exact 302 → 302 → 200 sequence was exercised through the AUMLab transport boundary and updater Fetcher. Full platform CI remains unrun by request.
-- The `macos-dmg.yml` workflow is dispatchable on this pushed branch; it uses native Intel and Apple Silicon runners and ad-hoc signing only. The physical macOS updater transaction still needs the unavailable Intel Mac and its isolated test-feed fixture.
+- Keep PR #39 open until the production Windows update, restart, settings-preservation and updater-error checks pass, then complete the planned Intel Mac production update check. User-visible Windows testing is still blocked by the unavailable Computer Use native pipe.
+- The public Microsoft Store listing still shows v0.5.1 in its latest “What’s new” text; the public storefront API does not expose a package Version value. The v0.5.2 MSIX is ready for Partner Center upload.
+- The Homebrew tap still has v0.5.1; the source Cask for 0.5.2 is prepared locally. No WinGet manifest was found for this product ID, so no WinGet update was prepared.
+- No production keys were used. No published GitHub assets or tag were changed. No v0.6.0 files were touched.
 
 ## Next actions
-1. Build both native DMGs and run available macOS package/update tests on CI.
-2. Record DMG paths, hashes, version, architecture, signature and launch evidence.
-3. Keep the physical test-key updater success/rollback scenario marked unverified unless the Intel Mac fixture is available.
+1. Run the production Windows update smoke test on the installed AUM; confirm version after restart, settings preservation and no updater errors.
+2. Run the planned production updater smoke test on Intel Mac.
+3. Close PR #39 after those agreed production QA checks pass.

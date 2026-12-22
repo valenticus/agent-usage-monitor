@@ -10,13 +10,13 @@ English · [Українська](README.uk.md) · [Polski](README.pl.md) · [Р
 
 A small Windows tray and macOS menu bar app that shows remaining quota, reset countdowns and low-limit alerts for your AI coding assistants.
 
-[![Latest release: v0.5.1](https://img.shields.io/badge/Release-v0.5.1-15243D?style=flat-square)](https://github.com/valenticus/agent-usage-monitor/releases/tag/v0.5.1)
+[![Latest release: v0.5.2](https://img.shields.io/badge/Release-v0.5.2-15243D?style=flat-square)](https://github.com/valenticus/agent-usage-monitor/releases/tag/v0.5.2)
 [![License: MIT](https://img.shields.io/badge/License-MIT-15243D?style=flat-square)](LICENSE)
 ![Platform: Windows and macOS](https://img.shields.io/badge/Platform-Windows%2010%2B%20x64%20%C2%B7%20macOS%2014%2B-15243D?style=flat-square)
 ![Rust](https://img.shields.io/badge/Rust-Slint-15243D?style=flat-square)
 ![Languages](https://img.shields.io/badge/UI-UA%20·%20EN%20·%20PL%20·%20RU-15243D?style=flat-square)
 
-**[Latest release: v0.5.1](https://github.com/valenticus/agent-usage-monitor/releases/tag/v0.5.1)** · [All releases](https://github.com/valenticus/agent-usage-monitor/releases) · [Microsoft Store](https://apps.microsoft.com/detail/9N20DHG8SSS1) · [Report an issue](https://github.com/valenticus/agent-usage-monitor/issues)
+**[Latest release: v0.5.2](https://github.com/valenticus/agent-usage-monitor/releases/tag/v0.5.2)** · [All releases](https://github.com/valenticus/agent-usage-monitor/releases) · [Microsoft Store](https://apps.microsoft.com/detail/9N20DHG8SSS1) · [Report an issue](https://github.com/valenticus/agent-usage-monitor/issues)
 
 <a href="https://get.microsoft.com/installer/download/9N20DHG8SSS1?referrer=appbadge">
   <img src="https://get.microsoft.com/images/en-us%20dark.svg" alt="Download Agent Usage Monitor from Microsoft Store" width="200">
@@ -46,7 +46,7 @@ AUM is built with **Rust** and **Slint**. It is an independent community project
 - **Languages:** Ukrainian, English, Polish and Russian.
 - **Launch at sign-in:** optional start in the tray when you sign in to Windows.
 - **macOS menu bar:** a native status item with the same two-column quota icon, hover preview, full window and an Open / Refresh / Settings / Exit menu. Light and Dark follow the system (or can be pinned), and notifications start off on a fresh macOS profile.
-- **App updates (new in v0.5.0):** an automatic check every 24 hours, a notification and tray entry when a new version exists, and one-click, cryptographically verified updates with automatic restart and rollback on failure for the GitHub installer, portable ZIP and macOS DMG editions. Your settings are kept. Microsoft Store manages the MSIX edition and Homebrew manages its own install. See [Updates](#updates).
+- **App updates (new in v0.5.0):** an automatic check every 24 hours, a notification and tray entry when a new version exists, and one-click, cryptographically verified updates with automatic restart and rollback on failure for the GitHub installer, portable ZIP and macOS DMG editions. Your settings are kept. v0.5.2 improves handling of redirected release downloads. Microsoft Store manages the MSIX edition and Homebrew manages its own install. See [Updates](#updates).
 - **Local-first:** settings and alert state stay in your user profile. AUM does not store provider credentials and does not change your agent settings.
 
 ## Privacy
@@ -68,7 +68,7 @@ AUM 0.5.0 and later can keep itself current on the GitHub installer, GitHub port
 - **Notify:** a notification (once per version) and a tray / menu bar entry open **Settings → Updates**.
 - **Update:** press **Update** once (on macOS, first switch on **Allow update installation** in **Settings → Updates**; it is tied to that copy of the app). AUM downloads the package, verifies the signed release metadata, package size and SHA-256, installs it, restarts, and keeps your settings. If anything fails, the previous version is restored automatically.
 - **Not self-updating by design:** Microsoft Store installs are updated by the Store, Homebrew installs by `brew upgrade --cask valenticus/tap/agent-usage-monitor`, and copies AUM cannot prove it manages (for example a read-only folder) only show a notice.
-- **First step from v0.4.1 or earlier:** install v0.5.1 manually once ([Download and install](#download-and-install)).
+- **First step from v0.4.1 or earlier:** install v0.5.2 manually once ([Download and install](#download-and-install)).
 
 ## Screenshots
 
@@ -122,26 +122,26 @@ Ukrainian, English, Polish and Russian.
 
 A native macOS build (macOS 14 or later; Intel and Apple Silicon) shares the Rust core, Slint interface, settings schema and localization with Windows. Native integration (menu bar, appearance, notifications, Codex discovery for Finder-launched apps) lives in separate macOS-only modules.
 
-- **Status:** macOS support began with [v0.4.0](https://github.com/valenticus/agent-usage-monitor/releases/tag/v0.4.0), the first official macOS release. The current release, [v0.5.1](https://github.com/valenticus/agent-usage-monitor/releases/tag/v0.5.1), has a DMG for Intel and one for Apple Silicon, both ad-hoc signed. CI builds and tests both natively on every pull request. The DMGs are **not notarized** by Apple (no Developer ID signing yet), so macOS Gatekeeper may warn on first launch; see [Install on macOS](#install-on-macos).
+- **Status:** macOS support began with [v0.4.0](https://github.com/valenticus/agent-usage-monitor/releases/tag/v0.4.0), the first official macOS release. The current release, [v0.5.2](https://github.com/valenticus/agent-usage-monitor/releases/tag/v0.5.2), has a DMG for Intel and one for Apple Silicon, both ad-hoc signed. CI builds and tests both natively on every pull request. The DMGs are **not notarized** by Apple (no Developer ID signing yet), so macOS Gatekeeper may warn on first launch; see [Install on macOS](#install-on-macos).
 - **Build from source:** see [Build from source](#build-from-source). `packaging/macos/build-app.sh` creates the `.app` bundle and `packaging/macos/build-dmgs.sh` the DMGs.
 - **Privacy and opt-in:** Claude integration stays off until you enable it in Settings; AUM never reads Claude credentials or transcripts.
 - **Verification:** what CI covers, what was checked by hand and what is still unverified is listed in [docs/testing.md](docs/testing.md).
 
 ## Download and install
 
-Download from **[GitHub Releases](https://github.com/valenticus/agent-usage-monitor/releases/tag/v0.5.1)**; each release lists SHA-256 checksums in `SHA256SUMS.txt`. Windows users can also install from the **[Microsoft Store](https://apps.microsoft.com/detail/9N20DHG8SSS1)**, which is updated separately and may not yet offer the newest version.
+Download from **[GitHub Releases](https://github.com/valenticus/agent-usage-monitor/releases/tag/v0.5.2)**; each release lists SHA-256 checksums in `SHA256SUMS.txt`. Windows users can also install from the **[Microsoft Store](https://apps.microsoft.com/detail/9N20DHG8SSS1)**, which is updated separately and may not yet offer the newest version.
 
-Coming from v0.4.1 or earlier? Those versions have no updater, so install v0.5.1 once by hand with the files below; from then on AUM can update itself.
+Coming from v0.4.1 or earlier? Those versions have no updater, so install v0.5.2 once by hand with the files below; from then on AUM can update itself.
 
-v0.5.1 is a Windows hotfix: the Windows executables no longer need the Microsoft Visual C++ Redistributable. See the [v0.5.1 release notes](docs/release-notes/v0.5.1.md).
+v0.5.2 fixes updater handling of redirected GitHub release downloads for the Windows Installer, Portable ZIP and macOS DMG editions. See the [v0.5.2 release notes](docs/release-notes/v0.5.2.md).
 
-| Platform | v0.5.1 download |
+| Platform | v0.5.2 download |
 | --- | --- |
-| macOS, Apple Silicon | [`Agent-Usage-Monitor-0.5.1-macOS-Apple-Silicon.dmg`](https://github.com/valenticus/agent-usage-monitor/releases/download/v0.5.1/Agent-Usage-Monitor-0.5.1-macOS-Apple-Silicon.dmg) |
-| macOS, Intel | [`Agent-Usage-Monitor-0.5.1-macOS-Intel.dmg`](https://github.com/valenticus/agent-usage-monitor/releases/download/v0.5.1/Agent-Usage-Monitor-0.5.1-macOS-Intel.dmg) |
-| Windows x64, installer | [`AgentUsageMonitor-0.5.1-win-x64-setup.exe`](https://github.com/valenticus/agent-usage-monitor/releases/download/v0.5.1/AgentUsageMonitor-0.5.1-win-x64-setup.exe) |
-| Windows x64, portable | [`AgentUsageMonitor-0.5.1-win-x64-portable.zip`](https://github.com/valenticus/agent-usage-monitor/releases/download/v0.5.1/AgentUsageMonitor-0.5.1-win-x64-portable.zip) |
-| Checksums | [`SHA256SUMS.txt`](https://github.com/valenticus/agent-usage-monitor/releases/download/v0.5.1/SHA256SUMS.txt) |
+| macOS, Apple Silicon | [`Agent-Usage-Monitor-0.5.2-macOS-Apple-Silicon.dmg`](https://github.com/valenticus/agent-usage-monitor/releases/download/v0.5.2/Agent-Usage-Monitor-0.5.2-macOS-Apple-Silicon.dmg) |
+| macOS, Intel | [`Agent-Usage-Monitor-0.5.2-macOS-Intel.dmg`](https://github.com/valenticus/agent-usage-monitor/releases/download/v0.5.2/Agent-Usage-Monitor-0.5.2-macOS-Intel.dmg) |
+| Windows x64, installer | [`AgentUsageMonitor-0.5.2-win-x64-setup.exe`](https://github.com/valenticus/agent-usage-monitor/releases/download/v0.5.2/AgentUsageMonitor-0.5.2-win-x64-setup.exe) |
+| Windows x64, portable | [`AgentUsageMonitor-0.5.2-win-x64-portable.zip`](https://github.com/valenticus/agent-usage-monitor/releases/download/v0.5.2/AgentUsageMonitor-0.5.2-win-x64-portable.zip) |
+| Checksums | [`SHA256SUMS.txt`](https://github.com/valenticus/agent-usage-monitor/releases/download/v0.5.2/SHA256SUMS.txt) |
 
 Requirements: macOS 14 or later (Intel or Apple Silicon), or Windows 10 version 1809 or later (x64).
 
@@ -157,7 +157,7 @@ This installs the official DMG for your Mac's architecture from the [`valenticus
 
 **Manually from the DMG:**
 
-1. Download the DMG for your Mac and check it, for example `shasum -a 256 Agent-Usage-Monitor-0.5.1-macOS-Intel.dmg`, against `SHA256SUMS.txt`.
+1. Download the DMG for your Mac and check it, for example `shasum -a 256 Agent-Usage-Monitor-0.5.2-macOS-Intel.dmg`, against `SHA256SUMS.txt`.
 2. Open the DMG and drag **Agent Usage Monitor** to **Applications**, then start it. The icon appears in the menu bar; there is no Dock icon.
 3. **Gatekeeper:** the app is not notarized, so macOS may say it cannot verify the app on first launch. To allow just this app, open **System Settings → Privacy & Security** and choose **Open Anyway** for Agent Usage Monitor (or Control-click the app and choose **Open**). Do not disable Gatekeeper. Developer ID signing and notarization are planned for a later release.
 4. Notifications are off on a fresh profile; turn them on in Settings, and macOS will ask for permission then. **Launch at login** is an optional Settings switch.
@@ -166,15 +166,15 @@ This installs the official DMG for your Mac's architecture from the [`valenticus
 
 #### Windows installer (recommended)
 
-For the v0.5.1 release, the installer is named `AgentUsageMonitor-0.5.1-win-x64-setup.exe`. Run the setup wizard and launch **Agent Usage Monitor**. Installation is per-user; administrator access is not normally required. Installing over an earlier version upgrades it in place and keeps your settings.
+For the v0.5.2 release, the installer is named `AgentUsageMonitor-0.5.2-win-x64-setup.exe`. Run the setup wizard and launch **Agent Usage Monitor**. Installation is per-user; administrator access is not normally required. Installing over an earlier version upgrades it in place and keeps your settings.
 
 The installer can create Start Menu and optional desktop shortcuts. AUM can optionally start when you sign in to Windows. Uninstalling the application can preserve your settings for a future reinstall.
 
-The installer and the executables are not code-signed yet. Windows SmartScreen may therefore show "Windows protected your PC" for a newly downloaded file. Before running it, compare the file's SHA-256 checksum with the one on the release page (for example `Get-FileHash .\AgentUsageMonitor-0.5.1-win-x64-setup.exe` in PowerShell). If it matches, **More info → Run anyway** runs this one file; SmartScreen stays on for everything else.
+The installer and the executables are not code-signed yet. Windows SmartScreen may therefore show "Windows protected your PC" for a newly downloaded file. Before running it, compare the file's SHA-256 checksum with the one on the release page (for example `Get-FileHash .\AgentUsageMonitor-0.5.2-win-x64-setup.exe` in PowerShell). If it matches, **More info → Run anyway** runs this one file; SmartScreen stays on for everything else.
 
 #### Portable ZIP
 
-For the v0.5.1 release, the archive is named `AgentUsageMonitor-0.5.1-win-x64-portable.zip`. Extract the archive and run `agent-usage-monitor.exe`.
+For the v0.5.2 release, the archive is named `AgentUsageMonitor-0.5.2-win-x64-portable.zip`. Extract the archive and run `agent-usage-monitor.exe`.
 
 The archive contains the main executable, the optional `agent-usage-monitor-claude-bridge.exe`, LICENSE, and documentation. The bridge executable does not need to be launched manually just to open AUM.
 
