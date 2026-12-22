@@ -605,11 +605,16 @@ pub trait StagingPolicy: Send + Sync {
 
 /// Largest signed document that is kept (the core limits are far below it).
 const MAX_RECORDED_DOCUMENT: usize = 256 * 1024;
+/// Pending redirect targets kept at once (four documents, a few hops each).
+const MAX_RECORDED_HOPS: usize = 16;
 
 #[derive(Default)]
 struct Capture {
     generation: u64,
     slots: [Option<(Vec<u8>, bool)>; 4],
+    /// Redirect targets of a signed document, by exact `Location` text: GitHub
+    /// answers `latest/download/<file>` with two redirects before the final 200.
+    next_hops: Vec<(String, usize)>,
 }
 
 /// Wraps the real transport and keeps the bodies of the four signed documents
@@ -653,6 +658,7 @@ impl RecordingTransport {
         if let Ok(mut capture) = self.capture.lock() {
             capture.generation += 1;
             capture.slots = Default::default();
+            capture.next_hops.clear();
         }
     }
 
@@ -708,9 +714,33 @@ impl std::io::Read for TeeReader {
 
 impl Transport for RecordingTransport {
     fn fetch(&self, url: &UpdateUrl, timeouts: &Timeouts) -> Result<Response, TransportError> {
+        // A signed document is requested at its fixed URL; the core then follows
+        // the redirects hop by hop, so the 200 arrives at a later URL that was
+        // announced by an earlier answer for the same document.
+        let document = self
+            .urls
+            .iter()
+            .position(|known| known == url.as_str())
+            .or_else(|| {
+                let mut capture = self.capture.lock().ok()?;
+                let at = capture
+                    .next_hops
+                    .iter()
+                    .position(|(next, _)| next == url.as_str())?;
+                Some(capture.next_hops.swap_remove(at).1)
+            });
         let mut response = self.inner.fetch(url, timeouts)?;
+        if let (Some(slot), true, Some(next)) = (
+            document,
+            matches!(response.status, 301 | 302 | 303 | 307 | 308),
+            response.location.as_ref(),
+        ) && let Ok(mut capture) = self.capture.lock()
+            && capture.next_hops.len() < MAX_RECORDED_HOPS
+        {
+            capture.next_hops.push((next.clone(), slot));
+        }
         if response.status == 200
-            && let Some(slot) = self.urls.iter().position(|known| known == url.as_str())
+            && let Some(slot) = document
         {
             let generation = {
                 let mut capture = self
@@ -1747,5 +1777,128 @@ pub(crate) mod tests {
         big.begin();
         fetch_all(&big);
         assert!(big.take().is_none());
+    }
+}
+
+#[cfg(test)]
+mod redirect_chain_tests {
+    use super::*;
+    use agent_usage_monitor_core::update::{CancelFlag, Fetcher, Limits, SystemClock};
+    use std::time::Duration;
+
+    /// The production chain observed with curl: latest/download -> 302 ->
+    /// releases/download/<tag> -> 302 -> release-assets CDN -> 200.
+    struct GithubChain;
+
+    impl Transport for GithubChain {
+        fn fetch(&self, url: &UpdateUrl, _t: &Timeouts) -> Result<Response, TransportError> {
+            let text = url.as_str();
+            let name = text
+                .rsplit('/')
+                .next()
+                .unwrap()
+                .split('?')
+                .next()
+                .unwrap()
+                .to_string();
+            if text.contains("/releases/latest/download/") {
+                return Ok(redirect(format!(
+                    "https://github.com/valenticus/agent-usage-monitor/releases/download/v0.5.1/{name}"
+                )));
+            }
+            if text.contains("/releases/download/") {
+                return Ok(redirect(format!(
+                    "https://release-assets.githubusercontent.com/github-production-release-asset/1/{name}?sp=r"
+                )));
+            }
+            let body = vec![7u8; 100];
+            Ok(Response {
+                status: 200,
+                location: None,
+                content_length: Some(body.len() as u64),
+                body: Box::new(std::io::Cursor::new(body)),
+            })
+        }
+    }
+
+    fn redirect(location: String) -> Response {
+        Response {
+            status: 302,
+            location: Some(location),
+            content_length: Some(0),
+            body: Box::new(std::io::empty()),
+        }
+    }
+
+    #[test]
+    fn signed_documents_fetched_through_the_real_github_redirect_chain_are_recorded() {
+        let recorder = RecordingTransport::new(Arc::new(GithubChain));
+        recorder.begin();
+        let cancel = CancelFlag::new();
+        let clock = SystemClock::new();
+        for document in DOCUMENTS {
+            let fetcher = Fetcher::new(&recorder, &clock, &cancel);
+            let limits = Limits {
+                max_bytes: 1024,
+                expected_len: None,
+                budget: Duration::from_secs(10),
+                stall: Duration::from_secs(5),
+            };
+            let mut got = 0u64;
+            fetcher
+                .stream(&recorded_trust_url(document), &limits, &mut |c| {
+                    got += c.len() as u64;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(got, 100);
+        }
+        assert!(
+            recorder.take().is_some(),
+            "all four documents arrived after two redirects and must be recorded; otherwise the download ends in Failure::Unverified"
+        );
+    }
+}
+
+#[cfg(test)]
+mod redirect_chain_negative_tests {
+    use super::*;
+    use agent_usage_monitor_core::update::{CancelFlag, Fetcher, Limits, SystemClock};
+    use std::time::Duration;
+
+    struct Plain(&'static str);
+
+    impl Transport for Plain {
+        fn fetch(&self, _url: &UpdateUrl, _t: &Timeouts) -> Result<Response, TransportError> {
+            let body = self.0.as_bytes().to_vec();
+            Ok(Response {
+                status: 200,
+                location: None,
+                content_length: Some(body.len() as u64),
+                body: Box::new(std::io::Cursor::new(body)),
+            })
+        }
+    }
+
+    #[test]
+    fn a_package_or_unannounced_url_is_never_recorded_as_a_document() {
+        let recorder = RecordingTransport::new(Arc::new(Plain("package bytes")));
+        recorder.begin();
+        let cancel = CancelFlag::new();
+        let clock = SystemClock::new();
+        let url = UpdateUrl::release_asset(
+            "https://github.com/valenticus/agent-usage-monitor/releases/download/v0.5.1/AgentUsageMonitor-0.5.1-win-x64-setup.exe",
+        )
+        .unwrap();
+        let limits = Limits {
+            max_bytes: 1024,
+            expected_len: None,
+            budget: Duration::from_secs(10),
+            stall: Duration::from_secs(5),
+        };
+        Fetcher::new(&recorder, &clock, &cancel)
+            .stream(&url, &limits, &mut |_| Ok(()))
+            .unwrap();
+        assert!(recorder.take().is_none());
     }
 }
