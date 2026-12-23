@@ -1,0 +1,5 @@
+# Windows MSVC: link the C runtime statically (/MT) so the EXEs start on a clean
+# Windows without the Visual C++ Redistributable (VCRUNTIME140.dll and friends).
+# Target-specific: macOS and other targets are unaffected.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

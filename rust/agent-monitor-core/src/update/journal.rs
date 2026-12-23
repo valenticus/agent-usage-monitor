@@ -9,7 +9,6 @@
 //! derived from its own channel and versions (see [`super::paths`]), and every
 //! invariant is re-validated on read.
 
-use std::io::Write;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -445,31 +444,22 @@ impl Journal {
         Ok(journal)
     }
 
-    /// Atomic replace: write a sibling temp file, flush it, rename over the
-    /// journal. A crash leaves either the old or the new journal, never a mix.
     pub fn write_atomic(&self, path: &Path) -> Result<(), JournalError> {
         let bytes = self.to_bytes()?;
-        let temp = path.with_extension("json.tmp");
-        {
-            let mut file = std::fs::File::create(&temp)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-        }
-        std::fs::rename(&temp, path)?;
+        super::paths::write_atomic_nofollow(path, &bytes)?;
         Ok(())
     }
 
     /// `Ok(None)` when no journal exists. A leftover `.tmp` file is ignored.
     pub fn read(path: &Path) -> Result<Option<Journal>, JournalError> {
-        let metadata = match std::fs::metadata(path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        if metadata.len() > MAX_JOURNAL_BYTES {
-            return Err(JournalError::TooLarge);
+        match super::paths::read_bounded_nofollow(path, MAX_JOURNAL_BYTES as usize) {
+            Ok(bytes) => Journal::parse(&bytes).map(Some),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                Err(JournalError::TooLarge)
+            }
+            Err(error) => Err(error.into()),
         }
-        Journal::parse(&std::fs::read(path)?).map(Some)
     }
 }
 

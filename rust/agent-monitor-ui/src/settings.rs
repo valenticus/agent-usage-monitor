@@ -390,14 +390,14 @@ pub fn settings_directory() -> Option<PathBuf> {
             #[cfg(target_os = "macos")]
             let directory = {
                 #[cfg(feature = "macos-qa")]
-                if let Some(home) = std::env::home_dir().filter(|home| home.is_absolute()) {
-                    Some(
-                        home.join("Library")
-                            .join("Application Support")
-                            .join("AUM macOS Updater QA"),
-                    )
-                } else {
-                    None
+                {
+                    std::env::home_dir()
+                        .filter(|home| home.is_absolute())
+                        .map(|home| {
+                            home.join("Library")
+                                .join("Application Support")
+                                .join("AUM macOS Updater QA")
+                        })
                 }
                 #[cfg(not(feature = "macos-qa"))]
                 {

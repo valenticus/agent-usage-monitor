@@ -199,6 +199,17 @@ fn is_canonical_absolute_path(value: &str) -> bool {
             .all(|component| !component.is_empty() && component != "." && component != "..")
 }
 
+/// The requirement stored in the consent and in health evidence. Without a Team ID
+/// the system requirement is pinned to one build's CDHash and would change on every
+/// release, so the exact bundle identifier is used; the signed manifest and package
+/// digest authorize the release contents.
+pub fn management_requirement(bundle_id: &str, team_id: Option<&str>, system: String) -> String {
+    match team_id {
+        Some(team) if !team.is_empty() => system,
+        _ => format!("identifier \"{bundle_id}\""),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,6 +245,25 @@ mod tests {
         )
         .unwrap();
         assert!(!saved.grants_for(&moved));
+    }
+
+    #[test]
+    fn proof_teamless_cdhash_requirement_is_replaced_by_the_stable_identifier() {
+        let system = "cdhash H\"0123456789abcdef0123456789abcdef01234567\"".to_string();
+        let identity = |dr: String, team: &str| {
+            MacInstallIdentity::new(
+                "01234567-89ab-4cde-8f01-23456789abcd".into(),
+                AUM_MACOS_BUNDLE_ID.into(),
+                "/Applications/Agent Usage Monitor.app".into(),
+                dr,
+                team.into(),
+            )
+        };
+        let adhoc = management_requirement(AUM_MACOS_BUNDLE_ID, None, system.clone());
+        assert!(identity(adhoc, "").is_ok());
+        assert!(identity(system.clone(), "").is_err());
+        let signed = management_requirement(AUM_MACOS_BUNDLE_ID, Some("TEAM"), system.clone());
+        assert_eq!(signed, system);
     }
 
     #[test]

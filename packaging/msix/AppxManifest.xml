@@ -29,10 +29,11 @@
   <Dependencies>
     <!-- Windows 10 1809 or later (same minimum as the Inno Setup build). -->
     <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.26100.0" />
-    <!-- Both EXEs import VCRUNTIME140.dll (Rust MSVC target, dynamic CRT), which
-         is not part of Windows. The Store installs this framework package
-         automatically; a sideload test needs it installed first. The UCRT
-         (api-ms-win-crt-*) is part of Windows 10 and needs nothing. -->
+    <!-- Since 0.5.1 both EXEs link the C runtime statically (.cargo/config.toml,
+         +crt-static) and no longer import VCRUNTIME140.dll. This framework
+         dependency is therefore not required by the binaries; it is kept
+         unchanged for now and may be removed in a later release. The Store
+         installs it automatically; a sideload test needs it installed first. -->
     <PackageDependency
       Name="Microsoft.VCLibs.140.00.UWPDesktop"
       MinVersion="14.0.33728.0"

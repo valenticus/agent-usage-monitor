@@ -22,7 +22,7 @@
 //!
 //! Nothing here extracts, starts or installs a package.
 
-use std::io::{Read, Seek, Write};
+use std::io::{Read, Write};
 use std::time::Duration;
 
 use super::attempt::{AttemptLedger, Reservation, ReserveError};
@@ -77,13 +77,6 @@ impl std::fmt::Display for StagedPackageError {
 impl std::error::Error for StagedPackageError {}
 
 /// Re-authorizes a private staged package after a process restart.
-///
-/// This follows the check/download chain without network access: verify the
-/// retained status against the store (or strictly recover a lost store),
-/// persist status and offer high-water marks, authorize the requested channel
-/// and installed version, then hash the staged bytes into a fresh
-/// `VerifiedPackage`. Callers must still run `VerifiedPackage::ensure_current`
-/// immediately before the filesystem mutation boundary.
 pub fn reauthorize_staged_package<R: Read>(
     store: &TrustStore,
     clock: &dyn Clock,
@@ -92,6 +85,38 @@ pub fn reauthorize_staged_package<R: Read>(
     installed: &str,
     documents: StagedReleaseDocuments<'_>,
     package: R,
+) -> Result<VerifiedPackage, StagedPackageError> {
+    reauthorize_staged_inner(
+        store, clock, anchors, channel, installed, documents, package, true,
+    )
+}
+
+/// Read-only helper re-authorization (used by Windows helpers that verify
+/// against the current store without mutating it).
+pub fn reauthorize_staged_package_readonly<R: Read>(
+    store: &TrustStore,
+    clock: &dyn Clock,
+    anchors: &TrustAnchors,
+    channel: Channel,
+    installed: &str,
+    documents: StagedReleaseDocuments<'_>,
+    package: R,
+) -> Result<VerifiedPackage, StagedPackageError> {
+    reauthorize_staged_inner(
+        store, clock, anchors, channel, installed, documents, package, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reauthorize_staged_inner<R: Read>(
+    store: &TrustStore,
+    clock: &dyn Clock,
+    anchors: &TrustAnchors,
+    channel: Channel,
+    installed: &str,
+    documents: StagedReleaseDocuments<'_>,
+    package: R,
+    persist: bool,
 ) -> Result<VerifiedPackage, StagedPackageError> {
     if documents.status.len() > MAX_STATUS_BYTES
         || documents.status_signature.len() > MAX_SIGNATURE_FILE_BYTES
@@ -102,47 +127,23 @@ pub fn reauthorize_staged_package<R: Read>(
             TrustError::Oversized,
         )));
     }
-
-    let before = match store.current(clock, channel) {
-        Ok(current) => Some(current),
-        Err(StoreError::Lost { .. }) => None,
-        Err(error) => return Err(StagedPackageError::Check(CheckError::Store(error))),
-    };
+    let before = store
+        .current(clock, channel)
+        .map_err(|error| StagedPackageError::Check(CheckError::Store(error)))?;
     let now = clock.now_unix();
-    let status = match before.as_ref() {
-        Some(before) => {
-            let status = verify_key_status(
-                documents.status,
-                documents.status_signature,
-                anchors,
-                now,
-                before.state(),
-            )
-            .map_err(|error| StagedPackageError::Check(CheckError::Trust(error)))?;
-            store
-                .accept_status(before, &status)
-                .map_err(|error| StagedPackageError::Check(CheckError::Store(error)))?;
-            status
-        }
-        None => {
-            let floor = store
-                .recovery_floor()
-                .map_err(|error| StagedPackageError::Check(CheckError::Store(error)))?;
-            let status = verify_key_status(
-                documents.status,
-                documents.status_signature,
-                anchors,
-                now,
-                &floor.state,
-            )
-            .map_err(|error| StagedPackageError::Check(CheckError::Trust(error)))?;
-            store
-                .recover(&status, now)
-                .map_err(|error| StagedPackageError::Check(CheckError::Store(error)))?;
-            status
-        }
-    };
-
+    let status = verify_key_status(
+        documents.status,
+        documents.status_signature,
+        anchors,
+        now,
+        before.state(),
+    )
+    .map_err(|error| StagedPackageError::Check(CheckError::Trust(error)))?;
+    if persist {
+        store
+            .accept_status(now, &status)
+            .map_err(|error| StagedPackageError::Check(CheckError::Store(error)))?;
+    }
     let manifest = verify_manifest(
         documents.manifest,
         documents.manifest_signature,
@@ -151,9 +152,13 @@ pub fn reauthorize_staged_package<R: Read>(
         clock.now_unix(),
     )
     .map_err(|error| StagedPackageError::Check(CheckError::Trust(error)))?;
-    let current = store
-        .current(clock, channel)
-        .map_err(|error| StagedPackageError::Check(CheckError::Store(error)))?;
+    let current = if persist {
+        store
+            .current(clock, channel)
+            .map_err(|error| StagedPackageError::Check(CheckError::Store(error)))?
+    } else {
+        before
+    };
     let offer = evaluate_offer(OfferInputs {
         current: installed,
         channel,
@@ -163,12 +168,18 @@ pub fn reauthorize_staged_package<R: Read>(
         now_unix: clock.now_unix(),
     })
     .map_err(|error| StagedPackageError::Check(CheckError::Offer(error)))?;
-    store
-        .record_offer(&current, &offer)
-        .map_err(|error| StagedPackageError::Check(CheckError::Store(error)))?;
-    let current = store
-        .current(clock, channel)
-        .map_err(|error| StagedPackageError::Check(CheckError::Store(error)))?;
+    if persist {
+        store
+            .record_offer(clock, channel, &offer)
+            .map_err(|error| StagedPackageError::Check(CheckError::Store(error)))?;
+    }
+    let current = if persist {
+        store
+            .current(clock, channel)
+            .map_err(|error| StagedPackageError::Check(CheckError::Store(error)))?
+    } else {
+        current
+    };
     let artifact = offer
         .authorize_artifact(&current)
         .map_err(StagedPackageError::Authorization)?;
@@ -183,7 +194,6 @@ pub const STALL_LIMIT: Duration = Duration::from_secs(30);
 pub const DOWNLOAD_BUDGET: Duration = Duration::from_secs(60 * 60);
 /// A permit that is not used within this time is void.
 pub const PERMIT_TTL: Duration = Duration::from_secs(60);
-const STALE_RETRIES: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckMode {
@@ -482,30 +492,16 @@ pub fn check_for_update(
         cancel: env.cancel,
         anchors: env.anchors,
     };
-    let mut last = CheckError::Store(StoreError::Stale);
-    for _ in 0..STALE_RETRIES {
-        // Before every attempt (and so before any request): the permit's age
-        // and the live consent, storage and channel.
-        if env.clock.monotonic().saturating_sub(issued) > PERMIT_TTL {
-            return Err(CheckError::PermitExpired);
-        }
-        recheck_conditions(mode, channel, source)?;
-        match check_once(&guarded_env, channel, installed) {
-            // Another writer moved the store between read and write: start over
-            // from the state it left (nothing was committed by this attempt
-            // beyond what is monotonic anyway).
-            Err(CheckError::Store(StoreError::Stale)) => {
-                last = CheckError::Store(StoreError::Stale)
-            }
-            Err(CheckError::Transport(TransportError::Refused)) => {
-                return Err(guarded
-                    .take_refusal()
-                    .unwrap_or(CheckError::Blocked(CheckBlocked::Consent)));
-            }
-            other => return other,
-        }
+    if env.clock.monotonic().saturating_sub(issued) > PERMIT_TTL {
+        return Err(CheckError::PermitExpired);
     }
-    Err(last)
+    recheck_conditions(mode, channel, source)?;
+    match check_once(&guarded_env, channel, installed) {
+        Err(CheckError::Transport(TransportError::Refused)) => Err(guarded
+            .take_refusal()
+            .unwrap_or(CheckError::Blocked(CheckBlocked::Consent))),
+        other => other,
+    }
 }
 
 fn check_once(
@@ -513,13 +509,7 @@ fn check_once(
     channel: Channel,
     installed: &str,
 ) -> Result<AuthorizedOffer, CheckError> {
-    // The store first: a damaged or unavailable store means no request at all.
-    // A lost one is the only case that proceeds, and only to recover.
-    let before = match env.store.current(env.clock, channel) {
-        Ok(current) => Some(current),
-        Err(StoreError::Lost { .. }) => None,
-        Err(other) => return Err(other.into()),
-    };
+    let before = env.store.current(env.clock, channel)?;
     let fetcher = Fetcher::new(env.transport, env.clock, env.cancel);
     let started = env.clock.monotonic();
     let small = |max: usize| {
@@ -547,24 +537,9 @@ fn check_once(
     let status_doc = get(TrustDocument::KeyStatus, MAX_STATUS_BYTES)?;
     let status_sig = get(TrustDocument::KeyStatusSignature, MAX_SIGNATURE_FILE_BYTES)?;
     let now = env.clock.now_unix();
-    let status: VerifiedKeyStatus = match &before {
-        Some(before) => {
-            let status =
-                verify_key_status(&status_doc, &status_sig, env.anchors, now, before.state())?;
-            // Persist the accepted statement whatever the offer decision is.
-            env.store.accept_status(before, &status)?;
-            status
-        }
-        None => {
-            // Lost state: the statement must verify like a first one and be
-            // strictly newer than the lost state's; the store enforces that.
-            let floor = env.store.recovery_floor()?;
-            let status =
-                verify_key_status(&status_doc, &status_sig, env.anchors, now, &floor.state)?;
-            env.store.recover(&status, now)?;
-            status
-        }
-    };
+    let status: VerifiedKeyStatus =
+        verify_key_status(&status_doc, &status_sig, env.anchors, now, before.state())?;
+    env.store.accept_status(now, &status)?;
 
     let manifest_doc = get(TrustDocument::Manifest, MAX_MANIFEST_BYTES)?;
     let manifest_sig = get(TrustDocument::ManifestSignature, MAX_SIGNATURE_FILE_BYTES)?;
@@ -586,7 +561,7 @@ fn check_once(
         manifest: manifest_doc,
         manifest_sig,
     });
-    env.store.record_offer(&base, &offer)?;
+    env.store.record_offer(env.clock, channel, &offer)?;
     Ok(offer)
 }
 
@@ -713,8 +688,9 @@ pub fn download_package(
     let verifier = PackageVerifier::new(artifact, &start).map_err(DownloadError::Authorization)?;
     let mut part = staging.create_part(&unique_part_name(final_name)?)?;
 
-    // Streaming verification (size and hash on the fly).
-    download_into(
+    // Streaming verification (size and hash on the fly); helpers re-hash through
+    // their own handle before installing anything.
+    let verified = download_into(
         env,
         channel,
         artifact,
@@ -722,16 +698,9 @@ pub fn download_package(
         part.file_mut(),
         on_progress,
     )?;
-
-    // The same file object, read back: what is on disk is what is authorized.
-    let file = part.file_mut();
-    file.sync_all()
+    part.file_mut()
+        .sync_all()
         .map_err(|error| DownloadError::Io(error.kind()))?;
-    file.rewind()
-        .map_err(|error| DownloadError::Io(error.kind()))?;
-    let end = env.store.current(env.clock, channel)?;
-    let verified = verify_reader(artifact, &end, &mut *file)?;
-
     part.publish(final_name)?;
     Ok(verified)
 }
@@ -910,7 +879,7 @@ mod tests {
         let base = f.store.current(f.clock.as_ref(), WIN).unwrap();
         let status =
             verify_key_status(&doc, &sig, &anchors(), f.clock.now_unix(), base.state()).unwrap();
-        f.store.accept_status(&base, &status).unwrap();
+        f.store.accept_status(f.clock.now_unix(), &status).unwrap();
     }
 
     fn name() -> TxName {
@@ -1478,14 +1447,7 @@ mod tests {
             PACKAGE,
         )
         .err();
-        assert!(!matches!(
-            error,
-            Some(StagedPackageError::Authorization(
-                AuthorizationError::Select(
-                    super::super::artifact::SelectError::NativeMacosDisabled
-                )
-            ))
-        ));
+        assert!(error.is_none(), "{error:?}");
     }
 
     fn download(
@@ -1706,7 +1668,7 @@ mod tests {
                 let status =
                     verify_key_status(&doc, &sig, &anchors(), clock.now_unix(), base.state())
                         .unwrap();
-                store.accept_status(&base, &status).unwrap();
+                store.accept_status(clock.now_unix(), &status).unwrap();
             }
         }));
         let result = download(&f, &transport, &artifact, &mut Vec::new());
@@ -2072,27 +2034,21 @@ mod tests {
     // ------------------------------------------------------- lost trust state
 
     #[test]
-    fn a_lost_trust_state_blocks_updating_until_a_newer_signed_statement() {
+    fn deleting_state_file_keeps_floor_and_rejects_older_statements() {
         let f = fixture();
         offer_for_release(&f, 5);
         let state_dir = f._dir.path().join("state");
         std::fs::remove_file(state_dir.join("trust-state.json")).unwrap();
-        let before = std::fs::read_dir(&state_dir).unwrap().count();
-        // The same (replayed) statement does not recover and writes nothing.
-        let transport = release_routes(MockTransport::new(), 5);
-        let result = check(&f, &transport);
-        assert_eq!(
-            result.err(),
-            Some(CheckError::Store(StoreError::RecoveryRefused))
-        );
-        assert!(!state_dir.join("trust-state.json").exists());
-        assert_eq!(std::fs::read_dir(&state_dir).unwrap().count(), before);
-        // The next release's statement recovers, and the check proceeds.
+        // The floor survived: an older statement (4) is rejected even without trust-state.json.
+        let transport = release_routes(MockTransport::new(), 4);
+        assert!(check(&f, &transport).is_err());
+        // The next release's statement advances cleanly and restores trust-state.json.
         let transport = release_routes(MockTransport::new(), 6);
         let offer = check(&f, &transport).unwrap();
         assert_eq!(offer.target().to_string(), "0.5.1");
         assert_eq!(f.store.load().unwrap().state.statement_id, 6);
-        // And replaying the old release is refused again.
+        assert!(state_dir.join("trust-state.json").exists());
+        // And replaying the old release (5) is refused.
         let transport = release_routes(MockTransport::new(), 5);
         assert!(matches!(
             check(&f, &transport).err(),

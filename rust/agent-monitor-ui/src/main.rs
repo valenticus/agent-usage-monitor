@@ -51,11 +51,6 @@ mod update_checker;
 #[cfg(windows)]
 mod update_helper;
 
-// Compile the same transaction Engine on non-Windows targets so the shared
-// policy cannot silently acquire a Windows-only dependency.
-#[cfg(any(target_os = "macos", test))]
-#[path = "update_helper/macos_recovery.rs"]
-mod macos_recovery;
 #[cfg(target_os = "macos")]
 #[path = "update_helper/macos_handoff.rs"]
 pub mod macos_update_handoff;
@@ -63,7 +58,7 @@ pub mod macos_update_handoff;
 #[path = "update_helper/macos_runtime.rs"]
 pub mod macos_update_runtime;
 #[cfg(not(windows))]
-#[path = "update_helper/engine.rs"]
+#[path = "update_helper/tx.rs"]
 pub mod shared_update_engine;
 mod update_service;
 mod update_ui;
@@ -87,7 +82,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use agent_usage_monitor_core::run_claude_status_pipe as run_claude_status_bridge;
 #[cfg(target_os = "macos")]
 use agent_usage_monitor_core::run_claude_status_socket as run_claude_status_bridge;
-use agent_usage_monitor_core::update::{Channel, UpdateConsent};
+use agent_usage_monitor_core::update::Channel;
+#[cfg(any(debug_assertions, test))]
+use agent_usage_monitor_core::update::UpdateConsent;
 use agent_usage_monitor_core::{
     AlertEngine, AlertEvent, AlertSettings, AlertStateStore, AlertWindow, ClaudeStatusLineSnapshot,
     ProviderError, ProviderState, ProviderStatus, RateLimitProvider,
@@ -3630,9 +3627,11 @@ fn configure_macos_qa_stderr() {
     if !metadata.is_file()
         || metadata.uid() != unsafe { libc::geteuid() }
         || metadata.mode() & 0o077 != 0
-        || unsafe { libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&file), libc::STDERR_FILENO) } == -1
     {
         return;
+    }
+    unsafe {
+        libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&file), libc::STDERR_FILENO);
     }
 }
 

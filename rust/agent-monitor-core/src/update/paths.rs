@@ -35,11 +35,87 @@
 //!    Windows), or document an equally strong mechanism. No adapter exists yet.
 
 use std::fs::Metadata;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::channel::Channel;
+
+/// Lowercase hex SHA-256 of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    super::trust::hex_encode(&Sha256::digest(bytes))
+}
+
+/// Reads a regular, non-symlink/non-reparse file up to `max_bytes`.
+pub fn read_bounded_nofollow(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?
+    };
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0x0020_0000) // FILE_FLAG_OPEN_REPARSE_POINT
+            .open(path)?;
+        if f.metadata()?.file_attributes() & 0x400 != 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+        }
+        f
+    };
+    #[cfg(not(any(unix, windows)))]
+    let file = std::fs::OpenOptions::new().read(true).open(path)?;
+
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
+    }
+    Ok(bytes)
+}
+
+/// Atomically writes `bytes` to `target` via a sibling temp file (`create_new`,
+/// `sync_all`, rename). Uses mode `0600` on Unix and refuses symlinks.
+pub fn write_atomic_nofollow(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let temp = target.with_extension(format!(
+        "{}.tmp",
+        target
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("file")
+    ));
+    let _ = std::fs::remove_file(&temp);
+    let result = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        }
+        let mut file = opts.open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, target)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
 
 pub const MAX_NAME_BYTES: usize = 128;
 pub const MAX_VERSION_BYTES: usize = 32;

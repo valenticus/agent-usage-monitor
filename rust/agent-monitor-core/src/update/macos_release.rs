@@ -4,8 +4,7 @@
 //! application's compiled production anchors. The injectable verifier exists
 //! only in unit-test builds so test keys cannot become a runtime override.
 
-use std::fs::{File, OpenOptions};
-use std::io::Read;
+use super::paths::{is_link_or_reparse, read_bounded_nofollow};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -215,38 +214,35 @@ pub fn expected_macos_dmg_name(version: &str, arch: Arch) -> String {
     format!("Agent-Usage-Monitor-{version}-macOS-{flavor}.dmg")
 }
 
-fn open_regular_file(path: &Path) -> Result<File, MacReleaseError> {
-    #[cfg(target_os = "macos")]
-    let result = {
-        use std::os::unix::fs::OpenOptionsExt;
-        OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
-    };
-    #[cfg(not(target_os = "macos"))]
-    let result = OpenOptions::new().read(true).open(path);
+fn read_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, MacReleaseError> {
+    read_bounded_nofollow(path, max_bytes).map_err(|error| io_error(path, error.kind()))
+}
 
-    let file = result.map_err(|error| io_error(path, error.kind()))?;
-    let metadata = file
+/// Opens without following a link and checks the object actually opened, so the
+/// check cannot be raced by swapping the name.
+fn open_regular_file(path: &Path) -> Result<std::fs::File, MacReleaseError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = options
+        .open(path)
+        .map_err(|error| io_error(path, error.kind()))?;
+    let meta = file
         .metadata()
         .map_err(|error| io_error(path, error.kind()))?;
-    if !metadata.file_type().is_file() {
+    if is_link_or_reparse(&meta) || !meta.is_file() {
         return Err(io_error(path, std::io::ErrorKind::InvalidInput));
     }
     Ok(file)
-}
-
-fn read_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, MacReleaseError> {
-    let file = open_regular_file(path)?;
-    let mut bytes = Vec::new();
-    file.take(max_bytes as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| io_error(path, error.kind()))?;
-    if bytes.len() > max_bytes {
-        return Err(io_error(path, std::io::ErrorKind::InvalidData));
-    }
-    Ok(bytes)
 }
 
 fn io_error(path: &Path, kind: std::io::ErrorKind) -> MacReleaseError {
@@ -269,6 +265,26 @@ mod tests {
     const ARM64_NAME: &str = "Agent-Usage-Monitor-0.5.1-macOS-Apple-Silicon.dmg";
     const INTEL_BYTES: &[u8] = b"signed Intel DMG fixture";
     const ARM64_BYTES: &[u8] = b"signed ARM64 DMG fixture";
+
+    #[test]
+    fn only_a_real_regular_file_is_opened() {
+        let dir = std::env::temp_dir().join(format!("aum-open-regular-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("asset.dmg");
+        std::fs::write(&file, INTEL_BYTES).unwrap();
+
+        assert!(open_regular_file(&file).is_ok());
+        assert!(open_regular_file(&dir).is_err());
+        // Creating a symlink needs a privilege on Windows; macOS CI covers it.
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.dmg");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert!(open_regular_file(&link).is_err());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn signed_inputs(mut manifest: Value) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
         let artifacts = manifest["artifacts"].as_array_mut().unwrap();

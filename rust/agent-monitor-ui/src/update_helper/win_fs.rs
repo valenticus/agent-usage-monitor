@@ -1,0 +1,303 @@
+//! Minimal Win32 no-reparse filesystem helpers for Windows Installer & Portable.
+//! Replaces custom `ntdll` byte-packing (`fsx.rs`) and duplicate `lock.rs`.
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
+use std::path::Path;
+
+use agent_usage_monitor_core::update::{is_link_or_reparse, sha256_hex};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_RENAME_INFO, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FileRenameInfo, GetFileInformationByHandle, MOVEFILE_WRITE_THROUGH,
+    MoveFileExW, SetFileInformationByHandle,
+};
+
+/// Volume + file index identifying a specific NTFS/ReFS object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileIdentity {
+    pub volume_serial: u32,
+    pub file_index: u64,
+}
+
+pub fn wide(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain(Some(0)).collect()
+}
+
+/// Checks `path` and every ancestor down to the drive root for symlinks/junctions.
+pub fn reject_reparse_chain(path: &Path, allow_missing_leaf: bool) -> io::Result<()> {
+    if !path.is_absolute() {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    let mut chain: Vec<_> = path.ancestors().collect();
+    chain.reverse();
+    for p in chain {
+        if p.parent().is_none() && p.file_name().is_none() && !p.has_root() {
+            continue;
+        }
+        match std::fs::symlink_metadata(p) {
+            Ok(meta) => {
+                if is_link_or_reparse(&meta) {
+                    return Err(io::Error::from(io::ErrorKind::InvalidInput));
+                }
+            }
+            Err(e) if allow_missing_leaf && p == path && e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Opens a regular file read-only with `FILE_SHARE_READ` only (no write/rename/delete).
+pub fn open_held_readonly(path: &Path) -> io::Result<File> {
+    reject_reparse_chain(path, false)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    Ok(file)
+}
+
+pub fn file_identity_of(file: &File) -> io::Result<FileIdentity> {
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(FileIdentity {
+        volume_serial: info.dwVolumeSerialNumber,
+        file_index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    })
+}
+
+/// Holds a directory open without delete sharing, then checks the chain: neither
+/// it nor an ancestor can be renamed away or swapped for a junction while the
+/// handle lives.
+pub fn pin_dir(path: &Path) -> io::Result<File> {
+    let dir = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = dir.metadata()?;
+    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    reject_reparse_chain(path, false)?;
+    Ok(dir)
+}
+
+pub fn dir_identity(path: &Path) -> io::Result<FileIdentity> {
+    file_identity_of(&pin_dir(path)?)
+}
+
+/// Opens a file so that nothing else can write, rename or delete it. Verify it
+/// through this handle, then move that same object with [`rename_held`].
+pub fn open_for_move(path: &Path) -> io::Result<File> {
+    reject_reparse_chain(path, false)?;
+    let file = OpenOptions::new()
+        .access_mode(FILE_GENERIC_READ | DELETE)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    Ok(file)
+}
+
+/// Renames the object behind `file` to `dst`, never replacing an existing name.
+pub fn rename_held(file: &File, dst: &Path) -> io::Result<()> {
+    reject_reparse_chain(dst, true)?;
+    let name: Vec<u16> = dst.as_os_str().encode_wide().collect();
+    let name_offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let bytes = name_offset + name.len() * 2 + 2;
+    // 8-byte aligned and zeroed, so ReplaceIfExists stays false.
+    let mut buffer = vec![0u64; bytes.div_ceil(8)];
+    let base = buffer.as_mut_ptr().cast::<u8>();
+    let ok = unsafe {
+        base.add(std::mem::offset_of!(FILE_RENAME_INFO, FileNameLength))
+            .cast::<u32>()
+            .write_unaligned((name.len() * 2) as u32);
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr().cast::<u8>(),
+            base.add(name_offset),
+            name.len() * 2,
+        );
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileRenameInfo,
+            base.cast(),
+            bytes as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub fn hash_reader(reader: &mut impl Read) -> io::Result<(u64, String)> {
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n as u64;
+                hasher.update(&buf[..n]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((total, hex_of(&hasher.finalize())))
+}
+
+pub fn hash_file(path: &Path) -> io::Result<(u64, String)> {
+    let mut f = open_held_readonly(path)?;
+    let out = hash_reader(&mut f)?;
+    let _ = f.seek(SeekFrom::Start(0));
+    Ok(out)
+}
+
+pub fn hex_of(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Renames `src` to `dst` without replacing an existing file.
+/// Unlike `ReplaceFileW`, this succeeds even when `src` is a running executable.
+pub fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
+    reject_reparse_chain(src, false)?;
+    reject_reparse_chain(dst, true)?;
+    if std::fs::symlink_metadata(dst).is_ok() {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+    }
+    let src_w = wide(src);
+    let dst_w = wide(dst);
+    // Flags = MOVEFILE_WRITE_THROUGH (NO MOVEFILE_REPLACE_EXISTING!).
+    if unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Deletes a directory tree without following symlinks/junctions, depth-capped.
+pub fn remove_tree_nofollow(path: &Path, max_depth: usize) -> io::Result<()> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if is_link_or_reparse(&meta) {
+        // Remove the link itself, never traverse into its target.
+        return std::fs::remove_dir(path).or_else(|_| std::fs::remove_file(path));
+    }
+    if meta.is_file() {
+        return std::fs::remove_file(path);
+    }
+    if max_depth == 0 {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    {
+        // The listed directory cannot be swapped for a junction while deleting.
+        let _pin = pin_dir(path)?;
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            remove_tree_nofollow(&entry.path(), max_depth - 1)?;
+        }
+    }
+    std::fs::remove_dir(path)
+}
+
+pub fn sha256_bytes(bytes: &[u8]) -> String {
+    sha256_hex(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_reparse_chain_blocks_junctions_and_plain_name_blocks_traversal() {
+        use agent_usage_monitor_core::update::TxName;
+        assert!(TxName::new("file.exe").is_ok());
+        assert!(TxName::new("../evil").is_err());
+        assert!(TxName::new("a:stream").is_err());
+        assert!(TxName::new("CON.txt").is_err());
+
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("keep.txt"), b"ok").unwrap();
+        let junction = temp.path().join("j");
+        let ok = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&target)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        assert!(ok);
+        assert!(reject_reparse_chain(&junction, false).is_err());
+        assert!(reject_reparse_chain(&junction.join("keep.txt"), false).is_err());
+        // remove_tree_nofollow deletes only the link, leaving target intact.
+        remove_tree_nofollow(&junction, 4).unwrap();
+        assert_eq!(std::fs::read(target.join("keep.txt")).unwrap(), b"ok");
+    }
+
+    #[test]
+    fn a_pinned_directory_and_its_ancestors_cannot_be_swapped() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("parent");
+        let leaf = parent.join("leaf");
+        std::fs::create_dir_all(&leaf).unwrap();
+        let pin = pin_dir(&leaf).unwrap();
+        assert!(std::fs::rename(&leaf, parent.join("moved")).is_err());
+        assert!(std::fs::rename(&parent, temp.path().join("moved")).is_err());
+        drop(pin);
+        std::fs::rename(&parent, temp.path().join("moved")).unwrap();
+    }
+
+    #[test]
+    fn a_held_file_cannot_be_replaced_and_moves_without_overwriting() {
+        let temp = tempfile::tempdir().unwrap();
+        let (src, dst) = (temp.path().join("src"), temp.path().join("dst"));
+        std::fs::write(&src, b"verified").unwrap();
+        std::fs::write(&dst, b"existing").unwrap();
+        let held = open_for_move(&src).unwrap();
+        assert!(std::fs::write(&src, b"tampered").is_err());
+        assert!(std::fs::remove_file(&src).is_err());
+        assert!(rename_held(&held, &dst).is_err());
+        std::fs::remove_file(&dst).unwrap();
+        rename_held(&held, &dst).unwrap();
+        drop(held);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"verified");
+        assert!(!src.exists());
+    }
+
+    #[test]
+    fn rename_no_replace_refuses_existing_destination() {
+        let temp = tempfile::tempdir().unwrap();
+        let a = temp.path().join("a.bin");
+        let b = temp.path().join("b.bin");
+        std::fs::write(&a, b"one").unwrap();
+        std::fs::write(&b, b"two").unwrap();
+        assert_eq!(
+            rename_no_replace(&a, &b).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&a).unwrap(), b"one");
+        assert_eq!(std::fs::read(&b).unwrap(), b"two");
+    }
+}

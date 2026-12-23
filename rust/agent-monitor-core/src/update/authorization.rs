@@ -162,35 +162,19 @@ impl Current {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("update authorization refused: {self:?}")]
 pub enum AuthorizationError {
-    /// The channel does not install packages, or the manifest lacks its artifact.
     Select(super::artifact::SelectError),
-    /// The trust state is malformed.
     InvalidState,
-    /// The distribution channel is not the one the offer was made for.
     ChannelChanged,
-    /// The key-status statement the offer was based on expired.
     StatementExpired,
-    /// The clock is earlier than a time already seen.
     ClockRolledBack,
-    /// A different (newer) key-status statement was accepted since.
     StatementSuperseded,
-    /// The key that signed the manifest was revoked.
     KeyRevoked,
-    /// The target version was revoked.
     VersionRevoked,
-    /// A newer manifest or version was accepted since.
     OfferSuperseded,
 }
-
-impl std::fmt::Display for AuthorizationError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "update authorization refused: {self:?}")
-    }
-}
-
-impl std::error::Error for AuthorizationError {}
 
 /// Everything an authorization is bound to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -403,31 +387,6 @@ impl AuthorizedArtifact {
         self.binding.ensure_current(current)
     }
 
-    /// For `PackageVerifier`: the binding travels with the verifier.
-    pub(super) fn binding_snapshot(&self) -> PackageBinding {
-        PackageBinding {
-            binding: self.binding.clone(),
-            artifact: self.artifact.clone(),
-        }
-    }
-}
-
-/// Internal carrier from [`AuthorizedArtifact`] to `PackageVerifier`.
-pub(super) struct PackageBinding {
-    binding: Binding,
-    artifact: Artifact,
-}
-
-impl PackageBinding {
-    pub(super) fn artifact(&self) -> &Artifact {
-        &self.artifact
-    }
-
-    pub(super) fn ensure_current(&self, current: &Current) -> Result<(), AuthorizationError> {
-        self.binding.ensure_current(current)
-    }
-
-    /// Only a verifier that checked size and hash may call this.
     pub(super) fn into_verified(self) -> VerifiedPackage {
         VerifiedPackage {
             binding: self.binding,
@@ -436,11 +395,6 @@ impl PackageBinding {
     }
 }
 
-/// A package whose bytes matched the authorized artifact exactly (size and
-/// SHA-256). Obtainable only from `PackageVerifier::finish` / `verify_reader`.
-///
-/// It is still not permission to install: call [`VerifiedPackage::ensure_current`]
-/// immediately before touching any file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedPackage {
     binding: Binding,

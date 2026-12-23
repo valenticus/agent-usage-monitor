@@ -124,9 +124,11 @@ try {
     [IO.File]::WriteAllText((Join-Path $stage 'AppxManifest.xml'), $manifest, (New-Object Text.UTF8Encoding $false))
 
     # --- VC++ runtime ------------------------------------------------------
-    # The MSVC target links the CRT dynamically. VCRUNTIME140/MSVCP140 are not
-    # part of Windows, so a package whose EXEs import them must declare the
-    # VCLibs framework (the Store installs it). Import names are plain ASCII.
+    # Since 0.5.1 the MSVC target links the CRT statically (+crt-static), so the
+    # EXEs normally import no VCRUNTIME140/MSVCP140. This guard stays as a
+    # safety net: VCRUNTIME140/MSVCP140 are not part of Windows, so a package
+    # whose EXEs import them (for example if the static CRT setting were lost)
+    # must declare the VCLibs framework. Import names are plain ASCII.
     if (-not $ValidateManifestOnly) {
         foreach ($name in $exeNames) {
             $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Join-Path $stage $name)))

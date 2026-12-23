@@ -17,7 +17,7 @@ Confirmed in Partner Center → Product identity. Do not change these values.
 | Version | `x.y.z.0`, taken from `rust/agent-monitor-ui/Cargo.toml` (0.2.0 → `0.2.0.0`) |
 | Architecture / minimum OS | x64, Windows 10 1809 (`10.0.17763.0`) |
 | Capabilities | `runFullTrust` only |
-| Framework dependency | `Microsoft.VCLibs.140.00.UWPDesktop` ≥ `14.0.33728.0` |
+| Framework dependency | `Microsoft.VCLibs.140.00.UWPDesktop` ≥ `14.0.33728.0` (kept in 0.5.1 although the EXEs now link the CRT statically) |
 
 Windows derives the PFN suffix from the Publisher (Crockford base32 of the first 8 bytes of SHA-256 over the UTF-16LE Publisher string). `build-msix.ps1` derives it on every build and **fails** if it differs from the confirmed `ValentynFetisov.AgentUsageMonitor_sfbqfhxtgjc58`, so an accidental edit of the Identity Name or Publisher is caught locally and in CI.
 
@@ -171,7 +171,7 @@ The script stages the two EXEs, `LICENSE`, the manifest (`packaging/msix/AppxMan
 
 - It refuses a non-empty output folder.
 - It fails if debug files, provider artwork or settings-like files are staged.
-- It fails if an EXE imports `VCRUNTIME140`/`MSVCP140` while the manifest lacks the VCLibs framework dependency. The Rust MSVC target links the CRT dynamically, and `VCRUNTIME140.dll` is not part of Windows. The UCRT (`api-ms-win-crt-*`) is.
+- It fails if an EXE imports `VCRUNTIME140`/`MSVCP140` while the manifest lacks the VCLibs framework dependency. Since 0.5.1 the Rust MSVC target links the CRT statically (`.cargo/config.toml`, `+crt-static`), so the EXEs normally import neither; the guard remains a safety net because `VCRUNTIME140.dll` is not part of Windows. The VCLibs dependency itself is kept unchanged for now.
 - It fails if the derived package family name differs from the Partner Center identity, or if the Identity Name, Publisher, `Properties/DisplayName` (`AgentUsageMonitor`), `PublisherDisplayName` (`Valentyn Fetisov`) or the tile `VisualElements` DisplayName differ (exact, case-sensitive). The Store ID `9N20DHG8SSS1` is not a manifest field.
 
 The `.msix` is **unsigned**: Partner Center signs Store submissions. Do not submit a self-signed package.

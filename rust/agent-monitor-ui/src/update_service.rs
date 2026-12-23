@@ -20,7 +20,6 @@
 //! Everything here is blocking and runs on a worker thread; the UI layer maps
 //! [`Event`]s back to the event loop.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -547,27 +546,15 @@ impl NotifiedStore {
         let Some(path) = &self.path else {
             return;
         };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
         let Ok(bytes) = serde_json::to_vec(&NotifiedFile {
             version: self.last.clone().unwrap_or_default(),
         }) else {
             return;
         };
-        let temp = path.with_extension("json.tmp");
-        let written = (|| -> std::io::Result<()> {
-            // The folder may not exist yet (it is normally created by the
-            // trust store first); without it the version would be announced
-            // again at every launch.
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let mut file = std::fs::File::create(&temp)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            std::fs::rename(&temp, path)
-        })();
-        if written.is_err() {
-            let _ = std::fs::remove_file(&temp);
-        }
+        let _ = agent_usage_monitor_core::update::write_atomic_nofollow(path, &bytes);
     }
 }
 

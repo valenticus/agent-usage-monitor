@@ -14,9 +14,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
-// Production classification; the macos-qa build selects its channel itself, but its tests
-// still exercise the production rules.
-#[cfg(any(not(feature = "macos-qa"), test))]
+#[cfg(any(not(feature = "macos-qa"), windows, test))]
 use agent_usage_monitor_core::update::classify;
 use agent_usage_monitor_core::update::{
     AUM_MACOS_BUNDLE_ID, Channel, ChannelEvidence, Fact, MacArch, MacFacts, PackageIdentity,

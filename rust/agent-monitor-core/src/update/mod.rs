@@ -60,15 +60,16 @@ pub use download::{
     CheckError, CheckMode, CheckPermit, ConditionSource, Conditions, DOWNLOAD_BUDGET,
     DownloadError, GuardedTransport, METADATA_BUDGET, Progress, STALL_LIMIT, StagedPackageError,
     StagedReleaseDocuments, UpdateEnv, check_for_update, download_package,
-    reauthorize_staged_package,
+    reauthorize_staged_package, reauthorize_staged_package_readonly,
 };
 pub use journal::{
     BackupRecord, FailureKind, Journal, JournalError, JournalPhase, MAX_JOURNAL_BYTES,
     can_begin_transaction,
 };
+pub use lockfile::{DEFAULT_LOCK_WAIT, FileLock, LockError};
 pub use macos_consent::{
     AUM_MACOS_BUNDLE_ID, MacIdentityError, MacInstallIdentity, MacUpdateManagementConsent,
-    generate_install_id,
+    generate_install_id, management_requirement,
 };
 pub use macos_release::{
     MacReleaseError, MacReleasePaths, MacReleaseSummary, VerifiedDmgSummary,
@@ -83,7 +84,8 @@ pub use package::{
 };
 pub use paths::{
     PathError, PathSnapshot, TransactionRoot, TxId, TxName, expected_backup_name,
-    expected_staged_name, is_link_or_reparse,
+    expected_staged_name, is_link_or_reparse, read_bounded_nofollow, sha256_hex,
+    write_atomic_nofollow,
 };
 pub use policy::{
     AUTOMATIC_CHECK_INTERVAL, CheckBlocked, MAX_ATTEMPTS, StorageHealth, automatic_check_delay,

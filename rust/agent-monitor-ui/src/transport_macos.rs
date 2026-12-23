@@ -43,81 +43,6 @@ const MAX_HEAD_LINES: usize = 128;
 const WATCHDOG_GRACE: Duration = Duration::from_millis(1500);
 const WATCHDOG_POLL: Duration = Duration::from_millis(20);
 
-/// Updater QA diagnostics (the `macos-qa` feature only; never in a distribution
-/// build). curl's stderr is captured in a private temporary file and, for a
-/// failed request, logged once to the app's stderr together with the document
-/// name, the stage and curl's exit code. Behaviour, retries and error mapping
-/// are unchanged.
-#[cfg(feature = "macos-qa")]
-mod qa_diag {
-    use std::process::Stdio;
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-
-    pub(super) struct Capture {
-        path: std::path::PathBuf,
-        document: String,
-    }
-
-    impl Capture {
-        /// The capture and the `Stdio` to give curl; `None` falls back to null.
-        pub(super) fn new(url: &str) -> (Option<Capture>, Stdio) {
-            let path = std::env::temp_dir().join(format!(
-                "aum-qa-curl-{}-{}.stderr",
-                std::process::id(),
-                COUNTER.fetch_add(1, Ordering::Relaxed)
-            ));
-            let file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path);
-            match file {
-                Ok(file) => {
-                    // Only the last path segment: no query, no host data.
-                    let document = url
-                        .split(['?', '#'])
-                        .next()
-                        .and_then(|u| u.rsplit('/').next())
-                        .unwrap_or("?")
-                        .chars()
-                        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-                        .take(80)
-                        .collect();
-                    (Some(Capture { path, document }), Stdio::from(file))
-                }
-                Err(_) => (None, Stdio::null()),
-            }
-        }
-
-        pub(super) fn report(&self, stage: &str, cause: &str, exit_code: Option<i32>) {
-            let raw = std::fs::read(&self.path).unwrap_or_default();
-            let text = String::from_utf8_lossy(&raw[..raw.len().min(1024)]);
-            let home = std::env::var("HOME").unwrap_or_default();
-            let mut clean: String = text
-                .chars()
-                .map(|c| if c.is_control() { ' ' } else { c })
-                .collect();
-            if !home.is_empty() {
-                clean = clean.replace(&home, "~");
-            }
-            let clean: String = clean.split_whitespace().collect::<Vec<_>>().join(" ");
-            eprintln!(
-                "MACOS_UPDATE_QA_CURL: document={} stage={stage} cause={cause} curl_exit={} stderr=\"{}\"",
-                self.document,
-                exit_code.map_or("none".to_string(), |code| code.to_string()),
-                clean.chars().take(400).collect::<String>()
-            );
-        }
-    }
-
-    impl Drop for Capture {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-}
-
 type Launcher = Box<dyn Fn(&[String]) -> Command + Send + Sync>;
 
 pub struct CurlTransport {
@@ -184,20 +109,12 @@ pub(crate) fn arguments(url: &UpdateUrl, timeouts: &Timeouts) -> Vec<String> {
         "--url".into(),
         url.as_str().to_string(),
     ];
-    // QA diagnostics only: let curl explain a failure on the captured stderr.
-    #[cfg(feature = "macos-qa")]
-    args.insert(2, "--show-error".into());
     #[cfg(feature = "macos-qa")]
     if url
         .as_str()
         .starts_with("https://aum-update-qa.local:8443/")
+        && let Some(ca_file) = option_env!("AUM_MACOS_QA_CA_FILE")
     {
-        // QA builds trust only the explicitly compiled private test CA and
-        // route only this exact host to loopback. Curl still verifies both
-        // the certificate chain and the DNS name; no TLS verification is
-        // disabled and production URLs never receive these options.
-        let ca_file = option_env!("AUM_MACOS_QA_CA_FILE")
-            .expect("macos-qa builds require AUM_MACOS_QA_CA_FILE at compile time");
         args.extend([
             "--cacert".into(),
             ca_file.into(),
@@ -390,8 +307,6 @@ struct Body {
     reader: BufReader<ChildStdout>,
     guard: Guard,
     finished: bool,
-    #[cfg(feature = "macos-qa")]
-    diag: Option<qa_diag::Capture>,
 }
 
 impl Body {
@@ -429,10 +344,6 @@ impl Read for Body {
                 return Err(error);
             }
             if !status.success() {
-                #[cfg(feature = "macos-qa")]
-                if let Some(diag) = &self.diag {
-                    diag.report("body", "curl exited unsuccessfully", status.code());
-                }
                 let kind = match map_exit_code(status.code()) {
                     TransportError::Timeout => std::io::ErrorKind::TimedOut,
                     _ => std::io::ErrorKind::UnexpectedEof,
@@ -449,22 +360,12 @@ impl Transport for CurlTransport {
         if timeouts.cancel.is_cancelled() {
             return Err(TransportError::Cancelled);
         }
-        #[cfg(feature = "macos-qa")]
-        let (diag, stderr) = qa_diag::Capture::new(url.as_str());
-        #[cfg(not(feature = "macos-qa"))]
-        let stderr = Stdio::null();
         let mut child = (self.launcher)(&arguments(url, timeouts))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(stderr)
+            .stderr(Stdio::null())
             .spawn()
-            .map_err(|_error| {
-                #[cfg(feature = "macos-qa")]
-                if let Some(diag) = &diag {
-                    diag.report("spawn", &_error.to_string(), None);
-                }
-                TransportError::Offline
-            })?;
+            .map_err(|_| TransportError::Offline)?;
         let Some(stdout) = child.stdout.take() else {
             let _ = child.kill();
             let _ = child.wait();
@@ -482,8 +383,6 @@ impl Transport for CurlTransport {
                     reader,
                     guard,
                     finished: false,
-                    #[cfg(feature = "macos-qa")]
-                    diag,
                 }),
             }),
             Err(error) => {
@@ -498,10 +397,6 @@ impl Transport for CurlTransport {
                     CAUSE_CANCELLED => return Err(TransportError::Cancelled),
                     CAUSE_TIMEOUT => return Err(TransportError::Timeout),
                     _ => {}
-                }
-                #[cfg(feature = "macos-qa")]
-                if let Some(diag) = &diag {
-                    diag.report("head", &format!("{error:?}"), status.and_then(|s| s.code()));
                 }
                 let from_exit = status
                     .and_then(|s| s.code())

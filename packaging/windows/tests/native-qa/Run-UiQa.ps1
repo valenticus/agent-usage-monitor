@@ -24,9 +24,9 @@ function Prepare([string]$theme, [string]$lang = 'english') {
     Feed-Reset
     if ($Portable) {
         $pd = Join-Path $Lab.Root 'portable-ui\AUM Portable'
-        Set-Mode 'portable' $pd; Remove-Portable $pd; Install-Portable '0.5.0' $pd
-    } elseif ((Run-Setup '0.5.0') -ne 0) { throw 'baseline install failed' }
-    Publish-Feed '0.5.1'
+        Set-Mode 'portable' $pd; Remove-Portable $pd; Install-Portable '0.6.0' $pd
+    } elseif ((Run-Setup '0.6.0') -ne 0) { throw 'baseline install failed' }
+    Publish-Feed '0.6.1'
 }
 function Open-Updates([int]$appPid) {
     $h = [Qa.Win]::FindWindowW('AgentUsageMonitor.TrayWindow', $null)
