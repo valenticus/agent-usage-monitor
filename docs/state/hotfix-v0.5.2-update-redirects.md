@@ -53,8 +53,8 @@
 ## Blockers
 - Keep PR #39 open until the production Windows update, restart, settings-preservation and updater-error checks pass, then complete the planned Intel Mac production update check. User-visible Windows testing is still blocked by the unavailable Computer Use native pipe.
 - The public Microsoft Store listing still shows v0.5.1 in its latest “What’s new” text; the public storefront API does not expose a package Version value. The v0.5.2 MSIX is ready for Partner Center upload.
-- The Homebrew tap still has v0.5.1; the source Cask for 0.5.2 is prepared locally. No WinGet manifest was found for this product ID, so no WinGet update was prepared.
-- No production keys were used. No published GitHub assets or tag were changed. No v0.6.0 files were touched.
+- Homebrew tap published with the 0.5.2 Cask (valenticus/homebrew-tap 40f4b08); both sha256 values match the Release assets. No WinGet manifest was found for this product ID, so no WinGet update was prepared.
+- No production keys were used. No published GitHub assets or tag were changed; only the Release notes text gained the one-time manual update note for v0.5.1 users (also in the four READMEs and docs/release-notes/v0.5.2.md). No v0.6.0 files were touched.
 
 ## Next actions
 1. Run the production Windows update smoke test on the installed AUM; confirm version after restart, settings preservation and no updater errors.

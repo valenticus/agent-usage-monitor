@@ -36,6 +36,8 @@ podpisu i SHA-256, automatycznym restartem, zachowaniem ustawień i cofnięciem
 zmian w razie błędu. Microsoft Store aktualizuje się przez Store, Homebrew przez
 `brew`. Z v0.4.1 i starszych trzeba raz zainstalować v0.5.2 ręcznie.
 
+**Użytkownicy v0.5.1:** zaktualizujcie raz ręcznie do v0.5.2 (GitHub Installer, Portable ZIP lub macOS DMG) — wbudowana aktualizacja w v0.5.1 nie może wykonać tego kroku. Ustawienia zostają zachowane. Wersje z Microsoft Store i Homebrew aktualizują się własnymi kanałami.
+
 ## Prywatność
 
 Automatyczne sprawdzanie wysyła żądania HTTPS do publicznych endpointów wydań
