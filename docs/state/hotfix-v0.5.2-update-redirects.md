@@ -2,7 +2,7 @@
 
 ## Goal and constraints
 - v0.5.2 is published; bring release documentation and package-manager metadata current.
-- Keep the published v0.5.2 tag and signed assets unchanged. Do not touch the v0.6.0 branch. PR #39 remains open until the agreed production Windows and Intel Mac updater smoke tests pass.
+- Keep the published v0.5.2 tag and signed assets unchanged. Do not touch the v0.6.0 branch. The owner accepted the unverified macOS automatic update and rollback as a documented release limitation and approved merging PR #39 once CI is green.
 - Do not include temporary sleep/resume diagnostics or make unsupported Claude parser/cooldown changes.
 
 ## Done
@@ -48,15 +48,16 @@
 - PASS: public v0.5.2 Release is Latest, tagged to a087716163703087a47e6210ca7ed0996f77012e; all nine published files were re-downloaded and matched local size/SHA-256.
 - PASS: v0.5.2 release notes, README links and package checksums are current in the release view. Local docs include four-language CHANGELOG, release notes and Store listing draft.
 - PASS: MSIX 0.5.2.0 from CI run 51100329050; Identity Name and Publisher match the previous Store manifest; package content and SHA-256 checked. No signing or Partner Center submission performed.
-- Not run: production update smoke test on the installed Windows AUM. The Windows Computer Use native pipe failed to connect twice, so the app and user settings were not touched. Production updater smoke test on Intel Mac remains pending.
+- PASS (owner-reported): Windows QA; physical Intel Mac QA with a manual 0.5.0 → 0.5.2 update, launch, settings kept, Codex and Claude working, and the update check.
+- FAILED: in-app update from v0.5.0 and v0.5.1. Users of those versions update to v0.5.2 manually once.
+- NOT VERIFIED (accepted limitation): physical automatic update and rollback of v0.5.2 on macOS, because no QA feed was ready. Apple Silicon GUI runtime was not tested; CI build and tests only.
 
 ## Blockers
-- Keep PR #39 open until the production Windows update, restart, settings-preservation and updater-error checks pass, then complete the planned Intel Mac production update check. User-visible Windows testing is still blocked by the unavailable Computer Use native pipe.
-- The public Microsoft Store listing still shows v0.5.1 in its latest “What’s new” text; the public storefront API does not expose a package Version value. The v0.5.2 MSIX is ready for Partner Center upload.
-- Homebrew tap published with the 0.5.2 Cask (valenticus/homebrew-tap 40f4b08); both sha256 values match the Release assets. No WinGet manifest was found for this product ID, so no WinGet update was prepared.
-- No production keys were used. No published GitHub assets or tag were changed; only the Release notes text gained the one-time manual update note for v0.5.1 users (also in the four READMEs and docs/release-notes/v0.5.2.md). No v0.6.0 files were touched.
+- No release blockers.
+- Microsoft Store: 0.5.2 has been submitted for certification (owner-reported); the result is pending.
+- Homebrew tap serves 0.5.2 (valenticus/homebrew-tap 40f4b08). No WinGet manifest was found for this product ID.
+- No production keys were used. The v0.5.2 tag and published assets are unchanged; only the Release text was edited. No v0.6.0 files were touched.
 
 ## Next actions
-1. Run the production Windows update smoke test on the installed AUM; confirm version after restart, settings preservation and no updater errors.
-2. Run the planned production updater smoke test on Intel Mac.
-3. Close PR #39 after those agreed production QA checks pass.
+1. Confirm the Microsoft Store certification result.
+2. When an isolated macOS QA update feed exists, verify automatic update and rollback physically.

@@ -69,7 +69,7 @@ AUM 0.5.0 and later can keep itself current on the GitHub installer, GitHub port
 - **Update:** press **Update** once (on macOS, first switch on **Allow update installation** in **Settings → Updates**; it is tied to that copy of the app). AUM downloads the package, verifies the signed release metadata, package size and SHA-256, installs it, restarts, and keeps your settings. If anything fails, the previous version is restored automatically.
 - **Not self-updating by design:** Microsoft Store installs are updated by the Store, Homebrew installs by `brew upgrade --cask valenticus/tap/agent-usage-monitor`, and copies AUM cannot prove it manages (for example a read-only folder) only show a notice.
 - **First step from v0.4.1 or earlier:** install v0.5.2 manually once ([Download and install](#download-and-install)).
-- **From v0.5.1:** the GitHub installer, portable ZIP and macOS DMG editions need one manual update to v0.5.2; the v0.5.1 in-app updater cannot do this step. Store and Homebrew installs are not affected.
+- **From v0.5.0 or v0.5.1:** the GitHub installer, portable ZIP and macOS DMG editions need one manual update to v0.5.2; the in-app update in those versions did not work. Store and Homebrew installs are not affected.
 
 ## Screenshots
 
@@ -134,7 +134,7 @@ Download from **[GitHub Releases](https://github.com/valenticus/agent-usage-moni
 
 Coming from v0.4.1 or earlier? Those versions have no updater, so install v0.5.2 once by hand with the files below; from then on AUM can update itself.
 
-**Using v0.5.1?** Update to v0.5.2 by hand once with the files below (GitHub installer, portable ZIP or macOS DMG); the v0.5.1 in-app updater cannot do this step. Your settings are kept. Microsoft Store and Homebrew installs update through their own channels.
+**Using v0.5.0 or v0.5.1?** Update to v0.5.2 by hand once with the files below (GitHub installer, portable ZIP or macOS DMG); the in-app update in those versions did not work. Your settings are kept. Microsoft Store and Homebrew installs update through their own channels.
 
 v0.5.2 fixes updater handling of redirected GitHub release downloads for the Windows Installer, Portable ZIP and macOS DMG editions. See the [v0.5.2 release notes](docs/release-notes/v0.5.2.md).
 
