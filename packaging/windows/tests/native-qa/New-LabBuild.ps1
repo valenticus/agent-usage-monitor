@@ -93,6 +93,8 @@ Patch "$ui\installer_migration.rs" 'Software\Valenticus\AgentUsageMonitor\Instal
 Patch "$ui\autostart.rs" 'const VALUE_NAME: &str = "AgentUsageMonitor";' 'const VALUE_NAME: &str = "AUMLab";' 1
 Patch "$ui\notifications.rs" 'pub const APP_USER_MODEL_ID: &str = "Valenticus.AgentUsageMonitor";' 'pub const APP_USER_MODEL_ID: &str = "Valenticus.AUMLab";' 1
 Patch "$ui\settings.rs" 'const UNPACKAGED_FOLDER: &str = "Agent Usage Monitor";' 'const UNPACKAGED_FOLDER: &str = "AUM-Lab";' 1
+# own pipe: never the name the production bridge uses
+Patch "$core\src\claude_pipe.rs" 'AgentMonitor.ClaudeStatusLine.v1' 'AUMLab.ClaudeStatusLine.v1' 1
 # version
 Patch "rust\agent-monitor-ui\Cargo.toml" 'version = "0.6.0"' "version = `"$Version`"" 1
 Patch "$core\Cargo.toml" 'version = "0.6.0"' "version = `"$Version`"" 1

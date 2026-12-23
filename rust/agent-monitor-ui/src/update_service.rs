@@ -70,6 +70,9 @@ pub enum Failure {
     Reverted,
     /// The installation failed and the installed version could not be confirmed.
     Unconfirmed,
+    /// Nothing was installed: `_aum-update` holds files AUM does not own.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    ForeignLeftovers,
     /// The persisted update journal is corrupt; automatic recovery stopped.
     #[cfg_attr(not(windows), allow(dead_code))]
     CorruptJournal,
@@ -165,6 +168,9 @@ pub enum InstallError {
     Reverted,
     /// Failed, and the adapter could not confirm the state of the installed version.
     Unconfirmed,
+    /// Refused before anything was installed: foreign files in `_aum-update`.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    ForeignLeftovers,
 }
 
 /// The seam to the platform installers (F9.4-F9.6).
@@ -463,6 +469,7 @@ impl Controller {
                     InstallError::NotReady => Failure::NotReady,
                     InstallError::Reverted => Failure::Reverted,
                     InstallError::Unconfirmed => Failure::Unconfirmed,
+                    InstallError::ForeignLeftovers => Failure::ForeignLeftovers,
                 };
                 self.set(
                     Phase::Failed {
@@ -1172,6 +1179,7 @@ pub(crate) mod tests {
         for (error, failure) in [
             (InstallError::Reverted, Failure::Reverted),
             (InstallError::Unconfirmed, Failure::Unconfirmed),
+            (InstallError::ForeignLeftovers, Failure::ForeignLeftovers),
         ] {
             let engine = FakeEngine::new();
             engine.push_check(Ok(CheckOutcome::Available(offer("0.5.1"))));

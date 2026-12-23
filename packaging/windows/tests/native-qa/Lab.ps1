@@ -4,7 +4,8 @@
 # Everything here acts on the ISOLATED "AUMLab" identity only (see New-LabBuild.ps1):
 # install folder %LOCALAPPDATA%\Programs\AUMLab, data folder %APPDATA%\AUM-Lab, the
 # Run value / uninstall key / mutex named AUMLab. The real AUM is never touched,
-# and processes are only ever stopped by the PATH of their image, never by name.
+# and processes are only ever stopped by the PATH of their image or as members of a confirmed
+# process tree (Lab-Tree.ps1), never by name.
 Set-StrictMode -Off
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing, System.Windows.Forms
 
@@ -30,19 +31,17 @@ public static class LabNative {
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassNameW(IntPtr h, System.Text.StringBuilder s, int n);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT p);
     [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, uint d, UIntPtr e);
     public delegate bool EnumProc(IntPtr h, IntPtr l);
-    public static IntPtr FindVisibleByClass(string cls) {
-        IntPtr found = IntPtr.Zero;
-        EnumWindows((h, l) => { var c = new System.Text.StringBuilder(100); GetClassNameW(h, c, 100); if (c.ToString() == cls && IsWindowVisible(h)) { found = h; return false; } return true; }, IntPtr.Zero);
-        return found;
-    }
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
 }
 '@
 
 $script:Lab = @{
-    Root     = 'C:\aumlab'
+    Root     = $(if ($env:AUM_LAB_ROOT) { [IO.Path]::GetFullPath($env:AUM_LAB_ROOT) } else { 'C:\aumlab' })
     Programs = Join-Path $env:LOCALAPPDATA 'Programs\AUMLab'
     Data     = Join-Path $env:APPDATA 'AUM-Lab'
     Mutex    = 'Local\AUMLab.Singleton'
@@ -70,14 +69,24 @@ function Check([bool]$ok, [string]$what, [System.Collections.Generic.List[string
 
 # ---------------------------------------------------------------- processes
 
+. (Join-Path $PSScriptRoot 'Lab-Tree.ps1')
+
+# Lab processes inherit these: they never read the user's real Codex or Claude configuration.
+$env:CODEX_HOME = Join-Path $Lab.Root 'codex-home'
+$env:CLAUDE_CONFIG_DIR = Join-Path $Lab.Root 'claude-config'
+New-Item -ItemType Directory -Force -Path $env:CODEX_HOME, $env:CLAUDE_CONFIG_DIR | Out-Null
+
 function Lab-Processes {
     # Only processes whose IMAGE lies in the lab install folder or the lab update folder.
     Get-CimInstance Win32_Process -Filter "Name = 'agent-usage-monitor.exe' OR Name LIKE 'helper-%' OR Name LIKE '_unins%' OR Name LIKE 'unins0%' OR Name LIKE 'AUMLab-%' OR Name LIKE 'is-%.tmp' OR Name = 'agent-usage-monitor-claude-bridge.exe'" |
-        Where-Object { $_.ExecutablePath -and ($_.ExecutablePath -like "$($Lab.Programs)\*" -or $_.ExecutablePath -like "$($Lab.Data)\*" -or $_.ExecutablePath -like "$($Lab.Root)\*" -or $_.ExecutablePath -like "$env:TEMP\is-*" -or $_.ExecutablePath -like "$env:TEMP\*uninstall.tmp\*" -or (Test-ExtraPath $_.ExecutablePath)) }
+        Where-Object { $_.ExecutablePath -and ($_.ExecutablePath -like "$($Lab.Programs)\*" -or $_.ExecutablePath -like "$($Lab.Data)\*" -or $_.ExecutablePath -like "$($Lab.Root)\*" -or (Test-ExtraPath $_.ExecutablePath)) }
 }
 function Test-ExtraPath([string]$path) { foreach ($prefix in $Lab.Extra) { if ($path -like ($prefix + '\*')) { return $true } }; $false }
 function Stop-Lab {
     foreach ($p in Lab-Processes) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
+    # Inno runs from %TEMP%: only the members of the trees started here are stopped there.
+    foreach ($tree in $script:OwnedTrees) { Stop-Tree $tree }
+    $script:OwnedTrees.Clear()
     Start-Sleep -Milliseconds 600
 }
 function Lab-App { Lab-Processes | Where-Object { $_.Name -eq 'agent-usage-monitor.exe' -and $_.ExecutablePath -like "$($Lab.AppDir)\*" -and $_.CommandLine -notlike '*--apply-update*' } }
@@ -105,13 +114,14 @@ function Run-Setup([string]$version, [string[]]$extra = @('/SILENT'), [int]$time
     $setup = Join-Path $Lab.Root "out\AUMLab-$version-setup.exe"
     $args = $extra + @('/SUPPRESSMSGBOXES', '/NORESTART', '/NOCANCEL', '/SP-', "/LOG=$($Lab.Root)\setup-$version.log")
     $p = Start-Process $setup -ArgumentList $args -PassThru
-    if (-not $p.WaitForExit($timeout * 1000)) { $p.Kill(); throw "Setup $version did not finish" }
+    $tree = New-Tree $p   # Setup runs on from %TEMP%: it is ours as a member of this tree only
+    if (-not $p.WaitForExit($timeout * 1000)) { Stop-Tree $tree; throw "Setup $version did not finish" }
     $p.ExitCode
 }
 function Reset-Lab {
     Stop-Lab
     $un = Get-ChildItem $Lab.Programs -Filter 'unins*.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($un) { $p = Start-Process $un.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -PassThru; [void]$p.WaitForExit(120000); Start-Sleep 2 }
+    if ($un) { $p = Start-Process $un.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -PassThru; [void](New-Tree $p); [void]$p.WaitForExit(120000); Start-Sleep 2 }
     Stop-Lab
     Remove-Item -LiteralPath $Lab.Programs -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $Lab.Data -Recurse -Force -ErrorAction SilentlyContinue
@@ -120,7 +130,6 @@ function Reset-Lab {
     Remove-Item -Path 'HKCU:\Software\Classes\AppUserModelId\Valenticus.AUMLab' -Recurse -Force -ErrorAction SilentlyContinue
     Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'AUMLab' -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\AUMLab.lnk') -Force -ErrorAction SilentlyContinue
-    Get-ChildItem $env:TEMP -Filter 'is-*.tmp' -Directory -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
 }
 # ---- Portable lab (F9.5f) ------------------------------------------------------------------
 function Set-Mode([string]$mode, [string]$appDir = $null) {
@@ -147,7 +156,7 @@ function Remove-Portable([string]$dir) {
 function Plant-Settings {
     New-Item -ItemType Directory -Force -Path $Lab.Data | Out-Null
     # An explicit opt-in, English UI (stable control names) and a visible choice that must survive.
-    $json = '{"language":"english","warning_threshold":37,"update_checks_choice":true}'
+    $json = '{"language":"english","warning_threshold":37,"update_checks_choice":true,"codex_enabled":false,"claude_enabled":false}'
     [IO.File]::WriteAllText((Join-Path $Lab.Data 'settings.json'), $json, (New-Object Text.UTF8Encoding($false)))
 }
 function Tree-Hash([string]$path) {
@@ -285,6 +294,10 @@ function Ui-Click([System.Windows.Automation.AutomationElement]$e, [IntPtr]$wind
     [void][LabNative]::GetWindowThreadProcessId($active, [ref]$activePid)
     if ($active -ne $target -or $activePid -ne $ownerPid) { throw "could not activate PID $ownerPid HWND $hwnd for UIA fallback" }
     [void][LabNative]::SetCursorPos([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2))
+    # Something may lie over the control (another product's topmost window): never click it.
+    $point = New-Object LabNative+POINT; [void][LabNative]::GetCursorPos([ref]$point)
+    $hitPid = [uint32]0; [void][LabNative]::GetWindowThreadProcessId([LabNative]::WindowFromPoint($point), [ref]$hitPid)
+    if ($hitPid -ne $ownerPid) { throw "the control of PID $ownerPid is covered by PID $hitPid" }
     [LabNative]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 60; [LabNative]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
     'mouse'
 }
@@ -311,17 +324,22 @@ function Suspend-Main([int]$id) {
 function Resume-Main([int]$id) { [void][LabNative]::ResumeThread($script:MainThreads[$id]) }
 
 # Drives an interactive Inno wizard to its end with real clicks; screenshots every page.
-function Drive-Wizard([string]$tag, [int]$maxSeconds = 150) {
+# `$root` is the Setup or uninstaller process this script started: only its tree is touched.
+function Drive-Wizard([Diagnostics.Process]$root, [string]$tag, [int]$maxSeconds = 150) {
+    $tree = New-Tree $root
     $pages = New-Object System.Collections.Generic.List[string]; $n = 0; $last = ''
     $clock = [Diagnostics.Stopwatch]::StartNew()
     while ($clock.Elapsed.TotalSeconds -lt $maxSeconds) {
-        $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'Wizard-Step.ps1') 2>&1 | Out-String).Trim()
+        Update-Tree $tree
+        $out = if (@(Get-TreePids $tree).Count) { (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'Wizard-Step.ps1') -Owned (Format-Owned $tree) 2>&1 | Out-String).Trim() } else { 'GONE' }
+        if ($out -match '^UNCONFIRMED') { throw "wizard stopped, $out" }
         if ($out -match '^GONE') { if ($pages.Count -gt 0 -or $clock.Elapsed.TotalSeconds -gt 8) { break } else { Start-Sleep -Milliseconds 300; continue } }
-        $page = ($out -split "`n")[0]
+        $page = ($out -split "`n")[0].Trim()
         if ($page -like 'PAGE*' -and $page -ne $last) {
             $last = $page; $n++; $pages.Add($page)
-            $h = [LabNative]::FindVisibleByClass(($page -split ' ')[1])
-            if ($h -ne [IntPtr]::Zero -and $n -le 8) { [void](Shot ("{0}-page{1:D2}" -f $tag, $n) $h) }
+            $window = if ($out -match 'HWND (\d+)') { [long]$Matches[1] } else { 0 }
+            $owned = Lab-Windows @(Get-TreePids $tree) | Where-Object { $_.Handle.ToInt64() -eq $window } | Select-Object -First 1
+            if ($owned -and $n -le 8) { [void](Shot ("{0}-page{1:D2}" -f $tag, $n) $owned.Handle) }
         }
         Start-Sleep -Milliseconds 400
     }

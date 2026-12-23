@@ -289,7 +289,11 @@ impl InstallerAdapter for WindowsAdapter {
             InstallError::Reverted
         };
         let mut helper = self.prepare_and_spawn(&mut journal, events).map_err(|_| {
-            let error = abandon();
+            let app_dir = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(Path::to_path_buf));
+            let error = prepare_failure(self.channel, app_dir.as_deref(), &tx_id);
+            abandon();
             mark_shown(&self.update_dir, &tx_id);
             error
         })?;
@@ -383,6 +387,20 @@ impl WindowsAdapter {
         }
         events(InstallEvent::Installing);
         spawn_helper(&self.update_dir, &journal.tx_id, &current_exe)
+    }
+}
+
+/// What a failed preparation means. DP-6: entries in `_aum-update` that no journal
+/// accounts for are left untouched and reported; nothing was installed or restored
+/// by this attempt. A folder that cannot be listed is `Unconfirmed`.
+fn prepare_failure(channel: Channel, app_dir: Option<&Path>, tx_id: &TxId) -> InstallError {
+    let Some(dir) = app_dir.filter(|_| channel == Channel::WindowsPortable) else {
+        return InstallError::Reverted;
+    };
+    match windows_portable::leftovers(dir, Some(tx_id)) {
+        windows_portable::Leftovers::Clean => InstallError::Reverted,
+        windows_portable::Leftovers::Foreign => InstallError::ForeignLeftovers,
+        windows_portable::Leftovers::Unreadable => InstallError::Unconfirmed,
     }
 }
 
@@ -837,6 +855,57 @@ mod tests {
         let source = dir.join("current.exe");
         std::fs::copy(system_exe("hostname.exe"), &source).unwrap();
         (helper_exe_path(dir, &tx), source, tx)
+    }
+
+    #[test]
+    fn foreign_leftovers_are_reported_as_such_and_left_alone() {
+        let app = tempfile::tempdir().unwrap();
+        let tx = TxId::new("0123456789abcdef0123456789abcdef").unwrap();
+        let of = |channel| prepare_failure(channel, Some(app.path()), &tx);
+        let root = app.path().join(windows_portable::UPDATE_SUBDIR);
+        assert_eq!(of(Channel::WindowsPortable), InstallError::Reverted);
+
+        // The folder of this transaction alone is not foreign.
+        std::fs::create_dir_all(root.join(tx.as_str())).unwrap();
+        assert_eq!(of(Channel::WindowsPortable), InstallError::Reverted);
+
+        std::fs::write(root.join("stray.bin"), b"stray").unwrap();
+        assert_eq!(of(Channel::WindowsPortable), InstallError::ForeignLeftovers);
+        assert_eq!(of(Channel::WindowsInstaller), InstallError::Reverted);
+        assert_eq!(std::fs::read(root.join("stray.bin")).unwrap(), b"stray");
+    }
+
+    #[test]
+    fn an_update_folder_that_cannot_be_listed_is_unconfirmed_not_clean() {
+        let app = tempfile::tempdir().unwrap();
+        let tx = TxId::new("0123456789abcdef0123456789abcdef").unwrap();
+        let root = app.path().join(windows_portable::UPDATE_SUBDIR);
+        let check = |what: &str| {
+            assert!(
+                windows_portable::has_foreign_leftovers(app.path(), Some(&tx)),
+                "{what}"
+            );
+            let error = prepare_failure(Channel::WindowsPortable, Some(app.path()), &tx);
+            assert_eq!(error, InstallError::Unconfirmed, "{what}");
+        };
+
+        std::fs::write(&root, b"not a folder").unwrap();
+        check("a file in its place");
+        assert_eq!(std::fs::read(&root).unwrap(), b"not a folder");
+        std::fs::remove_file(&root).unwrap();
+
+        let target = app.path().join("gone");
+        std::fs::create_dir(&target).unwrap();
+        let made = std::process::Command::new(system_exe("cmd.exe"))
+            .args(["/c", "mklink", "/J"])
+            .arg(&root)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        std::fs::remove_dir(&target).unwrap();
+        check("a junction that leads nowhere");
+        std::fs::remove_dir(&root).unwrap();
     }
 
     #[test]

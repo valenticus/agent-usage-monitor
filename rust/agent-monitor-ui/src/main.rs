@@ -179,12 +179,14 @@ enum AboutPreviewStatus {
     FailedInstall,
     /// The installer could not confirm the installed version after a failure.
     FailedInstallUnconfirmed,
+    /// The update was refused because of foreign files in `_aum-update`.
+    FailedInstallLeftovers,
 }
 
 #[cfg(any(debug_assertions, test))]
 impl AboutPreviewStatus {
     /// Every preview state, for the QA screenshot sweep and the geometry tests.
-    const ALL: [AboutPreviewStatus; 20] = [
+    const ALL: [AboutPreviewStatus; 21] = [
         AboutPreviewStatus::Idle,
         AboutPreviewStatus::Checking,
         AboutPreviewStatus::Available,
@@ -205,6 +207,7 @@ impl AboutPreviewStatus {
         AboutPreviewStatus::FailedDownload,
         AboutPreviewStatus::FailedInstall,
         AboutPreviewStatus::FailedInstallUnconfirmed,
+        AboutPreviewStatus::FailedInstallLeftovers,
     ];
 
     fn name(self) -> &'static str {
@@ -229,6 +232,7 @@ impl AboutPreviewStatus {
             AboutPreviewStatus::FailedDownload => "failed-download",
             AboutPreviewStatus::FailedInstall => "failed-install",
             AboutPreviewStatus::FailedInstallUnconfirmed => "failed-install-unconfirmed",
+            AboutPreviewStatus::FailedInstallLeftovers => "failed-install-leftovers",
         }
     }
 }
@@ -5600,6 +5604,9 @@ fn preview_inputs(preview: AboutPreview) -> UpdateUiInputs {
         AboutPreviewStatus::FailedInstall => (failed(Stage::Install, Failure::Reverted), true),
         AboutPreviewStatus::FailedInstallUnconfirmed => {
             (failed(Stage::Install, Failure::Unconfirmed), true)
+        }
+        AboutPreviewStatus::FailedInstallLeftovers => {
+            (failed(Stage::Install, Failure::ForeignLeftovers), true)
         }
     };
     (update_service::surface(channel, consent), phase, ready)

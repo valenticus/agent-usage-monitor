@@ -29,6 +29,29 @@ pub fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain(Some(0)).collect()
 }
 
+/// `path` in its `\\?\` form, NUL-terminated: without it raw Win32 calls stop at
+/// 260 characters (`std::fs` adds the prefix itself). Check the path with
+/// [`reject_reparse_chain`] first; the normalization is the one Win32 applies.
+fn wide_long(path: &Path) -> io::Result<Vec<u16>> {
+    let full: Vec<u16> = std::path::absolute(path)?
+        .as_os_str()
+        .encode_wide()
+        .collect();
+    let utf16 = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
+    let (prefix, rest) = if full.starts_with(&utf16(r"\\?\")) || full.starts_with(&utf16(r"\\.\")) {
+        (Vec::new(), &full[..])
+    } else if full.starts_with(&utf16(r"\\")) {
+        (utf16(r"\\?\UNC\"), &full[2..])
+    } else {
+        (utf16(r"\\?\"), &full[..])
+    };
+    Ok(prefix
+        .into_iter()
+        .chain(rest.iter().copied())
+        .chain(Some(0))
+        .collect())
+}
+
 /// Checks `path` and every ancestor down to the drive root for symlinks/junctions.
 pub fn reject_reparse_chain(path: &Path, allow_missing_leaf: bool) -> io::Result<()> {
     if !path.is_absolute() {
@@ -119,7 +142,8 @@ pub fn open_for_move(path: &Path) -> io::Result<File> {
 /// Renames the object behind `file` to `dst`, never replacing an existing name.
 pub fn rename_held(file: &File, dst: &Path) -> io::Result<()> {
     reject_reparse_chain(dst, true)?;
-    let name: Vec<u16> = dst.as_os_str().encode_wide().collect();
+    let mut name = wide_long(dst)?;
+    name.pop(); // FILE_RENAME_INFO counts the name without its terminator
     let name_offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
     let bytes = name_offset + name.len() * 2 + 2;
     // 8-byte aligned and zeroed, so ReplaceIfExists stays false.
@@ -184,8 +208,8 @@ pub fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
     if std::fs::symlink_metadata(dst).is_ok() {
         return Err(io::Error::from(io::ErrorKind::AlreadyExists));
     }
-    let src_w = wide(src);
-    let dst_w = wide(dst);
+    let src_w = wide_long(src)?;
+    let dst_w = wide_long(dst)?;
     // Flags = MOVEFILE_WRITE_THROUGH (NO MOVEFILE_REPLACE_EXISTING!).
     if unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
         return Err(io::Error::last_os_error());
@@ -284,6 +308,53 @@ mod tests {
         drop(held);
         assert_eq!(std::fs::read(&dst).unwrap(), b"verified");
         assert!(!src.exists());
+    }
+
+    #[test]
+    fn renames_work_beyond_max_path_and_keep_their_checks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deeper = |mut path: std::path::PathBuf| {
+            while path.as_os_str().len() < 280 {
+                path.push("segment-of-a-long-path");
+            }
+            path
+        };
+        let deep = deeper(tmp.path().to_path_buf());
+        std::fs::create_dir_all(&deep).unwrap();
+        let (short, long) = (tmp.path().join("a"), deep.join("a"));
+
+        std::fs::write(&short, b"one").unwrap();
+        rename_no_replace(&short, &long).unwrap();
+        rename_no_replace(&long, &short).unwrap();
+        let held = open_for_move(&short).unwrap();
+        rename_held(&held, &long).unwrap();
+        drop(held);
+
+        // Still never replaces an existing file.
+        std::fs::write(&short, b"two").unwrap();
+        assert_eq!(
+            rename_no_replace(&short, &long).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert!(rename_held(&open_for_move(&short).unwrap(), &long).is_err());
+        assert_eq!(std::fs::read(&long).unwrap(), b"one");
+
+        // A junction anywhere on a long path is still refused.
+        let target = tmp.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let junction = tmp.path().join("junction");
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        let through = deeper(junction);
+        std::fs::create_dir_all(&through).unwrap();
+        assert!(rename_no_replace(&short, &through.join("b")).is_err());
+        assert!(rename_held(&open_for_move(&short).unwrap(), &through.join("b")).is_err());
+        assert_eq!(std::fs::read(&short).unwrap(), b"two");
     }
 
     #[test]

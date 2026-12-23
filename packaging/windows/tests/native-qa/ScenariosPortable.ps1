@@ -1,11 +1,11 @@
 ﻿# Scenarios of the F9.5f native Windows Portable QA (dot-sourced by Run-NativeQa.ps1).
 #
 # Everything runs on the ISOLATED lab identity (AUMLab, throw-away keys, a lab build with
-# the Portable adapter of v0.6.0), in portable folders below C:\aumlab\portable (or the folder a scenario
+# the Portable adapter of v0.6.0), in portable folders below <lab root>\portable (or the folder a scenario
 # names). The real AUM is never touched. The scenarios need `-Scenarios p1,p2,...` and Windows
 # PowerShell 5.1 on an interactive desktop; run them one scenario per process.
 
-$script:PBase = 'C:\aumlab\portable'
+$script:PBase = Join-Path $Lab.Root 'portable'
 $script:PDir = Join-Path $PBase 'AUM Portable'
 $script:BridgeName = 'agent-usage-monitor-claude-bridge.exe'
 
@@ -145,6 +145,27 @@ function Scenario-p1 {
         Check ([bool]$latestText) "the subsequent signed-feed check reports up to date ($latestText)" $f
         Check ((Ui-Child 'button' $newPid 'Update') -ne 'YES') 'no Update action is offered after reaching the latest signed version' $f
         [void](Shot 'p1-up-to-date' $newWindow.Handle)
+    }
+    # A later start of the updated application, whether or not cleanup had needed one.
+    Stop-Lab; Start-Sleep 2
+    [void](Start-Lab)
+    Check ([bool](Wait-Until { Lab-App } 20 200)) 'the updated application starts again' $f
+    Start-Sleep 5
+    $apps = @(Lab-App); $helpers = @(Lab-Helper).Count
+    Write-Host "   second start: apps=$($apps.Count) helpers=$helpers version=$(Installed-Version) phase=$(Phase-Now) hidden=$(Test-Path -LiteralPath (Hidden-Dir $PDir)) sidecars=$((Sidecars).Count)"
+    Check ($apps.Count -eq 1 -and $helpers -eq 0) 'after the second start: one application, no helper' $f
+    Check ((Installed-Version) -eq '0.6.1' -and (Exe-Hash) -eq $o.NewHash) 'after the second start: still the new version' $f
+    Test-PortableConsistent $PDir '0.6.1' $f 'after the second start'
+    Check ((Phase-Now) -in @($null, 'healthy')) "after the second start: the transaction is closed as healthy ($(Phase-Now))" $f
+    Check (-not (Test-Path -LiteralPath (Hidden-Dir $PDir)) -and (Sidecars).Count -eq 0) 'after the second start: no transaction artifacts' $f
+    Check (Extras-Intact $PDir) 'after the second start: the files of the user are still there' $f
+    $againWindow = if ($apps.Count) { Open-Settings-Updates $apps[0].ProcessId }
+    Check ([bool]$againWindow) 'after the second start: the Updates page opens' $f
+    if ($againWindow) {
+        $text = Updates-Text $apps[0].ProcessId
+        Write-Host "   Updates page after the second start: $text"
+        Check ($text -match 'Portable' -and $text -notmatch 'could not|not installed|did not finish|corrupted') 'after the second start: no failure is reported' $f
+        [void](Shot 'p1-second-start' $againWindow.Handle)
     }
     Record 'P1' 'Portable: full cycle, cleanup, and subsequent up-to-date check' $(if ($f.Count) { 'FAIL' } else { 'PASS' }) (($f -join '; ') + " | phases: $($o.Phases -join '>') | $($o.Elapsed)s")
 }
@@ -346,7 +367,7 @@ function Scenario-p7 {
     $f = New-Object System.Collections.Generic.List[string]
     Check ((Phase-Now) -in @('failed', 'rolledback')) "the update was refused ($(Phase-Now))" $f
     $text = Updates-Text $o.OldPid
-    Check ($text -match 'could not be confirmed|cannot be confirmed|Unconfirmed') "the update is reported as Unconfirmed ($text)" $f
+    Check ($text -match 'was not installed: the _aum-update folder') "the refusal names the foreign files in _aum-update ($text)" $f
     Check ((Installed-Version) -eq '0.6.0' -and (Exe-Hash) -eq $o.OldHash) 'the old version is untouched' $f
     $foreignExe = Join-Path $PDir "_aum-update\$foreign\old\agent-usage-monitor.exe"
     $stray = Join-Path $PDir '_aum-update\stray.bin'

@@ -70,6 +70,9 @@ function Scenario-k2 {   # helper killed while Setup runs, then the application 
     $o = Invoke-Cycle 'k2' 'kill-helper' 60; Show-Timeline $o
     $f = New-Object System.Collections.Generic.List[string]
     Start-Sleep 3
+    Check ($o.SetupUnderHelper -eq $true) 'the Setup tree hung under the helper that was killed' $f
+    Check ($o.SetupInner -ge 1) "the Setup working copy in %TEMP% was a member of the tree ($($o.SetupInner))" $f
+    Check ($o.SetupTree -and @(Get-TreePids $o.SetupTree).Count -eq 0) 'no member of the Setup tree outlived the killed helper' $f
     $before = "version=$(Installed-Version) phase=$(Phase-Now) apps=$(@(Lab-App).Count)"; Write-Host "   after the crash: $before"
     $env:AUM_LAB_DIR = $Lab.Feed
     $second = Start-Lab; Write-Host '   application started again (restart after the interruption)'
@@ -141,7 +144,7 @@ function Scenario-i1 {   # interactive install, interactive update, interactive 
     $f = New-Object System.Collections.Generic.List[string]
     $un = 0
     $p = Start-Process (Join-Path $Lab.Root 'out\AUMLab-0.6.0-setup.exe') -PassThru
-    $pages = Drive-Wizard 'i1-install' 150
+    $pages = Drive-Wizard $p 'i1-install' 150
     Write-Host "   install pages: $($pages.Count)"; $pages | ForEach-Object { Write-Host "     $_" }
     Check ((Installed-Version) -eq '0.6.0') "interactive install produced 0.6.0 (got $(Installed-Version))" $f
     Check (@(Get-Process consent -ErrorAction SilentlyContinue).Count -eq 0) 'no UAC prompt' $f
@@ -149,13 +152,13 @@ function Scenario-i1 {   # interactive install, interactive update, interactive 
     Check ($settings -match '"warning_threshold":\s*37') 'settings kept by the interactive install' $f
     Stop-Lab
     $p = Start-Process (Join-Path $Lab.Root 'out\AUMLab-0.6.1-setup.exe') -PassThru
-    $pages = Drive-Wizard 'i1-update' 150
+    $pages = Drive-Wizard $p 'i1-update' 150
     Write-Host "   update pages: $($pages.Count)"; $pages | ForEach-Object { Write-Host "     $_" }
     Check ((Installed-Version) -eq '0.6.1') "interactive update produced 0.6.1 (got $(Installed-Version))" $f
     Stop-Lab
     $unins = Get-ChildItem $Lab.Programs -Filter 'unins*.exe' | Select-Object -First 1
     $p = Start-Process $unins.FullName -PassThru
-    $pages = Drive-Wizard 'i1-uninstall' 90
+    $pages = Drive-Wizard $p 'i1-uninstall' 90
     Write-Host "   uninstall pages: $($pages.Count)"; $pages | ForEach-Object { Write-Host "     $_" }
     Start-Sleep 3
     Check ($null -eq (Installed-Version)) 'interactive uninstall removed the uninstall key' $f
@@ -168,8 +171,8 @@ function Scenario-u1 {   # interactive uninstall through the real uninstaller; u
     $f = New-Object System.Collections.Generic.List[string]
     if ((Run-Setup '0.6.1') -ne 0) { throw 'baseline install failed' }
     $unins = Get-ChildItem $Lab.Programs -Filter 'unins*.exe' | Select-Object -First 1
-    [void](Start-Process $unins.FullName -PassThru)
-    $pages = Drive-Wizard 'u1-uninstall' 90
+    $p = Start-Process $unins.FullName -PassThru
+    $pages = Drive-Wizard $p 'u1-uninstall' 90
     Write-Host "   uninstall pages: $($pages.Count)"; $pages | ForEach-Object { Write-Host "     $_" }
     Start-Sleep 3
     Check ($pages.Count -gt 0) 'the uninstaller showed its own window(s) that were driven by real clicks' $f

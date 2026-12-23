@@ -6,12 +6,13 @@
   Real toast (system banner, captured from the screen), tray menu item and its
   click, Updates tab after the button fix in the three themes, installation
   progress, text and accessibility after a failed update, Reverted/Unconfirmed
-  as interface text. Windows PowerShell 5.1, interactive desktop, C:\aumlab.
+  as interface text. Windows PowerShell 5.1, interactive desktop, the lab root of Lab.ps1.
   Usage: powershell.exe -File Run-UiQa.ps1 [-Scenarios themes,toast,failed,reverted]
 #>
 param([string[]]$Scenarios = @('themes'), [switch]$Portable)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Lab.ps1')
+function Update-Dir { Join-Path $Lab.Data 'update' }
 Add-Type -MemberDefinition '[DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowW(string c, string t); [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);' -Name Win -Namespace Qa
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 $Out = Join-Path $Lab.Root $(if ($Portable) { 'ui-qa-portable' } else { 'ui-qa' }); New-Item -ItemType Directory -Force -Path $Out | Out-Null
@@ -19,7 +20,7 @@ $Out = Join-Path $Lab.Root $(if ($Portable) { 'ui-qa-portable' } else { 'ui-qa' 
 function Prepare([string]$theme, [string]$lang = 'english') {
     Reset-Lab
     New-Item -ItemType Directory -Force -Path $Lab.Data | Out-Null
-    $json = '{"language":"' + $lang + '","theme_mode":"' + $theme + '","warning_threshold":37,"update_checks_choice":true}'
+    $json = '{"language":"' + $lang + '","theme_mode":"' + $theme + '","warning_threshold":37,"update_checks_choice":true,"codex_enabled":false,"claude_enabled":false}'
     [IO.File]::WriteAllText((Join-Path $Lab.Data 'settings.json'), $json, (New-Object Text.UTF8Encoding($false)))
     Feed-Reset
     if ($Portable) {
@@ -28,8 +29,19 @@ function Prepare([string]$theme, [string]$lang = 'english') {
     } elseif ((Run-Setup '0.6.0') -ne 0) { throw 'baseline install failed' }
     Publish-Feed '0.6.1'
 }
+function Lab-Tray([int]$appPid) {
+    $script:trayPid = [uint32]$appPid; $script:tray = [IntPtr]::Zero
+    $cb = [LabNative+EnumProc] { param($hwnd, $l)
+        $o = [uint32]0; [void][LabNative]::GetWindowThreadProcessId($hwnd, [ref]$o)
+        if ($o -eq $script:trayPid) { $c = New-Object System.Text.StringBuilder 256; [void][LabNative]::GetClassNameW($hwnd, $c, 256)
+            if ($c.ToString() -eq 'AgentUsageMonitor.TrayWindow') { $script:tray = $hwnd; return $false } }
+        $true }
+    [void](Wait-Until { [void][LabNative]::EnumWindows($cb, [IntPtr]::Zero); $script:tray -ne [IntPtr]::Zero } 15 100)
+    if ($script:tray -eq [IntPtr]::Zero) { throw "no tray window for lab PID $appPid" }
+    $script:tray
+}
 function Open-Updates([int]$appPid) {
-    $h = [Qa.Win]::FindWindowW('AgentUsageMonitor.TrayWindow', $null)
+    $h = Lab-Tray $appPid
     [void][Qa.Win]::PostMessageW($h, 0x8042, [IntPtr]1, [IntPtr]0x203)
     $panel = Wait-Until { Lab-Windows @($appPid) | Where-Object { $_.W -gt 100 } | Select-Object -First 1 } 10
     if (-not $panel) { return $null }
@@ -52,7 +64,8 @@ function Crop-Shot([string]$name, [IntPtr]$handle) {
     $q
 }
 function Screen-Shot([string]$name) {
-    $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
+    $p = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+    $b = New-Object System.Drawing.Rectangle ($p.Right - 480), ($p.Bottom - 420), 480, 420
     $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
     $g = [System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size)
     $q = Join-Path $Out "$name.png"; $bmp.Save($q, [System.Drawing.Imaging.ImageFormat]::Png); $g.Dispose(); $bmp.Dispose(); $q
@@ -95,9 +108,9 @@ function Scenario-toast {
     $shots = @()
     foreach ($i in 1..8) { Start-Sleep -Milliseconds 700; $shots += (Screen-Shot ("toast-{0:D2}" -f $i)) }
     $sent = Test-Path (Join-Path $Lab.Data 'update\update-notified.json')
-    Verdict-Line 'toast' $(if ($sent) { 'SENT' } else { 'FAIL' }) "update-notified.json present=$sent; 8 full-screen frames in $Out (toast-01..08.png) to be inspected"
+    Verdict-Line 'toast' $(if ($sent) { 'SENT' } else { 'FAIL' }) "update-notified.json present=$sent; 8 bottom-right corner frames in $Out (toast-01..08.png) to be inspected"
     # tray menu
-    $h = [Qa.Win]::FindWindowW('AgentUsageMonitor.TrayWindow', $null)
+    $h = Lab-Tray $app.Id
     $b = [System.Windows.Forms.SystemInformation]::PrimaryMonitorSize
     $x = $b.Width - 200; $y = $b.Height - 60
     $packed = [IntPtr]([int]$x -bor ([int]$y -shl 16))
@@ -144,7 +157,7 @@ function Scenario-tray {
     [void][Qa.Win]::PostMessageW($win.Handle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
     Start-Sleep 14   # the banner of the new version must be gone, it would cover the menu item
     $open = @(Lab-Windows @($app.Id) | Where-Object { $_.W -gt 500 }).Count
-    $h = [Qa.Win]::FindWindowW('AgentUsageMonitor.TrayWindow', $null)
+    $h = Lab-Tray $app.Id
     $b = [System.Windows.Forms.SystemInformation]::PrimaryMonitorSize
     $packed = [IntPtr]([int]($b.Width - 200) -bor ([int]($b.Height - 60) -shl 16))
     [void][Qa.Win]::PostMessageW($h, 0x8042, $packed, [IntPtr]0x7B)

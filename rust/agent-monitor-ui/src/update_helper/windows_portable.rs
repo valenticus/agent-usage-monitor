@@ -247,19 +247,41 @@ pub fn read_target(update_dir: &Path, journal: &Journal) -> Result<TargetFile, S
     Ok(tf)
 }
 
-pub fn has_foreign_leftovers(portable_dir: &Path, own_tx: Option<&TxId>) -> bool {
+/// What `_aum-update` holds besides the folder of transaction `own_tx`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Leftovers {
+    Clean,
+    Foreign,
+    /// It exists and cannot be listed: never taken for clean.
+    Unreadable,
+}
+
+pub fn leftovers(portable_dir: &Path, own_tx: Option<&TxId>) -> Leftovers {
     let root = portable_dir.join(UPDATE_SUBDIR);
-    let Ok(entries) = std::fs::read_dir(&root) else {
-        return false;
+    let entries = match std::fs::read_dir(&root) {
+        Ok(entries) => entries,
+        // A junction that leads nowhere also lists as "not found".
+        Err(_) => {
+            return match std::fs::symlink_metadata(&root) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Leftovers::Clean,
+                _ => Leftovers::Unreadable,
+            };
+        }
     };
     let own = own_tx.map(TxId::as_str);
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if own != Some(name.as_str()) {
-            return true;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return Leftovers::Unreadable;
+        };
+        if own != Some(entry.file_name().to_string_lossy().as_ref()) {
+            return Leftovers::Foreign;
         }
     }
-    false
+    Leftovers::Clean
+}
+
+pub fn has_foreign_leftovers(portable_dir: &Path, own_tx: Option<&TxId>) -> bool {
+    leftovers(portable_dir, own_tx) != Leftovers::Clean
 }
 
 // ------------------------------------------------ _aum-update/<tx> swap
