@@ -22,7 +22,7 @@
 //!
 //! Nothing here extracts, starts or installs a package.
 
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::time::Duration;
 
 use super::attempt::{AttemptLedger, Reservation, ReserveError};
@@ -688,9 +688,8 @@ pub fn download_package(
     let verifier = PackageVerifier::new(artifact, &start).map_err(DownloadError::Authorization)?;
     let mut part = staging.create_part(&unique_part_name(final_name)?)?;
 
-    // Streaming verification (size and hash on the fly); helpers re-hash through
-    // their own handle before installing anything.
-    let verified = download_into(
+    // Streaming verification (size and hash on the fly).
+    download_into(
         env,
         channel,
         artifact,
@@ -698,9 +697,16 @@ pub fn download_package(
         part.file_mut(),
         on_progress,
     )?;
-    part.file_mut()
-        .sync_all()
+
+    // The same file object, read back: what is on disk is what is authorized.
+    let file = part.file_mut();
+    file.sync_all()
         .map_err(|error| DownloadError::Io(error.kind()))?;
+    file.rewind()
+        .map_err(|error| DownloadError::Io(error.kind()))?;
+    let end = env.store.current(env.clock, channel)?;
+    let verified = verify_reader(artifact, &end, &mut *file)?;
+
     part.publish(final_name)?;
     Ok(verified)
 }

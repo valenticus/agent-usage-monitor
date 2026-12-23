@@ -5,6 +5,16 @@ Commit, push and native CI (windows-x64, windows-packaging, macos-intel, macos-a
 Merge, release, tags and package publishing are not. `rust.yml` does not run on push to
 `experiment/**`; dispatch it on this branch. The open QA below is still required.
 
+## CI run 51401585194 on a78eb12, and the fix
+windows-x64 and windows-packaging passed. macos-intel was cancelled: no hosted runner took the job.
+macos-arm64 failed one core test: the refactor had dropped the read-back hash of the part file in
+`download_package`, so a same-user in-place rewrite during a download was published. Restored as in
+5c1e389. Reproduced on Windows by temporarily allowing outside writes to the part file (reverted):
+the test failed without the fix and passed with it; core tests, fmt and Windows and arm64 clippy pass.
+UI tests never ran on macOS, because cargo stopped at the failed core tests. Targeted independent audit of
+`download.rs` and `store.rs`: PASS. Commit, push and one new CI run are approved.
+HEAD before this commit: a78eb12a97232b839e7e2743d2c567a14bf96897
+
 ## LOC (non-blank lines; baseline `feat/v0.6.0-optimization` 5c1e389)
 | | Before | After |
 |---|--:|--:|
