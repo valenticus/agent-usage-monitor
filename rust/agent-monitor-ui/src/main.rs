@@ -88,7 +88,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use agent_usage_monitor_core::run_claude_status_pipe as run_claude_status_bridge;
 #[cfg(target_os = "macos")]
 use agent_usage_monitor_core::run_claude_status_socket as run_claude_status_bridge;
-use agent_usage_monitor_core::update::{Channel, UpdateConsent};
+use agent_usage_monitor_core::update::Channel;
+#[cfg(any(debug_assertions, test))]
+use agent_usage_monitor_core::update::UpdateConsent;
 use agent_usage_monitor_core::{
     AlertEngine, AlertEvent, AlertSettings, AlertStateStore, AlertWindow, ClaudeStatusLineSnapshot,
     ProviderError, ProviderState, ProviderStatus, RateLimitProvider,

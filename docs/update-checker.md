@@ -1,8 +1,8 @@
 # Update behavior
 
-## Current behavior (v0.5.0)
+## Current behavior (v0.5.2)
 
-AUM 0.5.0 contains a signed, one-click updater. The master switch
+Starting with v0.5.0, AUM includes a signed, one-click updater. The master switch
 `APP_UPDATES_ENABLED` is `true`; the production trust root is compiled in and the
 Windows Installer, Windows Portable and macOS (Intel and Apple Silicon) adapters
 are enabled.
@@ -25,12 +25,12 @@ are enabled.
 - **Flow:** check → notification (once per version) and tray / menu bar entry →
   **Settings → Updates → Update** → download → verification of the signed manifest,
   size and SHA-256 → install → automatic restart. Settings and opt-ins are kept.
+- **Redirects (v0.5.2):** the release fetch records the short GitHub redirect chain for each of the four signed metadata documents. Redirect recording has a fixed limit.
 - **Safety:** signed `key-status.json` and `release-manifest.json`, downgrade,
   replay and revocation protection, and automatic rollback to the previous version
   if installation or the first start of the new version fails. A failed version is
   not retried in a loop.
-- **First install:** versions before 0.5.0 have no updater; install 0.5.0 manually
-  once.
+- **First install:** versions before 0.5.0 have no updater; install 0.5.2 manually once.
 
 The design is described in the [F-9 updater architecture](f9-updater-architecture.md)
 and key handling in [update key management](update-key-management.md).

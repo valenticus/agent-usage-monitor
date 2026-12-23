@@ -1,9 +1,9 @@
 cask "agent-usage-monitor" do
   arch arm: "Apple-Silicon", intel: "Intel"
 
-  version "0.5.1"
-  sha256 arm:   "09e31687e9268b736189c8ceb48a8d5d9b8a6329db9c8fba796543bc8d1e96d8",
-         intel: "61c8e49aa01a76e55243c9d56161cc9262c8b0a05b41c4caaf4a935dca5e583b"
+  version "0.5.2"
+  sha256 arm:   "a79ee40bab6ae6a0ae0cb270fa34813af165b4bbc3813e4583015eddf078f524",
+         intel: "52ef2a6717911fa62e20f81b02e2d06e77de94a4b45ae3de1841748615063a64"
 
   url "https://github.com/valenticus/agent-usage-monitor/releases/download/v#{version}/Agent-Usage-Monitor-#{version}-macOS-#{arch}.dmg"
   name "Agent Usage Monitor"
