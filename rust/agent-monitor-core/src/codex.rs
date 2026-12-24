@@ -1,10 +1,10 @@
+#[cfg(windows)]
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex as AsyncMutex;
@@ -12,10 +12,8 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use crate::models::{ProviderError, RateLimitSnapshot, RateLimitWindow};
-
-/// `CREATE_NO_WINDOW` process creation flag (winbase.h).
 #[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+use crate::process_tools::CREATE_NO_WINDOW;
 use crate::provider::RateLimitProvider;
 
 static APP_SERVER_GATE: OnceLock<Arc<AsyncMutex<()>>> = OnceLock::new();
@@ -37,65 +35,84 @@ impl Default for CodexClientConfig {
     }
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug)]
 enum ClientError {
-    #[error("Codex CLI is unavailable on PATH")]
     NotFound,
-    #[error("Codex app-server request timed out")]
     Timeout,
-    #[error("Codex app-server request was cancelled")]
     Cancelled,
-    #[error("Codex app-server process failed")]
     Process,
-    #[error("Codex app-server could not be started")]
     Spawn,
-    #[error("Codex app-server executable was not found")]
     SpawnNotFound,
-    #[error("Codex app-server executable could not be accessed")]
     SpawnDenied,
-    #[error("Codex app-server could not be started with this command")]
     SpawnInvalidInput,
-    #[error("Codex app-server could not be created (OS error {0})")]
     SpawnOsError(i32),
-    #[error("Codex app-server cleanup failed")]
     Cleanup,
-    #[error("Codex app-server returned an invalid response")]
     Protocol,
     #[cfg(target_os = "macos")]
-    #[error("Codex authentication is unavailable")]
     Authentication,
     #[cfg(target_os = "macos")]
-    #[error("Codex app-server returned a provider error")]
     Provider,
 }
 
 impl From<ClientError> for ProviderError {
     fn from(value: ClientError) -> Self {
-        let code = match value {
-            ClientError::NotFound => "codex_unavailable",
-            ClientError::Timeout => "codex_timeout",
-            ClientError::Cancelled => "codex_cancelled",
-            ClientError::Process => "codex_process_error",
-            ClientError::Spawn => "codex_spawn_error",
-            ClientError::SpawnNotFound => "codex_spawn_not_found",
-            ClientError::SpawnDenied => "codex_spawn_denied",
-            ClientError::SpawnInvalidInput => "codex_spawn_invalid_input",
-            ClientError::SpawnOsError(_) => "codex_spawn_os_error",
-            ClientError::Cleanup => "codex_cleanup_error",
-            ClientError::Protocol => "codex_protocol_error",
+        let (code, message): (String, String) = match value {
+            ClientError::NotFound => (
+                "codex_unavailable".into(),
+                "Codex CLI is unavailable on PATH".into(),
+            ),
+            ClientError::Timeout => (
+                "codex_timeout".into(),
+                "Codex app-server request timed out".into(),
+            ),
+            ClientError::Cancelled => (
+                "codex_cancelled".into(),
+                "Codex app-server request was cancelled".into(),
+            ),
+            ClientError::Process => (
+                "codex_process_error".into(),
+                "Codex app-server process failed".into(),
+            ),
+            ClientError::Spawn => (
+                "codex_spawn_error".into(),
+                "Codex app-server could not be started".into(),
+            ),
+            ClientError::SpawnNotFound => (
+                "codex_spawn_not_found".into(),
+                "Codex app-server executable was not found".into(),
+            ),
+            ClientError::SpawnDenied => (
+                "codex_spawn_denied".into(),
+                "Codex app-server executable could not be accessed".into(),
+            ),
+            ClientError::SpawnInvalidInput => (
+                "codex_spawn_invalid_input".into(),
+                "Codex app-server could not be started with this command".into(),
+            ),
+            ClientError::SpawnOsError(code) => (
+                format!("codex_spawn_os_{code}"),
+                format!("Codex app-server could not be created (OS error {code})"),
+            ),
+            ClientError::Cleanup => (
+                "codex_cleanup_error".into(),
+                "Codex app-server cleanup failed".into(),
+            ),
+            ClientError::Protocol => (
+                "codex_protocol_error".into(),
+                "Codex app-server returned an invalid response".into(),
+            ),
             #[cfg(target_os = "macos")]
-            ClientError::Authentication => "codex_auth_unavailable",
+            ClientError::Authentication => (
+                "codex_auth_unavailable".into(),
+                "Codex authentication is unavailable".into(),
+            ),
             #[cfg(target_os = "macos")]
-            ClientError::Provider => "codex_provider_error",
+            ClientError::Provider => (
+                "codex_provider_error".into(),
+                "Codex app-server returned a provider error".into(),
+            ),
         };
-        let code = match value {
-            ClientError::SpawnOsError(code) => format!("codex_spawn_os_{code}"),
-            _ => code.into(),
-        };
-        Self {
-            code,
-            message: value.to_string(),
-        }
+        Self { code, message }
     }
 }
 
@@ -201,18 +218,7 @@ impl CodexAppServerClient {
     }
 }
 
-#[derive(Clone)]
-pub struct CodexRateLimitProvider {
-    client: CodexAppServerClient,
-}
-
-impl CodexRateLimitProvider {
-    pub fn new(client: CodexAppServerClient) -> Self {
-        Self { client }
-    }
-}
-
-impl RateLimitProvider for CodexRateLimitProvider {
+impl RateLimitProvider for CodexAppServerClient {
     fn id(&self) -> &'static str {
         "codex"
     }
@@ -221,7 +227,7 @@ impl RateLimitProvider for CodexRateLimitProvider {
         &self,
         cancellation: CancellationToken,
     ) -> Result<Vec<RateLimitSnapshot>, ProviderError> {
-        self.client.read_rate_limits(cancellation).await
+        CodexAppServerClient::read_rate_limits(self, cancellation).await
     }
 }
 
@@ -292,126 +298,16 @@ fn resolve_executable(name: &str) -> Option<String> {
     resolve_executable_in(std::env::var_os("PATH").as_deref(), name)
 }
 
-/// An explicit path must be absolute. A bare name is searched in the
-/// **absolute** entries of `path_variable` only; relative or empty entries
-/// (including `.`) are skipped, so the current directory is never searched.
 fn resolve_executable_in(path_variable: Option<&std::ffi::OsStr>, name: &str) -> Option<String> {
-    let candidate = Path::new(name);
-    if candidate.components().count() > 1 {
-        return (candidate.is_absolute() && candidate.is_file()).then(|| name.to_owned());
-    }
-    std::env::split_paths(path_variable?)
-        .filter(|directory| directory.is_absolute())
-        .find_map(|directory| resolve_executable_in_dir(&directory, name))
+    crate::process_tools::resolve_executable_in(path_variable, name, true, true)
+        .map(|path| path.to_string_lossy().into_owned())
 }
 
-fn resolve_executable_in_dir(dir: &Path, name: &str) -> Option<String> {
-    #[cfg(not(windows))]
-    {
-        let path = dir.join(name);
-        if path.is_file() {
-            return Some(path.to_string_lossy().into_owned());
-        }
-    }
-    #[cfg(windows)]
-    {
-        let exe = dir.join(format!("{name}.exe"));
-        if exe.is_file() {
-            return Some(exe.to_string_lossy().into_owned());
-        }
-        let cmd = dir.join(format!("{name}.cmd"));
-        if cmd.is_file() {
-            if name == "codex" {
-                if let Some(native) = resolve_npm_codex_binary(dir) {
-                    return Some(native);
-                }
-            }
-            return Some(cmd.to_string_lossy().into_owned());
-        }
-        let ps1 = dir.join(format!("{name}.ps1"));
-        if ps1.is_file() {
-            return Some(ps1.to_string_lossy().into_owned());
-        }
-    }
-    None
-}
-
-#[cfg(all(windows, target_arch = "x86_64"))]
-fn resolve_npm_codex_binary(npm_dir: &Path) -> Option<String> {
-    let path = npm_dir.join(
-        "node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe",
-    );
-    path.is_file().then(|| path.to_string_lossy().into_owned())
-}
-
-#[cfg(all(windows, target_arch = "aarch64"))]
-fn resolve_npm_codex_binary(npm_dir: &Path) -> Option<String> {
-    let path = npm_dir.join(
-        "node_modules/@openai/codex/node_modules/@openai/codex-win32-arm64/vendor/aarch64-pc-windows-msvc/bin/codex.exe",
-    );
-    path.is_file().then(|| path.to_string_lossy().into_owned())
-}
-
-#[cfg(all(windows, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
-fn resolve_npm_codex_binary(_npm_dir: &Path) -> Option<String> {
-    None
-}
-
-#[cfg(target_os = "macos")]
 async fn terminate_child(child: &mut Child) -> Result<(), ClientError> {
-    crate::finish_macos_process_group(child)
+    let pid = child.id();
+    crate::process_tools::terminate_child_tree(pid, child)
         .await
-        .map_err(|_| ClientError::Process)?;
-    Ok(())
-}
-
-#[cfg(not(target_os = "macos"))]
-async fn terminate_child(child: &mut Child) -> Result<(), ClientError> {
-    match child.try_wait().map_err(|_| ClientError::Process)? {
-        Some(_) => Ok(()),
-        None => {
-            #[cfg(windows)]
-            if let Some(pid) = child.id() {
-                let pid = pid.to_string();
-                // Without a verified taskkill path, only the direct child is
-                // killed below; a bare "taskkill.exe" is never started.
-                let succeeded = match crate::process_tools::system_tool_path("taskkill.exe") {
-                    Ok(taskkill) => Command::new(taskkill)
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .args(["/PID", &pid, "/T", "/F"])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status()
-                        .await
-                        .is_ok_and(|status| status.success()),
-                    Err(_) => false,
-                };
-                if !succeeded {
-                    child.kill().await.map_err(|_| ClientError::Process)?;
-                }
-                child.wait().await.map_err(|_| ClientError::Process)?;
-                return Ok(());
-            }
-            #[cfg(unix)]
-            if let Some(pid) = child.id() {
-                let process_group = format!("-{pid}");
-                let result = Command::new("kill")
-                    .args(["-KILL", "--", &process_group])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .await;
-                if !result.is_ok_and(|status| status.success()) {
-                    child.kill().await.map_err(|_| ClientError::Process)?;
-                }
-                child.wait().await.map_err(|_| ClientError::Process)?;
-                return Ok(());
-            }
-            child.kill().await.map_err(|_| ClientError::Process)?;
-            child.wait().await.map_err(|_| ClientError::Process)?;
-            Ok(())
-        }
-    }
+        .map_err(|_| ClientError::Process)
 }
 
 async fn write_message(
@@ -756,7 +652,7 @@ mod tests {
         std::fs::write(directory.path().join("codex.cmd"), "shim").unwrap();
         std::fs::write(&native, "binary").unwrap();
         assert_eq!(
-            super::resolve_executable_in_dir(directory.path(), "codex"),
+            super::resolve_executable_in(Some(directory.path().as_os_str()), "codex"),
             Some(native.to_string_lossy().into_owned())
         );
     }
@@ -770,7 +666,7 @@ mod tests {
         std::fs::write(extensionless, "not a Windows executable").unwrap();
         std::fs::write(&command_shim, "shim").unwrap();
         assert_eq!(
-            super::resolve_executable_in_dir(directory.path(), "codex"),
+            super::resolve_executable_in(Some(directory.path().as_os_str()), "codex"),
             Some(command_shim.to_string_lossy().into_owned())
         );
     }

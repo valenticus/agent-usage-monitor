@@ -1,9 +1,7 @@
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Serialize, de::value::MapAccessDeserializer};
 
-use crate::models::{
-    ProviderError, ProviderSnapshot, ProviderStatus, RateLimitSnapshot, RateLimitWindow,
-};
+use crate::models::ProviderError;
 
 /// Normalized values copied from Claude Code's documented local status-line JSON.
 /// It intentionally contains no session, workspace, transcript, or conversation data.
@@ -49,40 +47,6 @@ impl ClaudeStatusLineSnapshot {
             return Err(invalid_input());
         }
         Ok(())
-    }
-
-    /// Converts normalized remaining percentages into the Core's used-percent model.
-    /// Missing percentages remain missing; no fallback zero is introduced.
-    pub fn to_provider_snapshot(&self) -> ProviderSnapshot {
-        let primary = self
-            .five_hour_remaining_percent
-            .map(|remaining| RateLimitWindow {
-                used_percent: 100.0 - remaining,
-                window_duration_mins: Some(300),
-                resets_at: self.five_hour_reset_at,
-            });
-        let secondary = self
-            .weekly_remaining_percent
-            .map(|remaining| RateLimitWindow {
-                used_percent: 100.0 - remaining,
-                window_duration_mins: Some(10_080),
-                resets_at: self.weekly_reset_at,
-            });
-        ProviderSnapshot {
-            provider_id: "claude".into(),
-            status: ProviderStatus::Available,
-            version: None,
-            limits: vec![RateLimitSnapshot {
-                limit_id: Some("claude".into()),
-                limit_name: Some("Claude".into()),
-                primary,
-                secondary,
-                plan_type: None,
-                rate_limit_reached_type: None,
-            }],
-            last_success_unix_seconds: Some(self.snapshot_at),
-            error: None,
-        }
     }
 }
 
@@ -224,9 +188,13 @@ mod tests {
         assert_eq!(normalized.five_hour_reset_at, Some(1_700_000_100));
         assert_eq!(normalized.weekly_remaining_percent, None);
         assert_eq!(normalized.weekly_reset_at, None);
-        let core = normalized.to_provider_snapshot();
-        assert!(core.limits[0].primary.is_none());
-        assert!(core.limits[0].secondary.is_none());
+        let usage = normalized.to_usage_snapshot();
+        assert_eq!(usage.five_hour.as_ref().and_then(|w| w.used_percent), None);
+        assert_eq!(
+            usage.five_hour.as_ref().and_then(|w| w.resets_at),
+            Some(1_700_000_100)
+        );
+        assert!(usage.weekly.is_none());
     }
 
     #[test]

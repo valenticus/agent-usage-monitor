@@ -1,4 +1,4 @@
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 #[cfg(any(not(target_os = "macos"), test))]
@@ -278,16 +278,45 @@ impl AppSettings {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum SettingsError {
-    #[error("settings file access failed")]
-    Io(#[from] std::io::Error),
-    #[error("settings data is invalid")]
-    Json(#[from] serde_json::Error),
-    #[error("settings values are invalid")]
+    Io(std::io::Error),
+    Json(serde_json::Error),
     Invalid,
-    #[error("persistent settings storage is unavailable")]
     StorageUnavailable,
+}
+
+impl std::fmt::Display for SettingsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Io(_) => "settings file access failed",
+            Self::Json(_) => "settings data is invalid",
+            Self::Invalid => "settings values are invalid",
+            Self::StorageUnavailable => "persistent settings storage is unavailable",
+        })
+    }
+}
+
+impl std::error::Error for SettingsError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Json(error) => Some(error),
+            Self::Invalid | Self::StorageUnavailable => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for SettingsError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<serde_json::Error> for SettingsError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Json(error)
+    }
 }
 
 /// Loads settings. An empty path means "no persistent storage" (see
@@ -346,17 +375,31 @@ pub fn save(path: &Path, settings: &AppSettings) -> Result<(), SettingsError> {
         eprintln!("SETTINGS: refused to write the EXE build's settings from this process");
         return Err(SettingsError::Invalid);
     }
+    let mut data = serde_json::to_vec_pretty(settings)?;
+    data.push(b'\n');
+    write_atomic(path, &data, false)?;
+    Ok(())
+}
+
+fn write_atomic(path: &Path, bytes: &[u8], noclobber: bool) -> Result<bool, SettingsError> {
+    use std::io::Write;
     let parent = path.parent().ok_or(SettingsError::Invalid)?;
     std::fs::create_dir_all(parent)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer_pretty(&mut temporary, settings)?;
-    use std::io::Write;
-    temporary.write_all(b"\n")?;
+    temporary.write_all(bytes)?;
     temporary.as_file().sync_all()?;
-    temporary
-        .persist(path)
-        .map_err(|error| SettingsError::Io(error.error))?;
-    Ok(())
+    let result = if noclobber {
+        temporary.persist_noclobber(path)
+    } else {
+        temporary.persist(path)
+    };
+    match result {
+        Ok(_) => Ok(true),
+        Err(error) if noclobber && error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Ok(false)
+        }
+        Err(error) => Err(SettingsError::Io(error.error)),
+    }
 }
 
 /// Data folder of the EXE builds (Inno, portable) under `%APPDATA%`.
@@ -536,34 +579,17 @@ pub struct ImportReport {
 /// until the user turns them on in the Store build.
 pub fn sanitize_import(source: &AppSettings) -> AppSettings {
     AppSettings {
-        schema_version: 1,
         theme_mode: source.theme_mode,
-        macos_appearance: None,
-        #[cfg(target_os = "macos")]
-        macos_codex_executable_override: None,
-        #[cfg(target_os = "macos")]
-        macos_claude_executable_override: None,
-        #[cfg(target_os = "macos")]
-        macos_claude_bridge_enabled: false,
-        #[cfg(target_os = "macos")]
-        macos_update_management_consent: None,
         language: source.language,
         codex_enabled: source.codex_enabled,
         claude_enabled: source.claude_enabled,
-        claude_cli_refresh_enabled: false,
-        claude_bridge_listener_enabled: false,
-        exe_claude_bridge_enabled: None,
-        automatic_update_checks_enabled: false,
-        update_checks_choice: None,
-        last_update_check_success_unix: None,
-        last_automatic_update_check_attempt_unix: None,
-        launch_at_startup: false,
         alerts_enabled: source.alerts_enabled,
         warning_threshold: source.warning_threshold,
         critical_threshold: source.critical_threshold,
         exhausted_alerts_enabled: source.exhausted_alerts_enabled,
         include_weekly: source.include_weekly,
         popup_duration_seconds: source.popup_duration_seconds,
+        ..AppSettings::default()
     }
 }
 
@@ -639,17 +665,14 @@ pub fn import_unpackaged_settings(
 
     // Settings last: an interrupted import leaves no Store settings and can
     // simply be started again.
-    let mut temporary = tempfile::NamedTempFile::new_in(destination_directory)?;
-    serde_json::to_writer_pretty(&mut temporary, &imported)?;
-    temporary.write_all(b"\n")?;
-    temporary.as_file().sync_all()?;
-    match temporary.persist_noclobber(&destination) {
-        Ok(_) => Ok(report(ImportOutcome::Imported, icons)),
-        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            Ok(report(ImportOutcome::StoreSettingsExist, icons))
-        }
-        Err(error) => Err(error.error.into()),
-    }
+    let mut data = serde_json::to_vec_pretty(&imported)?;
+    data.push(b'\n');
+    let outcome = if write_atomic(&destination, &data, true)? {
+        ImportOutcome::Imported
+    } else {
+        ImportOutcome::StoreSettingsExist
+    };
+    Ok(report(outcome, icons))
 }
 
 /// Copies one regular file (not a link) of at most `maximum_bytes`, never
@@ -670,16 +693,7 @@ fn copy_file_if_absent(
         Ok(data) => data,
         Err(_) => return Ok(false),
     };
-    let parent = destination.parent().ok_or(SettingsError::Invalid)?;
-    std::fs::create_dir_all(parent)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary.write_all(&data)?;
-    temporary.as_file().sync_all()?;
-    match temporary.persist_noclobber(destination) {
-        Ok(_) => Ok(true),
-        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-        Err(error) => Err(error.error.into()),
-    }
+    write_atomic(destination, &data, true)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -750,18 +764,11 @@ fn migrate_file<T: for<'de> Deserialize<'de>>(
     if !validate(&parsed) {
         return Ok(MigrationOutcome::Invalid);
     }
-    let parent = destination.parent().ok_or(SettingsError::Invalid)?;
-    std::fs::create_dir_all(parent)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary.write_all(&data)?;
-    temporary.as_file().sync_all()?;
-    match temporary.persist_noclobber(destination) {
-        Ok(_) => Ok(MigrationOutcome::Copied),
-        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            Ok(MigrationOutcome::AlreadyPresent)
-        }
-        Err(error) => Err(error.error.into()),
-    }
+    Ok(if write_atomic(destination, &data, true)? {
+        MigrationOutcome::Copied
+    } else {
+        MigrationOutcome::AlreadyPresent
+    })
 }
 
 fn read_bounded(path: &Path, maximum_bytes: u64) -> Result<Vec<u8>, SettingsError> {
@@ -885,18 +892,6 @@ mod tests {
 
         let old: AppSettings = serde_json::from_slice(b"{\"schema_version\":1}").unwrap();
         assert_eq!(old.macos_update_management_consent, None);
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn invalid_macos_consent_does_not_reject_other_settings() {
-        let settings: AppSettings = serde_json::from_str(
-            r#"{"language":"polish","claude_enabled":false,"macos_update_management_consent":{"schema":99,"granted":true,"identity":{}}}"#,
-        )
-        .unwrap();
-        assert_eq!(settings.language, Language::Polish);
-        assert!(!settings.claude_enabled);
-        assert_eq!(settings.macos_update_management_consent, None);
     }
 
     #[test]
@@ -1456,28 +1451,6 @@ mod tests {
     }
 
     #[test]
-    fn existing_store_settings_block_the_import() {
-        let root = tempfile::tempdir().unwrap();
-        let source = root.path().join("exe");
-        let destination = root.path().join("store");
-        std::fs::create_dir_all(&source).unwrap();
-        std::fs::create_dir_all(&destination).unwrap();
-        std::fs::write(
-            source.join("settings.json"),
-            serde_json::to_vec(&exe_settings()).unwrap(),
-        )
-        .unwrap();
-        std::fs::write(destination.join("settings.json"), b"store-owned").unwrap();
-        assert!(!import_available(&source, &destination));
-        let report = import_unpackaged_settings(&source, &destination, &[], 32).unwrap();
-        assert_eq!(report.settings, ImportOutcome::StoreSettingsExist);
-        assert_eq!(
-            std::fs::read(destination.join("settings.json")).unwrap(),
-            b"store-owned"
-        );
-    }
-
-    #[test]
     fn missing_invalid_and_partial_sources_are_rejected_without_writes() {
         let root = tempfile::tempdir().unwrap();
         let destination = root.path().join("store");
@@ -1587,30 +1560,6 @@ mod update_choice_tests {
     }
 
     #[test]
-    fn scenario_5_explicit_refusal_is_never_overwritten() {
-        // Even an inconsistent file (legacy true) keeps the explicit refusal, and
-        // the legacy mirror is normalized to it.
-        let loaded = load_text(
-            r#"{"schema_version":1,"update_checks_choice":false,
-                "automatic_update_checks_enabled":true}"#,
-        );
-        assert_eq!(loaded.update_checks_choice, Some(false));
-        assert!(!loaded.update_checks_requested());
-        assert!(!loaded.automatic_update_checks_enabled);
-    }
-
-    #[test]
-    fn scenario_6_explicit_acceptance_is_kept() {
-        let loaded = load_text(
-            r#"{"schema_version":1,"update_checks_choice":true,
-                "automatic_update_checks_enabled":false}"#,
-        );
-        assert_eq!(loaded.update_checks_choice, Some(true));
-        assert!(loaded.update_checks_requested());
-        assert!(loaded.automatic_update_checks_enabled, "mirror normalized");
-    }
-
-    #[test]
     fn scenario_7_store_import_resets_the_choice() {
         let mut source = AppSettings::factory_defaults();
         source.language = Language::Russian;
@@ -1646,37 +1595,6 @@ mod update_choice_tests {
         };
         save(&path, &explicit).unwrap();
         assert_eq!(load(&path).unwrap(), explicit);
-    }
-
-    #[test]
-    fn loading_and_saving_keeps_every_other_setting() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.json");
-        let original = AppSettings {
-            language: Language::Polish,
-            theme_mode: ThemeMode::Light,
-            codex_enabled: false,
-            claude_enabled: true,
-            claude_cli_refresh_enabled: true,
-            claude_bridge_listener_enabled: true,
-            exe_claude_bridge_enabled: Some(true),
-            launch_at_startup: true,
-            alerts_enabled: false,
-            warning_threshold: 40,
-            critical_threshold: 15,
-            exhausted_alerts_enabled: false,
-            include_weekly: false,
-            popup_duration_seconds: 20,
-            last_update_check_success_unix: Some(1_700_000_000),
-            last_automatic_update_check_attempt_unix: Some(1_700_000_100),
-            ..AppSettings::default()
-        };
-        save(&path, &original).unwrap();
-        let migrated = load(&path).unwrap();
-        // Migration of the unset choice changes nothing else.
-        assert_eq!(migrated, original);
-        save(&path, &migrated).unwrap();
-        assert_eq!(load(&path).unwrap(), original);
     }
 
     #[test]

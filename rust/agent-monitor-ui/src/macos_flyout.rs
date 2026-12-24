@@ -15,18 +15,7 @@ use crate::tray::IconRect;
 /// The root view's backing layer clips the software-rendered contents, while
 /// NSWindow remains non-opaque so the compositor can show rounded corners.
 pub fn apply_native_window_corners(window: &crate::MainWindow) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-
-    let handle = window.window().window_handle();
-    let Ok(handle) = handle.window_handle() else {
-        return;
-    };
-    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-        return;
-    };
-    // SAFETY: Slint owns this NSView and NSWindow for the lifetime of the
-    // component. These retained references live only for this main-thread call.
-    let Some(view) = (unsafe { Retained::retain(handle.ns_view.as_ptr().cast::<NSView>()) }) else {
+    let Some(view) = ns_view(window.window()) else {
         return;
     };
     let Some(native_window) = view.window() else {
@@ -42,8 +31,8 @@ pub fn apply_native_window_corners(window: &crate::MainWindow) {
     }
 }
 
-/// The realized AppKit window behind a Slint window, if any.
-fn ns_window(window: &slint::Window) -> Option<Retained<objc2_app_kit::NSWindow>> {
+/// The realized AppKit view behind a Slint window, if any.
+pub(crate) fn ns_view(window: &slint::Window) -> Option<Retained<NSView>> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     let handle = window.window_handle();
@@ -53,8 +42,12 @@ fn ns_window(window: &slint::Window) -> Option<Retained<objc2_app_kit::NSWindow>
     };
     // SAFETY: Slint owns this NSView for the lifetime of the component; the
     // retained reference lives only for this main-thread call.
-    let view = unsafe { Retained::retain(handle.ns_view.as_ptr().cast::<NSView>()) }?;
-    view.window()
+    unsafe { Retained::retain(handle.ns_view.as_ptr().cast::<NSView>()) }
+}
+
+/// The realized AppKit window behind a Slint window, if any.
+pub(crate) fn ns_window(window: &slint::Window) -> Option<Retained<objc2_app_kit::NSWindow>> {
+    ns_view(window)?.window()
 }
 
 /// What AppKit itself reports about a window's presence on screen. Slint's
@@ -232,22 +225,13 @@ pub struct NativeControls {
 /// and measures the close button. Returns `None` before the window exists.
 pub fn configure_native_controls(window: &crate::MainWindow) -> Option<NativeControls> {
     use objc2_app_kit::{NSWindowButton, NSWindowStyleMask, NSWindowTitleVisibility};
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use slint::winit_030::{WinitWindowAccessor, winit::window::WindowButtons};
 
     window.window().with_winit_window(|native| {
         native.set_enabled_buttons(WindowButtons::CLOSE);
     })?;
     let mut changed = false;
-    let handle = window.window().window_handle();
-    let handle = handle.window_handle().ok()?;
-    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-        return None;
-    };
-    // SAFETY: Slint owns this NSView for the lifetime of the component; the
-    // retained reference lives only for this main-thread call.
-    let view = unsafe { Retained::retain(handle.ns_view.as_ptr().cast::<NSView>()) }?;
-    let native_window = view.window()?;
+    let native_window = ns_window(window.window())?;
     // The winit window exists before its title is known, so the transparent
     // title bar over a full-size content view is applied here, once.
     let wanted = native_window.styleMask() | NSWindowStyleMask::FullSizeContentView;
@@ -339,9 +323,13 @@ pub fn rect_contains(rect: NSRect, point: NSPoint) -> bool {
         && point.y < rect.origin.y + rect.size.height
 }
 
+pub fn trace_enabled() -> bool {
+    std::env::var_os("AUM_TRACE_MENU_BAR").is_some()
+}
+
 /// Shared monotonic diagnostics for native Menu Bar and preview lifecycle.
 pub fn trace(event: &str) {
-    if std::env::var_os("AUM_TRACE_MENU_BAR").is_none() {
+    if !trace_enabled() {
         return;
     }
     static START: OnceLock<std::time::Instant> = OnceLock::new();

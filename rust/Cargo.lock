@@ -158,7 +158,6 @@ version = "0.6.0"
 dependencies = [
  "agent-usage-monitor-core",
  "block2 0.6.2",
- "chrono",
  "flate2",
  "fontique",
  "i-slint-backend-testing",
@@ -4664,7 +4663,6 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
- "futures-util",
  "pin-project-lite",
  "tokio",
 ]
