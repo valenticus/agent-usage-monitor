@@ -15,7 +15,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use agent_usage_monitor_core::update::{
-    TxId, expected_backup_name, read_bounded_nofollow, write_atomic_nofollow,
+    TxId, expected_backup_name, is_link_or_reparse, read_bounded_nofollow, write_atomic_nofollow,
 };
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -32,7 +32,7 @@ use windows_sys::Win32::System::Registry::{
 };
 
 use super::win_fs::{
-    hash_file, hash_reader, hex_of, open_held_readonly, pin_dir, reject_reparse_chain,
+    Blocked, hash_file, hash_reader, hex_of, open_held_readonly, pin_dir, reject_reparse_chain,
 };
 
 pub const APP_EXE: &str = "agent-usage-monitor.exe";
@@ -353,18 +353,132 @@ pub fn production_layout(app_dir: PathBuf, update_dir: PathBuf, programs: PathBu
     }
 }
 
-pub fn installed_layout(update_dir: &Path) -> Option<(Layout, PathBuf)> {
-    let loc = reg_read_value(UNINSTALL_KEY, "InstallLocation")
-        .ok()??
-        .as_text()?;
-    let app_dir = PathBuf::from(loc.trim_end_matches('\\'));
-    let programs = PathBuf::from(std::env::var_os("APPDATA")?)
-        .join("Microsoft\\Windows\\Start Menu\\Programs");
+/// The folder an `InstallLocation` value names.
+fn folder_of(location: &str) -> PathBuf {
+    PathBuf::from(location.trim_end_matches('\\'))
+}
+
+/// A real folder below a drive root with no link anywhere on its path.
+fn usable_folder(dir: &Path) -> Result<(), Blocked> {
+    if !dir.is_absolute() || dir.parent().is_none() {
+        return Err(Blocked::Broken("not a folder path".to_string()));
+    }
+    reject_reparse_chain(dir, false).map_err(|e| Blocked::io("install folder", &e))?;
+    let meta = std::fs::symlink_metadata(dir).map_err(|e| Blocked::io("install folder", &e))?;
+    if !meta.is_dir() {
+        return Err(Blocked::Broken(
+            "install folder is not a folder".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn holds_application(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir.join(APP_EXE))
+        .is_ok_and(|meta| meta.is_file() && !is_link_or_reparse(&meta))
+}
+
+/// The live `InstallLocation`, or `None` when there is no such text.
+fn live_folder(uninstall_key: &str) -> Result<Option<PathBuf>, String> {
+    Ok(reg_read_value(uninstall_key, "InstallLocation")?
+        .and_then(|value| value.as_text())
+        .filter(|text| !text.is_empty())
+        .map(|text| folder_of(&text)))
+}
+
+fn programs_dir() -> Option<PathBuf> {
+    Some(
+        PathBuf::from(std::env::var_os("APPDATA")?)
+            .join("Microsoft\\Windows\\Start Menu\\Programs"),
+    )
+}
+
+/// The layout of the installed application that an update is about to replace.
+pub fn installed_layout(update_dir: &Path) -> Result<(Layout, PathBuf), String> {
+    let app_dir = live_folder(UNINSTALL_KEY)?.ok_or("no InstallLocation")?;
+    usable_folder(&app_dir).map_err(|b| b.reason().to_string())?;
+    if !holds_application(&app_dir) {
+        return Err("InstallLocation does not hold the application".to_string());
+    }
+    let programs = programs_dir().ok_or("APPDATA is not set")?;
     let exe = app_dir.join(APP_EXE);
-    Some((
+    Ok((
         production_layout(app_dir, update_dir.to_path_buf(), programs),
         exe,
     ))
+}
+
+/// The layout used to finish or roll back the current transaction.
+pub fn recovery_layout(
+    update_dir: &Path,
+    from_version: &str,
+    tx_id: &TxId,
+) -> Result<(Layout, PathBuf), Blocked> {
+    let programs =
+        programs_dir().ok_or_else(|| Blocked::Unavailable("APPDATA is not set".to_string()))?;
+    let base = production_layout(PathBuf::new(), update_dir.to_path_buf(), programs);
+    let layout = locate_for_recovery(base, from_version, tx_id)?;
+    let exe = layout.app_dir.join(APP_EXE);
+    Ok((layout, exe))
+}
+
+/// [`recovery_layout`] for a layout whose `app_dir` is still unknown. The live
+/// `InstallLocation` wins when it is a usable folder that holds the
+/// application. Setup deletes and rewrites the uninstall key and replaces the
+/// executable, and can die in between: otherwise the folder comes from this
+/// transaction's own verified backup.
+pub fn locate_for_recovery(
+    mut layout: Layout,
+    from_version: &str,
+    tx_id: &TxId,
+) -> Result<Layout, Blocked> {
+    let live = live_folder(&layout.uninstall_key).map_err(Blocked::Unavailable)?;
+    let checked = live.map(|dir| (usable_folder(&dir), dir));
+    layout.app_dir = match checked {
+        Some((Ok(()), dir)) if holds_application(&dir) => dir,
+        checked => backup_app_dir(&layout, from_version, tx_id).map_err(|backup| {
+            match (checked, &backup) {
+                // A live folder that only could not be examined may be fine later.
+                (Some((Err(live @ Blocked::Unavailable(_)), _)), Blocked::Broken(_)) => live,
+                _ => backup,
+            }
+        })?,
+    };
+    Ok(layout)
+}
+
+/// The folder recorded by the backup of this transaction: its hashes and names
+/// are verified, its uninstall values describe the version being rolled back,
+/// and the folder is a real one that holds the application, or, when Setup died
+/// while replacing it, at least one file identical to the backup.
+fn backup_app_dir(layout: &Layout, from_version: &str, tx_id: &TxId) -> Result<PathBuf, Blocked> {
+    let (_, snap) = read_backup(layout, from_version, tx_id)?;
+    let refused = |what: &str| Blocked::Broken(format!("backup {what}"));
+    let values = &snap
+        .registry
+        .iter()
+        .find(|r| r.key == layout.uninstall_key)
+        .and_then(|r| r.snapshot.as_ref())
+        .ok_or_else(|| refused("has no uninstall key"))?
+        .values;
+    let text = |name: &str| values.get(name).and_then(RegValue::as_text);
+    if text("DisplayVersion").as_deref() != Some(from_version) {
+        return Err(refused("is of another version"));
+    }
+    if !snap.files.iter().any(|f| f.name == APP_EXE) {
+        return Err(refused("has no application"));
+    }
+    let app_dir = folder_of(&text("InstallLocation").ok_or_else(|| refused("has no folder"))?);
+    usable_folder(&app_dir)?;
+    let recognised = holds_application(&app_dir)
+        || snap.files.iter().any(|f| {
+            hash_file(&app_dir.join(&f.name))
+                .is_ok_and(|(len, sha)| len == f.len && sha == f.sha256)
+        });
+    if !recognised {
+        return Err(refused("names a folder without the application"));
+    }
+    Ok(app_dir)
 }
 
 fn backup_dir(layout: &Layout, from_version: &str, tx_id: &TxId) -> Result<PathBuf, String> {
@@ -457,12 +571,22 @@ pub fn load_backup(
     from_version: &str,
     tx_id: &TxId,
 ) -> Result<(PathBuf, Snapshot), String> {
-    let dir = backup_dir(layout, from_version, tx_id)?;
+    read_backup(layout, from_version, tx_id).map_err(|b| b.reason().to_string())
+}
+
+/// [`load_backup`] that tells a damaged backup from one that cannot be read now.
+fn read_backup(
+    layout: &Layout,
+    from_version: &str,
+    tx_id: &TxId,
+) -> Result<(PathBuf, Snapshot), Blocked> {
+    let dir = backup_dir(layout, from_version, tx_id).map_err(Blocked::Broken)?;
     let bytes = read_bounded_nofollow(&dir.join(SNAPSHOT_FILE), MAX_SNAPSHOT_BYTES)
-        .map_err(|e| e.to_string())?;
-    let snap: Snapshot = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        .map_err(|e| Blocked::io("backup snapshot", &e))?;
+    let snap: Snapshot = serde_json::from_slice(&bytes)
+        .map_err(|e| Blocked::Broken(format!("backup snapshot: {e}")))?;
     if snap.schema != SNAPSHOT_SCHEMA || snap.tx_id != tx_id.as_str() {
-        return Err("invalid backup snapshot".to_string());
+        return Err(Blocked::Broken("invalid backup snapshot".to_string()));
     }
     // The snapshot is a file on disk: it must not name anything outside the
     // application folder or the registry keys of this installation.
@@ -476,12 +600,15 @@ pub fn load_backup(
             .iter()
             .all(|r| layout.registry_keys.contains(&r.key))
     {
-        return Err("backup snapshot names a foreign target".to_string());
+        return Err(Blocked::Broken(
+            "backup snapshot names a foreign target".to_string(),
+        ));
     }
     for f in &snap.files {
-        let (len, sha) = hash_file(&dir.join(&f.name)).map_err(|e| e.to_string())?;
+        let (len, sha) =
+            hash_file(&dir.join(&f.name)).map_err(|e| Blocked::io("backup file", &e))?;
         if len != f.len || sha != f.sha256 {
-            return Err("backup file hash mismatch".to_string());
+            return Err(Blocked::Broken("backup file hash mismatch".to_string()));
         }
     }
     Ok((dir, snap))
@@ -815,5 +942,274 @@ mod tests {
         let code = run_inno_setup(Path::new("cmd.exe"), &log, Duration::from_millis(200));
         // cmd.exe with Inno switches prints help/exits quickly or times out cleanly without leaking.
         assert!(code.is_ok() || code.unwrap_err().contains("timed out"));
+    }
+
+    fn sz(text: &str) -> RegValue {
+        let bytes: Vec<u8> = text
+            .encode_utf16()
+            .chain(Some(0))
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        RegValue {
+            kind: 1,
+            data_hex: hex_of(&bytes),
+        }
+    }
+
+    /// An installed 0.5.0 with a test uninstall key and its backup.
+    struct Installed {
+        temp: tempfile::TempDir,
+        layout: Layout,
+        key: String,
+        tx: TxId,
+    }
+
+    impl Installed {
+        fn new(name: &str) -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let (app, update) = (temp.path().join("app"), temp.path().join("update"));
+            std::fs::create_dir_all(&app).unwrap();
+            std::fs::create_dir_all(&update).unwrap();
+            std::fs::write(app.join(APP_EXE), b"old-exe").unwrap();
+            let key = format!(r"Software\Valenticus\AUMTest-{name}-{}", std::process::id());
+            let _ = reg_restore_key(&key, None);
+            reg_set_value(
+                &key,
+                "InstallLocation",
+                &sz(&format!("{}\\", app.display())),
+            )
+            .unwrap();
+            reg_set_value(&key, "DisplayVersion", &sz("0.5.0")).unwrap();
+            let layout = Layout {
+                app_dir: app,
+                update_dir: update,
+                shortcut: temp.path().join("s.lnk"),
+                registry_keys: vec![key.clone()],
+                run_key: key.clone(),
+                run_value: "Run".to_string(),
+                uninstall_key: key.clone(),
+            };
+            let tx = TxId::from_bytes([0x44; 16]).unwrap();
+            create_backup(&layout, "0.5.0", &tx).unwrap();
+            Self {
+                temp,
+                layout,
+                key,
+                tx,
+            }
+        }
+
+        fn examine(&self) -> Result<Layout, Blocked> {
+            let mut unknown = self.layout.clone();
+            unknown.app_dir = PathBuf::new();
+            locate_for_recovery(unknown, "0.5.0", &self.tx)
+        }
+
+        fn locate(&self) -> Option<Layout> {
+            self.examine().ok()
+        }
+
+        fn set_location(&self, value: &str) {
+            reg_set_value(&self.key, "InstallLocation", &sz(value)).unwrap();
+        }
+
+        /// What Inno leaves between deleting the uninstall key and rewriting it.
+        fn key_being_rewritten(&self) {
+            reg_restore_key(&self.key, None).unwrap();
+            let key = &self.key;
+            reg_set_value(key, "Inno Setup: Setup Version", &sz("6.7.3")).unwrap();
+        }
+    }
+
+    impl Drop for Installed {
+        fn drop(&mut self) {
+            let _ = reg_restore_key(&self.key, None);
+        }
+    }
+
+    #[test]
+    fn a_lost_install_location_is_recovered_from_this_transactions_backup() {
+        for partial_key in [false, true] {
+            let t = Installed::new(if partial_key { "Partial" } else { "Absent" });
+            if partial_key {
+                t.key_being_rewritten();
+            } else {
+                reg_restore_key(&t.key, None).unwrap();
+            }
+            std::fs::write(t.layout.app_dir.join(APP_EXE), b"new-exe").unwrap();
+
+            let found = t.locate().expect("backup names the folder");
+            assert_eq!(found.app_dir, t.layout.app_dir);
+            restore_backup(&found, "0.5.0", &t.tx).unwrap();
+            assert!(matches_backup(&found, "0.5.0", &t.tx));
+            assert_eq!(installed_version(&found).as_deref(), Some("0.5.0"));
+            assert_eq!(
+                std::fs::read(found.app_dir.join(APP_EXE)).unwrap(),
+                b"old-exe"
+            );
+        }
+    }
+
+    #[test]
+    fn a_live_install_location_wins_and_a_lost_display_version_is_restored() {
+        let t = Installed::new("Live");
+        let elsewhere = t.temp.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join(APP_EXE), b"other").unwrap();
+        t.set_location(&elsewhere.display().to_string());
+        assert_eq!(t.locate().unwrap().app_dir, elsewhere);
+
+        t.set_location(&t.layout.app_dir.display().to_string());
+        reg_delete_value(&t.key, "DisplayVersion").unwrap();
+        let found = t.locate().unwrap();
+        restore_backup(&found, "0.5.0", &t.tx).unwrap();
+        assert_eq!(installed_version(&found).as_deref(), Some("0.5.0"));
+    }
+
+    #[test]
+    fn a_damaged_live_install_location_does_not_block_the_backup() {
+        let t = Installed::new("Damaged");
+        let file = t.temp.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        let empty = t.temp.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        let link = t.temp.path().join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&t.layout.app_dir)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        let damaged = [
+            "relative\\folder".to_string(),
+            "C:\\".to_string(),
+            "C:\\a<b>|c".to_string(),
+            t.temp.path().join("gone").display().to_string(),
+            file.display().to_string(),
+            empty.display().to_string(),
+            link.display().to_string(),
+        ];
+        for value in &damaged {
+            // The backup was made before the value was damaged.
+            t.set_location(value);
+            let found = t.locate().unwrap_or_else(|| panic!("{value}"));
+            assert_eq!(found.app_dir, t.layout.app_dir, "{value}");
+        }
+        // A value that is not text at all.
+        let number = RegValue {
+            kind: 4,
+            data_hex: "01000000".to_string(),
+        };
+        reg_set_value(&t.key, "InstallLocation", &number).unwrap();
+        assert_eq!(t.locate().unwrap().app_dir, t.layout.app_dir);
+    }
+
+    #[test]
+    fn a_setup_that_died_without_the_executable_is_still_rolled_back() {
+        let t = Installed::new("NoExe");
+        std::fs::write(t.layout.app_dir.join("LICENSE"), b"licence").unwrap();
+        std::fs::remove_dir_all(backup_dir(&t.layout, "0.5.0", &t.tx).unwrap()).unwrap();
+        create_backup(&t.layout, "0.5.0", &t.tx).unwrap();
+        std::fs::remove_file(t.layout.app_dir.join(APP_EXE)).unwrap();
+
+        // With the key intact and with the key being rewritten.
+        for lost_key in [false, true] {
+            if lost_key {
+                t.key_being_rewritten();
+            }
+            let found = t.locate().expect("an unchanged file identifies the folder");
+            assert_eq!(found.app_dir, t.layout.app_dir);
+        }
+        let found = t.locate().unwrap();
+        restore_backup(&found, "0.5.0", &t.tx).unwrap();
+        assert!(matches_backup(&found, "0.5.0", &t.tx));
+
+        // Without the executable or any file of the backup it is not trusted.
+        t.key_being_rewritten();
+        std::fs::remove_file(t.layout.app_dir.join(APP_EXE)).unwrap();
+        std::fs::write(t.layout.app_dir.join("LICENSE"), b"changed").unwrap();
+        assert!(matches!(t.examine(), Err(Blocked::Broken(_))));
+    }
+
+    #[test]
+    fn a_backup_that_cannot_be_read_now_is_not_declared_broken() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let t = Installed::new("Busy");
+        t.key_being_rewritten();
+        let snapshot = backup_dir(&t.layout, "0.5.0", &t.tx)
+            .unwrap()
+            .join(SNAPSHOT_FILE);
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&snapshot)
+            .unwrap();
+        assert!(matches!(t.examine(), Err(Blocked::Unavailable(_))));
+        drop(held);
+        assert!(t.locate().is_some());
+    }
+
+    #[test]
+    fn an_untrustworthy_backup_names_no_folder() {
+        let rewrite = |t: &Installed, edit: &dyn Fn(&mut Snapshot)| {
+            let dir = backup_dir(&t.layout, "0.5.0", &t.tx).unwrap();
+            let bytes = std::fs::read(dir.join(SNAPSHOT_FILE)).unwrap();
+            let mut snap: Snapshot = serde_json::from_slice(&bytes).unwrap();
+            edit(&mut snap);
+            std::fs::write(dir.join(SNAPSHOT_FILE), serde_json::to_vec(&snap).unwrap()).unwrap();
+        };
+        let set = |snap: &mut Snapshot, name: &str, value: RegValue| {
+            let values = &mut snap.registry[0].snapshot.as_mut().unwrap().values;
+            values.insert(name.to_string(), value);
+        };
+
+        let t = Installed::new("Untrusted");
+        t.key_being_rewritten();
+        assert!(t.locate().is_some());
+        let dir = backup_dir(&t.layout, "0.5.0", &t.tx).unwrap();
+
+        // A folder without the application.
+        let other = t.temp.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        rewrite(&t, &|s| {
+            set(s, "InstallLocation", sz(&other.display().to_string()))
+        });
+        assert!(t.locate().is_none());
+
+        // A junction to a folder that does hold the application.
+        let link = t.temp.path().join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&t.layout.app_dir)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        rewrite(&t, &|s| {
+            set(s, "InstallLocation", sz(&link.display().to_string()))
+        });
+        assert!(t.locate().is_none());
+
+        // Another version than the one this transaction rolls back to.
+        rewrite(&t, &|s| {
+            set(
+                s,
+                "InstallLocation",
+                sz(&t.layout.app_dir.display().to_string()),
+            );
+            set(s, "DisplayVersion", sz("0.4.0"));
+        });
+        assert!(t.locate().is_none());
+
+        // A damaged backup file.
+        rewrite(&t, &|s| set(s, "DisplayVersion", sz("0.5.0")));
+        assert!(t.locate().is_some());
+        std::fs::write(dir.join(APP_EXE), b"damaged").unwrap();
+        assert!(t.locate().is_none());
+
+        // No backup at all.
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(t.locate().is_none());
     }
 }

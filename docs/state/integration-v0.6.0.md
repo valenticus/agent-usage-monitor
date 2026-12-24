@@ -13,6 +13,7 @@ to the implementing agent: the checklist below is assembled from `experiment-upd
 - f43aa65: merge of `experiment/updater-minimal` 48c641c (includes base 5c1e389).
 - f23961b: merge of `experiment/app-minimal` 3c8c57b (the audited code).
 - HEAD before the state commit: f23961b30ff535f8bd632c79201ec4a3da81ea29.
+- HEAD before the D1-D3 fix commit: 00a463a5846e270167bae9857a300cb1d95f9e0e.
 
 ## Conflict decisions
 - Version 0.6.0 everywhere the two sides differed (0.5.2 vs 0.6.0); the Homebrew cask stays on the published 0.5.2.
@@ -46,8 +47,8 @@ took unchanged from 3c8c57b:
   the connection was dropped without a reply.
 - Because cargo stopped at the core tests, UI tests and the release app were not run on macOS.
 
-## Fixes after run 51569086169 (approved; not committed, no CI)
-HEAD: 8ecc02a74974a7235462f8c21996e1e4e9c6a7f8, changes in the working tree only.
+## Fixes after run 51569086169 (audit PASS)
+Committed and pushed as 00a463a5846e270167bae9857a300cb1d95f9e0e (signed) on top of 8ecc02a.
 - `build.rs` writes `aum-app.ico` again (`AUM_ICON_PATH` stays removed: nothing reads it).
 - IPC server semantics of 5c1e389 (`claude_ipc::Refusal`): the Windows pipe closes on a rejected
   frame without a reply, sends 0 after the 2 s deadline and 1 for a valid frame; the Darwin socket
@@ -65,7 +66,7 @@ HEAD: 8ecc02a74974a7235462f8c21996e1e4e9c6a7f8, changes in the working tree only
 
 Checks after the final IPC version: core IPC and pipe tests 11 passed; the real-pipe tests 20 runs out of 20;
 bridge process test 1 passed; UI `bridge` tests 8 passed; Clippy on Windows and both macOS targets
-(also `macos-qa`); fmt. The Unix resolver test and the Darwin socket tests have not run (no macOS host).
+(also `macos-qa`); fmt. The Unix resolver test and the Darwin socket tests ran later in CI run 51597946169.
 The packaging run below was made before the last IPC edits (only the three `claude_*` core files changed
 since) and was not repeated.
 
@@ -91,25 +92,86 @@ was changed. The CI runner's pinned 6.7.4 build was not checked visually.
 LOC (non-blank; method as before): production Rust 34861 (app 20938, updater 13923), tests 26496
 (app 14565, updater 11931), Slint 2512.
 
+## Physical Windows QA of 00a463a (2026-12-24): FAIL
+Full report (local, not in git): `C:\project\aum-qa-v060\REPORT.md`. Lab identity, throw-away keys;
+production AUM unchanged. No production code changed.
+- On 00a463a: D1 (OneDrive sets ReadOnly on folders, `_aum-update` stays and blocks the next
+  update; same in v0.5.2), D2 (helper/Setup killed while Inno rewrites the uninstall key: AUM never
+  opens again; regression against v0.5.2 by code reading), D3 (one failed OneDrive preparation,
+  not reproduced, reason discarded).
+- Observations: the CLI bridge status line is always Ukrainian (also in `main`); Settings switches
+  have no accessible name.
+- Passed: all other installer and Portable scenarios, installer flash (4 languages and the language
+  dialog), CI package checks, languages, themes, resize, autostart toggle, toast, CLI bridge,
+  synthetic TaskbarCreated / resume / hover.
+
+## Fixes for D1, D2, D3 (2026-12-24, approved)
+- D1: `remove_own_empty_dir` clears ReadOnly only on an empty, real updater folder after Windows
+  refused to remove it; junction/reparse checks unchanged.
+- D2: `recovery_layout` uses the live `InstallLocation`, else the verified backup of the current
+  transaction. Impossible recovery is marked broken before any helper starts; an unreadable
+  registry concludes nothing.
+- D3: the exact reason goes to `update\update-last-error.txt` (one bounded line). No behaviour change.
+- Checks: 717 tests pass (3 ignored), fmt, clippy for Windows and both macOS targets. Native macOS
+  tests not run (Windows-only files changed).
+- Physical (lab builds of this tree): P13c in OneDrive 13/13 pass; D2 recovery 2/2 pass; D2 with a
+  destroyed backup passes (no loop, error shown). Other physical scenarios not rerun.
+- LOC: updater production 14140 (+217), updater tests 12355 (+424); app unchanged.
+- Open: after an impossible recovery the journal stays `installing`, so later in-app updates do not
+  start until it is removed (same as other broken recoveries before this change). Leftovers of a
+  0.5.2 helper are covered by a test only, not by a real 0.5.2 update.
+
+## Audit conditions on D1-D3 (Antigravity: PASS WITH CONDITIONS), fixed
+- Live `InstallLocation` is used only when it is a real, link-free folder holding the application;
+  otherwise the verified backup of this transaction (also used when the executable is missing and
+  one file there is identical to the backup).
+- Portable and backup read errors: only answers about the object itself mark recovery broken;
+  others are retried at the next start and no helper is started.
+- D3: more reasons recorded; a linked `_aum-update` is neither listed nor removed.
+- ReadOnly folders are removed through one verified handle held without delete sharing.
+- Journal is never removed automatically.
+- Checks: 726 tests pass (3 ignored), fmt, clippy for Windows and both macOS targets; each fix
+  disabled in turn fails its tests. 40/40 removals in an OneDrive temp folder.
+- Physical retest on this tree (lab 0.6.0/0.6.1/0.6.2), 35 runs PASS: OneDrive two-update chains 5/5
+  and P13c 13/13; installer interruption 9/9 (InstallLocation missing or damaged, no executable,
+  damaged/removed/busy backup, K1, K2); Portable 8/8 (busy sidecar, P1, P2-installing,
+  P2-installed, P6, P7, N1 sidecar). No helper loop. Production unchanged.
+- Not rerun: L1, X1, N1 trust variants, P1b-P5, P8-P12, P14, live 0.5.2 to 0.6.0. Missing
+  executable was simulated and its recovery started by hand.
+- LOC: updater production 14351, updater tests 12704.
+- Auditor patch: `C:\project\aum-audit\integration-v0.6.0-audit-fixes-retested-on-00a463a.patch`.
+- Limits: with helper and Setup both dead and no executable, nothing starts recovery; a live
+  `InstallLocation` of another folder holding the application still wins; an apply-stage failure
+  reason is not recorded.
+
+## Final audit of the D1-D3 fixes: PASS (Antigravity)
+Recorded on 2026-12-24 from the owner's message. Audited patch:
+`integration-v0.6.0-audit-fixes-retested-on-00a463a.patch`, SHA-256
+`BD1A77F87BD770D9AB985D216CFA370C444BD99FEE72F3F39B394863B98F53AE`; the tree matched it
+byte for byte before this entry was added. The owner approved a signed commit, a push and the
+automatic CI. CI for this commit is not recorded here: see the run of the commit on GitHub.
+
 ## Open checklist
-No physical QA has run on the merged tree. PASS results recorded on the experiment branches are
-for earlier builds and do not close any item here.
+Items not ticked were not verified physically on the merged tree; PASS results from the experiment
+branches are for earlier builds and do not close them.
 
 ### CI
-- [ ] Rust CI on the final SHA: `windows-x64`, `windows-packaging`, `macos-intel`, `macos-arm64`
-      (the result is reported with the run, not in this file).
+- [x] Rust CI on 00a463a: `windows-x64`, `windows-packaging`, `macos-intel`, `macos-arm64` all pass
+      (https://github.com/valenticus/agent-usage-monitor/actions/runs/51597946169, first attempt).
+      The cancellation test passed on every platform that ran it.
 
 ### Windows updater QA (native QA, lab identity, throw-away keys)
-- [ ] Full native QA against the new architecture on a lab build of the merged tree: P1-P14, P1b,
+- [ ] (run on 00a463a; D1/D2 fixed and retested after the audit) Full native QA against the new architecture on a lab build of the merged tree: P1-P14, P1b,
       C1, C2, X1, X1R, I1, U1, N1, L1, K1, K2 and the other installer scenarios, themes, tray, toast.
       (On the updater branch, P1b, P2-P6, P8-P12, P14, N1 and most installer scenarios were not rerun
       after the last fixes, P13 last ran before the leftovers change, and most scenarios were not
       rerun after the process-ownership change in the harness.)
-- [ ] X1: the in-session verdict after the hand-over (covered only by this scenario).
+- [x] X1: the in-session verdict after the hand-over (covered only by this scenario).
 - [ ] P7 and an unlistable `_aum-update` (the latter has a unit test only).
 - [ ] Known behaviour to accept or change: a failed Portable preparation reports foreign files
       whenever they are there, even if it failed for another reason.
-- [ ] OneDrive folder (p13c).
+- [x] OneDrive folder (p13c): 13/13 and two-update chains 5/5 after the
+      audit fixes (failed on 00a463a). D3 not reproduced.
 - [ ] A really full disk.
 - [ ] Logout / reboot.
 - [ ] Clean machine without the Visual C++ Redistributable.
@@ -162,4 +224,4 @@ for earlier builds and do not close any item here.
 - [ ] CHANGELOG entries, `docs/release-notes/v0.6.0.md`, README download links, Homebrew cask.
 
 ## Next actions
-- Waiting for the owner: CI result review, then the open checklist. No merge, release or tags.
+- Waiting for the owner: CI result of the D1-D3 fix commit, then the next decision. No merge, release or tags.

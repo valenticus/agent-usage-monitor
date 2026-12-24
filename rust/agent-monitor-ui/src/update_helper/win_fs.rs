@@ -12,11 +12,43 @@ use agent_usage_monitor_core::update::{is_link_or_reparse, sha256_hex};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_RENAME_INFO, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FileRenameInfo, GetFileInformationByHandle, MOVEFILE_WRITE_THROUGH,
-    MoveFileExW, SetFileInformationByHandle,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+    FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_WRITE_ATTRIBUTES, FileDispositionInfo, FileRenameInfo, GetFileInformationByHandle,
+    MOVEFILE_WRITE_THROUGH, MoveFileExW, SetFileInformationByHandle,
 };
+
+/// Why a recovery cannot run now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Blocked {
+    /// What recovery needs is gone or wrong: trying again cannot help.
+    Broken(String),
+    /// It could not be examined (in use, access refused, device error): nothing
+    /// is concluded, and a later start tries again.
+    Unavailable(String),
+}
+
+impl Blocked {
+    /// Sorts a failed file operation. Only an answer about the object itself
+    /// (absent, wrong kind, a link, invalid name) is final.
+    pub fn io(step: &str, error: &io::Error) -> Self {
+        use io::ErrorKind::{InvalidData, InvalidFilename, InvalidInput, NotADirectory, NotFound};
+        let reason = format!("{step}: {error}");
+        match error.kind() {
+            NotFound | InvalidInput | InvalidData | NotADirectory | InvalidFilename => {
+                Self::Broken(reason)
+            }
+            _ => Self::Unavailable(reason),
+        }
+    }
+
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::Broken(reason) | Self::Unavailable(reason) => reason,
+        }
+    }
+}
 
 /// Volume + file index identifying a specific NTFS/ReFS object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,7 +274,74 @@ pub fn remove_tree_nofollow(path: &Path, max_depth: usize) -> io::Result<()> {
             remove_tree_nofollow(&entry.path(), max_depth - 1)?;
         }
     }
-    std::fs::remove_dir(path)
+    remove_own_empty_dir(path)
+}
+
+/// Removes an empty folder that belongs to the updater. A cloud-sync client
+/// (OneDrive) marks the folders it syncs ReadOnly, which Windows refuses to
+/// remove. The attribute is cleared only after that refusal, and only on a real,
+/// empty folder whose whole path has no reparse point.
+pub fn remove_own_empty_dir(path: &Path) -> io::Result<()> {
+    match std::fs::remove_dir(path) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            delete_held_dir(open_for_removal(path)?, path)
+        }
+        other => other,
+    }
+}
+
+/// Opens the folder for deletion and proves that the handle is the object the
+/// link-free `path` names. While it is held, neither the folder nor an ancestor
+/// can be renamed away or swapped for a junction.
+fn open_for_removal(path: &Path) -> io::Result<File> {
+    let dir = OpenOptions::new()
+        .access_mode(FILE_GENERIC_READ | DELETE | FILE_WRITE_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = dir.metadata()?;
+    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    reject_reparse_chain(path, false)?;
+    // A junction above it could have been removed between the open and the check.
+    let named = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    if file_identity_of(&named)? != file_identity_of(&dir)? {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    Ok(dir)
+}
+
+/// Clears ReadOnly and deletes the verified object itself, never a path.
+fn delete_held_dir(dir: File, path: &Path) -> io::Result<()> {
+    if std::fs::read_dir(path)?.next().is_some() {
+        return Err(io::Error::from(io::ErrorKind::DirectoryNotEmpty));
+    }
+    let before = dir.metadata()?.permissions();
+    let mut writable = before.clone();
+    // Windows only: this is the ReadOnly file attribute, not Unix write bits.
+    #[allow(clippy::permissions_set_readonly_false)]
+    writable.set_readonly(false);
+    dir.set_permissions(writable)?;
+    let delete = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            dir.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const delete).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        let error = io::Error::last_os_error();
+        let _ = dir.set_permissions(before);
+        return Err(error);
+    }
+    Ok(())
 }
 
 pub fn sha256_bytes(bytes: &[u8]) -> String {
@@ -291,6 +390,59 @@ mod tests {
         assert!(std::fs::rename(&parent, temp.path().join("moved")).is_err());
         drop(pin);
         std::fs::rename(&parent, temp.path().join("moved")).unwrap();
+    }
+
+    #[test]
+    fn nothing_can_be_swapped_between_the_checks_and_the_removal() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("parent");
+        let leaf = parent.join("leaf");
+        std::fs::create_dir_all(&leaf).unwrap();
+        let mut permissions = std::fs::metadata(&leaf).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&leaf, permissions).unwrap();
+
+        let held = open_for_removal(&leaf).unwrap();
+        // Neither the verified folder nor its parent can be replaced now.
+        assert!(std::fs::rename(&leaf, parent.join("moved")).is_err());
+        assert!(std::fs::rename(&parent, temp.path().join("moved")).is_err());
+        delete_held_dir(held, &leaf).unwrap();
+        assert!(!leaf.exists() && parent.exists());
+
+        // A junction is refused and its target keeps its attribute.
+        let target = temp.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let mut permissions = std::fs::metadata(&target).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&target, permissions).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&leaf)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        assert!(open_for_removal(&leaf).is_err());
+        assert!(std::fs::metadata(&target).unwrap().permissions().readonly());
+        std::fs::remove_dir(&leaf).unwrap();
+    }
+
+    #[test]
+    fn only_answers_about_the_object_itself_are_final() {
+        use io::ErrorKind::{InvalidData, NotFound, PermissionDenied};
+        for kind in [NotFound, InvalidData] {
+            let blocked = Blocked::io("read", &io::Error::from(kind));
+            assert!(matches!(blocked, Blocked::Broken(_)), "{blocked:?}");
+        }
+        // ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION.
+        for error in [
+            io::Error::from(PermissionDenied),
+            io::Error::from_raw_os_error(32),
+            io::Error::from_raw_os_error(33),
+        ] {
+            let blocked = Blocked::io("read", &error);
+            assert!(matches!(blocked, Blocked::Unavailable(_)), "{blocked:?}");
+        }
     }
 
     #[test]

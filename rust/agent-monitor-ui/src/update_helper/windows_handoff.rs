@@ -28,9 +28,7 @@ use super::tx::{
     START_GRACE_SECONDS, TxError, UPDATE_LOCK_FILE, lock_is_held, mark_recovery_broken,
     recovery_marked_broken, unix_now,
 };
-use super::win_fs::{
-    hash_file, hash_reader, open_held_readonly, reject_reparse_chain, remove_tree_nofollow,
-};
+use super::win_fs::{Blocked, hash_file, hash_reader, open_held_readonly, remove_tree_nofollow};
 use super::windows_installer::{self, HeldInstaller, Layout};
 use super::windows_portable;
 use crate::portable_zip::read_package;
@@ -42,6 +40,9 @@ pub const UPDATE_DIR: &str = "update";
 pub const STAGING_DIR: &str = "staging";
 pub const JOURNAL_FILE: &str = "update-journal.json";
 const REPORTED_FILE: &str = "update-reported.json";
+/// The exact reason of the last failed preparation or refused helper run.
+const LAST_ERROR_FILE: &str = "update-last-error.txt";
+const MAX_ERROR_CHARS: usize = 512;
 const APP_MUTEX_NAME: &str = r"Local\AgentUsageMonitor.Singleton";
 const MAX_PACKAGE_BYTES: usize = 64 * 1024 * 1024;
 const DETACHED_PROCESS: u32 = 0x0000_0008;
@@ -204,6 +205,27 @@ fn mutex_present(name: &str) -> bool {
     }
 }
 
+/// Diagnostic only: one bounded line, overwritten each time. The text comes from
+/// the updater's own checks and from the OS; no settings, tokens or command lines.
+fn record_update_error(update_dir: &Path, journal: Option<&Journal>, stage: &str, error: &str) {
+    let transaction = journal.map_or_else(String::new, |j| {
+        format!(
+            " tx={} channel={:?} {}->{}",
+            j.tx_id.as_str(),
+            j.channel,
+            j.from_version,
+            j.to_version
+        )
+    });
+    let error: String = error
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_ERROR_CHARS)
+        .collect();
+    let line = format!("unix={}{transaction} stage={stage}: {error}\n", unix_now());
+    let _ = write_atomic_nofollow(&update_dir.join(LAST_ERROR_FILE), line.as_bytes());
+}
+
 fn read_journal(update_dir: &Path) -> Option<Journal> {
     Journal::read(&update_dir.join(JOURNAL_FILE)).ok().flatten()
 }
@@ -273,13 +295,18 @@ impl InstallerAdapter for WindowsAdapter {
         events: &mut dyn FnMut(InstallEvent),
     ) -> Result<(), InstallError> {
         events(InstallEvent::Preparing);
+        let refused = |journal: Option<&Journal>, reason: &str| {
+            record_update_error(&self.update_dir, journal, "prepare", reason);
+            InstallError::Reverted
+        };
         let mut journal = {
             let _g = FileLock::acquire(&self.update_dir.join(UPDATE_LOCK_FILE), GATE_WAIT)
-                .map_err(|_| InstallError::Reverted)?;
-            read_journal(&self.update_dir).ok_or(InstallError::Reverted)?
+                .map_err(|e| refused(None, &format!("update lock: {e}")))?;
+            read_journal(&self.update_dir).ok_or_else(|| refused(None, "no readable journal"))?
         };
         if journal.phase != JournalPhase::Verified || journal.channel != self.channel {
-            return Err(InstallError::Reverted);
+            let reason = format!("unexpected journal phase {:?}", journal.phase);
+            return Err(refused(Some(&journal), &reason));
         }
         let tx_id = journal.tx_id.clone();
         // Every failure before the helper takes over closes the transaction, or
@@ -288,15 +315,18 @@ impl InstallerAdapter for WindowsAdapter {
             tx::abandon(&self.update_dir, JOURNAL_FILE, &tx_id, cleanup_tx_files);
             InstallError::Reverted
         };
-        let mut helper = self.prepare_and_spawn(&mut journal, events).map_err(|_| {
-            let app_dir = std::env::current_exe()
-                .ok()
-                .and_then(|exe| exe.parent().map(Path::to_path_buf));
-            let error = prepare_failure(self.channel, app_dir.as_deref(), &tx_id);
-            abandon();
-            mark_shown(&self.update_dir, &tx_id);
-            error
-        })?;
+        let mut helper = self
+            .prepare_and_spawn(&mut journal, events)
+            .map_err(|reason| {
+                record_update_error(&self.update_dir, Some(&journal), "prepare", &reason);
+                let app_dir = std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| exe.parent().map(Path::to_path_buf));
+                let error = prepare_failure(self.channel, app_dir.as_deref(), &tx_id);
+                abandon();
+                mark_shown(&self.update_dir, &tx_id);
+                error
+            })?;
 
         events(InstallEvent::Restarting);
         let wanted = Arc::new(AtomicBool::new(true));
@@ -346,9 +376,20 @@ impl WindowsAdapter {
             .map_err(|e| e.to_string())?;
         let mut held =
             HeldInstaller::open(&self.update_dir.join(STAGING_DIR).join(staged.as_str()))
-                .map_err(|e| e.to_string())?;
-        let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        reauthorize_through_handle(&self.update_dir, journal, &current_exe, &mut held)?;
+                .map_err(|e| format!("open staged package: {e}"))?;
+        let current_exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
+        reauthorize_through_handle(&self.update_dir, journal, &current_exe, &mut held).map_err(
+            |e| {
+                // The channel check also fails when the portable folder does.
+                let detail = current_exe
+                    .parent()
+                    .filter(|_| self.channel == Channel::WindowsPortable)
+                    .map(|dir| windows_portable::refusal_detail(dir, Some(&journal.from_version)))
+                    .filter(|detail| !detail.is_empty())
+                    .map_or_else(String::new, |detail| format!(" (folder check: {detail})"));
+                format!("authorization: {e}{detail}")
+            },
+        )?;
         let from = parse_release_version(&journal.from_version).map_err(|_| "bad from version")?;
         let to = parse_release_version(&journal.to_version).map_err(|_| "bad to version")?;
         if to <= from {
@@ -357,36 +398,47 @@ impl WindowsAdapter {
         match self.channel {
             Channel::WindowsInstaller => {
                 let (layout, _) = windows_installer::installed_layout(&self.update_dir)
-                    .ok_or("missing Inno layout")?;
-                windows_installer::create_backup(&layout, &journal.from_version, &journal.tx_id)?;
+                    .map_err(|e| format!("installed application: {e}"))?;
+                windows_installer::create_backup(&layout, &journal.from_version, &journal.tx_id)
+                    .map_err(|e| format!("installer backup: {e}"))?;
             }
             Channel::WindowsPortable => {
                 let pdir = current_exe.parent().ok_or("missing exe dir")?;
-                if windows_portable::has_foreign_leftovers(pdir, Some(&journal.tx_id)) {
-                    return Err("foreign leftovers in _aum-update".to_string());
+                match windows_portable::leftovers(pdir, Some(&journal.tx_id)) {
+                    windows_portable::Leftovers::Clean => {}
+                    windows_portable::Leftovers::Foreign => {
+                        return Err("foreign leftovers in _aum-update".to_string());
+                    }
+                    windows_portable::Leftovers::Unreadable => {
+                        return Err("_aum-update is a link or cannot be listed".to_string());
+                    }
                 }
-                windows_portable::write_target(&self.update_dir, journal, pdir, self.carry_bridge)?;
+                windows_portable::write_target(&self.update_dir, journal, pdir, self.carry_bridge)
+                    .map_err(|e| format!("target sidecar: {e}"))?;
                 let zip_bytes = read_bounded_nofollow(&held.path, MAX_PACKAGE_BYTES)
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| format!("read staged package: {e}"))?;
                 windows_portable::prepare_swap(pdir, &self.update_dir, journal, &zip_bytes)?;
             }
             _ => return Err("unsupported channel".to_string()),
         }
         {
             let _g = FileLock::acquire(&self.update_dir.join(UPDATE_LOCK_FILE), GATE_WAIT)
-                .map_err(|e| e.to_string())?;
-            journal.record_backup(true).map_err(|e| e.to_string())?;
+                .map_err(|e| format!("update lock: {e}"))?;
+            journal
+                .record_backup(true)
+                .map_err(|e| format!("journal: {e}"))?;
             for phase in [JournalPhase::Prepared, JournalPhase::WaitingForExit] {
                 journal
                     .advance(phase, unix_now())
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| format!("journal: {e}"))?;
             }
             journal
                 .write_atomic(&self.update_dir.join(JOURNAL_FILE))
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| format!("write journal: {e}"))?;
         }
         events(InstallEvent::Installing);
         spawn_helper(&self.update_dir, &journal.tx_id, &current_exe)
+            .map_err(|e| format!("start helper: {e}"))
     }
 }
 
@@ -508,22 +560,59 @@ pub fn recover_at_start(qa_isolated: bool, needs_recovery: bool) -> bool {
         needs_recovery,
         helper_alive,
     ) {
-        if recovery_marked_broken(&update_dir, &journal.tx_id) {
-            return false;
-        }
-        if journal.channel == Channel::WindowsPortable
-            && windows_portable::read_target(&update_dir, &journal).is_err()
-        {
-            mark_recovery_broken(&update_dir, &journal.tx_id);
-            return false;
-        }
-        if let Ok(exe) = std::env::current_exe()
-            && spawn_helper(&update_dir, &journal.tx_id, &exe).is_ok()
-        {
-            return true;
-        }
+        return hand_over_to_helper(
+            &update_dir,
+            &journal,
+            || match journal.channel {
+                Channel::WindowsPortable => {
+                    windows_portable::recovery_target(&update_dir, &journal).map(drop)
+                }
+                Channel::WindowsInstaller => windows_installer::recovery_layout(
+                    &update_dir,
+                    &journal.from_version,
+                    &journal.tx_id,
+                )
+                .map(drop),
+                _ => Ok(()),
+            },
+            || {
+                let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
+                spawn_helper(&update_dir, &journal.tx_id, &exe)
+                    .map(drop)
+                    .map_err(|e| format!("start helper: {e}"))
+            },
+        );
     }
     false
+}
+
+/// Starts the recovery helper, after which the application must exit (`true`).
+/// A transaction no helper could act on is declared broken instead: the
+/// application starts and reports it, rather than exiting on every start.
+/// [`Blocked::Unavailable`] concludes nothing: the application keeps running and
+/// the next start tries again.
+fn hand_over_to_helper(
+    update_dir: &Path,
+    journal: &Journal,
+    can_recover: impl FnOnce() -> Result<(), Blocked>,
+    spawn: impl FnOnce() -> Result<(), String>,
+) -> bool {
+    if recovery_marked_broken(update_dir, &journal.tx_id) {
+        return false;
+    }
+    let record = |reason: &str| {
+        record_update_error(update_dir, Some(journal), "recovery", reason);
+    };
+    match can_recover() {
+        Ok(()) => spawn().map_err(|reason| record(&reason)).is_ok(),
+        Err(blocked) => {
+            record(blocked.reason());
+            if matches!(blocked, Blocked::Broken(_)) {
+                mark_recovery_broken(update_dir, &journal.tx_id);
+            }
+            false
+        }
+    }
 }
 
 pub fn report_health_if_pending(qa_isolated: bool) {
@@ -624,13 +713,18 @@ struct WinPlatformHelper {
     carry_bridge: bool,
     installed_exe: PathBuf,
     held: Option<HeldInstaller>,
+    /// Why `held` is missing.
+    held_error: String,
     child: Option<Child>,
 }
 
 impl PlatformHelper for WinPlatformHelper {
     fn reauthorize(&mut self) -> Result<(), String> {
         let journal = read_journal(&self.update_dir).ok_or("missing journal")?;
-        let held = self.held.as_mut().ok_or("missing staged package")?;
+        let held = self
+            .held
+            .as_mut()
+            .ok_or_else(|| format!("open staged package: {}", self.held_error))?;
         reauthorize_through_handle(&self.update_dir, &journal, &self.installed_exe, held)
     }
 
@@ -790,35 +884,49 @@ pub fn run_apply_update(args: &[String]) -> i32 {
         return 0;
     };
     let Some(journal) = read_journal(&update_dir) else {
+        record_update_error(&update_dir, None, "helper", "no readable journal");
         return 3;
     };
     if journal.tx_id != tx_id {
         return 3;
     }
     let staged = expected_staged_name(journal.channel, &journal.to_version, &journal.tx_id)
-        .ok()
-        .map(|s| update_dir.join(STAGING_DIR).join(s.as_str()));
-    let held = staged.and_then(|p| HeldInstaller::open(&p).ok());
+        .map_err(|e| e.to_string())
+        .and_then(|name| {
+            HeldInstaller::open(&update_dir.join(STAGING_DIR).join(name.as_str()))
+                .map_err(|e| e.to_string())
+        });
+    let (held, held_error) = match staged {
+        Ok(held) => (Some(held), String::new()),
+        Err(error) => (None, error),
+    };
+    let blocked = |blocked: Blocked| {
+        record_update_error(&update_dir, Some(&journal), "helper", blocked.reason());
+        if matches!(blocked, Blocked::Broken(_)) {
+            mark_recovery_broken(&update_dir, &journal.tx_id);
+            12
+        } else {
+            3
+        }
+    };
 
     let (inno, portable_dir, carry_bridge, installed_exe) = match journal.channel {
-        Channel::WindowsInstaller => {
-            let Some((layout, exe)) = windows_installer::installed_layout(&update_dir) else {
-                return 3;
-            };
-            (Some(layout), None, false, exe)
-        }
+        Channel::WindowsInstaller => match windows_installer::recovery_layout(
+            &update_dir,
+            &journal.from_version,
+            &journal.tx_id,
+        ) {
+            Ok((layout, exe)) => (Some(layout), None, false, exe),
+            Err(reason) => return blocked(reason),
+        },
         Channel::WindowsPortable => {
-            let Ok(tf) = windows_portable::read_target(&update_dir, &journal) else {
-                mark_recovery_broken(&update_dir, &journal.tx_id);
-                return 12;
-            };
-            let dir = PathBuf::from(&tf.dir);
-            let exe = dir.join(crate::portable_channel::APP_EXE);
-            if reject_reparse_chain(&exe, false).is_err() || open_held_readonly(&exe).is_err() {
-                mark_recovery_broken(&update_dir, &journal.tx_id);
-                return 12;
+            match windows_portable::recovery_target(&update_dir, &journal) {
+                Ok((tf, exe)) => {
+                    let dir = PathBuf::from(&tf.dir);
+                    (None, Some(dir), tf.enable_claude_bridge, exe)
+                }
+                Err(reason) => return blocked(reason),
             }
-            (None, Some(dir), tf.enable_claude_bridge, exe)
         }
         _ => return 3,
     };
@@ -830,13 +938,25 @@ pub fn run_apply_update(args: &[String]) -> i32 {
         carry_bridge,
         installed_exe,
         held,
+        held_error,
         child: None,
     };
     match tx::run_helper_tx(&update_dir, JOURNAL_FILE, &tx_id, &mut helper, EXIT_WAIT) {
         Ok(Outcome::Healthy | Outcome::Nothing) => 0,
         Ok(Outcome::RolledBack) => 10,
-        Ok(Outcome::Failed) => 11,
-        Ok(Outcome::Broken) | Err(_) => 12,
+        Ok(Outcome::Failed) => {
+            // The one refusal without an error: the application never closed.
+            if journal.phase == JournalPhase::WaitingForExit {
+                let reason = "the application did not exit in time";
+                record_update_error(&update_dir, Some(&journal), "helper", reason);
+            }
+            11
+        }
+        Ok(Outcome::Broken) => 12,
+        Err(error) => {
+            record_update_error(&update_dir, Some(&journal), "helper", &format!("{error:?}"));
+            12
+        }
     }
 }
 
@@ -997,6 +1117,7 @@ mod tests {
             carry_bridge: false,
             installed_exe: PathBuf::new(),
             held: None,
+            held_error: String::new(),
             child: None,
         };
         assert!(helper.preflight(&journal).is_err());
@@ -1076,5 +1197,374 @@ mod tests {
         assert!(mark_recovery_broken(dir, &tx));
         mark_shown(dir, &tx);
         assert_eq!(take_unreported_in(dir), None);
+    }
+
+    fn unfinished(dir: &Path, byte: u8) -> Journal {
+        let tx = TxId::from_bytes([byte; 16]).unwrap();
+        let channel = Channel::WindowsInstaller;
+        let mut journal = Journal::new(channel, "0.5.0", "0.6.0", tx, 1).unwrap();
+        journal.record_staged().unwrap();
+        journal.advance(JournalPhase::Verified, 2).unwrap();
+        journal.record_backup(true).unwrap();
+        journal.advance(JournalPhase::Prepared, 3).unwrap();
+        journal.advance(JournalPhase::WaitingForExit, 4).unwrap();
+        journal.advance(JournalPhase::Installing, 5).unwrap();
+        journal.write_atomic(&dir.join(JOURNAL_FILE)).unwrap();
+        journal
+    }
+
+    fn last_error(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join(LAST_ERROR_FILE)).unwrap()
+    }
+
+    #[test]
+    fn an_impossible_recovery_is_reported_instead_of_looping() {
+        let d = tempfile::tempdir().unwrap();
+        let journal = unfinished(d.path(), 0x51);
+        let spawned = std::cell::Cell::new(0);
+        let spawn = || {
+            spawned.set(spawned.get() + 1);
+            Ok(())
+        };
+        let broken = || Err(Blocked::Broken("backup file hash mismatch".to_string()));
+        // Every later start must keep the application running.
+        for _ in 0..3 {
+            assert!(!hand_over_to_helper(d.path(), &journal, broken, spawn));
+        }
+        assert_eq!(spawned.get(), 0);
+        assert!(recovery_marked_broken(d.path(), &journal.tx_id));
+        assert!(last_error(d.path()).contains("backup file hash mismatch"));
+        assert_eq!(take_unreported_in(d.path()), Some(Failure::Unconfirmed));
+    }
+
+    #[test]
+    fn an_unreadable_state_concludes_nothing_and_a_possible_recovery_is_handed_over() {
+        let d = tempfile::tempdir().unwrap();
+        let journal = unfinished(d.path(), 0x52);
+        let unread = || {
+            Err(Blocked::Unavailable(
+                "registry query failed (5)".to_string(),
+            ))
+        };
+        assert!(!hand_over_to_helper(d.path(), &journal, unread, || Ok(())));
+        assert!(!recovery_marked_broken(d.path(), &journal.tx_id));
+        assert!(last_error(d.path()).contains("registry query failed (5)"));
+        // A helper that cannot be started keeps the application running too.
+        let refused = || Err("start helper: access is denied".to_string());
+        assert!(!hand_over_to_helper(d.path(), &journal, || Ok(()), refused));
+        assert!(last_error(d.path()).contains("start helper: access is denied"));
+        assert!(!recovery_marked_broken(d.path(), &journal.tx_id));
+        assert!(hand_over_to_helper(
+            d.path(),
+            &journal,
+            || Ok(()),
+            || Ok(())
+        ));
+    }
+
+    /// The real Windows helper, except for the two things a test cannot own: the
+    /// application's single-instance mutex and starting it again.
+    struct Unlaunched(WinPlatformHelper);
+
+    impl PlatformHelper for Unlaunched {
+        fn reauthorize(&mut self) -> Result<(), String> {
+            self.0.reauthorize()
+        }
+        fn preflight(&mut self, journal: &Journal) -> Result<(), String> {
+            self.0.preflight(journal)
+        }
+        fn apply(&mut self, journal: &Journal) -> Result<(), String> {
+            self.0.apply(journal)
+        }
+        fn installed_version(&mut self) -> Option<String> {
+            self.0.installed_version()
+        }
+        fn restore(&mut self, journal: &Journal) -> Result<(), String> {
+            self.0.restore(journal)
+        }
+        fn matches_backup(&mut self, journal: &Journal) -> bool {
+            self.0.matches_backup(journal)
+        }
+        fn backup_loadable(&mut self, journal: &Journal) -> bool {
+            self.0.backup_loadable(journal)
+        }
+        fn relaunch(&mut self, _journal: &Journal) -> Result<(), String> {
+            Ok(())
+        }
+        fn launched_alive(&mut self) -> bool {
+            true
+        }
+        fn stop_launched(&mut self) -> bool {
+            true
+        }
+        fn app_running(&mut self) -> bool {
+            false
+        }
+        fn cleanup(&mut self, _journal: &Journal) {}
+    }
+
+    #[test]
+    fn an_interrupted_setup_without_the_executable_is_rolled_back_to_the_old_version() {
+        use windows_installer::{APP_EXE, reg_restore_key, reg_set_value};
+        let d = tempfile::tempdir().unwrap();
+        let (app, update) = (d.path().join("app"), d.path().join("update"));
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&update).unwrap();
+        std::fs::write(app.join(APP_EXE), b"old-exe").unwrap();
+        std::fs::write(app.join("LICENSE"), b"licence").unwrap();
+        let key = format!(r"Software\Valenticus\AUMTest-E2E-{}", std::process::id());
+        let text = |value: &str| windows_installer::RegValue {
+            kind: 1,
+            data_hex: super::super::win_fs::hex_of(
+                &value
+                    .encode_utf16()
+                    .chain(Some(0))
+                    .flat_map(u16::to_le_bytes)
+                    .collect::<Vec<u8>>(),
+            ),
+        };
+        struct TestKey(String);
+        impl Drop for TestKey {
+            fn drop(&mut self) {
+                let _ = windows_installer::reg_restore_key(&self.0, None);
+            }
+        }
+        let _guard = TestKey(key.clone());
+        let _ = reg_restore_key(&key, None);
+        reg_set_value(&key, "InstallLocation", &text(&app.display().to_string())).unwrap();
+        reg_set_value(&key, "DisplayVersion", &text("0.5.0")).unwrap();
+        let layout = Layout {
+            app_dir: app.clone(),
+            update_dir: update.clone(),
+            shortcut: d.path().join("s.lnk"),
+            registry_keys: vec![key.clone()],
+            run_key: key.clone(),
+            run_value: "Run".to_string(),
+            uninstall_key: key.clone(),
+        };
+        let journal = unfinished(&update, 0x56);
+        windows_installer::create_backup(&layout, "0.5.0", &journal.tx_id).unwrap();
+
+        // Setup died: the executable is gone and the key is half written.
+        std::fs::remove_file(app.join(APP_EXE)).unwrap();
+        reg_restore_key(&key, None).unwrap();
+        reg_set_value(&key, "Inno Setup: Setup Version", &text("6.7.3")).unwrap();
+
+        let mut unknown = layout.clone();
+        unknown.app_dir = PathBuf::new();
+        let found =
+            windows_installer::locate_for_recovery(unknown, "0.5.0", &journal.tx_id).unwrap();
+        let mut helper = Unlaunched(WinPlatformHelper {
+            update_dir: update.clone(),
+            channel: Channel::WindowsInstaller,
+            installed_exe: found.app_dir.join(APP_EXE),
+            inno: Some(found),
+            portable_dir: None,
+            carry_bridge: false,
+            held: None,
+            held_error: String::new(),
+            child: None,
+        });
+        let outcome = tx::run_helper_tx(
+            &update,
+            JOURNAL_FILE,
+            &journal.tx_id,
+            &mut helper,
+            EXIT_WAIT,
+        );
+        let restored = std::fs::read(app.join(APP_EXE));
+        let version = windows_installer::installed_version(&layout);
+
+        assert!(matches!(outcome, Ok(Outcome::RolledBack)), "{outcome:?}");
+        assert_eq!(restored.unwrap(), b"old-exe");
+        assert_eq!(version.as_deref(), Some("0.5.0"));
+    }
+
+    /// A portable folder in the middle of an update, with its sidecar.
+    fn portable_recovery(root: &Path) -> (PathBuf, PathBuf, Journal) {
+        let (pdir, update) = (root.join("portable"), root.join("update"));
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::create_dir_all(&update).unwrap();
+        std::fs::write(pdir.join(crate::portable_channel::APP_EXE), b"exe").unwrap();
+        std::fs::write(pdir.join(crate::portable_channel::MARKER_FILE), b"{}").unwrap();
+        let tx = TxId::from_bytes([0x55; 16]).unwrap();
+        let channel = Channel::WindowsPortable;
+        let journal = Journal::new(channel, "0.5.2", "0.6.0", tx, 1).unwrap();
+        windows_portable::write_target(&update, &journal, &pdir, false).unwrap();
+        (pdir, update, journal)
+    }
+
+    #[test]
+    fn a_busy_portable_file_is_retried_and_a_lost_one_is_final() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let (pdir, update, journal) = portable_recovery(d.path());
+        let check = || windows_portable::recovery_target(&update, &journal);
+        assert!(check().is_ok());
+
+        let sidecar = update.join(windows_portable::target_name(&journal.tx_id));
+        let exe = pdir.join(crate::portable_channel::APP_EXE);
+        for path in [&sidecar, &exe] {
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(path)
+                .unwrap();
+            let blocked = check().unwrap_err();
+            assert!(matches!(blocked, Blocked::Unavailable(_)), "{blocked:?}");
+            drop(held);
+        }
+        assert!(check().is_ok());
+
+        // No executable and no swap backup: nothing can bring it back.
+        std::fs::remove_file(&exe).unwrap();
+        assert!(matches!(check(), Err(Blocked::Broken(_))));
+        // With the swap manifest the old files can still be restored.
+        let tx_dir = pdir
+            .join(windows_portable::UPDATE_SUBDIR)
+            .join(journal.tx_id.as_str());
+        std::fs::create_dir_all(&tx_dir).unwrap();
+        let file = serde_json::json!({
+            "name": "x", "old": null, "new": { "size": 0, "sha256": "" }
+        });
+        let manifest = serde_json::json!({
+            "schema": 1, "tx": journal.tx_id.as_str(),
+            "from_version": "0.5.2", "to_version": "0.6.0",
+            "files": vec![file; windows_portable::SWAP_ORDER.len()],
+        });
+        std::fs::write(
+            tx_dir.join(windows_portable::MANIFEST_FILE),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(check().is_ok());
+
+        std::fs::remove_file(&sidecar).unwrap();
+        assert!(matches!(check(), Err(Blocked::Broken(_))));
+    }
+
+    #[test]
+    fn a_linked_update_folder_is_neither_listed_nor_removed() {
+        let d = tempfile::tempdir().unwrap();
+        let (pdir, update, journal) = portable_recovery(d.path());
+        let foreign = d.path().join("foreign");
+        std::fs::create_dir(&foreign).unwrap();
+        let root = pdir.join(windows_portable::UPDATE_SUBDIR);
+        let made = Command::new(system_exe("cmd.exe"))
+            .args(["/c", "mklink", "/J"])
+            .arg(&root)
+            .arg(&foreign)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+
+        // Its empty target is not taken for a clean folder.
+        assert_eq!(
+            windows_portable::leftovers(&pdir, Some(&journal.tx_id)),
+            windows_portable::Leftovers::Unreadable
+        );
+        windows_portable::cleanup_swap(&pdir, &update, &journal.tx_id);
+        assert!(std::fs::symlink_metadata(&root).is_ok() && foreign.exists());
+        std::fs::remove_dir(&root).unwrap();
+    }
+
+    #[test]
+    fn a_refused_portable_folder_is_named_in_the_record() {
+        let d = tempfile::tempdir().unwrap();
+        let (pdir, _, _) = portable_recovery(d.path());
+        let detail = windows_portable::refusal_detail(&pdir, None);
+        assert!(
+            detail.starts_with("missing/invalid marker [aum-portable.json:"),
+            "{detail}"
+        );
+        // Nothing is read through a linked folder.
+        let link = d.path().join("link");
+        let made = Command::new(system_exe("cmd.exe"))
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&pdir)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        assert_eq!(
+            windows_portable::refusal_detail(&link, None),
+            "reparse point"
+        );
+        std::fs::remove_dir(&link).unwrap();
+    }
+
+    #[test]
+    fn a_failed_preparation_records_its_exact_cause_on_one_bounded_line() {
+        let d = tempfile::tempdir().unwrap();
+        let tx = TxId::from_bytes([0x53; 16]).unwrap();
+        let channel = Channel::WindowsInstaller;
+        let mut journal = Journal::new(channel, "0.5.0", "0.6.0", tx.clone(), 1).unwrap();
+        journal.record_staged().unwrap();
+        journal.advance(JournalPhase::Verified, 2).unwrap();
+        journal.write_atomic(&d.path().join(JOURNAL_FILE)).unwrap();
+        let adapter = WindowsAdapter {
+            update_dir: d.path().to_path_buf(),
+            channel,
+            carry_bridge: false,
+            exit_app: Box::new(|_| {}),
+        };
+        let offer = OfferInfo {
+            version: "0.6.0".to_string(),
+            current_revoked: false,
+        };
+        assert_eq!(
+            adapter.install(&offer, &mut |_| {}),
+            Err(InstallError::Reverted)
+        );
+        let line = last_error(d.path());
+        assert!(
+            line.contains("stage=prepare: open staged package:"),
+            "{line}"
+        );
+        assert!(line.contains(tx.as_str()));
+
+        record_update_error(d.path(), None, "prepare", &"x\r\n".repeat(1000));
+        let line = last_error(d.path());
+        assert_eq!(line.lines().count(), 1);
+        assert!(line.len() < MAX_ERROR_CHARS + 100);
+    }
+
+    #[test]
+    fn a_finished_transaction_retries_the_cleanup_of_leftovers_from_0_5_2() {
+        let d = tempfile::tempdir().unwrap();
+        let (pdir, update) = (d.path().join("portable"), d.path().join("update"));
+        let tx = TxId::from_bytes([0x54; 16]).unwrap();
+        let channel = Channel::WindowsPortable;
+        let journal = Journal::new(channel, "0.5.2", "0.6.0", tx.clone(), 1).unwrap();
+        let root = pdir.join(windows_portable::UPDATE_SUBDIR);
+        let tx_dir = root.join(tx.as_str());
+        std::fs::create_dir_all(tx_dir.join("new")).unwrap();
+        std::fs::create_dir_all(&update).unwrap();
+        std::fs::write(pdir.join(crate::portable_channel::APP_EXE), b"exe").unwrap();
+        std::fs::write(pdir.join(crate::portable_channel::MARKER_FILE), b"{}").unwrap();
+        // The sidecar as 0.5.2 writes it: the same schema 1 fields.
+        let id = windows_portable::capture_identity(&pdir).unwrap();
+        let sidecar = serde_json::json!({
+            "schema": 1, "tx": tx.as_str(), "from_version": "0.5.2", "to_version": "0.6.0",
+            "dir": pdir.to_str().unwrap(),
+            "identity": {
+                "directory": { "volume_serial": id.directory.volume_serial,
+                               "file_index": id.directory.file_index },
+                "exe": { "volume_serial": id.exe.volume_serial, "file_index": id.exe.file_index },
+                "marker_sha256": id.marker_sha256,
+            },
+            "enable_claude_bridge": false,
+        });
+        let target = update.join(windows_portable::target_name(&tx));
+        std::fs::write(&target, serde_json::to_vec(&sidecar).unwrap()).unwrap();
+        for dir in [tx_dir.join("new"), tx_dir.clone(), root.clone()] {
+            let mut permissions = std::fs::metadata(&dir).unwrap().permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(&dir, permissions).unwrap();
+        }
+
+        cleanup_tx_files(&update, &journal);
+
+        assert!(!root.exists() && !target.exists());
     }
 }

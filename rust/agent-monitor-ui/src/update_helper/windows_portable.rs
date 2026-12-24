@@ -23,8 +23,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use super::win_fs::{
-    FileIdentity, dir_identity, hash_file, hash_reader, open_for_move, open_held_readonly, pin_dir,
-    reject_reparse_chain, remove_tree_nofollow, rename_held, rename_no_replace, sha256_bytes, wide,
+    Blocked, FileIdentity, dir_identity, hash_file, hash_reader, open_for_move, open_held_readonly,
+    pin_dir, reject_reparse_chain, remove_own_empty_dir, remove_tree_nofollow, rename_held,
+    rename_no_replace, sha256_bytes, wide,
 };
 use crate::portable_channel::{APP_EXE, BRIDGE_EXE, MARKER_FILE, PortableMarker, parse_marker};
 use crate::portable_zip::{PortablePackage, read_package};
@@ -96,18 +97,64 @@ fn volume_ok(dir: &Path) -> bool {
     fs.eq_ignore_ascii_case("NTFS") || fs.eq_ignore_ascii_case("ReFS")
 }
 
-fn can_rename_exe(path: &Path) -> bool {
+/// Why `path` cannot be renamed by an update, if it cannot.
+fn rename_access(path: &Path) -> Result<(), String> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    let Ok(f) = std::fs::OpenOptions::new()
+    let meta = std::fs::OpenOptions::new()
         .access_mode(DELETE | FILE_READ_ATTRIBUTES)
         .share_mode(0x7)
         .custom_flags(0x0020_0000)
         .open(path)
-    else {
-        return false;
+        .and_then(|file| file.metadata())
+        .map_err(|e| format!("cannot open for rename: {e}"))?;
+    if !meta.is_file() {
+        return Err("not a file".to_string());
+    }
+    if meta.file_attributes() & FILE_ATTRIBUTE_READONLY != 0 {
+        return Err("read-only".to_string());
+    }
+    Ok(())
+}
+
+/// Why [`check_folder`] refuses `dir`, for the diagnostic record. Nothing below a
+/// refused (linked) folder or an unsupported volume is touched.
+pub fn refusal_detail(dir: &Path, expected_version: Option<&str>) -> String {
+    let Err(error) = check_folder(dir, expected_version) else {
+        return String::new();
     };
-    f.metadata()
-        .is_ok_and(|m| m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_READONLY == 0)
+    let detail = match error {
+        "missing/invalid marker" => marker_detail(dir),
+        "missing exe" | "exe check failed" => exe_check_detail(dir),
+        _ => String::new(),
+    };
+    format!("{error}{detail}")
+}
+
+fn marker_detail(dir: &Path) -> String {
+    match read_bounded_nofollow(&dir.join(MARKER_FILE), MAX_MARKER_BYTES) {
+        Err(e) => format!(" [{MARKER_FILE}: {e}]"),
+        Ok(_) => format!(" [{MARKER_FILE}: not a valid marker]"),
+    }
+}
+
+/// Names the executable and the reason behind a refused executable check.
+fn exe_check_detail(dir: &Path) -> String {
+    let Some(marker) = read_marker(dir) else {
+        return String::new();
+    };
+    for mf in [&marker.app, &marker.bridge] {
+        let path = dir.join(&mf.name);
+        let reason = match std::fs::symlink_metadata(&path) {
+            Err(e) => e.to_string(),
+            Ok(meta) if meta.len() != mf.size => "size differs from the marker".to_string(),
+            Ok(_) => match rename_access(&path) {
+                Err(reason) => reason,
+                Ok(()) => continue,
+            },
+        };
+        return format!(" [{}: {reason}]", mf.name);
+    }
+    String::new()
 }
 
 pub fn check_folder(
@@ -129,7 +176,7 @@ pub fn check_folder(
     for mf in [&marker.app, &marker.bridge] {
         let p = dir.join(&mf.name);
         let meta = std::fs::symlink_metadata(&p).map_err(|_| "missing exe")?;
-        if !meta.is_file() || meta.len() != mf.size || !can_rename_exe(&p) {
+        if !meta.is_file() || meta.len() != mf.size || rename_access(&p).is_err() {
             return Err("exe check failed");
         }
     }
@@ -232,7 +279,16 @@ pub fn read_target(update_dir: &Path, journal: &Journal) -> Result<TargetFile, S
         MAX_TARGET_BYTES,
     )
     .map_err(|e| e.to_string())?;
-    let tf: TargetFile = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let tf = parse_target(&bytes, journal)?;
+    let dir = Path::new(&tf.dir);
+    if dir_identity(dir).map_err(|e| e.to_string())? != tf.identity.directory {
+        return Err("portable directory identity changed".to_string());
+    }
+    Ok(tf)
+}
+
+fn parse_target(bytes: &[u8], journal: &Journal) -> Result<TargetFile, String> {
+    let tf: TargetFile = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     if tf.schema != 1
         || tf.tx != journal.tx_id.as_str()
         || tf.from_version != journal.from_version
@@ -240,11 +296,45 @@ pub fn read_target(update_dir: &Path, journal: &Journal) -> Result<TargetFile, S
     {
         return Err("target sidecar mismatch".to_string());
     }
-    let dir = Path::new(&tf.dir);
-    if dir_identity(dir).map_err(|e| e.to_string())? != tf.identity.directory {
-        return Err("portable directory identity changed".to_string());
-    }
     Ok(tf)
+}
+
+/// The sidecar and executable a recovery of this transaction acts on. Only an
+/// answer about the folder or its files is final; anything else is retried.
+pub fn recovery_target(
+    update_dir: &Path,
+    journal: &Journal,
+) -> Result<(TargetFile, PathBuf), Blocked> {
+    let bytes = read_bounded_nofollow(
+        &update_dir.join(target_name(&journal.tx_id)),
+        MAX_TARGET_BYTES,
+    )
+    .map_err(|e| Blocked::io("target sidecar", &e))?;
+    let tf = parse_target(&bytes, journal).map_err(Blocked::Broken)?;
+    let dir = PathBuf::from(&tf.dir);
+    let identity = dir_identity(&dir).map_err(|e| Blocked::io("portable folder", &e))?;
+    if identity != tf.identity.directory {
+        return Err(Blocked::Broken(
+            "portable directory identity changed".to_string(),
+        ));
+    }
+    let exe = dir.join(APP_EXE);
+    reject_reparse_chain(&exe, true).map_err(|e| Blocked::io("portable application", &e))?;
+    if let Err(error) = open_held_readonly(&exe) {
+        // An interrupted swap has moved the old executable to `old\`.
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(Blocked::io("portable application", &error));
+        }
+        let manifest = dir
+            .join(UPDATE_SUBDIR)
+            .join(journal.tx_id.as_str())
+            .join(MANIFEST_FILE);
+        reject_reparse_chain(&manifest, false)
+            .and_then(|()| read_bounded_nofollow(&manifest, MAX_MANIFEST_BYTES))
+            .map_err(|e| Blocked::io("swap manifest", &e))?;
+        load_manifest(&dir, journal).map_err(Blocked::Broken)?;
+    }
+    Ok((tf, exe))
 }
 
 /// What `_aum-update` holds besides the folder of transaction `own_tx`.
@@ -258,9 +348,12 @@ pub enum Leftovers {
 
 pub fn leftovers(portable_dir: &Path, own_tx: Option<&TxId>) -> Leftovers {
     let root = portable_dir.join(UPDATE_SUBDIR);
+    // A link is never followed, not even to look at what is behind it.
+    if reject_reparse_chain(&root, true).is_err() {
+        return Leftovers::Unreadable;
+    }
     let entries = match std::fs::read_dir(&root) {
         Ok(entries) => entries,
-        // A junction that leads nowhere also lists as "not found".
         Err(_) => {
             return match std::fs::symlink_metadata(&root) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Leftovers::Clean,
@@ -340,12 +433,16 @@ pub fn prepare_swap(
     journal: &Journal,
     zip_bytes: &[u8],
 ) -> Result<(), String> {
-    let marker = check_folder(portable_dir, Some(&journal.from_version)).map_err(str::to_string)?;
-    verify_hashes(portable_dir, &marker, HASH_BUDGET)?;
+    let version = Some(journal.from_version.as_str());
+    let marker = check_folder(portable_dir, version)
+        .map_err(|_| format!("folder check: {}", refusal_detail(portable_dir, version)))?;
+    verify_hashes(portable_dir, &marker, HASH_BUDGET)
+        .map_err(|e| format!("installed files: {e}"))?;
     if has_foreign_leftovers(portable_dir, Some(&journal.tx_id)) {
         return Err("foreign leftovers in _aum-update".to_string());
     }
-    let pkg = read_package(zip_bytes, &journal.to_version).map_err(|e| format!("{e:?}"))?;
+    let pkg =
+        read_package(zip_bytes, &journal.to_version).map_err(|e| format!("package: {e:?}"))?;
     let need = required_free_bytes(zip_bytes.len() as u64).ok_or("size overflow")?;
     if free_bytes_available(portable_dir).is_none_or(|b| b < need) {
         return Err("insufficient free space".to_string());
@@ -353,23 +450,25 @@ pub fn prepare_swap(
     let _ = update_dir;
 
     let root = portable_dir.join(UPDATE_SUBDIR);
-    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&root).map_err(|e| format!("create _aum-update: {e}"))?;
     let w = wide(&root);
     unsafe { SetFileAttributesW(w.as_ptr(), FILE_ATTRIBUTE_HIDDEN) };
 
     let tx_dir = root.join(journal.tx_id.as_str());
     let new_dir = tx_dir.join("new");
     let old_dir = tx_dir.join("old");
-    std::fs::create_dir_all(&new_dir).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(&old_dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&new_dir).map_err(|e| format!("create new: {e}"))?;
+    std::fs::create_dir_all(&old_dir).map_err(|e| format!("create old: {e}"))?;
 
     let mut files = Vec::new();
     for name in SWAP_ORDER {
         let bytes = entry_bytes(&pkg, name);
-        write_atomic_nofollow(&new_dir.join(name), bytes).map_err(|e| e.to_string())?;
+        write_atomic_nofollow(&new_dir.join(name), bytes)
+            .map_err(|e| format!("write new\\{name}: {e}"))?;
         let old = digest_of_file(&portable_dir.join(name));
         let new = digest_of(bytes);
-        let (len, sha) = hash_file(&new_dir.join(name)).map_err(|e| e.to_string())?;
+        let (len, sha) =
+            hash_file(&new_dir.join(name)).map_err(|e| format!("re-read new\\{name}: {e}"))?;
         if len != new.size || sha != new.sha256 {
             return Err("staged file hash mismatch".to_string());
         }
@@ -387,7 +486,8 @@ pub fn prepare_swap(
         files,
     };
     let bytes = serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
-    write_atomic_nofollow(&tx_dir.join(MANIFEST_FILE), &bytes).map_err(|e| e.to_string())
+    write_atomic_nofollow(&tx_dir.join(MANIFEST_FILE), &bytes)
+        .map_err(|e| format!("write swap manifest: {e}"))
 }
 
 fn load_manifest(
@@ -517,6 +617,10 @@ pub fn backup_loadable(portable_dir: &Path, journal: &Journal) -> bool {
 pub fn cleanup_swap(portable_dir: &Path, update_dir: &Path, tx_id: &TxId) {
     let root = portable_dir.join(UPDATE_SUBDIR);
     let tx_dir = root.join(tx_id.as_str());
+    // A linked `_aum-update` is not ours: neither it nor its target is touched.
+    if reject_reparse_chain(&root, true).is_err() {
+        return;
+    }
     let mut removed = false;
     for attempt in 0..3 {
         if !tx_dir.exists() || remove_tree_nofollow(&tx_dir, 4).is_ok() {
@@ -528,7 +632,7 @@ pub fn cleanup_swap(portable_dir: &Path, update_dir: &Path, tx_id: &TxId) {
         }
     }
     if removed {
-        let _ = std::fs::remove_dir(&root);
+        let _ = remove_own_empty_dir(&root);
         let _ = std::fs::remove_file(update_dir.join(target_name(tx_id)));
     }
 }
@@ -666,5 +770,153 @@ mod tests {
         // Cleanup removes tx directory and empty _aum-update root.
         cleanup_swap(&pdir, &udir, &tx);
         assert!(!pdir.join(UPDATE_SUBDIR).exists());
+    }
+
+    fn set_readonly(path: &Path, on: bool) {
+        let mut permissions = std::fs::metadata(path).unwrap().permissions();
+        permissions.set_readonly(on);
+        std::fs::set_permissions(path, permissions).unwrap();
+    }
+
+    fn is_readonly(path: &Path) -> bool {
+        std::fs::metadata(path).unwrap().permissions().readonly()
+    }
+
+    fn junction(link: &Path, target: &Path) {
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+    }
+
+    /// A finished transaction's folders and sidecar, as a cloud-sync folder leaves them.
+    fn leftover(base: &Path) -> (PathBuf, PathBuf, TxId, PathBuf) {
+        let (pdir, udir) = (base.join("portable"), base.join("update"));
+        let tx = TxId::from_bytes([0x31; 16]).unwrap();
+        let tx_dir = pdir.join(UPDATE_SUBDIR).join(tx.as_str());
+        std::fs::create_dir_all(tx_dir.join("new")).unwrap();
+        std::fs::create_dir_all(tx_dir.join("old")).unwrap();
+        std::fs::write(tx_dir.join("old").join(APP_EXE), b"old").unwrap();
+        std::fs::create_dir_all(&udir).unwrap();
+        std::fs::write(udir.join(target_name(&tx)), b"{}").unwrap();
+        (pdir, udir, tx, tx_dir)
+    }
+
+    #[test]
+    fn cleanup_removes_the_updater_folders_that_onedrive_marked_read_only() {
+        // Every folder, and only the hidden root (both were seen in OneDrive).
+        for every_folder in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let (pdir, udir, tx, tx_dir) = leftover(temp.path());
+            let root = pdir.join(UPDATE_SUBDIR);
+            if every_folder {
+                for dir in [tx_dir.join("new"), tx_dir.join("old"), tx_dir.clone()] {
+                    set_readonly(&dir, true);
+                }
+            }
+            set_readonly(&root, true);
+
+            cleanup_swap(&pdir, &udir, &tx);
+
+            assert!(!root.exists(), "every_folder={every_folder}");
+            assert!(!udir.join(target_name(&tx)).exists());
+            let next = TxId::from_bytes([0x32; 16]).unwrap();
+            assert!(!has_foreign_leftovers(&pdir, Some(&next)));
+        }
+    }
+
+    #[test]
+    fn cleanup_leaves_foreign_entries_and_their_attributes_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let (pdir, udir, tx, tx_dir) = leftover(temp.path());
+        let root = pdir.join(UPDATE_SUBDIR);
+        let foreign = root.join("user-folder");
+        std::fs::create_dir(&foreign).unwrap();
+        set_readonly(&foreign, true);
+        set_readonly(&root, true);
+
+        cleanup_swap(&pdir, &udir, &tx);
+
+        assert!(!tx_dir.exists());
+        assert!(foreign.exists() && is_readonly(&foreign));
+        assert!(
+            is_readonly(&root),
+            "a root that is not empty keeps its attribute"
+        );
+        set_readonly(&foreign, false);
+        set_readonly(&root, false);
+    }
+
+    #[test]
+    fn a_junction_is_never_followed_or_re_attributed() {
+        let temp = tempfile::tempdir().unwrap();
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), b"keep").unwrap();
+        set_readonly(&outside, true);
+
+        // A junction inside the transaction folder goes away, its target does not.
+        let (pdir, udir, tx, tx_dir) = leftover(temp.path());
+        junction(&tx_dir.join("new").join("link"), &outside);
+        cleanup_swap(&pdir, &udir, &tx);
+        assert!(!tx_dir.exists());
+        assert_eq!(std::fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+        assert!(is_readonly(&outside));
+
+        // The ReadOnly fallback refuses a junction in the place of an updater folder.
+        let empty = temp.path().join("empty-target");
+        std::fs::create_dir(&empty).unwrap();
+        set_readonly(&empty, true);
+        let link = temp.path().join("link-to-empty");
+        junction(&link, &empty);
+        set_readonly(&link, true);
+        let _ = remove_own_empty_dir(&link);
+        assert!(empty.exists() && is_readonly(&empty));
+
+        set_readonly(&empty, false);
+        set_readonly(&outside, false);
+        if link.exists() {
+            set_readonly(&link, false);
+        }
+    }
+
+    #[test]
+    fn a_read_only_folder_with_content_is_not_touched() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("full");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("x"), b"x").unwrap();
+        set_readonly(&dir, true);
+        assert!(remove_own_empty_dir(&dir).is_err());
+        assert!(is_readonly(&dir));
+        set_readonly(&dir, false);
+    }
+
+    #[test]
+    fn a_refused_folder_check_names_the_executable_and_the_reason() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let sha = "a".repeat(64);
+        let marker = format!(
+            r#"{{"schema":1,"channel":"windows-portable","version":"0.5.0","files":[{{"name":"{APP_EXE}","size":3,"sha256":"{sha}"}},{{"name":"{BRIDGE_EXE}","size":3,"sha256":"{sha}"}}]}}"#
+        );
+        std::fs::write(temp.path().join(MARKER_FILE), marker).unwrap();
+        std::fs::write(temp.path().join(APP_EXE), b"app").unwrap();
+        std::fs::write(temp.path().join(BRIDGE_EXE), b"brg").unwrap();
+        assert_eq!(exe_check_detail(temp.path()), "");
+        // Held without delete sharing, as a sync or antivirus scan can do.
+        let _held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(temp.path().join(APP_EXE))
+            .unwrap();
+        let detail = exe_check_detail(temp.path());
+        assert!(
+            detail.contains(APP_EXE) && detail.contains("os error 32"),
+            "{detail}"
+        );
     }
 }
