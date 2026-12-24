@@ -46,7 +46,6 @@ pub struct Apartment {
 
 impl Apartment {
     /// Joins (or creates) the multithreaded apartment on this thread.
-    #[cfg(windows)]
     pub fn multithreaded() -> Result<Self, String> {
         use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
         // SAFETY: plain apartment initialization of the calling thread; the
@@ -64,7 +63,6 @@ impl Apartment {
     /// Like [`Apartment::multithreaded`], but fails when the thread is
     /// already in a single-threaded apartment (blocking waits are not allowed
     /// there).
-    #[cfg(windows)]
     pub fn require_multithreaded() -> Result<Self, String> {
         let apartment = Self::multithreaded()?;
         match apartment.outcome {
@@ -81,7 +79,6 @@ impl Apartment {
     }
 }
 
-#[cfg(windows)]
 impl Drop for Apartment {
     fn drop(&mut self) {
         if self.outcome == InitOutcome::Owned {
@@ -96,7 +93,6 @@ impl Drop for Apartment {
 /// waits for the result. Used for short synchronous WinRT reads before the UI
 /// event loop exists (package data folder), so no existing apartment is ever
 /// changed.
-#[cfg(windows)]
 pub fn run_in_multithreaded_apartment<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {

@@ -32,10 +32,9 @@ use objc2_app_kit::{
     NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSArray, NSDictionary, NSDistributedNotificationCenter,
-    NSKeyValueObservingOptions, NSNotification, NSNotificationCenter, NSObject,
-    NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSOperationQueue, NSPoint, NSRect,
-    NSSize, NSString,
+    MainThreadMarker, NSArray, NSDictionary, NSKeyValueObservingOptions, NSNotification,
+    NSNotificationCenter, NSObject, NSObjectNSKeyValueObserverRegistration, NSObjectProtocol,
+    NSOperationQueue, NSPoint, NSRect, NSSize, NSString,
 };
 
 use crate::settings::MacosAppearance;
@@ -602,18 +601,14 @@ impl Drop for Observation {
 
 /// Calls `on_change` on the main thread when the appearance may have changed.
 ///
-/// Sources, in order of authority:
-/// * **Documented, authoritative:** key-value observing of
-///   `NSApplication.effectiveAppearance` (fires for system Light/Dark changes,
-///   accessibility appearance variants and explicit `NSApp.appearance`
-///   changes), `NSSystemColorsDidChangeNotification` (system colours such as
-///   the accent colour) and
-///   `NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification`
-///   (increase contrast, reduce transparency).
-/// * **Undocumented, only an extra hint:** the distributed notifications
-///   `AppleInterfaceThemeChangedNotification` and
-///   `AppleColorPreferencesChangedNotification`. Correctness never depends on
-///   them; the callback re-resolves and compares before repainting.
+/// Documented, authoritative sources only:
+/// * key-value observing of `NSApplication.effectiveAppearance` (fires for
+///   system Light/Dark changes, accessibility appearance variants and explicit
+///   `NSApp.appearance` changes);
+/// * `NSSystemColorsDidChangeNotification` (system colours such as the accent
+///   colour);
+/// * `NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification` (increase
+///   contrast, reduce transparency).
 pub fn observe_changes(mtm: MainThreadMarker, on_change: impl Fn() + 'static) -> Observation {
     let on_change: Rc<dyn Fn()> = Rc::new(on_change);
     let queue = NSOperationQueue::mainQueue();
@@ -633,23 +628,13 @@ pub fn observe_changes(mtm: MainThreadMarker, on_change: impl Fn() + 'static) ->
         };
         registrations.push((center, observer));
     };
-    // SAFETY (all three statics): AppKit constants.
+    // SAFETY: AppKit notification constants.
     register(NSNotificationCenter::defaultCenter(), unsafe {
         NSSystemColorsDidChangeNotification
     });
     register(
         NSWorkspace::sharedWorkspace().notificationCenter(),
         unsafe { NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification },
-    );
-    let distributed: Retained<NSNotificationCenter> =
-        NSDistributedNotificationCenter::defaultCenter().into_super();
-    register(
-        distributed.clone(),
-        &NSString::from_str("AppleInterfaceThemeChangedNotification"),
-    );
-    register(
-        distributed,
-        &NSString::from_str("AppleColorPreferencesChangedNotification"),
     );
 
     let application = NSApplication::sharedApplication(mtm);

@@ -50,8 +50,8 @@ fn embed_windows_manifest() {
     }
 }
 
-/// User-provided build overrides accepted by the runtime. These are bundled
-/// only when AUM_PROVIDER_ICONS_DIR is explicitly set.
+/// Optional build-time override filenames accepted by `provider_icons.rs`.
+/// Bundled only when `AUM_PROVIDER_ICONS_DIR` is explicitly set and non-empty.
 const OVERRIDE_PROVIDER_ICON_FILES: [&str; 18] = [
     "codex-on-dark.png",
     "OAI_OpenAI-Blossom_White.png",
@@ -79,23 +79,21 @@ const TRACKED_PROVIDER_ICON_FILES: [&str; 3] = [
 ];
 const MAX_PROVIDER_ICON_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Embeds tracked original SVGs automatically. An optional directory can add
-/// user-supplied build overrides without affecting clean checkout builds.
+/// Embeds optional `AUM_PROVIDER_ICONS_DIR` overrides before tracked default SVGs.
 fn bundle_provider_icons() {
     println!("cargo:rerun-if-env-changed=AUM_PROVIDER_ICONS_DIR");
     let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("manifest dir"));
-    let tracked_directory = manifest.join("assets").join("providers");
+    let tracked_dir = manifest.join("assets").join("providers");
     let mut sources: Vec<(PathBuf, &[&str])> = Vec::new();
-    if let Some(directory) = std::env::var_os("AUM_PROVIDER_ICONS_DIR") {
-        sources.push((PathBuf::from(directory), &OVERRIDE_PROVIDER_ICON_FILES));
+    if let Some(dir) = std::env::var_os("AUM_PROVIDER_ICONS_DIR").filter(|v| !v.is_empty()) {
+        sources.push((PathBuf::from(dir), &OVERRIDE_PROVIDER_ICON_FILES));
     }
-    sources.push((tracked_directory.clone(), &TRACKED_PROVIDER_ICON_FILES));
+    sources.push((tracked_dir.clone(), &TRACKED_PROVIDER_ICON_FILES));
     let mut entries = String::new();
-    let mut names = Vec::new();
-    for (directory, files) in sources {
-        println!("cargo:rerun-if-changed={}", directory.display());
+    for (dir, files) in sources {
+        println!("cargo:rerun-if-changed={}", dir.display());
         for name in files {
-            let path = directory.join(name);
+            let path = dir.join(name);
             println!("cargo:rerun-if-changed={}", path.display());
             let Ok(metadata) = std::fs::metadata(&path) else {
                 continue;
@@ -109,13 +107,12 @@ fn bundle_provider_icons() {
                 "    ({name:?}, include_bytes!({:?})),\n",
                 absolute.to_string_lossy()
             ));
-            names.push(name);
         }
     }
-    if names.is_empty() {
+    if entries.is_empty() {
         println!(
             "cargo:warning=No provider icons bundled (tracked sources missing in {})",
-            tracked_directory.display()
+            tracked_dir.display()
         );
     }
     let output = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
@@ -137,11 +134,6 @@ fn embed_windows_icon() -> Result<(), String> {
         .into_iter()
         .map(|size| (size, icon_dib(size)))
         .collect();
-
-    // Loose .ico for the runtime fallback path in tray.rs (AUM_ICON_PATH).
-    let icon = output.join("aum-app.ico");
-    std::fs::write(&icon, ico_file(&frames)).map_err(|error| error.to_string())?;
-    println!("cargo:rustc-env=AUM_ICON_PATH={}", icon.display());
 
     let resource = output.join("aum-icon.res");
     std::fs::write(&resource, res_file(&frames)).map_err(|error| error.to_string())?;
@@ -187,28 +179,6 @@ fn icon_dib(size: u32) -> Vec<u8> {
 
 fn dimension_byte(size: u32) -> u8 {
     if size >= 256 { 0 } else { size as u8 }
-}
-
-fn ico_file(frames: &[(u32, Vec<u8>)]) -> Vec<u8> {
-    let mut ico = Vec::new();
-    push_u16(&mut ico, 0);
-    push_u16(&mut ico, 1);
-    push_u16(&mut ico, frames.len() as u16);
-    let mut offset = (6 + frames.len() * 16) as u32;
-    for (size, frame) in frames {
-        ico.push(dimension_byte(*size));
-        ico.push(dimension_byte(*size));
-        ico.extend_from_slice(&[0, 0]);
-        push_u16(&mut ico, 1);
-        push_u16(&mut ico, 32);
-        push_u32(&mut ico, frame.len() as u32);
-        push_u32(&mut ico, offset);
-        offset += frame.len() as u32;
-    }
-    for (_, frame) in frames {
-        ico.extend_from_slice(frame);
-    }
-    ico
 }
 
 /// Win32 compiled resource file: a null header entry, one RT_ICON per frame

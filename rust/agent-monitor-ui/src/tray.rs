@@ -21,6 +21,11 @@ pub enum TrayEvent {
     },
     /// Windows resumed from sleep/hibernation: refresh quotas in the background.
     Resumed,
+    /// Re-render and re-send the notification-area icon (0 ms after
+    /// `TaskbarCreated`, delayed retry after a shell registration outage).
+    IconRefresh {
+        retry_delay_ms: u64,
+    },
 }
 
 /// Tray-icon rectangle in physical screen coordinates.
@@ -38,24 +43,6 @@ impl IconRect {
             && x < self.right + slack
             && y >= self.top - slack
             && y < self.bottom + slack
-    }
-}
-
-/// Updates the language of the tray context menu after a settings change.
-pub fn set_locale(locale: crate::localization::Locale) {
-    #[cfg(windows)]
-    TRAY_LOCALE.store(locale_code(locale), std::sync::atomic::Ordering::Relaxed);
-    #[cfg(not(windows))]
-    let _ = locale;
-}
-
-#[cfg(windows)]
-fn locale_code(locale: crate::localization::Locale) -> u8 {
-    match locale {
-        crate::localization::Locale::Uk => 0,
-        crate::localization::Locale::En => 1,
-        crate::localization::Locale::Pl => 2,
-        crate::localization::Locale::Ru => 3,
     }
 }
 
@@ -101,13 +88,6 @@ impl TrayNotifier {
         {
             use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
             let key = (values, dark_taskbar, warning_threshold, critical_threshold);
-            let state = TRAY_ICON_STATE.get_or_init(|| std::sync::Mutex::new(None));
-            if let Ok(mut last) = state.lock() {
-                if last.as_ref() == Some(&key) {
-                    return;
-                }
-                *last = Some(key);
-            }
             let Some(pixels) = render_rgba_with_thresholds(
                 16,
                 values,
@@ -117,15 +97,21 @@ impl TrayNotifier {
             ) else {
                 return;
             };
-            let pending = TRAY_ICON_PIXELS.get_or_init(|| std::sync::Mutex::new(None));
-            if let Ok(mut pending) = pending.lock() {
-                *pending = Some((16, pixels));
+            let mut updated = false;
+            if let Ok(mut state) = TRAY_ICON.lock() {
+                if state.last_key.as_ref() == Some(&key) {
+                    return;
+                }
+                state.last_key = Some(key);
+                state.pending = Some((16, pixels));
+                updated = true;
+            }
+            if !updated {
+                return;
             }
             if unsafe { PostMessageW(self.window as _, TRAY_ICON_UPDATE, 0, 0) } == 0 {
                 eprintln!("TRAY_ICON: could not schedule the Windows icon update");
-                if let Ok(mut last) = state.lock() {
-                    *last = None;
-                }
+                invalidate_rendered_icon();
             }
         }
         #[cfg(not(windows))]
@@ -232,42 +218,34 @@ impl NativeTray {
         }
     }
 
-    pub fn start(
-        locale: crate::localization::Locale,
-    ) -> Result<(Self, std::sync::mpsc::Receiver<TrayEvent>), String> {
+    pub fn start() -> Result<Self, String> {
         use std::sync::mpsc;
         use std::time::Duration;
 
-        let (events_tx, events_rx) = mpsc::channel();
+        TRAY_READY.store(false, std::sync::atomic::Ordering::Release);
+        POINTER_PENDING.store(false, std::sync::atomic::Ordering::Release);
+        if let Ok(mut pending) = TRAY_PENDING.lock() {
+            pending.clear();
+        }
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let worker = std::thread::Builder::new()
             .name("aum-windows-tray".into())
-            .spawn(move || {
-                if TRAY_EVENTS.set(events_tx).is_err() {
-                    let _ = ready_tx.send(Err("tray event channel is already active".into()));
-                    return;
+            .spawn(move || match create_tray_window() {
+                Ok((window, icon, class_name, instance)) => {
+                    let _ = ready_tx.send(Ok((window as usize, icon as usize)));
+                    run_tray_loop(window, icon, &class_name, instance);
                 }
-                set_locale(locale);
-                match create_tray_window() {
-                    Ok((window, icon, class_name, instance)) => {
-                        let _ = ready_tx.send(Ok((window as usize, icon as usize)));
-                        run_tray_loop(window, icon, &class_name, instance);
-                    }
-                    Err(error) => {
-                        let _ = ready_tx.send(Err(error));
-                    }
+                Err(error) => {
+                    let _ = ready_tx.send(Err(error));
                 }
             })
             .map_err(|error| format!("could not start tray thread: {error}"))?;
         match ready_rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(Ok((window, icon))) => Ok((
-                Self {
-                    window,
-                    icon,
-                    worker: Some(worker),
-                },
-                events_rx,
-            )),
+            Ok(Ok((window, icon))) => Ok(Self {
+                window,
+                icon,
+                worker: Some(worker),
+            }),
             Ok(Err(error)) => {
                 let _ = worker.join();
                 Err(error)
@@ -278,12 +256,29 @@ impl NativeTray {
             }
         }
     }
+
+    /// Registers the UI-thread event dispatcher and flushes any events
+    /// received during startup before the dispatcher was ready.
+    pub fn install_dispatcher(&self, dispatch: impl Fn(TrayEvent) + 'static) {
+        let handler: UiTrayDispatch = std::rc::Rc::new(dispatch);
+        UI_TRAY_DISPATCH.with(|slot| *slot.borrow_mut() = Some(handler.clone()));
+        TRAY_READY.store(true, std::sync::atomic::Ordering::Release);
+        let pending = TRAY_PENDING
+            .lock()
+            .map(|mut queue| std::mem::take(&mut *queue))
+            .unwrap_or_default();
+        for event in pending {
+            handler(event);
+        }
+    }
 }
 
 #[cfg(windows)]
 impl Drop for NativeTray {
     fn drop(&mut self) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+        TRAY_READY.store(false, std::sync::atomic::Ordering::Release);
+        UI_TRAY_DISPATCH.with(|slot| *slot.borrow_mut() = None);
         unsafe {
             let _ = PostMessageW(self.window as _, WM_CLOSE, 0, 0);
         }
@@ -294,11 +289,26 @@ impl Drop for NativeTray {
 }
 
 #[cfg(windows)]
-static TRAY_EVENTS: std::sync::OnceLock<std::sync::mpsc::Sender<TrayEvent>> =
-    std::sync::OnceLock::new();
+type UiTrayDispatch = std::rc::Rc<dyn Fn(TrayEvent)>;
 
 #[cfg(windows)]
-static TRAY_LOCALE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+thread_local! {
+    static UI_TRAY_DISPATCH: std::cell::RefCell<Option<UiTrayDispatch>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(windows)]
+static TRAY_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+static TRAY_PENDING: std::sync::Mutex<Vec<TrayEvent>> = std::sync::Mutex::new(Vec::new());
+
+/// Coalesces `WM_MOUSEMOVE` storms into a single pending UI-thread wake-up.
+#[cfg(windows)]
+static POINTER_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+const MAX_PENDING_TRAY_EVENTS: usize = 32;
 
 /// True when the shell accepted NOTIFYICON_VERSION_4 (hover via
 /// NIN_POPUPOPEN, menu via WM_CONTEXTMENU, event code in LOWORD(lParam)).
@@ -307,8 +317,30 @@ static TRAY_VERSION_4: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 
 #[cfg(windows)]
 fn send_event(event: TrayEvent) {
-    if let Some(events) = TRAY_EVENTS.get() {
-        let _ = events.send(event);
+    use std::sync::atomic::Ordering;
+    if !TRAY_READY.load(Ordering::Acquire) {
+        if event != TrayEvent::Pointer
+            && let Ok(mut pending) = TRAY_PENDING.lock()
+            && pending.len() < MAX_PENDING_TRAY_EVENTS
+        {
+            pending.push(event);
+        }
+        return;
+    }
+    if event == TrayEvent::Pointer && POINTER_PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let posted = slint::invoke_from_event_loop(move || {
+        if event == TrayEvent::Pointer {
+            POINTER_PENDING.store(false, Ordering::Release);
+        }
+        let handler = UI_TRAY_DISPATCH.with(|slot| slot.borrow().clone());
+        if let Some(handler) = handler {
+            handler(event);
+        }
+    });
+    if posted.is_err() && event == TrayEvent::Pointer {
+        POINTER_PENDING.store(false, Ordering::Release);
     }
 }
 
@@ -369,10 +401,8 @@ pub(crate) fn is_resume_notification(code: usize) -> bool {
 /// the quota values did not change (after resume or a shell restart).
 #[cfg(windows)]
 fn invalidate_rendered_icon() {
-    if let Some(state) = TRAY_ICON_STATE.get()
-        && let Ok(mut state) = state.lock()
-    {
-        *state = None;
+    if let Ok(mut state) = TRAY_ICON.lock() {
+        state.last_key = None;
     }
 }
 
@@ -449,9 +479,8 @@ fn create_tray_window() -> Result<
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, LoadIconW,
-        LoadImageW, RegisterClassW, RegisterWindowMessageW, WNDCLASSW, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_POPUP,
+        CreateWindowExW, IDI_APPLICATION, LoadIconW, RegisterClassW, RegisterWindowMessageW,
+        WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
     };
 
     let class_name: Vec<u16> = "AgentUsageMonitor.TrayWindow\0".encode_utf16().collect();
@@ -498,21 +527,6 @@ fn create_tray_window() -> Result<
     }
     let mut icon = unsafe { LoadIconW(instance, std::ptr::without_provenance::<u16>(1)) };
     if icon.is_null() {
-        if let Some(path) = option_env!("AUM_ICON_PATH") {
-            let icon_path: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-            icon = unsafe {
-                LoadImageW(
-                    std::ptr::null_mut(),
-                    icon_path.as_ptr(),
-                    IMAGE_ICON,
-                    0,
-                    0,
-                    LR_LOADFROMFILE | LR_DEFAULTSIZE,
-                ) as _
-            };
-        }
-    }
-    if icon.is_null() {
         icon = unsafe {
             LoadIconW(
                 std::ptr::null_mut(),
@@ -521,10 +535,9 @@ fn create_tray_window() -> Result<
         };
     }
     if icon.is_null() {
-        return Err(format!(
-            "LoadIconW and generated ICO fallback failed with Windows error {}",
-            unsafe { GetLastError() }
-        ));
+        return Err(format!("LoadIconW failed with Windows error {}", unsafe {
+            GetLastError()
+        }));
     }
     TRAY_STATIC_ICON.store(icon as usize, std::sync::atomic::Ordering::Release);
     let taskbar_created: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
@@ -620,6 +633,7 @@ unsafe extern "system" fn tray_window_proc(
         TRAY_REGISTERED.store(false, std::sync::atomic::Ordering::Release);
         let _ = register_tray_icon(window, current_tray_icon());
         invalidate_rendered_icon();
+        send_event(TrayEvent::IconRefresh { retry_delay_ms: 0 });
         return 0;
     }
     if message == WM_POWERBROADCAST {
@@ -793,7 +807,7 @@ fn paint_template_shape(
                 for sx in 0..edge_samples {
                     let sample_x = px as f32 + (sx as f32 + 0.5) / edge_samples as f32;
                     let sample_y = py as f32 + (sy as f32 + 0.5) / edge_samples as f32;
-                    if rounded_rect_contains(sample_x, sample_y, x, y, width, height, radius) {
+                    if in_rounded_rect(sample_x, sample_y, x, y, width, height, radius) {
                         inside += 1;
                     }
                 }
@@ -814,16 +828,7 @@ fn paint_template_shape(
     }
 }
 
-#[cfg(target_os = "macos")]
-fn rounded_rect_contains(
-    px: f32,
-    py: f32,
-    x: f32,
-    y: f32,
-    width: f32,
-    height: f32,
-    radius: f32,
-) -> bool {
+fn in_rounded_rect(px: f32, py: f32, x: f32, y: f32, width: f32, height: f32, radius: f32) -> bool {
     if px < x || px >= x + width || py < y || py >= y + height {
         return false;
     }
@@ -941,7 +946,7 @@ fn paint_tray_bar(pixels: &mut [u8], size: u32, bar: &TrayBar, track: [u8; 4]) {
                 for sx in 0..SAMPLES {
                     let px = x as f32 + (sx as f32 + 0.5) / SAMPLES as f32;
                     let py = y as f32 + (sy as f32 + 0.5) / SAMPLES as f32;
-                    if !in_rounded_bar(px, py, bar) {
+                    if !in_rounded_rect(px, py, bar.x, bar.y, bar.width, bar.height, bar.radius) {
                         continue;
                     }
                     let color = if py >= bar.fill_top {
@@ -967,34 +972,20 @@ fn paint_tray_bar(pixels: &mut [u8], size: u32, bar: &TrayBar, track: [u8; 4]) {
     }
 }
 
-fn in_rounded_bar(px: f32, py: f32, bar: &TrayBar) -> bool {
-    if px < bar.x || px >= bar.x + bar.width || py < bar.y || py >= bar.y + bar.height {
-        return false;
-    }
-    let dx = (bar.x + bar.radius - px).max(px - (bar.x + bar.width - bar.radius));
-    let dy = (bar.y + bar.radius - py).max(py - (bar.y + bar.height - bar.radius));
-    let (dx, dy) = (dx.max(0.0), dy.max(0.0));
-    dx * dx + dy * dy <= bar.radius * bar.radius
-}
-
 #[cfg(windows)]
 const TRAY_ICON_UPDATE: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 0x43;
 
-/// Pending icon frame: (size, BGRA pixels).
 #[cfg(windows)]
-type PendingIcon = Option<(u32, Vec<u8>)>;
+struct TrayIconState {
+    pending: Option<(u32, Vec<u8>)>,
+    last_key: Option<([QuotaValue; 2], bool, u8, u8)>,
+}
 
 #[cfg(windows)]
-static TRAY_ICON_PIXELS: std::sync::OnceLock<std::sync::Mutex<PendingIcon>> =
-    std::sync::OnceLock::new();
-
-/// Last rendered input: (values, dark taskbar, warning, critical).
-#[cfg(windows)]
-type RenderedIconKey = Option<([QuotaValue; 2], bool, u8, u8)>;
-
-#[cfg(windows)]
-static TRAY_ICON_STATE: std::sync::OnceLock<std::sync::Mutex<RenderedIconKey>> =
-    std::sync::OnceLock::new();
+static TRAY_ICON: std::sync::Mutex<TrayIconState> = std::sync::Mutex::new(TrayIconState {
+    pending: None,
+    last_key: None,
+});
 
 #[cfg(windows)]
 static TRAY_CURRENT_DYNAMIC_ICON: std::sync::atomic::AtomicUsize =
@@ -1003,11 +994,10 @@ static TRAY_CURRENT_DYNAMIC_ICON: std::sync::atomic::AtomicUsize =
 #[cfg(windows)]
 fn update_native_icon(window: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::UI::Shell::{NIF_ICON, NIM_MODIFY, Shell_NotifyIconW};
-    let update = TRAY_ICON_PIXELS
-        .get_or_init(|| std::sync::Mutex::new(None))
+    let update = TRAY_ICON
         .lock()
         .ok()
-        .and_then(|mut pending| pending.take());
+        .and_then(|mut state| state.pending.take());
     let Some((size, pixels)) = update else {
         return;
     };
@@ -1028,8 +1018,10 @@ fn update_native_icon(window: windows_sys::Win32::Foundation::HWND) {
     if !modified && !register_tray_icon(window, icon) {
         // The shell keeps no reference on failure: AUM still owns this icon.
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon(icon) };
-        // Re-send on the next 1 s icon tick; the failure is logged only once.
         invalidate_rendered_icon();
+        send_event(TrayEvent::IconRefresh {
+            retry_delay_ms: 2_000,
+        });
         return;
     }
     eprintln!("TRAY_ICON: Windows accepted refreshed 16x16 quota icon");
@@ -1192,9 +1184,7 @@ mod tests {
     fn rounded_rect_tolerates_fractional_one_pixel_caps() {
         // Floating-point rounding can invert equal half-height clamp bounds
         // by a few ULPs. Low quota fills must remain safe at these dimensions.
-        assert!(rounded_rect_contains(
-            20.0, 36.6, 15.0, 36.100002, 14.0, 1.0, 0.5
-        ));
+        assert!(in_rounded_rect(20.0, 36.6, 15.0, 36.100002, 14.0, 1.0, 0.5));
     }
 
     #[test]
@@ -1220,18 +1210,6 @@ mod tests {
         assert!(!log.recovered());
         // A new outage is reported again.
         assert!(log.first_failure());
-    }
-
-    #[test]
-    fn context_menu_has_exactly_four_localized_commands_in_order() {
-        use crate::localization::Locale;
-        assert_eq!(
-            menu_labels(Locale::Uk),
-            ["Відкрити", "Оновити ліміти", "Налаштування", "Вихід"]
-        );
-        for locale in [Locale::Uk, Locale::En, Locale::Pl, Locale::Ru] {
-            assert!(menu_labels(locale).iter().all(|label| !label.is_empty()));
-        }
     }
 
     #[test]
@@ -1467,7 +1445,7 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_quota_cases_render_and_export_review_images() {
+    fn synthetic_quota_cases_render_expected_pixel_counts() {
         let fresh = |percent| QuotaValue {
             remaining_percent: Some(percent),
             freshness: DataFreshness::Fresh,
@@ -1477,42 +1455,31 @@ mod tests {
             freshness: DataFreshness::Unavailable,
         };
         let cases = [
-            ("case-a", [fresh(96), fresh(49)]),
-            ("case-b", [fresh(20), fresh(80)]),
-            ("case-c", [missing, fresh(65)]),
-            ("case-d", [missing, missing]),
+            [fresh(96), fresh(49)],
+            [fresh(20), fresh(80)],
+            [missing, fresh(65)],
+            [missing, missing],
         ];
-        let output = std::env::temp_dir().join("AUM-icon-review");
-        std::fs::create_dir_all(&output).unwrap();
-        for (name, values) in cases {
-            for (dark_taskbar, background) in [(true, "dark"), (false, "light")] {
+        for values in cases {
+            for dark_taskbar in [true, false] {
                 for size in [16, 20, 24, 32] {
-                    let rgba =
-                        render_rgba_with_thresholds(size, values, dark_taskbar, 25, 10).unwrap();
-                    std::fs::write(
-                        output.join(format!("{name}-{size}-{background}.bmp")),
-                        rgba_bmp(size, &rgba),
-                    )
-                    .unwrap();
-                    std::fs::write(
-                        output.join(format!("{name}-{size}-{background}-nearest-4x.bmp")),
-                        upscale_bmp_rgba(size, &rgba, 4),
-                    )
-                    .unwrap();
+                    assert!(
+                        render_rgba_with_thresholds(size, values, dark_taskbar, 25, 10).is_some()
+                    );
                 }
             }
         }
 
-        let a = render_rgba_with_thresholds(16, cases[0].1, true, 25, 10).unwrap();
+        let a = render_rgba_with_thresholds(16, cases[0], true, 25, 10).unwrap();
         assert_eq!(count_color(&a, 16, [76, 190, 126, 255], 2, 7), 47);
         assert_eq!(count_color(&a, 16, [76, 190, 126, 255], 9, 14), 19);
-        let b = render_rgba_with_thresholds(16, cases[1].1, true, 25, 10).unwrap();
+        let b = render_rgba_with_thresholds(16, cases[1], true, 25, 10).unwrap();
         assert_eq!(count_color(&b, 16, TRAY_WARNING, 2, 7), 4);
         assert_eq!(count_color(&b, 16, [76, 190, 126, 255], 9, 14), 39);
-        let c = render_rgba_with_thresholds(16, cases[2].1, true, 25, 10).unwrap();
+        let c = render_rgba_with_thresholds(16, cases[2], true, 25, 10).unwrap();
         assert_eq!(count_color(&c, 16, [128, 136, 144, 255], 2, 7), 48);
         assert_eq!(count_color(&c, 16, [76, 190, 126, 255], 9, 14), 29);
-        let d = render_rgba_with_thresholds(16, cases[3].1, true, 25, 10).unwrap();
+        let d = render_rgba_with_thresholds(16, cases[3], true, 25, 10).unwrap();
         assert_eq!(count_color(&d, 16, [128, 136, 144, 255], 2, 7), 48);
         assert_eq!(count_color(&d, 16, [128, 136, 144, 255], 9, 14), 48);
         assert_eq!(&d[..3], &[0, 0, 0]);
@@ -1526,47 +1493,5 @@ mod tests {
                 pixels[index..index + 4] == color
             })
             .count()
-    }
-
-    fn rgba_bmp(size: u32, rgba: &[u8]) -> Vec<u8> {
-        let pixel_bytes = size * size * 4;
-        let mut bmp = Vec::with_capacity(54 + pixel_bytes as usize);
-        bmp.extend_from_slice(b"BM");
-        bmp.extend_from_slice(&(54 + pixel_bytes).to_le_bytes());
-        bmp.extend_from_slice(&[0; 4]);
-        bmp.extend_from_slice(&54u32.to_le_bytes());
-        bmp.extend_from_slice(&40u32.to_le_bytes());
-        bmp.extend_from_slice(&(size as i32).to_le_bytes());
-        bmp.extend_from_slice(&(size as i32).to_le_bytes());
-        bmp.extend_from_slice(&1u16.to_le_bytes());
-        bmp.extend_from_slice(&32u16.to_le_bytes());
-        bmp.extend_from_slice(&0u32.to_le_bytes());
-        bmp.extend_from_slice(&pixel_bytes.to_le_bytes());
-        bmp.extend_from_slice(&[0; 16]);
-        for y in (0..size).rev() {
-            for x in 0..size {
-                let index = ((y * size + x) * 4) as usize;
-                bmp.extend_from_slice(&[
-                    rgba[index + 2],
-                    rgba[index + 1],
-                    rgba[index],
-                    rgba[index + 3],
-                ]);
-            }
-        }
-        bmp
-    }
-
-    fn upscale_bmp_rgba(size: u32, rgba: &[u8], scale: u32) -> Vec<u8> {
-        let enlarged = size * scale;
-        let mut pixels = vec![0; (enlarged * enlarged * 4) as usize];
-        for y in 0..enlarged {
-            for x in 0..enlarged {
-                let source = (((y / scale) * size + x / scale) * 4) as usize;
-                let target = ((y * enlarged + x) * 4) as usize;
-                pixels[target..target + 4].copy_from_slice(&rgba[source..source + 4]);
-            }
-        }
-        rgba_bmp(enlarged, &pixels)
     }
 }

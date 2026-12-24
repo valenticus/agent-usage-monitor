@@ -3,37 +3,12 @@ use agent_usage_monitor_core::{
     RateLimitSnapshot, RateLimitWindow,
 };
 
-use crate::MainWindow;
 use crate::claude_refresher::ClaudeRefreshFailure;
 use crate::localization::Locale;
 use crate::settings::AppSettings;
+use crate::{MainWindow, PopupLabels, ProviderCardData, QuotaView};
 
 const STALE_AFTER_SECONDS: i64 = 900;
-
-#[derive(Clone, Copy)]
-enum ProviderView {
-    Codex,
-    Claude,
-}
-
-#[derive(Clone)]
-struct WindowView {
-    remaining: String,
-    reset: String,
-    value: f32,
-    available: bool,
-}
-
-#[derive(Clone)]
-struct ProviderUi {
-    plan: String,
-    status: String,
-    status_color: slint::Color,
-    /// Theme-aware status level for the UI: 0 normal, 1 warning, 2 critical, 3 neutral.
-    status_level: i32,
-    five: WindowView,
-    weekly: WindowView,
-}
 
 #[derive(Clone)]
 pub struct UiSnapshot {
@@ -141,66 +116,56 @@ impl UiSnapshot {
         now: i64,
         locale: Locale,
     ) -> (String, String) {
+        let (status, description, _) =
+            self.settings_status_inner(provider_id, enabled, now, locale);
+        (status, description)
+    }
+
+    fn settings_status_inner(
+        &self,
+        provider_id: &str,
+        enabled: bool,
+        now: i64,
+        locale: Locale,
+    ) -> (String, String, i32) {
         if !enabled {
-            return match locale {
-                Locale::Uk => (
-                    "Вимкнено".into(),
-                    "Моніторинг цього провайдера вимкнено".into(),
-                ),
-                Locale::En => (
-                    "Disabled".into(),
-                    "Monitoring for this provider is disabled".into(),
-                ),
-                Locale::Pl => (
-                    "Wyłączono".into(),
-                    "Monitorowanie dostawcy jest wyłączone".into(),
-                ),
-                Locale::Ru => ("Выключено".into(), "Мониторинг провайдера выключен".into()),
-            };
+            let (status, description) = localized_pair(
+                locale,
+                ("Вимкнено", "Моніторинг цього провайдера вимкнено"),
+                ("Disabled", "Monitoring for this provider is disabled"),
+                ("Wyłączono", "Monitorowanie dostawcy jest wyłączone"),
+                ("Выключено", "Мониторинг провайдера выключен"),
+            );
+            return (status, description, 3);
         }
         if self.demo {
-            return match locale {
-                Locale::Uk => (
-                    "Демо".into(),
-                    "Прикладові значення; немає живого підключення".into(),
-                ),
-                Locale::En => (
-                    "Demo".into(),
-                    "Sample values; no live provider connection".into(),
-                ),
-                Locale::Pl => (
-                    "Demo".into(),
-                    "Wartości przykładowe; brak połączenia na żywo".into(),
-                ),
-                Locale::Ru => ("Демо".into(), "Примерные значения; нет подключения".into()),
-            };
+            let (status, description) = localized_pair(
+                locale,
+                ("Демо", "Прикладові значення; немає живого підключення"),
+                ("Demo", "Sample values; no live provider connection"),
+                ("Demo", "Wartości przykładowe; brak połączenia na żywo"),
+                ("Демо", "Примерные значения; нет подключения"),
+            );
+            return (status, description, 1);
         }
         if provider_id == "codex" && self.loading {
-            return match locale {
-                Locale::Uk => (
-                    "Завантаження".into(),
-                    "Перевіряється локальний Codex app-server".into(),
-                ),
-                Locale::En => (
-                    "Loading".into(),
-                    "Checking the local Codex app-server".into(),
-                ),
-                Locale::Pl => (
-                    "Ładowanie".into(),
-                    "Sprawdzanie lokalnego Codex app-server".into(),
-                ),
-                Locale::Ru => (
-                    "Загрузка".into(),
-                    "Проверка локального Codex app-server".into(),
-                ),
-            };
+            let (status, description) = localized_pair(
+                locale,
+                ("Завантаження", "Перевіряється локальний Codex app-server"),
+                ("Loading", "Checking the local Codex app-server"),
+                ("Ładowanie", "Sprawdzanie lokalnego Codex app-server"),
+                ("Загрузка", "Проверка локального Codex app-server"),
+            );
+            return (status, description, 3);
         }
         let provider = self
             .providers
             .iter()
             .find(|provider| provider.provider_id == provider_id);
         let Some(provider) = provider else {
-            return unavailable_status(provider_id, None, self.claude_bridge_enabled, locale);
+            let (status, description) =
+                unavailable_status(provider_id, None, self.claude_bridge_enabled, locale);
+            return (status, description, 3);
         };
         match provider.status {
             ProviderStatus::Available => {
@@ -223,16 +188,13 @@ impl UiSnapshot {
                             age / 60
                         ),
                     };
-                    return (
-                        match locale {
-                            Locale::Uk => "Застаріло",
-                            Locale::En => "Stale",
-                            Locale::Pl => "Nieaktualne",
-                            Locale::Ru => "Устарели",
-                        }
-                        .into(),
-                        description,
-                    );
+                    let status = match locale {
+                        Locale::Uk => "Застаріло",
+                        Locale::En => "Stale",
+                        Locale::Pl => "Nieaktualne",
+                        Locale::Ru => "Устарели",
+                    };
+                    return (status.into(), description, 1);
                 }
                 let age_label = match locale {
                     Locale::Uk => format!("Оновлено {} хв тому", age / 60),
@@ -240,81 +202,48 @@ impl UiSnapshot {
                     Locale::Pl => format!("Zaktualizowano {} min temu", age / 60),
                     Locale::Ru => format!("Обновлено {} мин назад", age / 60),
                 };
-                (
-                    match locale {
-                        Locale::Uk => "Підключено",
-                        Locale::En => "Connected",
-                        Locale::Pl => "Połączono",
-                        Locale::Ru => "Подключено",
-                    }
-                    .into(),
-                    age_label,
-                )
+                let status = match locale {
+                    Locale::Uk => "Підключено",
+                    Locale::En => "Connected",
+                    Locale::Pl => "Połączono",
+                    Locale::Ru => "Подключено",
+                };
+                (status.into(), age_label, 0)
             }
             ProviderStatus::Error => {
-                if provider_id == "claude"
+                let (status, description) = if provider_id == "claude"
                     && let Some((status, description)) =
                         claude_error_copy(provider.error.as_ref(), locale)
                 {
                     (status.into(), description.into())
                 } else {
-                    match locale {
-                        Locale::Uk => (
-                            "Помилка".into(),
-                            "Не вдалося отримати дані провайдера".into(),
-                        ),
-                        Locale::En => ("Error".into(), "Could not read provider data".into()),
-                        Locale::Pl => (
-                            "Błąd".into(),
-                            "Nie udało się odczytać danych dostawcy".into(),
-                        ),
-                        Locale::Ru => (
-                            "Ошибка".into(),
-                            "Не удалось прочитать данные провайдера".into(),
-                        ),
-                    }
-                }
+                    localized_pair(
+                        locale,
+                        ("Помилка", "Не вдалося отримати дані провайдера"),
+                        ("Error", "Could not read provider data"),
+                        ("Błąd", "Nie udało się odczytać danych dostawcy"),
+                        ("Ошибка", "Не удалось прочитать данные провайдера"),
+                    )
+                };
+                (status, description, 2)
             }
-            ProviderStatus::Unavailable => unavailable_status(
-                provider_id,
-                provider.error.as_ref().map(|error| error.code.as_str()),
-                self.claude_bridge_enabled,
-                locale,
-            ),
+            ProviderStatus::Unavailable => {
+                let (status, description) = unavailable_status(
+                    provider_id,
+                    provider.error.as_ref().map(|error| error.code.as_str()),
+                    self.claude_bridge_enabled,
+                    locale,
+                );
+                (status, description, 3)
+            }
         }
     }
 
     /// Chip level matching `settings_status`: 0 connected, 1 stale/demo,
     /// 2 error, 3 neutral (disabled, loading, waiting, unavailable).
     pub fn settings_status_level(&self, provider_id: &str, enabled: bool, now: i64) -> i32 {
-        if !enabled {
-            return 3;
-        }
-        if self.demo {
-            return 1;
-        }
-        if provider_id == "codex" && self.loading {
-            return 3;
-        }
-        let Some(provider) = self
-            .providers
-            .iter()
-            .find(|provider| provider.provider_id == provider_id)
-        else {
-            return 3;
-        };
-        match provider.status {
-            ProviderStatus::Available => {
-                let updated = provider.last_success_unix_seconds.unwrap_or_default();
-                if now.saturating_sub(updated) > STALE_AFTER_SECONDS {
-                    1
-                } else {
-                    0
-                }
-            }
-            ProviderStatus::Error => 2,
-            ProviderStatus::Unavailable => 3,
-        }
+        self.settings_status_inner(provider_id, enabled, now, Locale::En)
+            .2
     }
 
     pub fn alert_providers(
@@ -412,11 +341,7 @@ impl UiSnapshot {
         next
     }
 
-    pub fn replace_claude(
-        &self,
-        _claude: ProviderSnapshot,
-        claude_status_line: ClaudeStatusLineSnapshot,
-    ) -> Self {
+    pub fn replace_claude(&self, claude_status_line: ClaudeStatusLineSnapshot) -> Self {
         let mut next = self.clone();
         next.claude_usage
             .merge(claude_status_line.to_usage_snapshot());
@@ -439,43 +364,39 @@ impl UiSnapshot {
     /// started). Without any Claude data this is "not installed", not an
     /// error; data from the status line, if any, is kept as it is.
     pub fn replace_claude_cli_missing(&self) -> Self {
-        let mut next = self.clone();
-        let mut claude = next
-            .providers
-            .iter()
-            .find(|provider| provider.provider_id == "claude")
-            .cloned()
-            .unwrap_or_else(|| empty_provider("claude"));
-        if !claude.limits.is_empty() {
-            return next;
-        }
-        claude.status = ProviderStatus::Unavailable;
-        claude.error = Some(ProviderError {
-            code: CLAUDE_CLI_UNAVAILABLE.into(),
-            message: "Claude CLI not found on PATH".into(),
-        });
-        replace_provider(&mut next.providers, claude);
-        next
+        self.set_claude_status(
+            ProviderStatus::Unavailable,
+            CLAUDE_CLI_UNAVAILABLE.into(),
+            "Claude CLI not found on PATH",
+            true,
+        )
     }
 
     pub fn replace_claude_bridge_error(&self) -> Self {
-        let mut next = self.clone();
-        let mut claude = next
-            .providers
-            .iter()
-            .find(|provider| provider.provider_id == "claude")
-            .cloned()
-            .unwrap_or_else(|| empty_provider("claude"));
-        claude.status = ProviderStatus::Error;
-        claude.error = Some(ProviderError {
-            code: "claude_bridge_error".into(),
-            message: "Claude Code status line did not provide an update".into(),
-        });
-        replace_provider(&mut next.providers, claude);
-        next
+        self.set_claude_status(
+            ProviderStatus::Error,
+            "claude_bridge_error".into(),
+            "Claude Code status line did not provide an update",
+            false,
+        )
     }
 
     pub fn replace_claude_refresh_error(&self, failure: ClaudeRefreshFailure) -> Self {
+        self.set_claude_status(
+            ProviderStatus::Error,
+            format!("claude_refresh_{}", failure.category()),
+            "Claude background refresh failed",
+            false,
+        )
+    }
+
+    fn set_claude_status(
+        &self,
+        status: ProviderStatus,
+        code: String,
+        message: &str,
+        keep_existing_limits: bool,
+    ) -> Self {
         let mut next = self.clone();
         let mut claude = next
             .providers
@@ -483,10 +404,13 @@ impl UiSnapshot {
             .find(|provider| provider.provider_id == "claude")
             .cloned()
             .unwrap_or_else(|| empty_provider("claude"));
-        claude.status = ProviderStatus::Error;
+        if keep_existing_limits && !claude.limits.is_empty() {
+            return next;
+        }
+        claude.status = status;
         claude.error = Some(ProviderError {
-            code: format!("claude_refresh_{}", failure.category()),
-            message: "Claude background refresh failed".into(),
+            code,
+            message: message.into(),
         });
         replace_provider(&mut next.providers, claude);
         next
@@ -510,6 +434,22 @@ pub const CLAUDE_CLI_UNAVAILABLE: &str = "claude_cli_unavailable";
 /// Error code of a Codex refresh that found no installed CLI (core crate).
 const CODEX_CLI_UNAVAILABLE: &str = "codex_unavailable";
 
+fn localized_pair<'a>(
+    locale: Locale,
+    uk: (&'a str, &'a str),
+    en: (&'a str, &'a str),
+    pl: (&'a str, &'a str),
+    ru: (&'a str, &'a str),
+) -> (String, String) {
+    let (a, b) = match locale {
+        Locale::Uk => uk,
+        Locale::En => en,
+        Locale::Pl => pl,
+        Locale::Ru => ru,
+    };
+    (a.into(), b.into())
+}
+
 fn unavailable_status(
     provider_id: &str,
     error_code: Option<&str>,
@@ -519,109 +459,98 @@ fn unavailable_status(
     // A missing CLI: say so, and how to connect it (AUM never installs it).
     match error_code {
         Some(CODEX_CLI_UNAVAILABLE) => {
-            return match locale {
-                Locale::Uk => (
-                    "CLI не знайдено".into(),
-                    "Встановіть Codex CLI і виконайте codex login, потім оновіть ліміти".into(),
+            return localized_pair(
+                locale,
+                (
+                    "CLI не знайдено",
+                    "Встановіть Codex CLI і виконайте codex login, потім оновіть ліміти",
                 ),
-                Locale::En => (
-                    "CLI not found".into(),
-                    "Install the Codex CLI and run codex login, then refresh limits".into(),
+                (
+                    "CLI not found",
+                    "Install the Codex CLI and run codex login, then refresh limits",
                 ),
-                Locale::Pl => (
-                    "Nie znaleziono CLI".into(),
-                    "Zainstaluj Codex CLI i uruchom codex login, a potem odśwież limity".into(),
+                (
+                    "Nie znaleziono CLI",
+                    "Zainstaluj Codex CLI i uruchom codex login, a potem odśwież limity",
                 ),
-                Locale::Ru => (
-                    "CLI не найден".into(),
-                    "Установите Codex CLI и выполните codex login, затем обновите лимиты".into(),
+                (
+                    "CLI не найден",
+                    "Установите Codex CLI и выполните codex login, затем обновите лимиты",
                 ),
-            };
+            );
         }
         Some(CLAUDE_CLI_UNAVAILABLE) => {
-            return match locale {
-                Locale::Uk => (
-                    "CLI не знайдено".into(),
-                    "Встановіть Claude Code і увійдіть (claude) або вимкніть фонове оновлення"
-                        .into(),
+            return localized_pair(
+                locale,
+                (
+                    "CLI не знайдено",
+                    "Встановіть Claude Code і увійдіть (claude) або вимкніть фонове оновлення",
                 ),
-                Locale::En => (
-                    "CLI not found".into(),
-                    "Install Claude Code and sign in (claude), or turn off Background refresh"
-                        .into(),
+                (
+                    "CLI not found",
+                    "Install Claude Code and sign in (claude), or turn off Background refresh",
                 ),
-                Locale::Pl => (
-                    "Nie znaleziono CLI".into(),
-                    "Zainstaluj Claude Code i zaloguj się (claude) albo wyłącz odświeżanie w tle"
-                        .into(),
+                (
+                    "Nie znaleziono CLI",
+                    "Zainstaluj Claude Code i zaloguj się (claude) albo wyłącz odświeżanie w tle",
                 ),
-                Locale::Ru => (
-                    "CLI не найден".into(),
-                    "Установите Claude Code и войдите (claude) или выключите фоновое обновление"
-                        .into(),
+                (
+                    "CLI не найден",
+                    "Установите Claude Code и войдите (claude) или выключите фоновое обновление",
                 ),
-            };
+            );
         }
         _ => {}
     }
     if provider_id == "claude" {
         if bridge_enabled {
-            return match locale {
-                Locale::Uk => (
-                    "Очікування даних".into(),
-                    "Очікується подія від Claude Code status line".into(),
+            return localized_pair(
+                locale,
+                (
+                    "Очікування даних",
+                    "Очікується подія від Claude Code status line",
                 ),
-                Locale::En => (
-                    "Waiting for data".into(),
-                    "Waiting for a Claude Code status-line event".into(),
+                (
+                    "Waiting for data",
+                    "Waiting for a Claude Code status-line event",
                 ),
-                Locale::Pl => (
-                    "Oczekiwanie na dane".into(),
-                    "Oczekiwanie na zdarzenie Claude Code status line".into(),
+                (
+                    "Oczekiwanie na dane",
+                    "Oczekiwanie na zdarzenie Claude Code status line",
                 ),
-                Locale::Ru => (
-                    "Ожидание данных".into(),
-                    "Ожидается событие от Claude Code status line".into(),
+                (
+                    "Ожидание данных",
+                    "Ожидается событие от Claude Code status line",
                 ),
-            };
+            );
         }
-        return match locale {
-            Locale::Uk => (
-                "Потрібне налаштування".into(),
-                "Увімкніть фонове оновлення або налаштуйте status line".into(),
+        return localized_pair(
+            locale,
+            (
+                "Потрібне налаштування",
+                "Увімкніть фонове оновлення або налаштуйте status line",
             ),
-            Locale::En => (
-                "Setup required".into(),
-                "Turn on Background refresh or set up the status line".into(),
+            (
+                "Setup required",
+                "Turn on Background refresh or set up the status line",
             ),
-            Locale::Pl => (
-                "Wymagana konfiguracja".into(),
-                "Włącz odświeżanie w tle lub skonfiguruj status line".into(),
+            (
+                "Wymagana konfiguracja",
+                "Włącz odświeżanie w tle lub skonfiguruj status line",
             ),
-            Locale::Ru => (
-                "Требуется настройка".into(),
-                "Включите фоновое обновление или настройте status line".into(),
+            (
+                "Требуется настройка",
+                "Включите фоновое обновление или настройте status line",
             ),
-        };
+        );
     }
-    match locale {
-        Locale::Uk => (
-            "Недоступно".into(),
-            "Codex app-server ще не повернув дані".into(),
-        ),
-        Locale::En => (
-            "Unavailable".into(),
-            "Codex app-server has not returned data".into(),
-        ),
-        Locale::Pl => (
-            "Niedostępne".into(),
-            "Codex app-server nie zwrócił danych".into(),
-        ),
-        Locale::Ru => (
-            "Недоступно".into(),
-            "Codex app-server ещё не вернул данные".into(),
-        ),
-    }
+    localized_pair(
+        locale,
+        ("Недоступно", "Codex app-server ще не повернув дані"),
+        ("Unavailable", "Codex app-server has not returned data"),
+        ("Niedostępne", "Codex app-server nie zwrócił danych"),
+        ("Недоступно", "Codex app-server ещё не вернул данные"),
+    )
 }
 
 fn replace_provider(providers: &mut [ProviderSnapshot], value: ProviderSnapshot) {
@@ -652,24 +581,22 @@ pub fn apply_config(
     locale: Locale,
     system_light: bool,
 ) {
-    window.set_demo_mode(snapshot.demo);
     window.set_codex_enabled(settings.codex_enabled);
     window.set_claude_enabled(settings.claude_enabled);
-    window.set_five_label(locale.popup().five_hour.into());
-    window.set_weekly_label(locale.popup().weekly.into());
-    window.set_demo_label(locale.popup().demo.into());
-    window.set_settings_label(locale.popup().settings.into());
-    window.set_disabled_label(locale.popup().monitoring_disabled.into());
-    window.set_usage_title_label(locale.popup().usage_title.into());
-    window.set_refresh_label(locale.popup().refresh.into());
-    window.set_remaining_heading(locale.popup().remaining.into());
-    window.set_reset_heading(locale.popup().reset.into());
-    window.set_close_label(locale.popup().close.into());
+    let popup = locale.popup();
+    window.set_labels(PopupLabels {
+        five_hour: popup.five_hour.into(),
+        weekly: popup.weekly.into(),
+        settings: popup.settings.into(),
+        disabled: popup.monitoring_disabled.into(),
+        usage_title: popup.usage_title.into(),
+        refresh: popup.refresh.into(),
+        close: popup.close.into(),
+    });
     window.set_warning_threshold(settings.warning_threshold as i32);
     window.set_critical_threshold(settings.critical_threshold as i32);
     window.set_theme_kind(theme_kind(settings.theme_mode, system_light));
     window.invoke_apply_theme_palette();
-    window.set_accent_color(crate::theme::system_accent_color());
     let icons = crate::provider_icons::local();
     #[cfg(target_os = "macos")]
     let light = system_light;
@@ -677,22 +604,20 @@ pub fn apply_config(
     let light = settings.theme_mode == crate::settings::ThemeMode::Light;
     // Flyout marks are 14 logical px (14/18/21/28 device px at 100/125/150/200 %).
     let scale = slint::ComponentHandle::window(window).scale_factor();
-    let codex = icons.icon(crate::provider_icons::Provider::Codex, light, 14.0, scale);
-    let claude = icons.icon(crate::provider_icons::Provider::Claude, light, 14.0, scale);
-    window.set_codex_icon_available(codex.is_some());
-    window.set_codex_icon(codex.unwrap_or_default());
-    window.set_claude_icon_available(claude.is_some());
-    window.set_claude_icon(claude.unwrap_or_default());
-    apply_provider(
-        window,
-        ProviderView::Codex,
-        provider_ui_for_locale(snapshot, "codex", now, locale),
-    );
-    apply_provider(
-        window,
-        ProviderView::Claude,
-        provider_ui_for_locale(snapshot, "claude", now, locale),
-    );
+    window.set_codex(provider_ui_for_locale(
+        snapshot,
+        "codex",
+        now,
+        locale,
+        icons.icon(crate::provider_icons::Provider::Codex, light, 14.0, scale),
+    ));
+    window.set_claude(provider_ui_for_locale(
+        snapshot,
+        "claude",
+        now,
+        locale,
+        icons.icon(crate::provider_icons::Provider::Claude, light, 14.0, scale),
+    ));
 }
 
 pub(crate) fn theme_kind(mode: crate::settings::ThemeMode, _system_light: bool) -> i32 {
@@ -713,17 +638,33 @@ pub(crate) fn theme_kind(mode: crate::settings::ThemeMode, _system_light: bool) 
 }
 
 #[cfg(test)]
-fn provider_ui(snapshot: &UiSnapshot, id: &str, now: i64) -> ProviderUi {
-    provider_ui_for_locale(snapshot, id, now, Locale::Uk)
+fn provider_ui(snapshot: &UiSnapshot, id: &str, now: i64) -> ProviderCardData {
+    provider_ui_for_locale(snapshot, id, now, Locale::Uk, None)
 }
 
-fn provider_ui_for_locale(snapshot: &UiSnapshot, id: &str, now: i64, locale: Locale) -> ProviderUi {
+fn provider_ui_for_locale(
+    snapshot: &UiSnapshot,
+    id: &str,
+    now: i64,
+    locale: Locale,
+    icon: Option<slint::Image>,
+) -> ProviderCardData {
+    let has_icon = icon.is_some();
+    let icon = icon.unwrap_or_default();
     let Some(provider) = snapshot
         .providers
         .iter()
         .find(|provider| provider.provider_id == id)
     else {
-        return ProviderUi::unavailable(locale);
+        return ProviderCardData {
+            icon,
+            has_icon,
+            plan: "".into(),
+            status: locale.popup().unavailable.into(),
+            status_level: 3,
+            five: missing_quota(locale),
+            weekly: missing_quota(locale),
+        };
     };
     let fresh = provider.status == ProviderStatus::Available
         && provider
@@ -731,52 +672,29 @@ fn provider_ui_for_locale(snapshot: &UiSnapshot, id: &str, now: i64, locale: Loc
             .is_some_and(|last| last <= now && now.saturating_sub(last) <= STALE_AFTER_SECONDS);
     let has_last_good = provider.last_success_unix_seconds.is_some();
     let strings = locale.popup();
-    let (status, color, status_level) = if snapshot.demo {
-        (strings.demo.into(), rgb(0xd9, 0xae, 0x62), 1)
+    let (status, status_level) = if snapshot.demo {
+        (strings.demo.into(), 1)
     } else if snapshot.loading && id == "codex" {
-        (strings.loading.into(), rgb(0x9a, 0xa5, 0xb2), 3)
+        (strings.loading.into(), 3)
     } else if provider.status == ProviderStatus::Error && id == "claude" && !has_last_good {
-        if let Some((status, _)) = claude_error_copy(provider.error.as_ref(), locale) {
-            (status.into(), rgb(0xef, 0x82, 0x89), 2)
-        } else {
-            (
-                match locale {
-                    Locale::Uk => "Помилка провайдера".into(),
-                    Locale::En => "Provider error".into(),
-                    Locale::Pl => "Błąd dostawcy".into(),
-                    Locale::Ru => "Ошибка провайдера".into(),
-                },
-                rgb(0xef, 0x82, 0x89),
-                2,
-            )
-        }
+        let error_label = claude_error_copy(provider.error.as_ref(), locale)
+            .map(|(status, _)| status)
+            .unwrap_or_else(|| provider_error_label(locale));
+        (error_label.into(), 2)
     } else if snapshot.claude_bridge_enabled && id == "claude" && !has_last_good {
-        (strings.waiting.into(), rgb(0x9a, 0xa5, 0xb2), 3)
+        (strings.waiting.into(), 3)
     } else if fresh {
         let age = provider
             .last_success_unix_seconds
             .map(|last| now.saturating_sub(last))
             .unwrap_or_default();
-        (
-            relative_age(age, locale, strings.fresh),
-            rgb(0x79, 0xc9, 0x9e),
-            0,
-        )
+        (relative_age(age, locale, strings.fresh), 0)
     } else if has_last_good {
-        (strings.stale.into(), rgb(0xe6, 0xb9, 0x5f), 1)
+        (strings.stale.into(), 1)
     } else if provider.status == ProviderStatus::Error {
-        (
-            match locale {
-                Locale::Uk => "Помилка провайдера".into(),
-                Locale::En => "Provider error".into(),
-                Locale::Pl => "Błąd dostawcy".into(),
-                Locale::Ru => "Ошибка провайдера".into(),
-            },
-            rgb(0xef, 0x82, 0x89),
-            2,
-        )
+        (provider_error_label(locale).into(), 2)
     } else {
-        (strings.unavailable.into(), rgb(0x9a, 0xa5, 0xb2), 3)
+        (strings.unavailable.into(), 3)
     };
     let limit = provider.limits.first();
     let claude_data = (id == "claude").then_some(&snapshot.claude_usage);
@@ -784,10 +702,11 @@ fn provider_ui_for_locale(snapshot: &UiSnapshot, id: &str, now: i64, locale: Loc
     // Until both providers can reliably report one, the approved UI fallback
     // is to hide both badges while retaining their parsed metadata in Core.
     let plan = String::new();
-    ProviderUi {
-        plan,
-        status,
-        status_color: color,
+    ProviderCardData {
+        icon,
+        has_icon,
+        plan: plan.into(),
+        status: status.into(),
         status_level,
         five: window_ui(
             limit.and_then(|limit| limit.primary.as_ref()),
@@ -810,27 +729,12 @@ fn provider_ui_for_locale(snapshot: &UiSnapshot, id: &str, now: i64, locale: Loc
     }
 }
 
-impl ProviderUi {
-    fn unavailable(locale: Locale) -> Self {
-        Self {
-            plan: String::new(),
-            status: locale.popup().unavailable.into(),
-            status_color: rgb(0x9a, 0xa5, 0xb2),
-            status_level: 3,
-            five: WindowView::missing(locale),
-            weekly: WindowView::missing(locale),
-        }
-    }
-}
-
-impl WindowView {
-    fn missing(locale: Locale) -> Self {
-        Self {
-            remaining: "—".into(),
-            reset: locale.popup().reset_unknown.into(),
-            value: 0.0,
-            available: false,
-        }
+fn missing_quota(locale: Locale) -> QuotaView {
+    QuotaView {
+        remaining: "—".into(),
+        reset: locale.popup().reset_unknown.into(),
+        value: 0.0,
+        available: false,
     }
 }
 
@@ -840,19 +744,19 @@ fn window_ui(
     now: i64,
     has_data: bool,
     locale: Locale,
-) -> WindowView {
+) -> QuotaView {
     let window = window.filter(|window| {
         window.used_percent.is_finite() && (0.0..=100.0).contains(&window.used_percent)
     });
     let remaining = window.map(RateLimitWindow::remaining_percent);
     let reset = reset_override.or_else(|| window.and_then(|window| window.resets_at));
-    WindowView {
+    QuotaView {
         remaining: match (remaining, has_data) {
-            (Some(value), true) => format!("{}%", value.round() as u8),
+            (Some(value), true) => format!("{}%", value.round() as u8).into(),
             _ => "—".into(),
         },
         reset: match reset.filter(|reset| *reset > now) {
-            Some(reset) => localized_countdown(reset.saturating_sub(now), locale),
+            Some(reset) => localized_countdown(reset.saturating_sub(now), locale).into(),
             None => locale.popup().reset_unknown.into(),
         },
         value: remaining.unwrap_or_default() as f32,
@@ -931,40 +835,12 @@ fn russian_countdown(seconds: i64) -> String {
     }
 }
 
-fn rgb(red: u8, green: u8, blue: u8) -> slint::Color {
-    slint::Color::from_rgb_u8(red, green, blue)
-}
-
-fn apply_provider(window: &MainWindow, provider: ProviderView, value: ProviderUi) {
-    match provider {
-        ProviderView::Codex => {
-            window.set_codex_plan(value.plan.into());
-            window.set_codex_status(value.status.into());
-            window.set_codex_status_color(value.status_color);
-            window.set_codex_status_level(value.status_level);
-            window.set_codex_five_remaining(value.five.remaining.into());
-            window.set_codex_five_reset(value.five.reset.into());
-            window.set_codex_five_value(value.five.value);
-            window.set_codex_five_available(value.five.available);
-            window.set_codex_weekly_remaining(value.weekly.remaining.into());
-            window.set_codex_weekly_reset(value.weekly.reset.into());
-            window.set_codex_weekly_value(value.weekly.value);
-            window.set_codex_weekly_available(value.weekly.available);
-        }
-        ProviderView::Claude => {
-            window.set_claude_plan(value.plan.into());
-            window.set_claude_status(value.status.into());
-            window.set_claude_status_color(value.status_color);
-            window.set_claude_status_level(value.status_level);
-            window.set_claude_five_remaining(value.five.remaining.into());
-            window.set_claude_five_reset(value.five.reset.into());
-            window.set_claude_five_value(value.five.value);
-            window.set_claude_five_available(value.five.available);
-            window.set_claude_weekly_remaining(value.weekly.remaining.into());
-            window.set_claude_weekly_reset(value.weekly.reset.into());
-            window.set_claude_weekly_value(value.weekly.value);
-            window.set_claude_weekly_available(value.weekly.available);
-        }
+fn provider_error_label(locale: Locale) -> &'static str {
+    match locale {
+        Locale::Uk => "Помилка провайдера",
+        Locale::En => "Provider error",
+        Locale::Pl => "Błąd dostawcy",
+        Locale::Ru => "Ошибка провайдера",
     }
 }
 
@@ -1088,7 +964,7 @@ mod tests {
             snapshot_at: 100,
         };
         let with_data = UiSnapshot::loading(true)
-            .replace_claude(status_line.to_provider_snapshot(), status_line)
+            .replace_claude(status_line)
             .replace_claude_cli_missing();
         assert_eq!(provider_ui(&with_data, "claude", 101).five.remaining, "40%");
     }
@@ -1119,8 +995,7 @@ mod tests {
             weekly_reset_at: Some(900),
             snapshot_at: 100,
         };
-        let provider = status_line.to_provider_snapshot();
-        let last_good = UiSnapshot::loading(true).replace_claude(provider, status_line);
+        let last_good = UiSnapshot::loading(true).replace_claude(status_line);
         let failed = last_good.replace_claude_refresh_error(ClaudeRefreshFailure::NonzeroExit);
         let view = provider_ui(&failed, "claude", 101);
         assert_eq!(view.five.remaining, "40%");
@@ -1427,8 +1302,7 @@ mod tests {
         );
         let normalized = ClaudeStatusLineSnapshot::from_status_line_json(&raw, now).unwrap();
         let initial = UiSnapshot::loading(true);
-        let claude = normalized.to_provider_snapshot();
-        let with_claude = initial.replace_claude(claude, normalized);
+        let with_claude = initial.replace_claude(normalized);
         assert_eq!(
             provider_ui(&with_claude, "claude", now).five.remaining,
             "67%"
@@ -1451,8 +1325,7 @@ mod tests {
             weekly_reset_at: None,
             snapshot_at: now + 120,
         };
-        let merged =
-            with_claude.replace_claude(newer_status_line.to_provider_snapshot(), newer_status_line);
+        let merged = with_claude.replace_claude(newer_status_line);
         let merged_view = provider_ui(&merged, "claude", now + 120);
         assert_eq!(merged_view.five.remaining, "68%");
         assert_eq!(merged_view.five.reset, "58 хв");
@@ -1520,7 +1393,7 @@ mod tests {
                 assert!(!description.is_empty());
                 assert!(!status.to_ascii_lowercase().contains("bridge"));
                 assert_eq!(
-                    provider_ui_for_locale(&snapshot, "claude", 100, locale).status,
+                    provider_ui_for_locale(&snapshot, "claude", 100, locale, None).status,
                     status
                 );
                 let (settings_status, settings_description) =
@@ -1534,7 +1407,7 @@ mod tests {
         for locale in [Locale::Uk, Locale::En, Locale::Pl, Locale::Ru] {
             let (status, description) = locale.claude_bridge_error();
             assert_eq!(
-                provider_ui_for_locale(&bridge, "claude", 100, locale).status,
+                provider_ui_for_locale(&bridge, "claude", 100, locale, None).status,
                 status
             );
             assert_eq!(
@@ -1566,33 +1439,5 @@ mod tests {
             }),
         );
         assert_eq!(provider_ui(&unknown, "codex", 100).five.reset, "—");
-    }
-
-    #[test]
-    fn fixed_layout_scales_as_logical_dips_at_requested_dpi_factors() {
-        let logical = slint::LogicalSize::new(370.0, 208.0);
-        for (scale, expected) in [
-            (1.0, (370, 208)),
-            (1.25, (462, 260)),
-            (1.5, (555, 312)),
-            (2.0, (740, 416)),
-        ] {
-            let physical = slint::PhysicalSize::from_logical(logical, scale);
-            assert_eq!((physical.width, physical.height), expected);
-        }
-        for (enabled, expected_height) in [
-            ((true, false), 118.0),
-            ((false, true), 118.0),
-            ((false, false), 78.0),
-        ] {
-            let height = if enabled.0 && enabled.1 {
-                208.0
-            } else if enabled.0 || enabled.1 {
-                118.0
-            } else {
-                78.0
-            };
-            assert_eq!(height, expected_height);
-        }
     }
 }

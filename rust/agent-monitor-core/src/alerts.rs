@@ -363,33 +363,6 @@ impl AlertEngine {
     }
 }
 
-/// Tray status is intentionally based on provider 5-hour windows only.
-pub fn minimum_five_hour_remaining(
-    providers: &[ProviderSnapshot],
-    now: i64,
-    stale_after: i64,
-) -> Option<u8> {
-    providers
-        .iter()
-        .filter(|provider| provider.status == ProviderStatus::Available)
-        .filter(|provider| {
-            provider
-                .last_success_unix_seconds
-                .is_some_and(|time| time <= now && now.saturating_sub(time) <= stale_after)
-        })
-        .flat_map(|provider| {
-            provider
-                .limits
-                .iter()
-                .filter_map(|limit| limit.primary.as_ref())
-        })
-        .filter(|window| {
-            window.used_percent.is_finite() && (0.0..=100.0).contains(&window.used_percent)
-        })
-        .map(|window| (100.0 - window.used_percent).clamp(0.0, 100.0).round() as u8)
-        .min()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -691,21 +664,7 @@ mod tests {
         let restored: AlertEngineState = serde_json::from_str(&serialized).unwrap();
         let mut restarted = AlertEngine::new(AlertSettings::default(), restored).unwrap();
         assert!(restarted.refresh(&data, 101).is_empty());
-        assert_eq!(minimum_five_hour_remaining(&data, 100, 900), Some(20));
         assert_eq!(first[0].popup_duration_seconds, 8);
-        assert_eq!(
-            minimum_five_hour_remaining(
-                &[provider(
-                    "claude",
-                    None,
-                    Some((100.0, Some(300))),
-                    Some(100)
-                )],
-                100,
-                900
-            ),
-            None
-        );
     }
 
     #[test]

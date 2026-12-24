@@ -158,7 +158,6 @@ version = "0.5.0"
 dependencies = [
  "agent-usage-monitor-core",
  "block2 0.6.2",
- "chrono",
  "flate2",
  "fontique",
  "i-slint-backend-testing",
@@ -178,7 +177,6 @@ dependencies = [
  "slint",
  "slint-build",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "windows",
@@ -4664,7 +4662,6 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
- "futures-util",
  "pin-project-lite",
  "tokio",
 ]

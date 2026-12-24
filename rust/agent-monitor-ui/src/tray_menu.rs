@@ -55,7 +55,6 @@ pub fn open(
     // with the scale it actually got.
     menu.window()
         .set_position(place_at(menu.window().scale_factor()));
-    #[cfg(windows)]
     if let Some(hwnd) = hwnd(menu) {
         native_setup(hwnd);
     }
@@ -86,17 +85,13 @@ pub(crate) fn band_for(open: bool) -> Band {
 
 /// Returns the menu to the normal band; also used when the system closes it.
 pub fn leave_topmost_band(menu: &TrayMenu) {
-    #[cfg(windows)]
     if let Some(hwnd) = hwnd(menu) {
         set_band(hwnd, band_for(false));
     }
-    #[cfg(not(windows))]
-    let _ = menu;
 }
 
 /// Moves the window into `band` without moving, resizing or activating it
 /// and without changing its owner's position (DPI, monitor and focus stay).
-#[cfg(windows)]
 fn set_band(hwnd: windows_sys::Win32::Foundation::HWND, band: Band) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
@@ -147,46 +142,21 @@ pub(crate) fn place(
     (x, y)
 }
 
-#[cfg(windows)]
 fn hwnd(menu: &TrayMenu) -> Option<windows_sys::Win32::Foundation::HWND> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let handle = menu.window().window_handle();
-    let handle = handle.window_handle().ok()?;
-    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-        return None;
-    };
-    Some(handle.hwnd.get() as windows_sys::Win32::Foundation::HWND)
+    crate::win32_hwnd(menu.window())
 }
 
 /// Tool window (no taskbar/Alt+Tab entry), no native caption, system
 /// rounded corners without the DWM outline, then keyboard focus.
-#[cfg(windows)]
 fn native_setup(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::Graphics::Dwm::{
         DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
         DwmSetWindowAttribute,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW,
-        WS_EX_TOOLWINDOW,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
     crate::flyout::guard_caption_hwnd(hwnd);
+    crate::apply_tool_window_exstyle(hwnd);
     unsafe {
-        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        let updated = (style | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW;
-        if style != updated {
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, updated as isize);
-            let _ = SetWindowPos(
-                hwnd,
-                std::ptr::null_mut(),
-                0,
-                0,
-                0,
-                0,
-                SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
-            );
-        }
         let corners = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
             hwnd,

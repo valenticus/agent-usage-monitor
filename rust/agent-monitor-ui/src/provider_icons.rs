@@ -25,11 +25,7 @@ pub fn all_candidate_names() -> Vec<&'static str> {
 /// Largest accepted raster source edge, to bound decode memory.
 const MAX_SOURCE_EDGE: u32 = 4096;
 /// Raster sources are trimmed and kept at most this large after loading.
-const MASTER_EDGE: u32 = 256;
-/// SVGs are rasterized with their longer canvas side at this many px before
-/// trimming, so even artwork that fills only a quarter of its canvas still
-/// yields a full `MASTER_EDGE` master.
-const SVG_RENDER_EDGE: u32 = 1024;
+const MASTER_EDGE: u32 = 128;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Provider {
@@ -86,12 +82,9 @@ pub fn candidates(provider: Provider, light: bool) -> &'static [&'static str] {
 /// Spark fills 99.6 % of its 94-unit one, so untrimmed vectors at the same
 /// box size showed the Codex mark at half the Claude mark's visible size.
 #[derive(Clone)]
-enum Source {
-    Raster {
-        rgba: Vec<u8>,
-        width: u32,
-        height: u32,
-    },
+struct Source {
+    rgba: Vec<u8>,
+    edge: u32,
 }
 
 /// Optional, user-supplied provider marks for dark backgrounds (Graphite,
@@ -113,27 +106,19 @@ impl ProviderIcons {
         logical_size: f32,
         scale_factor: f32,
     ) -> Option<Image> {
-        match self.sources.get(&(provider, light))? {
-            Source::Raster {
-                rgba,
-                width,
-                height,
-            } => {
-                let physical = (logical_size * scale_factor.max(0.5))
-                    .round()
-                    .clamp(1.0, 512.0) as u32;
-                let key = (provider, light, physical);
-                if let Some(image) = self.scaled.borrow().get(&key) {
-                    return Some(image.clone());
-                }
-                let pixels = resample_area(rgba, *width, *height, physical, physical);
-                let buffer =
-                    SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&pixels, physical, physical);
-                let image = Image::from_rgba8(buffer);
-                self.scaled.borrow_mut().insert(key, image.clone());
-                Some(image)
-            }
+        let source = self.sources.get(&(provider, light))?;
+        let physical = (logical_size * scale_factor.max(0.5))
+            .round()
+            .clamp(1.0, 512.0) as u32;
+        let key = (provider, light, physical);
+        if let Some(image) = self.scaled.borrow().get(&key) {
+            return Some(image.clone());
         }
+        let pixels = resample_area(&source.rgba, source.edge, source.edge, physical, physical);
+        let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&pixels, physical, physical);
+        let image = Image::from_rgba8(buffer);
+        self.scaled.borrow_mut().insert(key, image.clone());
+        Some(image)
     }
 
     #[cfg(test)]
@@ -146,14 +131,14 @@ thread_local! {
     static LOCAL_ICONS: RefCell<Option<std::rc::Rc<ProviderIcons>>> = const { RefCell::new(None) };
 }
 
-/// Provider marks embedded into the executable by `build.rs` from tracked
-/// original SVGs and optional user-supplied build overrides.
+/// Provider marks embedded by `build.rs` (optional `AUM_PROVIDER_ICONS_DIR`
+/// overrides followed by tracked official SVGs).
 mod bundled {
     include!(concat!(env!("OUT_DIR"), "/bundled_provider_icons.rs"));
 }
 
 /// Where a provider mark was loaded from.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Origin {
     Bundled,
     LocalFolder,
@@ -198,6 +183,7 @@ fn load_icons_from(
     directory: Option<&Path>,
 ) -> (ProviderIcons, SlotOrigins) {
     let mut sources = HashMap::new();
+    let mut decoded: HashMap<(Origin, &'static str), Source> = HashMap::new();
     let mut origins = Vec::new();
     for provider in [Provider::Codex, Provider::Claude] {
         for light in [false, true] {
@@ -205,15 +191,25 @@ fn load_icons_from(
             let found = names
                 .iter()
                 .find_map(|name| {
-                    Some((
-                        load_source(&directory?.join(name))?,
-                        (*name, Origin::LocalFolder),
-                    ))
+                    let key = (Origin::LocalFolder, *name);
+                    let source = decoded.get(&key).cloned().or_else(|| {
+                        let source = load_source(&directory?.join(name))?;
+                        decoded.insert(key, source.clone());
+                        Some(source)
+                    })?;
+                    Some((source, (*name, Origin::LocalFolder)))
                 })
                 .or_else(|| {
                     names.iter().find_map(|name| {
-                        let (_, bytes) = embedded.iter().find(|(bundled, _)| bundled == name)?;
-                        Some((load_embedded_source(name, bytes)?, (*name, Origin::Bundled)))
+                        let key = (Origin::Bundled, *name);
+                        let source = decoded.get(&key).cloned().or_else(|| {
+                            let (_, bytes) =
+                                embedded.iter().find(|(bundled, _)| bundled == name)?;
+                            let source = load_embedded_source(name, bytes)?;
+                            decoded.insert(key, source.clone());
+                            Some(source)
+                        })?;
+                        Some((source, (*name, Origin::Bundled)))
                     })
                 });
             if let Some((source, origin)) = found {
@@ -248,32 +244,20 @@ fn optical_scale(provider: Provider) -> f32 {
 /// is rounded to whole master pixels), so area resampling keeps the symbol
 /// centred at every physical size. A scale of 1.0 returns the source as is.
 fn with_optical_scale(source: Source, scale: f32) -> Source {
-    let Source::Raster {
-        rgba,
-        width,
-        height,
-    } = source;
     if !(scale > 0.0 && scale < 1.0) {
-        return Source::Raster {
-            rgba,
-            width,
-            height,
-        };
+        return source;
     }
+    let width = source.edge;
     let margin = ((width as f32 / scale - width as f32) / 2.0).round() as u32;
     let edge = width + 2 * margin;
     let mut padded = vec![0u8; (edge * edge * 4) as usize];
-    for y in 0..height {
-        let source = (y * width * 4) as usize;
-        let target = (((margin + y) * edge + margin) * 4) as usize;
-        let length = (width * 4) as usize;
-        padded[target..target + length].copy_from_slice(&rgba[source..source + length]);
+    for y in 0..width {
+        let src = (y * width * 4) as usize;
+        let dst = (((margin + y) * edge + margin) * 4) as usize;
+        let len = (width * 4) as usize;
+        padded[dst..dst + len].copy_from_slice(&source.rgba[src..src + len]);
     }
-    Source::Raster {
-        rgba: padded,
-        width: edge,
-        height: edge,
-    }
+    Source { rgba: padded, edge }
 }
 
 #[cfg(test)]
@@ -287,9 +271,10 @@ fn load_source(path: &Path) -> Option<Source> {
         return None;
     }
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    let bytes = std::fs::read(path).ok()?;
     match extension.as_str() {
-        "svg" => load_svg_bytes(&std::fs::read(path).ok()?),
-        "png" => load_png(path),
+        "svg" => load_svg_bytes(&bytes),
+        "png" => load_png_bytes(&bytes),
         _ => None,
     }
 }
@@ -310,77 +295,52 @@ fn load_embedded_source(name: &str, bytes: &[u8]) -> Option<Source> {
     }
 }
 
-/// Renders an SVG (file bytes are never modified) with its longer canvas side
-/// at `SVG_RENDER_EDGE` px, aspect ratio preserved, then runs the pixels
-/// through the PNG trim and resampling pipeline.
+/// Renders an SVG (file bytes are never modified) directly into a tight
+/// `MASTER_EDGE` bounding-box pixmap, then runs the pixels through trimming
+/// and resampling so transparent clip margins are also removed.
 fn load_svg_bytes(bytes: &[u8]) -> Option<Source> {
     use resvg::{tiny_skia, usvg};
     if bytes.len() as u64 > MAX_ICON_BYTES {
         return None;
     }
     let tree = usvg::Tree::from_data(bytes, &usvg::Options::default()).ok()?;
-    let size = tree.size();
-    let longest = size.width().max(size.height());
+    let bbox = tree.root().bounding_box();
+    let (left, top, width, height) = if bbox.width().is_finite()
+        && bbox.height().is_finite()
+        && bbox.width() > 0.0
+        && bbox.height() > 0.0
+    {
+        (bbox.left(), bbox.top(), bbox.width(), bbox.height())
+    } else {
+        let size = tree.size();
+        (0.0, 0.0, size.width(), size.height())
+    };
+    let longest = width.max(height);
     if !(longest.is_finite() && longest > 0.0) {
         return None;
     }
-    let scale = SVG_RENDER_EDGE as f32 / longest;
-    let width = ((size.width() * scale).ceil() as u32).clamp(1, SVG_RENDER_EDGE);
-    let height = ((size.height() * scale).ceil() as u32).clamp(1, SVG_RENDER_EDGE);
-    let mut pixmap = tiny_skia::Pixmap::new(width, height)?;
+    let scale = MASTER_EDGE as f32 / longest;
+    let pw = ((width * scale).ceil() as u32).clamp(1, MASTER_EDGE);
+    let ph = ((height * scale).ceil() as u32).clamp(1, MASTER_EDGE);
+    let mut pixmap = tiny_skia::Pixmap::new(pw, ph)?;
     resvg::render(
         &tree,
-        tiny_skia::Transform::from_scale(scale, scale),
+        tiny_skia::Transform::from_translate(-left, -top).post_scale(scale, scale),
         &mut pixmap.as_mut(),
     );
-    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    let mut rgba = Vec::with_capacity((pw * ph * 4) as usize);
     for pixel in pixmap.pixels() {
         let color = pixel.demultiply();
         rgba.extend_from_slice(&[color.red(), color.green(), color.blue(), color.alpha()]);
     }
-    raster_from_rgba(rgba, width, height)
+    raster_from_rgba(rgba, pw, ph)
 }
 
-fn load_png(path: &Path) -> Option<Source> {
-    let image = Image::load_from_path(path).ok()?;
-    let size = image.size();
-    if size.width == 0
-        || size.height == 0
-        || size.width > MAX_SOURCE_EDGE
-        || size.height > MAX_SOURCE_EDGE
-    {
-        return None;
-    }
-    let buffer = image.to_rgba8()?;
-    let (width, height) = (buffer.width(), buffer.height());
-    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
-    for pixel in buffer.as_slice() {
-        rgba.extend_from_slice(&[pixel.r, pixel.g, pixel.b, pixel.a]);
-    }
-    raster_from_rgba(rgba, width, height)
-}
-
-/// Decodes an embedded PNG to straight-alpha RGBA8 (same pixels as the file
-/// path above) and runs it through the same trim and resampling pipeline.
+/// Decodes a PNG (embedded or read from disk) directly to straight-alpha RGBA8.
 fn load_png_bytes(bytes: &[u8]) -> Option<Source> {
     if bytes.len() as u64 > MAX_ICON_BYTES {
         return None;
     }
-    let (rgba, width, height) = decode_png_rgba(bytes)?;
-    // Slint keeps decoded files premultiplied and un-premultiplies them in
-    // `to_rgba8()`. Running the embedded pixels through the same public
-    // conversions gives bit-identical input to `load_png` (same appearance).
-    let straight = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba, width, height);
-    let premultiplied = Image::from_rgba8(straight).to_rgba8_premultiplied()?;
-    let buffer = Image::from_rgba8_premultiplied(premultiplied).to_rgba8()?;
-    let mut rgba = Vec::with_capacity(rgba.len());
-    for pixel in buffer.as_slice() {
-        rgba.extend_from_slice(&[pixel.r, pixel.g, pixel.b, pixel.a]);
-    }
-    raster_from_rgba(rgba, width, height)
-}
-
-fn decode_png_rgba(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().ok()?;
@@ -404,7 +364,7 @@ fn decode_png_rgba(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
         png::ColorType::Grayscale => data.iter().flat_map(|&g| [g, g, g, 255]).collect(),
         png::ColorType::Indexed => return None,
     };
-    Some((rgba, width, height))
+    raster_from_rgba(rgba, width, height)
 }
 
 /// Shared raster pipeline: trim transparent margins to a centred square and
@@ -417,11 +377,7 @@ fn raster_from_rgba(rgba: Vec<u8>, width: u32, height: u32) -> Option<Source> {
     } else {
         resample_area(&rgba, edge, edge, master, master)
     };
-    Some(Source::Raster {
-        rgba,
-        width: master,
-        height: master,
-    })
+    Some(Source { rgba, edge: master })
 }
 
 /// Crops transparent margins (alpha 0) and centres the content in the
@@ -840,22 +796,6 @@ mod tests {
         assert_eq!(icons.scaled.borrow().len(), 2);
     }
 
-    fn png_bytes(size: u32, color: [u8; 3]) -> Vec<u8> {
-        let data: Vec<u8> = (0..size * size)
-            .flat_map(|_| [color[0], color[1], color[2], 255])
-            .collect();
-        let mut bytes = Vec::new();
-        let mut encoder = png::Encoder::new(&mut bytes, size, size);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder
-            .write_header()
-            .unwrap()
-            .write_image_data(&data)
-            .unwrap();
-        bytes
-    }
-
     #[test]
     fn local_icons_override_bundled_defaults_and_bundled_icons_fill_missing_slots() {
         let directory = tempfile::tempdir().unwrap();
@@ -871,11 +811,11 @@ mod tests {
             8,
             [4, 5, 6],
         );
-        let codex_white = png_bytes(8, [255, 255, 255]);
-        let claude_dark = png_bytes(8, [200, 100, 50]);
+        let codex_white = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#ffffff"/></svg>"##;
+        let claude_dark = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#c86432"/></svg>"##;
         let embedded: [(&str, &[u8]); 2] = [
-            ("OAI_OpenAI-Blossom_White.png", &codex_white),
-            ("claude-on-dark.png", &claude_dark),
+            ("OAI_OpenAI-Blossom_White.svg", codex_white),
+            ("claude-on-dark.svg", claude_dark),
         ];
         let (icons, origins) = load_icons(&embedded, directory.path());
         let color = |provider, light| {
@@ -895,9 +835,114 @@ mod tests {
     #[test]
     fn corrupted_embedded_bytes_are_ignored() {
         let directory = tempfile::tempdir().unwrap();
-        let embedded: [(&str, &[u8]); 1] = [("claude-on-dark.png", b"not a png")];
+        let embedded: [(&str, &[u8]); 2] = [
+            ("claude-on-dark.svg", b"not an svg"),
+            ("codex-on-dark.png", b"not a png"),
+        ];
         let (icons, _) = load_icons(&embedded, directory.path());
         assert!(!icons.has(Provider::Claude, false));
+        assert!(!icons.has(Provider::Codex, false));
+    }
+
+    #[test]
+    fn build_overrides_cover_all_candidates_and_respect_priority_and_runtime_overrides() {
+        // Guard against build.rs losing AUM_PROVIDER_ICONS_DIR or any candidate name.
+        let build_rs = include_str!("../build.rs");
+        assert!(build_rs.contains("AUM_PROVIDER_ICONS_DIR"));
+        for name in all_candidate_names() {
+            assert!(
+                build_rs.contains(&format!("\"{name}\"")),
+                "build.rs missing override candidate {name}"
+            );
+        }
+
+        let mut png_bytes = Vec::new();
+        {
+            let data: Vec<u8> = (0..8 * 8).flat_map(|_| [12, 34, 56, 255]).collect();
+            let mut encoder = png::Encoder::new(&mut png_bytes, 8, 8);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&data)
+                .unwrap();
+        }
+        let override_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#aa5500"/></svg>"##;
+        let tracked_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#ffffff"/></svg>"##;
+        // Simulate build.rs order: AUM_PROVIDER_ICONS_DIR entries before tracked SVGs.
+        let embedded: [(&str, &[u8]); 5] = [
+            ("codex-on-dark.png", &png_bytes),
+            ("claude-on-dark.svg", override_svg),
+            ("OAI_OpenAI-Blossom_White.svg", override_svg),
+            ("OAI_OpenAI-Blossom_White.svg", tracked_svg),
+            ("Claude Spark - Clay.svg", tracked_svg),
+        ];
+
+        // Without runtime overrides: PNG override wins for codex dark; SVG override
+        // wins for claude dark; same-name override beats tracked SVG for fallback.
+        let empty = tempfile::tempdir().unwrap();
+        let (icons, origins) = load_icons(&embedded, empty.path());
+        let color = |icons: &ProviderIcons, provider, light| {
+            let p = pixel(&icons.icon(provider, light, 4.0, 1.0).unwrap(), 1, 1);
+            [p.r, p.g, p.b]
+        };
+        assert_eq!(color(&icons, Provider::Codex, false), [12, 34, 56]);
+        assert_eq!(color(&icons, Provider::Claude, false), [170, 85, 0]);
+        assert_eq!(
+            origins
+                .iter()
+                .find(|(slot, _)| *slot == (Provider::Codex, false))
+                .map(|(_, o)| *o),
+            Some(("codex-on-dark.png", Origin::Bundled))
+        );
+        assert_eq!(
+            origins
+                .iter()
+                .find(|(slot, _)| *slot == (Provider::Claude, false))
+                .map(|(_, o)| *o),
+            Some(("claude-on-dark.svg", Origin::Bundled))
+        );
+
+        // Runtime folder still wins over build-time PNG/SVG overrides.
+        let runtime = tempfile::tempdir().unwrap();
+        write_png(
+            &runtime.path().join("codex-on-dark.png"),
+            8,
+            8,
+            [99, 88, 77],
+        );
+        write_png(
+            &runtime.path().join("claude-on-dark.png"),
+            8,
+            8,
+            [11, 22, 33],
+        );
+        let (icons, origins) = load_icons(&embedded, runtime.path());
+        assert_eq!(color(&icons, Provider::Codex, false), [99, 88, 77]);
+        assert_eq!(color(&icons, Provider::Claude, false), [11, 22, 33]);
+        assert_eq!(
+            origins
+                .iter()
+                .find(|(slot, _)| *slot == (Provider::Codex, false))
+                .map(|(_, o)| o.1),
+            Some(Origin::LocalFolder)
+        );
+        assert_eq!(
+            origins
+                .iter()
+                .find(|(slot, _)| *slot == (Provider::Claude, false))
+                .map(|(_, o)| o.1),
+            Some(Origin::LocalFolder)
+        );
+
+        // Embedded PNG matches the same file loaded from disk.
+        let png_path = empty.path().join("same.png");
+        std::fs::write(&png_path, &png_bytes).unwrap();
+        let from_file = load_source(&png_path).unwrap();
+        let from_bytes = load_png_bytes(&png_bytes).unwrap();
+        assert_eq!(from_file.edge, from_bytes.edge);
+        assert_eq!(from_file.rgba, from_bytes.rgba);
     }
 
     /// A clean checkout embeds the original SVG files, and all four provider
