@@ -444,6 +444,33 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_cli_resolution_uses_the_plain_name_in_absolute_path_entries_only() {
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("first bin ünï");
+        let second = root.path().join("second (x86) & co");
+        std::fs::create_dir_all(first.join("claude")).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(second.join("claude"), b"").unwrap();
+        std::fs::write(second.join("claude.exe"), b"").unwrap();
+        let path = |dirs: &[&Path]| std::env::join_paths(dirs).unwrap();
+
+        // A directory of that name is skipped; Windows extensions mean nothing.
+        assert_eq!(
+            resolve_cli_in(&path(&[&first, &second]), "claude"),
+            Some(second.join("claude"))
+        );
+        assert_eq!(resolve_cli_in(&path(&[&first]), "claude"), None);
+        // Relative entries are never searched.
+        assert_eq!(
+            resolve_cli_in(&path(&[Path::new("."), Path::new("bin")]), "claude"),
+            None
+        );
+        assert_eq!(resolve_cli_in(&path(&[&second]), ""), None);
+    }
+
+    #[cfg(windows)]
     #[test]
     fn cli_resolution_uses_absolute_path_entries_only() {
         let root = tempfile::tempdir().unwrap();

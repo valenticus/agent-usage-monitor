@@ -33,6 +33,64 @@ passed 5/5 alone and in one full rerun. `codex.rs` is identical to 3c8c57b. The 
 an inference, not a proven cause: the test stays unstable until it is shown otherwise. If it fails in
 CI, keep the logs and do not rerun automatically.
 
+## CI run 51569086169 on 8ecc02a (push, 2026-12-24): FAILED, not rerun
+Logs: `C:\project\aum-ci-logs\51569086169` (on the Windows laptop, not in the repository).
+`windows-x64` passed; the cancellation test did not fail. All three failures are in code that the merge
+took unchanged from 3c8c57b:
+- `windows-packaging`: `build.rs` no longer writes `aum-app.ico`, which `build-installer.ps1` (and
+  `New-LabBuild.ps1` line 198) still require. The MSIX steps after it did not run.
+- `macos-intel`, `macos-arm64`: `process_tools::tests::cli_resolution_uses_absolute_path_entries_only`
+  expects `.exe`/`.cmd` resolution on every platform; the new resolver does that on Windows only.
+- `macos-intel`, `macos-arm64`: `claude_socket::tests::deadlines_close_stalled_connections_and_bound_a_blocked_write`:
+  `claude_ipc::serve_framed_snapshot` now writes a 0 byte to a stalled client after the deadline; before,
+  the connection was dropped without a reply.
+- Because cargo stopped at the core tests, UI tests and the release app were not run on macOS.
+
+## Fixes after run 51569086169 (approved; not committed, no CI)
+HEAD: 8ecc02a74974a7235462f8c21996e1e4e9c6a7f8, changes in the working tree only.
+- `build.rs` writes `aum-app.ico` again (`AUM_ICON_PATH` stays removed: nothing reads it).
+- IPC server semantics of 5c1e389 (`claude_ipc::Refusal`): the Windows pipe closes on a rejected
+  frame without a reply, sends 0 after the 2 s deadline and 1 for a valid frame; the Darwin socket
+  sends 0 for a rejected frame and closes a stalled client without a reply. 3c8c57b had made both send
+  0 in both cases. The only difference from 5c1e389 on Windows: the 0 after the deadline is one
+  non-blocking attempt (there it was an unbounded write).
+- Audit history: an audit asked for a 0 on a rejected Windows frame as baseline behaviour. It had
+  misread `result.is_err()` after `timeout().await`, which is true only on the deadline. A probe of the
+  5c1e389 pipe server and a check of the source on GitHub confirmed it; the finding was withdrawn.
+- The Windows pipe test is now `replies_are_ack_nothing_for_a_bad_frame_and_zero_for_a_stall` (empty
+  size, oversized, bad JSON, stalled client, valid frame).
+- Left as in 3c8c57b: the Windows client bounds the whole exchange by 2 s (before, only the wait for
+  the reply).
+- Resolver test split: `.exe`/`.cmd` expectations are Windows-only; a Unix test covers the plain name.
+
+Checks after the final IPC version: core IPC and pipe tests 11 passed; the real-pipe tests 20 runs out of 20;
+bridge process test 1 passed; UI `bridge` tests 8 passed; Clippy on Windows and both macOS targets
+(also `macos-qa`); fmt. The Unix resolver test and the Darwin socket tests have not run (no macOS host).
+The packaging run below was made before the last IPC edits (only the three `claude_*` core files changed
+since) and was not repeated.
+
+Packaging, clean target and output folders (`C:\project\aum-pkgcheck`), steps of the CI job:
+MSIX manifest validation, portable ZIP and installer, portable ZIP strict check with 15 mutations,
+MSIX from the same binaries, `Test-SilentUpdate.ps1`: pass.
+
+`Test-SilentUpdate.ps1` (approved fix): its static check looked for `NextButton.Visible :=
+WizardSilent;` twice, a line removed by the installer flash fix in 48c641c. It now checks both halves
+of the rule: silent runs keep a zero-size Next on every page, and an interactive run does not hide
+Next before Inno has skipped the Welcome page; no further assignment of Next visibility is allowed.
+The check block passes on the current `.iss` and rejected 9 mutated copies (including be825dd with the
+flash). Full run of the test: all checks pass.
+
+Flash, lab-identity installer from the current `.iss`, frames read from its own window
+(`C:\project\aum-pkgcheck\flash`): Ukrainian, English, Polish, Russian and the language-dialog
+launch open on the license page, 0 Welcome frames; the be825dd control shows 3 Welcome frames.
+
+Note: the `.iss` has had no UTF-8 byte-order mark since 823abc8 (v0.5.1; the merge kept that side of
+`main`). With the local Inno Setup 6 the non-ASCII texts of all languages render correctly, so nothing
+was changed. The CI runner's pinned 6.7.4 build was not checked visually.
+
+LOC (non-blank; method as before): production Rust 34861 (app 20938, updater 13923), tests 26496
+(app 14565, updater 11931), Slint 2512.
+
 ## Open checklist
 No physical QA has run on the merged tree. PASS results recorded on the experiment branches are
 for earlier builds and do not close any item here.

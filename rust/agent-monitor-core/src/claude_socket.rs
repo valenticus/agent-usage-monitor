@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::ClaudeStatusLineSnapshot;
 use crate::claude_ipc::{
-    CONNECT_TIME, encode_snapshot, exchange_framed_snapshot, now_unix_seconds,
+    CONNECT_TIME, Refusal, encode_snapshot, exchange_framed_snapshot, now_unix_seconds,
     serve_framed_snapshot,
 };
 
@@ -273,7 +273,7 @@ async fn run(
             result = async {
                 let (mut stream, _) = listener.accept().await?;
                 if verify_peer(&stream, owner).is_ok() {
-                    serve_framed_snapshot(&mut stream, &updates).await;
+                    serve_framed_snapshot(&mut stream, &updates, Refusal::AnswerRejected).await;
                 }
                 Ok::<(), io::Error>(())
             } => result?,

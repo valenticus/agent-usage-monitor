@@ -135,6 +135,10 @@ fn embed_windows_icon() -> Result<(), String> {
         .map(|size| (size, icon_dib(size)))
         .collect();
 
+    // Loose .ico for the installer and the Portable ZIP (build-installer.ps1).
+    std::fs::write(output.join("aum-app.ico"), ico_file(&frames))
+        .map_err(|error| error.to_string())?;
+
     let resource = output.join("aum-icon.res");
     std::fs::write(&resource, res_file(&frames)).map_err(|error| error.to_string())?;
     println!(
@@ -179,6 +183,28 @@ fn icon_dib(size: u32) -> Vec<u8> {
 
 fn dimension_byte(size: u32) -> u8 {
     if size >= 256 { 0 } else { size as u8 }
+}
+
+fn ico_file(frames: &[(u32, Vec<u8>)]) -> Vec<u8> {
+    let mut ico = Vec::new();
+    push_u16(&mut ico, 0);
+    push_u16(&mut ico, 1);
+    push_u16(&mut ico, frames.len() as u16);
+    let mut offset = (6 + frames.len() * 16) as u32;
+    for (size, frame) in frames {
+        ico.push(dimension_byte(*size));
+        ico.push(dimension_byte(*size));
+        ico.extend_from_slice(&[0, 0]);
+        push_u16(&mut ico, 1);
+        push_u16(&mut ico, 32);
+        push_u32(&mut ico, frame.len() as u32);
+        push_u32(&mut ico, offset);
+        offset += frame.len() as u32;
+    }
+    for (_, frame) in frames {
+        ico.extend_from_slice(frame);
+    }
+    ico
 }
 
 /// Win32 compiled resource file: a null header entry, one RT_ICON per frame
