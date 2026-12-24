@@ -26,7 +26,8 @@
 //! (F9.2), which covers the SHA-256 of the whole ZIP and is verified before this
 //! reader ever sees a byte.
 #![forbid(unsafe_code)]
-#![allow(dead_code)]
+// Only Windows Portable installs use it; macOS compiles it but never calls it.
+#![cfg_attr(not(windows), allow(dead_code))]
 
 use std::io::{Read, Write};
 
@@ -313,6 +314,7 @@ impl<'a> Archive<'a> {
     }
 
     /// Names in archive order.
+    #[cfg(test)]
     pub fn names(&self) -> Vec<&'static str> {
         self.entries.iter().map(|entry| entry.name).collect()
     }
@@ -371,6 +373,7 @@ impl<'a> Archive<'a> {
     }
 
     /// Inflates and checks every entry with bounded memory and writes nothing.
+    #[cfg(test)]
     pub fn verify(&self) -> Result<()> {
         for entry in &self.entries {
             self.copy_to(entry.name, &mut std::io::sink())?;

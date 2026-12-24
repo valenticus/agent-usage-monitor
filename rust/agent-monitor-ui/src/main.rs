@@ -51,12 +51,6 @@ mod update_checker;
 #[cfg(windows)]
 mod update_helper;
 
-pub mod update_orchestration;
-// Compile the same transaction Engine on non-Windows targets so the shared
-// policy cannot silently acquire a Windows-only dependency.
-#[cfg(any(target_os = "macos", test))]
-#[path = "update_helper/macos_recovery.rs"]
-mod macos_recovery;
 #[cfg(target_os = "macos")]
 #[path = "update_helper/macos_handoff.rs"]
 pub mod macos_update_handoff;
@@ -64,7 +58,7 @@ pub mod macos_update_handoff;
 #[path = "update_helper/macos_runtime.rs"]
 pub mod macos_update_runtime;
 #[cfg(not(windows))]
-#[path = "update_helper/engine.rs"]
+#[path = "update_helper/tx.rs"]
 pub mod shared_update_engine;
 mod update_service;
 mod update_ui;
@@ -185,12 +179,14 @@ enum AboutPreviewStatus {
     FailedInstall,
     /// The installer could not confirm the installed version after a failure.
     FailedInstallUnconfirmed,
+    /// The update was refused because of foreign files in `_aum-update`.
+    FailedInstallLeftovers,
 }
 
 #[cfg(any(debug_assertions, test))]
 impl AboutPreviewStatus {
     /// Every preview state, for the QA screenshot sweep and the geometry tests.
-    const ALL: [AboutPreviewStatus; 20] = [
+    const ALL: [AboutPreviewStatus; 21] = [
         AboutPreviewStatus::Idle,
         AboutPreviewStatus::Checking,
         AboutPreviewStatus::Available,
@@ -211,6 +207,7 @@ impl AboutPreviewStatus {
         AboutPreviewStatus::FailedDownload,
         AboutPreviewStatus::FailedInstall,
         AboutPreviewStatus::FailedInstallUnconfirmed,
+        AboutPreviewStatus::FailedInstallLeftovers,
     ];
 
     fn name(self) -> &'static str {
@@ -235,6 +232,7 @@ impl AboutPreviewStatus {
             AboutPreviewStatus::FailedDownload => "failed-download",
             AboutPreviewStatus::FailedInstall => "failed-install",
             AboutPreviewStatus::FailedInstallUnconfirmed => "failed-install-unconfirmed",
+            AboutPreviewStatus::FailedInstallLeftovers => "failed-install-leftovers",
         }
     }
 }
@@ -3633,9 +3631,11 @@ fn configure_macos_qa_stderr() {
     if !metadata.is_file()
         || metadata.uid() != unsafe { libc::geteuid() }
         || metadata.mode() & 0o077 != 0
-        || unsafe { libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&file), libc::STDERR_FILENO) } == -1
     {
         return;
+    }
+    unsafe {
+        libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&file), libc::STDERR_FILENO);
     }
 }
 
@@ -3824,12 +3824,7 @@ fn threshold_legend(
 static PREVIEW_STARTUP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 #[cfg(all(windows, debug_assertions))]
-fn cursor_position() -> Option<(i32, i32)> {
-    use windows_sys::Win32::Foundation::POINT;
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
-    let mut point = POINT { x: 0, y: 0 };
-    (unsafe { GetCursorPos(&mut point) } != 0).then_some((point.x, point.y))
-}
+use tray::cursor_position;
 
 #[cfg(windows)]
 struct SingleInstance(windows_sys::Win32::Foundation::HANDLE);
@@ -5610,6 +5605,9 @@ fn preview_inputs(preview: AboutPreview) -> UpdateUiInputs {
         AboutPreviewStatus::FailedInstallUnconfirmed => {
             (failed(Stage::Install, Failure::Unconfirmed), true)
         }
+        AboutPreviewStatus::FailedInstallLeftovers => {
+            (failed(Stage::Install, Failure::ForeignLeftovers), true)
+        }
     };
     (update_service::surface(channel, consent), phase, ready)
 }
@@ -5651,18 +5649,12 @@ struct UpdateEventContext {
     notifier: Option<tray::TrayNotifier>,
 }
 
-/// The version of the update waiting for the user, for the tray item.
-static PENDING_UPDATE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-
 #[cfg_attr(
     not(windows),
     allow(dead_code, reason = "read by the Windows tray menu")
 )]
 fn pending_update_version() -> Option<String> {
-    PENDING_UPDATE
-        .lock()
-        .ok()
-        .and_then(|pending| pending.clone())
+    UPDATE_UI.lock().ok().and_then(|ui| ui.pending.clone())
 }
 
 /// Runs on the UI thread.
@@ -5673,9 +5665,6 @@ fn apply_update_event(event: update_service::Event, context: &UpdateEventContext
             if let Ok(mut ui) = UPDATE_UI.lock() {
                 ui.phase = phase;
                 ui.pending = pending.clone();
-            }
-            if let Ok(mut slot) = PENDING_UPDATE.lock() {
-                *slot = pending.clone();
             }
             #[cfg(target_os = "macos")]
             macos_menu_bar::MacosMenuBar::installed_set_update(

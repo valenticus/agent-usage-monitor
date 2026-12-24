@@ -5,13 +5,15 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::macos_discovery::{
-    FileIdentity, current_architecture, extension_metadata_matches, macho_architectures,
-    read_extension_metadata, run_bounded_command as run_discovery_command, trusted_directory,
+    CachedExecutable, DiscoveryCache as SharedCache, DiscoveryControl, DiscoveryFailure,
+    FileIdentity, Interrupt, SearchContext, current_architecture, extension_metadata_matches,
+    macho_architectures, read_extension_metadata, run_bounded_command as run_discovery_command,
+    trusted_directory,
 };
 use agent_usage_monitor_core::{
     CodexAppServerClient, CodexClientConfig, ProviderError, RateLimitProvider, RateLimitSnapshot,
@@ -23,9 +25,6 @@ use tokio_util::sync::CancellationToken;
 const OPENAI_TEAM_ID: &str = "2DC432GLL2";
 const EXTENSION_PUBLISHER: &str = "openai";
 const EXTENSION_NAME: &str = "chatgpt";
-const DISCOVERY_DEADLINE: Duration = Duration::from_secs(120);
-const DISCOVERY_CLEANUP_GRACE: Duration = Duration::from_secs(2);
-const FAILURE_RETRY_DELAY: Duration = Duration::from_secs(30);
 const CODESIGN_DEADLINE: Duration = Duration::from_secs(90);
 const COMPATIBILITY_DEADLINE: Duration = Duration::from_secs(5);
 const PATH_ENTRY_LIMIT: usize = 128;
@@ -100,44 +99,24 @@ impl DiscoveredExecutable {
     }
 }
 
-#[derive(Debug, Clone)]
-struct SearchContext {
-    home: Option<PathBuf>,
-    path: Option<OsString>,
-    extensions: Option<PathBuf>,
-    cwd: PathBuf,
-}
-
-impl SearchContext {
-    fn from_environment() -> Self {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        Self {
-            extensions: home.as_ref().map(|home| home.join(".vscode/extensions")),
-            home,
-            path: std::env::var_os("PATH"),
-            cwd: std::env::current_dir().unwrap_or_default(),
+impl From<Interrupt> for DiscoveryError {
+    fn from(interrupt: Interrupt) -> Self {
+        match interrupt {
+            Interrupt::Cancelled => error("codex_cancelled", "Codex discovery was cancelled."),
+            Interrupt::Timeout => error("codex_discovery_timeout", "Codex discovery timed out."),
         }
     }
 }
 
-#[derive(Clone)]
-struct DiscoveryControl {
-    cancellation: CancellationToken,
-    deadline: Instant,
-}
-
-impl DiscoveryControl {
-    fn check(&self) -> Result<(), DiscoveryError> {
-        if self.cancellation.is_cancelled() {
-            Err(error("codex_cancelled", "Codex discovery was cancelled."))
-        } else if Instant::now() >= self.deadline {
-            Err(error(
-                "codex_discovery_timeout",
-                "Codex discovery timed out.",
-            ))
-        } else {
-            Ok(())
-        }
+impl DiscoveryFailure for DiscoveryError {
+    fn internal() -> Self {
+        error("codex_discovery_failed", "Codex discovery failed.")
+    }
+    fn changed() -> Self {
+        error(
+            "codex_untrusted",
+            "The Codex executable or extension metadata changed during discovery.",
+        )
     }
 }
 
@@ -289,37 +268,15 @@ fn run_bounded_command(
     })
 }
 
-#[derive(Default)]
-struct CacheState {
-    executable: Option<DiscoveredExecutable>,
-    failure: Option<DiscoveryError>,
-    retry_at: Option<Instant>,
-}
+type DiscoveryCache = SharedCache<DiscoveredExecutable, DiscoveryError>;
 
-#[derive(Default)]
-struct DiscoveryCache {
-    state: Mutex<CacheState>,
+impl CachedExecutable for DiscoveredExecutable {
+    fn still_current(&self) -> bool {
+        DiscoveredExecutable::still_current(self)
+    }
 }
 
 impl DiscoveryCache {
-    async fn resolve(
-        &self,
-        override_path: Option<String>,
-        cancellation: CancellationToken,
-    ) -> Result<DiscoveredExecutable, DiscoveryError> {
-        self.resolve_using(
-            override_path,
-            cancellation,
-            SearchContext::from_environment(),
-            Arc::new(SystemExecutableVerifier {
-                trace_timings: false,
-                invocations: AtomicUsize::new(0),
-            }),
-            Instant::now(),
-        )
-        .await
-    }
-
     async fn resolve_using(
         &self,
         override_path: Option<String>,
@@ -328,85 +285,15 @@ impl DiscoveryCache {
         verifier: Arc<dyn ExecutableVerifier>,
         now: Instant,
     ) -> Result<DiscoveredExecutable, DiscoveryError> {
-        if cancellation.is_cancelled() {
-            return Err(error("codex_cancelled", "Codex discovery was cancelled."));
-        }
-        {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(executable) = &state.executable {
-                if executable.still_current() {
-                    return Ok(executable.clone());
-                }
-                state.executable = None;
-                state.failure = None;
-                state.retry_at = None;
-            }
-            if let (Some(failure), Some(retry_at)) = (state.failure, state.retry_at) {
-                if now < retry_at {
-                    return Err(failure);
-                }
-            }
-        }
-
-        let discovery_cancellation = CancellationToken::new();
-        let control = DiscoveryControl {
-            cancellation: discovery_cancellation.clone(),
-            deadline: Instant::now() + DISCOVERY_DEADLINE,
-        };
-        let task = tokio::task::spawn_blocking(move || {
+        self.resolve(cancellation, now, move |control| {
             discover_with(
                 override_path.as_deref(),
                 &context,
                 verifier.as_ref(),
                 &control,
             )
-        });
-        tokio::pin!(task);
-        let result = tokio::select! {
-            _ = cancellation.cancelled() => {
-                discovery_cancellation.cancel();
-                let _ = tokio::time::timeout(DISCOVERY_CLEANUP_GRACE, &mut task).await;
-                return Err(error("codex_cancelled", "Codex discovery was cancelled."));
-            }
-            result = tokio::time::timeout(DISCOVERY_DEADLINE + DISCOVERY_CLEANUP_GRACE, &mut task) => {
-                match result {
-                    Ok(Ok(result)) => result,
-                    Ok(Err(_)) => Err(error("codex_discovery_failed", "Codex discovery failed.")),
-                    Err(_) => {
-                        discovery_cancellation.cancel();
-                        let _ = tokio::time::timeout(DISCOVERY_CLEANUP_GRACE, &mut task).await;
-                        Err(error("codex_discovery_timeout", "Codex discovery timed out."))
-                    }
-                }
-            }
-        };
-
-        let result = result.and_then(|executable| {
-            executable
-                .still_current()
-                .then_some(executable)
-                .ok_or(error(
-                    "codex_untrusted",
-                    "The Codex executable or extension metadata changed during discovery.",
-                ))
-        });
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        match result {
-            Ok(executable) => {
-                state.executable = Some(executable.clone());
-                state.failure = None;
-                state.retry_at = None;
-                Ok(executable)
-            }
-            Err(failure) => {
-                if failure.code != "codex_cancelled" {
-                    state.executable = None;
-                    state.failure = Some(failure);
-                    state.retry_at = Some(Instant::now() + FAILURE_RETRY_DELAY);
-                }
-                Err(failure)
-            }
-        }
+        })
+        .await
     }
 }
 
@@ -481,7 +368,16 @@ impl RateLimitProvider for MacosCodexRateLimitProvider {
     ) -> Result<Vec<RateLimitSnapshot>, ProviderError> {
         let executable = self
             .cache
-            .resolve(self.override_path.clone(), cancellation.clone())
+            .resolve_using(
+                self.override_path.clone(),
+                cancellation.clone(),
+                SearchContext::from_environment(),
+                Arc::new(SystemExecutableVerifier {
+                    trace_timings: false,
+                    invocations: AtomicUsize::new(0),
+                }),
+                Instant::now(),
+            )
             .await?;
         CodexAppServerClient::new(CodexClientConfig {
             executable: executable.path.to_string_lossy().into_owned(),
@@ -894,6 +790,7 @@ fn error(code: &'static str, message: &'static str) -> DiscoveryError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::macos_discovery::FAILURE_RETRY_DELAY;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct MockVerifier(AtomicUsize, AtomicUsize);
@@ -978,6 +875,24 @@ mod tests {
             "openai.chatgpt-{version}-{}",
             extension_arch_paths().0
         ))
+    }
+
+    /// Creates an extension directory with valid metadata, optionally with a
+    /// bundled Mach-O CLI.
+    fn install_extension(root: &Path, version: &str, with_cli: bool) {
+        let selected = extension_directory(root, version);
+        fs::create_dir_all(&selected).unwrap();
+        fs::write(
+            selected.join("package.json"),
+            format!(r#"{{"publisher":"openai","name":"chatgpt","version":"{version}"}}"#),
+        )
+        .unwrap();
+        if with_cli {
+            fake_macho(&extension_executable_path(
+                &selected,
+                extension_arch_paths().1,
+            ));
+        }
     }
 
     fn register_extensions(root: &Path, versions: &[&str]) {
@@ -1285,13 +1200,7 @@ mod tests {
     fn selected_extension_missing_cli_is_distinct_from_invalid_metadata() {
         let temp = temporary_directory();
         let root = temp.path().join("extensions");
-        let selected = extension_directory(&root, "2.0.0");
-        fs::create_dir_all(&selected).unwrap();
-        fs::write(
-            selected.join("package.json"),
-            r#"{"publisher":"openai","name":"chatgpt","version":"2.0.0"}"#,
-        )
-        .unwrap();
+        install_extension(&root, "2.0.0", false);
         register_extensions(&root, &["2.0.0"]);
         let failure = extension_candidate(&root, &MockVerifier::new(), &control()).unwrap_err();
         assert_eq!(failure.code, "codex_extension_executable_missing");
@@ -1301,17 +1210,7 @@ mod tests {
     fn valid_extension_is_vendor_verified_and_checked_for_app_server() {
         let temp = temporary_directory();
         let root = temp.path().join("extensions");
-        let selected = extension_directory(&root, "2.0.0");
-        fs::create_dir_all(&selected).unwrap();
-        fs::write(
-            selected.join("package.json"),
-            r#"{"publisher":"openai","name":"chatgpt","version":"2.0.0"}"#,
-        )
-        .unwrap();
-        fake_macho(&extension_executable_path(
-            &selected,
-            extension_arch_paths().1,
-        ));
+        install_extension(&root, "2.0.0", true);
         register_extensions(&root, &["2.0.0"]);
         let verifier = MockVerifier::new();
         let found = extension_candidate(&root, &verifier, &control())
@@ -1326,17 +1225,7 @@ mod tests {
     fn extension_signature_rejection_fails_closed_before_compatibility_check() {
         let temp = temporary_directory();
         let root = temp.path().join("extensions");
-        let selected = extension_directory(&root, "2.0.0");
-        fs::create_dir_all(&selected).unwrap();
-        fs::write(
-            selected.join("package.json"),
-            r#"{"publisher":"openai","name":"chatgpt","version":"2.0.0"}"#,
-        )
-        .unwrap();
-        fake_macho(&extension_executable_path(
-            &selected,
-            extension_arch_paths().1,
-        ));
+        install_extension(&root, "2.0.0", true);
         register_extensions(&root, &["2.0.0"]);
         let failure = extension_candidate(&root, &RejectSignature, &control()).unwrap_err();
         assert_eq!(failure.code, "codex_signature_invalid");

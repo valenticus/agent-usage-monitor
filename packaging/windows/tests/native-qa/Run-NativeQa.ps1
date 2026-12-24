@@ -3,8 +3,8 @@
   F9.4d native QA of the Windows installer updater on an ISOLATED lab identity.
 
 .DESCRIPTION
-  Drives the REAL lab AUM 0.5.0 (built by New-LabBuild.ps1) through the REAL
-  update to 0.5.1 with the REAL Inno Setup: signed documents are verified by the
+  Drives the REAL lab AUM 0.6.0 (built by New-LabBuild.ps1) through the REAL
+  update to 0.6.1 with the REAL Inno Setup: signed documents are verified by the
   application's own, unchanged verification code against a throw-away key; the
   click on "Update" is a real UI Automation / mouse click on the real Settings
   window; faults are injected from outside (lock a file, kill Setup or the
@@ -122,7 +122,20 @@ function Phase-Now {
     if (-not $f) { return $null }
     try { ([string](Get-Content $f.FullName -Raw | ConvertFrom-Json).phase).ToLowerInvariant().Replace('_', '') } catch { '?' }
 }
-function Wizard-Window { [LabNative]::FindVisibleByClass('TWizardForm') }
+# The Setup the lab helper has just launched, as a confirmed tree; $null while there is none.
+function Find-SetupTree($helpers) {
+    foreach ($helper in $helpers) {
+        $snapshot = @(Get-ProcessSnapshot "ParentProcessId = $($helper.ProcessId)")
+        $setup = Find-HelperSetup @($helper) $snapshot @($Lab.Data, $Lab.Root)
+        $process = if ($setup) { Open-Member $setup.ProcessId $setup.Created }
+        if ($process) { return (New-Tree $process) }
+    }
+}
+# The progress window of the Setup that the lab helper launched; no other TWizardForm counts.
+function Wizard-Window($tree) {
+    $w = Lab-Windows @(Get-TreePids $tree) | Where-Object { $_.Class -eq 'TWizardForm' } | Select-Object -First 1
+    if ($w) { $w.Handle } else { [IntPtr]::Zero }
+}
 
 # One update cycle on a fresh lab. Returns the observation record.
 # `$opt` (F9.5f): Portable lab and hooks. PortableDir (use the Portable lab in that folder), Args (start
@@ -135,16 +148,16 @@ function Invoke-Cycle([string]$tag, [string]$fault = 'none', [int]$timeout = 150
     if ($opt.PortableDir) {
         Remove-Portable $opt.PortableDir
         Set-Mode 'portable' $opt.PortableDir
-        Install-Portable '0.5.0' $opt.PortableDir
+        Install-Portable '0.6.0' $opt.PortableDir
     } else {
         Set-Mode 'installer'
-        if ((Run-Setup '0.5.0') -ne 0) { throw 'baseline install failed' }
+        if ((Run-Setup '0.6.0') -ne 0) { throw 'baseline install failed' }
     }
-    Publish-Feed '0.5.1'
+    Publish-Feed '0.6.1'
     if ($opt.Prepare) { & $opt.Prepare }
     $o.OldHash = Exe-Hash
     $o.OldTree = Tree-Hash $Lab.AppDir
-    $o.NewHash = (Get-FileHash (Join-Path $Lab.Root 'out\stage-0.5.1\agent-usage-monitor.exe') -Algorithm SHA256).Hash
+    $o.NewHash = (Get-FileHash (Join-Path $Lab.Root 'out\stage-0.6.1\agent-usage-monitor.exe') -Algorithm SHA256).Hash
     $env:AUM_LAB_KBPS = '900'   # an 8 MB package takes about 9 s: every state is visible
     if ($opt.Env) { foreach ($k in $opt.Env.Keys) { Set-Item -Path "Env:$k" -Value $opt.Env[$k] } }
     $app = if ($opt.Args) { Start-Lab $opt.Args } else { Start-Lab }
@@ -169,6 +182,7 @@ function Invoke-Cycle([string]$tag, [string]$fault = 'none', [int]$timeout = 150
     $how = Ui-Child 'click' $app.Id 'Update'; Mark "clicked ($how)"
     $lastPhase = $null; $lastText = $null; $shotN = 2; $wizShot = $false; $suspended = $null
     $killedSetup = $false; $killedHelper = $false; $killedNew = $false; $heldApp = $null; $resumeAt = $null
+    $setupTree = $null
     if ($fault -eq 'hold-app') {
         # Only the UI thread is frozen right after the click: the application cannot
         # exit, while its worker (download, hand-over, waiting for the verdict) runs.
@@ -182,40 +196,62 @@ function Invoke-Cycle([string]$tag, [string]$fault = 'none', [int]$timeout = 150
             if ($opt.OnPhase -and $opt.OnPhase.ContainsKey("$phase")) { & $opt.OnPhase["$phase"] $o $app }
         }
         if (@(Get-Process consent -ErrorAction SilentlyContinue).Count) { $o.Uac++ }
-        $wiz = Wizard-Window
+        if (-not $setupTree) {
+            $helpers = @(Lab-Helper)
+            # K1 has to catch a silent Setup within its first second: poll the fast list until the helper has a child.
+            if ($fault -eq 'kill-setup' -and $helpers.Count -and $phase -in @('waitingforexit', 'installing')) {
+                $until = [DateTime]::UtcNow.AddSeconds(30); $helperIds = @($helpers | ForEach-Object { [int]$_.ProcessId })
+                while (-not $setupTree -and [DateTime]::UtcNow -lt $until) {
+                    if ([LabProcessList]::Read() | Where-Object { $helperIds -contains $_.ParentProcessId }) { $setupTree = Find-SetupTree $helpers }
+                    if (-not $setupTree) { Start-Sleep -Milliseconds 10 }
+                }
+            } elseif ($helpers.Count) { $setupTree = Find-SetupTree $helpers }
+            if ($setupTree) { Mark "Setup $(@(Get-TreePids $setupTree)[0]) confirmed as a child of the lab helper" }
+        }
+        if ($setupTree) { Update-Tree $setupTree }
+        $wiz = Wizard-Window $setupTree
         if ($wiz -ne [IntPtr]::Zero) {
             $o.Wizards++
             if (-not $wizShot) { $wizShot = $true; Mark 'Inno Setup window visible'; $o.Shots += (Shot "$tag-wizard" $wiz) }
-            if ($fault -eq 'kill-setup' -and -not $killedSetup) {
-                $killedSetup = $true
-                # Synchronise with the REAL Setup stage, not with a delay: the Inno log (/LOG, flushed per
-                # line) shows "Dest filename:" once the first file of the installation is being written.
-                # Setup is then frozen first and killed afterwards, so it cannot finish in between.
-                $log = Wait-Until { Get-ChildItem (Join-Path $Lab.Data 'update') -Filter 'setup-*.log' -ErrorAction SilentlyContinue | Select-Object -First 1 } 15 10
-                $stage = $null
-                if ($log) {
-                    $stage = Wait-Until { try { $fs = [IO.File]::Open($log.FullName, 'Open', 'Read', 'ReadWrite'); $sr = New-Object IO.StreamReader $fs; $t = $sr.ReadToEnd(); $sr.Close(); if ($t -match 'Dest filename:') { 'files' } } catch { $null } } 30 5
-                }
-                if (-not $stage) {
-                    $o.InjectionError = 'Setup file-write marker was not observed in the setup log; K1 was not injected'
-                    Mark $o.InjectionError
-                    throw $o.InjectionError
-                }
-                $targets = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'AUMLab-*setup*' -or $_.Name -like 'is-*.tmp' -or $_.ExecutablePath -like "$env:TEMP\is-*" })
-                if (-not $targets.Count) {
-                    $o.InjectionError = 'Setup reached the file-write marker, but no isolated Setup process was found to terminate'
-                    Mark $o.InjectionError
-                    throw $o.InjectionError
-                }
-                foreach ($t in $targets) { try { Suspend-Pid $t.ProcessId } catch { } }
-                foreach ($t in $targets) { Stop-Process -Id $t.ProcessId -Force -ErrorAction SilentlyContinue }
-                $o.SetupStage = $stage
-                Mark 'Setup reached the file installation stage (log); process tree frozen and killed'
+        }
+        if ($fault -eq 'kill-setup' -and -not $killedSetup -and $setupTree) {
+            $killedSetup = $true
+            # Synchronise with the REAL Setup stage, not with a delay: the Inno log (/LOG, flushed per
+            # line) shows "Dest filename:" once the first file of the installation is being written.
+            # Setup is then frozen first and killed afterwards, so it cannot finish in between.
+            $log = Wait-Until { Get-ChildItem (Join-Path $Lab.Data 'update') -Filter 'setup-*.log' -ErrorAction SilentlyContinue | Select-Object -First 1 } 15 10
+            $stage = $null
+            if ($log) {
+                $stage = Wait-Until { try { $fs = [IO.File]::Open($log.FullName, 'Open', 'Read', 'ReadWrite'); $sr = New-Object IO.StreamReader $fs; $t = $sr.ReadToEnd(); $sr.Close(); if ($t -match 'Dest filename:') { 'files' } } catch { $null } } 30 5
             }
+            if (-not $stage) {
+                $o.InjectionError = 'Setup file-write marker was not observed in the setup log; K1 was not injected'
+                Mark $o.InjectionError
+                throw $o.InjectionError
+            }
+            Update-Tree $setupTree
+            # The file-writing Setup is the .tmp child in %TEMP%: without it in the tree nothing is killed.
+            $inner = @(Get-TreePids $setupTree | Where-Object { $setupTree.Members[$_].ExecutablePath -like "$env:TEMP\is-*" })
+            if (-not $inner.Count) {
+                $o.InjectionError = 'Setup reached the file-write marker, but its process tree is not confirmed; nothing was terminated'
+                Mark $o.InjectionError
+                throw $o.InjectionError
+            }
+            Stop-Tree $setupTree
+            $o.SetupStage = $stage
+            Mark 'Setup reached the file installation stage (log); process tree frozen and killed'
         }
         $helper = Lab-Helper | Select-Object -First 1
         if ($fault -eq 'kill-helper' -and $helper -and -not $killedHelper -and $wiz -ne [IntPtr]::Zero) {
             $killedHelper = $true
+            # Evidence of ownership: the tree hangs under exactly the helper that is about to be killed.
+            Update-Tree $setupTree
+            $members = @(Get-TreePids $setupTree)
+            $top = @([LabProcessList]::Read() | Where-Object { $members -contains $_.ProcessId -and $members -notcontains $_.ParentProcessId })
+            $o.SetupUnderHelper = $top.Count -eq 1 -and $top[0].ParentProcessId -eq [int]$helper.ProcessId
+            $o.SetupInner = @($members | Where-Object { $setupTree.Members[$_].ExecutablePath -like "$env:TEMP\is-*" }).Count
+            $o.SetupTree = $setupTree
+            foreach ($id in $members) { Mark "lab tree member $id (helper $($helper.ProcessId)): $($setupTree.Members[$id].ExecutablePath)" }
             Stop-Process -Id $helper.ProcessId -Force -ErrorAction SilentlyContinue; Mark "helper $($helper.ProcessId) killed while Setup ran"
         }
         if ($fault -eq 'hang-helper' -and $helper -and -not $suspended) {
@@ -249,12 +285,13 @@ function Invoke-Cycle([string]$tag, [string]$fault = 'none', [int]$timeout = 150
 
 . (Join-Path $PSScriptRoot 'Scenarios.ps1')
 . (Join-Path $PSScriptRoot 'ScenariosPortable.ps1')
+. (Join-Path $PSScriptRoot 'ScenariosExtra.ps1')
 foreach ($s in ($Scenarios | ForEach-Object { $_ -split ',' })) { & "Scenario-$s" }
 Write-Host "`n==== RESULTS ===="
 $Results | ForEach-Object { "{0,-10} {1,-10} {2}" -f $_.Verdict, $_.Id, $_.Title }
 foreach ($result in $Results) {
     $result | Add-Member -NotePropertyName evidence_directory -NotePropertyValue $EvidenceDir -Force
-    $result | Add-Member -NotePropertyName tested_versions -NotePropertyValue @('0.5.0', '0.5.1') -Force
+    $result | Add-Member -NotePropertyName tested_versions -NotePropertyValue @('0.6.0', '0.6.1') -Force
     $result | Add-Member -NotePropertyName terminal_journal_state -NotePropertyValue (Phase-Now) -Force
     $result | Add-Member -NotePropertyName running_application_pids -NotePropertyValue @((Lab-App | ForEach-Object { $_.ProcessId })) -Force
     $result | Add-Member -NotePropertyName tested_install_version -NotePropertyValue (Installed-Version) -Force
@@ -262,10 +299,10 @@ foreach ($result in $Results) {
     $result | Add-Member -NotePropertyName cleanup_remaining_count -NotePropertyValue $(if ($Lab.Mode -eq 'portable') { @(Get-ChildItem (Join-Path $Lab.AppDir '_aum-update') -Force -ErrorAction SilentlyContinue).Count + @(Get-ChildItem (Join-Path $Lab.Data 'update') -Filter 'target-*.json' -ErrorAction SilentlyContinue).Count } else { @(Get-ChildItem (Join-Path $Lab.Data 'update\staging') -File -Recurse -ErrorAction SilentlyContinue).Count }) -Force
     $authEvidence = Join-Path $EvidenceDir 'helper-authorization.log'
     $result | Add-Member -NotePropertyName helper_authorization_trace -NotePropertyValue $(if (Test-Path -LiteralPath $authEvidence) { $authEvidence } else { $null }) -Force
-    $result | Add-Member -NotePropertyName installer_0_5_0_sha256 -NotePropertyValue ((Get-FileHash (Join-Path $Lab.Root 'out\AUMLab-0.5.0-setup.exe') -Algorithm SHA256).Hash) -Force
-    $result | Add-Member -NotePropertyName installer_0_5_1_sha256 -NotePropertyValue ((Get-FileHash (Join-Path $Lab.Root 'out\AUMLab-0.5.1-setup.exe') -Algorithm SHA256).Hash) -Force
-    $result | Add-Member -NotePropertyName portable_0_5_0_sha256 -NotePropertyValue ((Get-FileHash (Join-Path $Lab.Root 'out\AUMLab-0.5.0-portable.zip') -Algorithm SHA256).Hash) -Force
-    $result | Add-Member -NotePropertyName portable_0_5_1_sha256 -NotePropertyValue ((Get-FileHash (Join-Path $Lab.Root 'out\AUMLab-0.5.1-portable.zip') -Algorithm SHA256).Hash) -Force
+    $result | Add-Member -NotePropertyName installer_0_6_0_sha256 -NotePropertyValue ((Get-FileHash (Join-Path $Lab.Root 'out\AUMLab-0.6.0-setup.exe') -Algorithm SHA256).Hash) -Force
+    $result | Add-Member -NotePropertyName installer_0_6_1_sha256 -NotePropertyValue ((Get-FileHash (Join-Path $Lab.Root 'out\AUMLab-0.6.1-setup.exe') -Algorithm SHA256).Hash) -Force
+    $result | Add-Member -NotePropertyName portable_0_6_0_sha256 -NotePropertyValue ((Get-FileHash (Join-Path $Lab.Root 'out\AUMLab-0.6.0-portable.zip') -Algorithm SHA256).Hash) -Force
+    $result | Add-Member -NotePropertyName portable_0_6_1_sha256 -NotePropertyValue ((Get-FileHash (Join-Path $Lab.Root 'out\AUMLab-0.6.1-portable.zip') -Algorithm SHA256).Hash) -Force
     $result | Add-Member -NotePropertyName screenshots -NotePropertyValue @((Get-ChildItem (Join-Path $EvidenceDir 'screenshots') -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })) -Force
 }
 $Results | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 (Join-Path $EvidenceDir 'qa-results.json')

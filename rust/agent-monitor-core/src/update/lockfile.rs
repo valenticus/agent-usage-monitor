@@ -29,24 +29,32 @@ use std::fs::File;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-pub(super) const DEFAULT_LOCK_WAIT: Duration = Duration::from_secs(5);
+pub const DEFAULT_LOCK_WAIT: Duration = Duration::from_secs(5);
 const LOCK_POLL: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum LockError {
+pub enum LockError {
     /// Another owner kept the lock for the whole wait.
     Busy,
     Io(std::io::ErrorKind),
 }
 
+impl std::fmt::Display for LockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "file lock failed: {self:?}")
+    }
+}
+
+impl std::error::Error for LockError {}
+
 /// Holds the system lock until dropped. Dropping releases the lock and closes
 /// the handle; it never deletes the file.
-pub(super) struct FileLock {
+pub struct FileLock {
     file: File,
 }
 
 impl FileLock {
-    pub(super) fn acquire(path: &Path, wait: Duration) -> Result<FileLock, LockError> {
+    pub fn acquire(path: &Path, wait: Duration) -> Result<FileLock, LockError> {
         let started = Instant::now();
         loop {
             let file = open_lock_file(path).map_err(|e| LockError::Io(e.kind()))?;
@@ -392,8 +400,6 @@ mod tests {
                 say("RESULT:DONE");
             }
             "store-settler" => {
-                use crate::update::channel::Channel;
-                use crate::update::clock::ManualClock;
                 use crate::update::rollback::OfferRejected;
                 use crate::update::rollback::TrustState;
                 use crate::update::store::{StoreError, TrustStore};
@@ -408,27 +414,12 @@ mod tests {
                 wait_for_go(&path);
                 for _ in 0..600 {
                     let store = TrustStore::open(&path).unwrap();
-                    let clock = ManualClock::new(NOW);
-                    let outcome = match store.current(&clock, Channel::WindowsInstaller) {
-                        Err(StoreError::Lost { .. }) => store.recover(&status, NOW),
-                        Ok(base) => store.accept_status(&base, &status),
-                        Err(other) => Err(other),
-                    };
-                    match outcome {
+                    match store.accept_status(NOW, &status) {
                         Ok(_) | Err(StoreError::Rejected(OfferRejected::StatusReplay)) => {
                             say("RESULT:DONE");
                             return;
                         }
-                        Err(StoreError::RecoveryRefused) => match store.load() {
-                            Err(StoreError::Lost {
-                                floor_statement_id, ..
-                            }) if floor_statement_id >= id => {
-                                say("RESULT:DONE");
-                                return;
-                            }
-                            _ => continue,
-                        },
-                        Err(StoreError::Stale | StoreError::Busy) => continue,
+                        Err(StoreError::Busy) => continue,
                         Err(other) => {
                             say(&format!("RESULT:ERROR {other:?}"));
                             return;

@@ -31,6 +31,7 @@ pub struct UpdateTexts {
     pub not_ready: &'static str,
     pub install_reverted: &'static str,
     pub install_unconfirmed: &'static str,
+    pub foreign_leftovers: &'static str,
     pub corrupt_journal: &'static str,
     pub homebrew_hint: &'static str,
     pub release_hint: &'static str,
@@ -76,6 +77,7 @@ static UK: UpdateTexts = UpdateTexts {
     not_ready: "Встановлення ще недоступне для цієї збірки.",
     install_reverted: "Не вдалося встановити оновлення. Встановлену версію відновлено, вона не змінилась.",
     install_unconfirmed: "Встановлення не завершилось. Стан встановленої версії не підтверджено: перезапустіть програму й перевірте версію в цьому розділі.",
+    foreign_leftovers: "Оновлення не встановлено: у папці _aum-update поруч із програмою є сторонні файли. AUM їх не видаляє. Перенесіть їх в інше місце, перевірте версію в цьому розділі та спробуйте ще раз.",
     corrupt_journal: "Запис оновлення пошкоджений. Автоматичне відновлення зупинено; файл не змінено.",
     homebrew_hint: "Оновіть через Homebrew: brew upgrade --cask agent-usage-monitor",
     release_hint: "Завантажте її зі сторінки релізів.",
@@ -112,6 +114,7 @@ static EN: UpdateTexts = UpdateTexts {
     not_ready: "Installing is not available for this build yet.",
     install_reverted: "The update could not be installed. The previous version was restored and is unchanged.",
     install_unconfirmed: "The installation did not finish. The installed version could not be confirmed: restart the app and check the version in this section.",
+    foreign_leftovers: "The update was not installed: the _aum-update folder next to the app contains other files. AUM does not delete them. Move them elsewhere, check the version in this section and try again.",
     corrupt_journal: "The update record is corrupted. Automatic recovery stopped; the file was left unchanged.",
     homebrew_hint: "Update with Homebrew: brew upgrade --cask agent-usage-monitor",
     release_hint: "Download it from the releases page.",
@@ -148,6 +151,7 @@ static PL: UpdateTexts = UpdateTexts {
     not_ready: "Instalowanie nie jest jeszcze dostępne dla tej wersji.",
     install_reverted: "Nie udało się zainstalować aktualizacji. Poprzednią wersję przywrócono, jest bez zmian.",
     install_unconfirmed: "Instalacja nie została ukończona. Nie potwierdzono zainstalowanej wersji: uruchom aplikację ponownie i sprawdź wersję w tej sekcji.",
+    foreign_leftovers: "Aktualizacja nie została zainstalowana: w folderze _aum-update obok programu są obce pliki. AUM ich nie usuwa. Przenieś je w inne miejsce, sprawdź wersję w tej sekcji i spróbuj ponownie.",
     corrupt_journal: "Dziennik aktualizacji jest uszkodzony. Automatyczne odzyskiwanie zatrzymano; plik pozostawiono bez zmian.",
     homebrew_hint: "Zaktualizuj przez Homebrew: brew upgrade --cask agent-usage-monitor",
     release_hint: "Pobierz ją ze strony wydań.",
@@ -184,6 +188,7 @@ static RU: UpdateTexts = UpdateTexts {
     not_ready: "Установка для этой сборки пока недоступна.",
     install_reverted: "Не удалось установить обновление. Прежняя версия восстановлена и не изменилась.",
     install_unconfirmed: "Установка не завершилась. Состояние установленной версии не подтверждено: перезапустите приложение и проверьте версию в этом разделе.",
+    foreign_leftovers: "Обновление не установлено: в папке _aum-update рядом с программой есть посторонние файлы. AUM их не удаляет. Перенесите их в другое место, проверьте версию в этом разделе и повторите попытку.",
     corrupt_journal: "Журнал обновления повреждён. Автоматическое восстановление остановлено; файл оставлен без изменений.",
     homebrew_hint: "Обновите через Homebrew: brew upgrade --cask agent-usage-monitor",
     release_hint: "Скачайте её со страницы релизов.",
@@ -275,6 +280,7 @@ fn failure_text(locale: Locale, failure: Failure) -> String {
         Failure::NotReady => own.not_ready.to_string(),
         Failure::Reverted => own.install_reverted.to_string(),
         Failure::Unconfirmed => own.install_unconfirmed.to_string(),
+        Failure::ForeignLeftovers => own.foreign_leftovers.to_string(),
         Failure::CorruptJournal => own.corrupt_journal.to_string(),
     }
 }
@@ -538,6 +544,7 @@ mod tests {
                 Failure::NotReady,
                 Failure::Reverted,
                 Failure::Unconfirmed,
+                Failure::ForeignLeftovers,
                 Failure::CorruptJournal,
             ] {
                 phases.push(Phase::Failed { stage, failure });
@@ -570,6 +577,7 @@ mod tests {
                 t.not_ready,
                 t.install_reverted,
                 t.install_unconfirmed,
+                t.foreign_leftovers,
                 t.corrupt_journal,
                 t.homebrew_hint,
                 t.release_hint,
@@ -811,6 +819,23 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn foreign_leftovers_have_their_own_message_in_every_language() {
+        let phase = Phase::Failed {
+            stage: Stage::Install,
+            failure: Failure::ForeignLeftovers,
+        };
+        for locale in LOCALES {
+            let own = texts(locale);
+            let shown = view(locale, checks(), &phase, true, "0.4.1");
+            assert_eq!(shown.status, own.foreign_leftovers);
+            assert!(shown.status.contains("_aum-update"), "{locale:?}");
+            assert_ne!(shown.status, own.install_reverted);
+            assert_ne!(shown.status, own.install_unconfirmed);
+            assert!(shown.primary_visible, "retry is offered");
         }
     }
 

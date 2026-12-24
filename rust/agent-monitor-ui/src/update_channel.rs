@@ -7,13 +7,14 @@
 //!
 //! The UI classifies the running installation only when the update service may
 //! run (`APP_UPDATES_ENABLED`, not in QA isolation or demo mode).
+//!
+//! The Windows and the macOS halves both compile everywhere (so both are tested
+//! everywhere); a production build uses only its own half.
 #![allow(dead_code)]
 
 use std::path::{Component, Path, PathBuf};
 
-// Production classification; the macos-qa build selects its channel itself, but its tests
-// still exercise the production rules.
-#[cfg(any(not(feature = "macos-qa"), test))]
+#[cfg(any(not(feature = "macos-qa"), windows, test))]
 use agent_usage_monitor_core::update::classify;
 use agent_usage_monitor_core::update::{
     AUM_MACOS_BUNDLE_ID, Channel, ChannelEvidence, Fact, MacArch, MacFacts, PackageIdentity,

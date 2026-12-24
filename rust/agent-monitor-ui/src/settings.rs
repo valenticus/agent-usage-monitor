@@ -390,14 +390,14 @@ pub fn settings_directory() -> Option<PathBuf> {
             #[cfg(target_os = "macos")]
             let directory = {
                 #[cfg(feature = "macos-qa")]
-                if let Some(home) = std::env::home_dir().filter(|home| home.is_absolute()) {
-                    Some(
-                        home.join("Library")
-                            .join("Application Support")
-                            .join("AUM macOS Updater QA"),
-                    )
-                } else {
-                    None
+                {
+                    std::env::home_dir()
+                        .filter(|home| home.is_absolute())
+                        .map(|home| {
+                            home.join("Library")
+                                .join("Application Support")
+                                .join("AUM macOS Updater QA")
+                        })
                 }
                 #[cfg(not(feature = "macos-qa"))]
                 {
@@ -817,6 +817,39 @@ mod tests {
             assert!(!settings.claude_enabled);
             assert!(settings.consent.is_none());
         }
+    }
+
+    #[test]
+    fn a_v0_5_0_consent_record_is_read_back_and_grants_for_its_identity() {
+        use agent_usage_monitor_core::update::{AUM_MACOS_BUNDLE_ID, MacInstallIdentity};
+
+        // `settings.json` as v0.5.0 wrote it after the user turned update management on.
+        const SETTINGS_V0_5_0: &str = r#"{"schema_version":1,"update_checks_choice":true,"macos_update_management_consent":{"schema":1,"granted":true,"identity":{"install_id":"8de2a9b4-2118-4c25-9a63-123456789abc","bundle_id":"com.valenticus.agent-usage-monitor","canonical_bundle_path":"/Applications/Agent Usage Monitor.app","designated_requirement":"identifier \"com.valenticus.agent-usage-monitor\"","team_id":""}}}"#;
+
+        #[derive(serde::Deserialize)]
+        struct SettingsSubset {
+            update_checks_choice: Option<bool>,
+            #[serde(
+                default,
+                deserialize_with = "super::deserialize_macos_update_management_consent"
+            )]
+            macos_update_management_consent:
+                Option<agent_usage_monitor_core::update::MacUpdateManagementConsent>,
+        }
+
+        let settings: SettingsSubset = serde_json::from_str(SETTINGS_V0_5_0).unwrap();
+        let identity = MacInstallIdentity::new(
+            "8de2a9b4-2118-4c25-9a63-123456789abc".into(),
+            AUM_MACOS_BUNDLE_ID.into(),
+            "/Applications/Agent Usage Monitor.app".into(),
+            "identifier \"com.valenticus.agent-usage-monitor\"".into(),
+            String::new(),
+        )
+        .unwrap();
+        assert_eq!(settings.update_checks_choice, Some(true));
+        let consent = settings.macos_update_management_consent.unwrap();
+        assert!(consent.grants_for(&identity));
+        assert_eq!(consent.identity(), &identity);
     }
 
     #[cfg(target_os = "macos")]

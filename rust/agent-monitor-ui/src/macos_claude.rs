@@ -6,15 +6,17 @@ use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::claude_refresher::ClaudeRefreshFailure;
 use crate::macos_discovery::{
-    BoundedCommandFailure, DirectoryTrustError, FileIdentity, current_architecture,
-    directory_trust, extension_metadata_matches, macho_architectures, read_extension_metadata,
-    run_bounded_command, run_bounded_command_with_options, trusted_directory,
+    BoundedCommandFailure, CachedExecutable, DirectoryTrustError, DiscoveryCache as SharedCache,
+    DiscoveryControl, DiscoveryFailure, FileIdentity, Interrupt, SearchContext,
+    current_architecture, directory_trust, extension_metadata_matches, macho_architectures,
+    read_extension_metadata, run_bounded_command, run_bounded_command_with_options,
+    trusted_directory,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -23,9 +25,6 @@ const ANTHROPIC_CODE_IDENTIFIER: &str = "com.anthropic.claude-code";
 const EXTENSION_PUBLISHER: &str = "Anthropic";
 const EXTENSION_NAME: &str = "claude-code";
 const EXTENSION_DIRECTORY_PREFIX: &str = "anthropic.claude-code-";
-const DISCOVERY_DEADLINE: Duration = Duration::from_secs(120);
-const CLEANUP_GRACE: Duration = Duration::from_secs(2);
-const FAILURE_RETRY_DELAY: Duration = Duration::from_secs(30);
 const VERIFICATION_DEADLINE: Duration = Duration::from_secs(90);
 const COMPATIBILITY_DEADLINE: Duration = Duration::from_secs(6);
 const PATH_ENTRY_LIMIT: usize = 128;
@@ -68,41 +67,21 @@ impl DiscoveryError {
     }
 }
 
-#[derive(Debug, Clone)]
-struct SearchContext {
-    home: Option<PathBuf>,
-    path: Option<OsString>,
-    extension_catalog: Option<PathBuf>,
-    cwd: PathBuf,
-}
-
-impl SearchContext {
-    fn from_environment() -> Self {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        Self {
-            extension_catalog: home.as_ref().map(|home| home.join(".vscode/extensions")),
-            home,
-            path: std::env::var_os("PATH"),
-            cwd: std::env::current_dir().unwrap_or_default(),
+impl From<Interrupt> for DiscoveryError {
+    fn from(interrupt: Interrupt) -> Self {
+        match interrupt {
+            Interrupt::Cancelled => Self::Cancelled,
+            Interrupt::Timeout => Self::Timeout,
         }
     }
 }
 
-#[derive(Clone)]
-struct DiscoveryControl {
-    cancellation: CancellationToken,
-    deadline: Instant,
-}
-
-impl DiscoveryControl {
-    fn check(&self) -> Result<(), DiscoveryError> {
-        if self.cancellation.is_cancelled() {
-            Err(DiscoveryError::Cancelled)
-        } else if Instant::now() >= self.deadline {
-            Err(DiscoveryError::Timeout)
-        } else {
-            Ok(())
-        }
+impl DiscoveryFailure for DiscoveryError {
+    fn internal() -> Self {
+        Self::Internal
+    }
+    fn changed() -> Self {
+        Self::UnsafeExecutable
     }
 }
 
@@ -359,37 +338,15 @@ impl DiscoveredExecutable {
     }
 }
 
-#[derive(Default)]
-struct CacheState {
-    executable: Option<DiscoveredExecutable>,
-    failure: Option<DiscoveryError>,
-    retry_at: Option<Instant>,
-}
+type DiscoveryCache = SharedCache<DiscoveredExecutable, DiscoveryError>;
 
-#[derive(Default)]
-struct DiscoveryCache {
-    state: Mutex<CacheState>,
+impl CachedExecutable for DiscoveredExecutable {
+    fn still_current(&self) -> bool {
+        DiscoveredExecutable::still_current(self)
+    }
 }
 
 impl DiscoveryCache {
-    async fn resolve(
-        &self,
-        override_path: Option<String>,
-        cancellation: CancellationToken,
-    ) -> Result<DiscoveredExecutable, DiscoveryError> {
-        self.resolve_using(
-            override_path,
-            cancellation,
-            SearchContext::from_environment(),
-            Arc::new(SystemExecutableVerifier {
-                trace_timings: false,
-                invocations: AtomicUsize::new(0),
-            }),
-            Instant::now(),
-        )
-        .await
-    }
-
     async fn resolve_using(
         &self,
         override_path: Option<String>,
@@ -398,82 +355,15 @@ impl DiscoveryCache {
         verifier: Arc<dyn ExecutableVerifier>,
         now: Instant,
     ) -> Result<DiscoveredExecutable, DiscoveryError> {
-        if cancellation.is_cancelled() {
-            return Err(DiscoveryError::Cancelled);
-        }
-        {
-            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            if let Some(executable) = &state.executable {
-                if executable.still_current() {
-                    return Ok(executable.clone());
-                }
-                state.executable = None;
-                state.failure = None;
-                state.retry_at = None;
-            }
-            if let (Some(failure), Some(retry_at)) = (state.failure, state.retry_at) {
-                if now < retry_at {
-                    return Err(failure);
-                }
-            }
-        }
-
-        let discovery_cancellation = CancellationToken::new();
-        let control = DiscoveryControl {
-            cancellation: discovery_cancellation.clone(),
-            deadline: Instant::now() + DISCOVERY_DEADLINE,
-        };
-        let task = tokio::task::spawn_blocking(move || {
+        self.resolve(cancellation, now, move |control| {
             discover_with(
                 override_path.as_deref(),
                 &context,
                 verifier.as_ref(),
                 &control,
             )
-        });
-        tokio::pin!(task);
-        let result = tokio::select! {
-            _ = cancellation.cancelled() => {
-                discovery_cancellation.cancel();
-                let _ = tokio::time::timeout(CLEANUP_GRACE, &mut task).await;
-                return Err(DiscoveryError::Cancelled);
-            }
-            result = tokio::time::timeout(DISCOVERY_DEADLINE + CLEANUP_GRACE, &mut task) => {
-                match result {
-                    Ok(Ok(result)) => result,
-                    Ok(Err(_)) => Err(DiscoveryError::Internal),
-                    Err(_) => {
-                        discovery_cancellation.cancel();
-                        let _ = tokio::time::timeout(CLEANUP_GRACE, &mut task).await;
-                        Err(DiscoveryError::Timeout)
-                    }
-                }
-            }
-        };
-
-        let result = result.and_then(|executable| {
-            executable
-                .still_current()
-                .then_some(executable)
-                .ok_or(DiscoveryError::UnsafeExecutable)
-        });
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        match result {
-            Ok(executable) => {
-                state.executable = Some(executable.clone());
-                state.failure = None;
-                state.retry_at = None;
-                Ok(executable)
-            }
-            Err(failure) => {
-                if failure != DiscoveryError::Cancelled {
-                    state.executable = None;
-                    state.failure = Some(failure);
-                    state.retry_at = Some(Instant::now() + FAILURE_RETRY_DELAY);
-                }
-                Err(failure)
-            }
-        }
+        })
+        .await
     }
 }
 
@@ -505,7 +395,16 @@ impl MacosClaudeDiscovery {
         cancellation: CancellationToken,
     ) -> Result<PathBuf, ClaudeRefreshFailure> {
         self.cache
-            .resolve(self.override_path.clone(), cancellation)
+            .resolve_using(
+                self.override_path.clone(),
+                cancellation,
+                SearchContext::from_environment(),
+                Arc::new(SystemExecutableVerifier {
+                    trace_timings: false,
+                    invocations: AtomicUsize::new(0),
+                }),
+                Instant::now(),
+            )
             .await
             .map(|found| found.path)
             .map_err(DiscoveryError::refresh_failure)
@@ -648,7 +547,7 @@ fn path_candidates(
         return Ok(Vec::new());
     };
     let extension_root = context
-        .extension_catalog
+        .extensions
         .as_deref()
         .and_then(|root| fs::canonicalize(root).ok());
     let cwd = fs::canonicalize(&context.cwd).unwrap_or_else(|_| context.cwd.clone());
@@ -686,7 +585,7 @@ fn path_candidates(
 
 fn points_into_extension(candidate: &Path, context: &SearchContext) -> bool {
     context
-        .extension_catalog
+        .extensions
         .as_deref()
         .and_then(|root| fs::canonicalize(root).ok())
         .zip(fs::canonicalize(candidate).ok())
@@ -781,7 +680,7 @@ fn extension_candidate(
     verifier: &dyn ExecutableVerifier,
     control: &DiscoveryControl,
 ) -> Result<Option<DiscoveredExecutable>, DiscoveryError> {
-    let Some(root) = context.extension_catalog.as_deref() else {
+    let Some(root) = context.extensions.as_deref() else {
         return Ok(None);
     };
     let canonical_catalog = match fs::canonicalize(root) {
@@ -968,6 +867,7 @@ fn version_precedence(left: &semver::Version, right: &semver::Version) -> std::c
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::macos_discovery::{CLEANUP_GRACE, DISCOVERY_DEADLINE};
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1021,11 +921,11 @@ mod tests {
     }
 
     fn context(home: Option<PathBuf>, path: Option<OsString>, cwd: PathBuf) -> SearchContext {
-        let extension_catalog = home.as_ref().map(|home| home.join(".vscode/extensions"));
+        let extensions = home.as_ref().map(|home| home.join(".vscode/extensions"));
         SearchContext {
             home,
             path,
-            extension_catalog,
+            extensions,
             cwd,
         }
     }
@@ -1204,13 +1104,13 @@ mod tests {
             cancellation: CancellationToken::new(),
             deadline: Instant::now() - Duration::from_secs(1),
         };
-        assert_eq!(expired.check(), Err(DiscoveryError::Timeout));
+        assert_eq!(expired.check(), Err(Interrupt::Timeout));
         let cancelled = DiscoveryControl {
             cancellation: CancellationToken::new(),
             deadline: Instant::now() + Duration::from_secs(10),
         };
         cancelled.cancellation.cancel();
-        assert_eq!(cancelled.check(), Err(DiscoveryError::Cancelled));
+        assert_eq!(cancelled.check(), Err(Interrupt::Cancelled));
     }
 
     #[test]
@@ -1689,7 +1589,7 @@ mod tests {
             .tempdir_in(std::env::var_os("HOME").unwrap())
             .unwrap();
         let context = context(Some(temp.path().into()), None, "/".into());
-        let catalog = context.extension_catalog.as_ref().unwrap();
+        let catalog = context.extensions.as_ref().unwrap();
         extension(catalog, "2.1.334");
         let validator = Arc::new(ReplaceRegistry(catalog.join("extensions.json")));
         let result = DiscoveryCache::default()

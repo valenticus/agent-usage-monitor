@@ -9,7 +9,6 @@
 //! derived from its own channel and versions (see [`super::paths`]), and every
 //! invariant is re-validated on read.
 
-use std::io::Write;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -19,11 +18,45 @@ use super::paths::{
     PathError, TxId, TxName, expected_backup_name, expected_staged_name, validate_version,
 };
 use super::policy::retry_blocked;
-use super::state::FailureKind;
 
 pub const JOURNAL_SCHEMA: u32 = 1;
 /// A journal is a few hundred bytes; anything larger is rejected unread.
 pub const MAX_JOURNAL_BYTES: u64 = 64 * 1024;
+
+/// What failed. Each phase accepts exactly one kind (see
+/// [`JournalPhase::permitted_failures`]); a mismatching report is a bug in the
+/// caller and is rejected instead of being recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureKind {
+    Check,
+    Download,
+    Verify,
+    Prepare,
+    Install,
+    Relaunch,
+}
+
+impl FailureKind {
+    /// Failures that block a new attempt of the same version for 24 hours (and,
+    /// after `MAX_ATTEMPTS`, until a newer version exists). A failed check
+    /// belongs to no version, and a failed download is a transient network
+    /// condition: both are governed by the automatic-check schedule only.
+    pub fn blocks_version(self) -> bool {
+        matches!(
+            self,
+            FailureKind::Verify
+                | FailureKind::Prepare
+                | FailureKind::Install
+                | FailureKind::Relaunch
+        )
+    }
+
+    /// Failures after the replacement began lead to a rollback.
+    pub fn requires_rollback(self) -> bool {
+        matches!(self, FailureKind::Install | FailureKind::Relaunch)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -324,17 +357,6 @@ impl Journal {
         Ok(())
     }
 
-    /// True only for the staging and backup folders of **this** attempt. Any
-    /// other folder is a leftover of another transaction and must never be
-    /// adopted, resumed or restored from.
-    pub fn owns(&self, name: &TxName) -> bool {
-        self.staged.as_ref() == Some(name)
-            || self
-                .backup
-                .as_ref()
-                .is_some_and(|record| record.location == *name)
-    }
-
     pub fn backup_complete(&self) -> bool {
         self.backup.as_ref().is_some_and(|backup| backup.complete)
     }
@@ -422,31 +444,22 @@ impl Journal {
         Ok(journal)
     }
 
-    /// Atomic replace: write a sibling temp file, flush it, rename over the
-    /// journal. A crash leaves either the old or the new journal, never a mix.
     pub fn write_atomic(&self, path: &Path) -> Result<(), JournalError> {
         let bytes = self.to_bytes()?;
-        let temp = path.with_extension("json.tmp");
-        {
-            let mut file = std::fs::File::create(&temp)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-        }
-        std::fs::rename(&temp, path)?;
+        super::paths::write_atomic_nofollow(path, &bytes)?;
         Ok(())
     }
 
     /// `Ok(None)` when no journal exists. A leftover `.tmp` file is ignored.
     pub fn read(path: &Path) -> Result<Option<Journal>, JournalError> {
-        let metadata = match std::fs::metadata(path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        if metadata.len() > MAX_JOURNAL_BYTES {
-            return Err(JournalError::TooLarge);
+        match super::paths::read_bounded_nofollow(path, MAX_JOURNAL_BYTES as usize) {
+            Ok(bytes) => Journal::parse(&bytes).map(Some),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                Err(JournalError::TooLarge)
+            }
+            Err(error) => Err(error.into()),
         }
-        Journal::parse(&std::fs::read(path)?).map(Some)
     }
 }
 
@@ -667,6 +680,19 @@ mod tests {
         assert_eq!(journal.channel, Channel::WindowsInstaller);
         assert_eq!(journal.phase, JournalPhase::Downloading);
         assert_eq!(journal.to_version, "0.5.1");
+
+        // Every field populated, as v0.5.0 writes a rolled-back macOS transaction.
+        const JOURNAL_SCHEMA_1_ROLLED_BACK: &str = r#"{"schema_version":1,"channel":"mac_dmg_intel","tx_id":"123e4567e89b42d3a456426614174001","from_version":"0.5.0","to_version":"0.5.1","phase":"rolled_back","attempt":2,"started_unix":1000,"updated_unix":2000,"staged":"staged-mac_dmg_intel-0.5.1-123e4567e89b42d3a456426614174001","backup":{"location":"backup-mac_dmg_intel-0.5.0-123e4567e89b42d3a456426614174001","complete":true},"failure":"install"}"#;
+
+        let journal = Journal::parse(JOURNAL_SCHEMA_1_ROLLED_BACK.as_bytes()).unwrap();
+        assert_eq!(journal.channel, Channel::MacDmgIntel);
+        assert_eq!(journal.phase, JournalPhase::RolledBack);
+        assert_eq!(journal.failure, Some(FailureKind::Install));
+        assert!(journal.backup_complete());
+        assert_eq!(
+            serde_json::to_string(&journal).unwrap(),
+            JOURNAL_SCHEMA_1_ROLLED_BACK
+        );
     }
 
     #[test]
@@ -947,10 +973,6 @@ mod tests {
                 .as_str()
                 .ends_with(first.tx_id.as_str())
         );
-        // Each attempt owns only its own folders.
-        assert!(first.owns(first.staged.as_ref().unwrap()));
-        assert!(!first.owns(second.staged.as_ref().unwrap()));
-        assert!(!second.owns(first.backup.as_ref().map(|b| &b.location).unwrap()));
     }
 
     #[test]

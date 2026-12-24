@@ -3,7 +3,7 @@
 ; Build with packaging\windows\build-installer.ps1, which compiles the release
 ; binaries, stages the static AUM icon and passes the version from Cargo.toml.
 ; Manual build (from this folder):
-;   ISCC.exe /DAppVersion=0.5.2 /DStageDir=..\..\rust\target\installer\stage AgentUsageMonitor.iss
+;   ISCC.exe /DAppVersion=0.6.0 /DStageDir=..\..\rust\target\installer\stage AgentUsageMonitor.iss
 ;
 ; Policy for this release:
 ; - Per-user install under %LOCALAPPDATA%\Programs; no administrator rights.
@@ -26,7 +26,7 @@
 #endif
 
 #ifndef AppVersion
-  #define AppVersion "0.5.2"
+  #define AppVersion "0.6.0"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\rust\target\installer\stage"
@@ -466,9 +466,8 @@ begin
   end;
 end;
 
-{ The single gate for every automatic or programmatic Next click. Hidden
-  pre-license pages (Welcome; Inno does not skip it while Next is hidden) may
-  advance. The license may advance only after AcceptLicenseClick recorded the
+{ The single gate for every automatic or programmatic Next click. Pre-license
+  pages (Welcome, should Inno not have skipped it itself) may advance. The license may advance only after AcceptLicenseClick recorded the
   user's explicit acceptance; nothing else ever checks LicenseAcceptedRadio.
   Preparing, Installing and Finished are driven by Inno itself. }
 function MayAutoAdvance(PageID: Integer): Boolean;
@@ -633,9 +632,12 @@ begin
   WizardDefaultHeight := WizardForm.Height;
   WizardForm.Caption := '{#AppName} {#AppVersion}';
   WizardForm.BackButton.Visible := False;
-  { Silent runs (the updater) need Inno to click Next itself; the control stays
-    invisible to a person by having no size. Interactive runs are unchanged. }
-  WizardForm.NextButton.Visible := WizardSilent;
+  { Next is deliberately still visible here: Inno skips the disabled Welcome
+    page itself, before the window is first shown, only while Next is visible.
+    Hiding it now would put Inno's generic Welcome page on screen until the
+    timer clicked past it. CurPageChanged hides it on every later page. Silent
+    runs (the updater) need Inno to click Next itself; the control stays
+    invisible to a person by having no size. }
   if WizardSilent then WizardForm.NextButton.SetBounds(0, 0, 0, 0);
   { The visually hidden label stays in place as the license viewer's
     accessible name; replace Inno's generic radio-button instruction. }
@@ -695,8 +697,9 @@ begin
 
   WizardForm.BackButton.Visible := False;
   { Silent runs (the updater) need Inno to click Next itself; the control stays
-    invisible to a person by having no size. Interactive runs are unchanged. }
-  WizardForm.NextButton.Visible := WizardSilent;
+    invisible to a person by having no size. Welcome keeps it so that Inno can
+    skip that page before the window is shown (see InitializeWizard). }
+  WizardForm.NextButton.Visible := WizardSilent or (CurPageID = wpWelcome);
   if WizardSilent then WizardForm.NextButton.SetBounds(0, 0, 0, 0);
   WizardForm.CancelButton.Visible := True;
 

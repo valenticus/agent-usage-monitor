@@ -120,7 +120,9 @@ pub fn signed_manifest(value: &Value) -> (Vec<u8>, Vec<u8>) {
 use super::authorization::{AuthorizedArtifact, AuthorizedOffer, Current};
 use super::channel::Channel;
 use super::rollback::{OfferInputs, TrustState, evaluate_offer};
-use super::trust::{VerifiedKeyStatus, VerifiedManifest, verify_key_status};
+use super::trust::{
+    TrustError, VerifiedKeyStatus, VerifiedManifest, verify_key_status, verify_manifest,
+};
 
 /// The default test statement for the id a manifest names (digest-compatible
 /// with every manifest built from the default status content).
@@ -129,6 +131,37 @@ pub fn status_for(manifest: &VerifiedManifest) -> VerifiedKeyStatus {
     value["statement_id"] = serde_json::json!(manifest.manifest().key_status_id);
     let (doc, sig) = signed_status(&value);
     verify_key_status(&doc, &sig, &anchors(), NOW, &TrustState::default()).unwrap()
+}
+
+/// The default test statement with id `id`, after `edit`.
+pub fn statement_with(id: u64, edit: impl FnOnce(&mut Value)) -> VerifiedKeyStatus {
+    let mut value = status_value();
+    value["statement_id"] = serde_json::json!(id);
+    edit(&mut value);
+    let (doc, sig) = signed_status(&value);
+    verify_key_status(&doc, &sig, &anchors(), NOW, &TrustState::default()).unwrap()
+}
+
+pub fn statement(id: u64) -> VerifiedKeyStatus {
+    statement_with(id, |_| {})
+}
+
+/// A manifest that names statement `id`, verified under `under` (which may be another one).
+pub fn manifest_under(
+    id: u64,
+    under: &VerifiedKeyStatus,
+    edit: impl FnOnce(&mut Value),
+) -> Result<VerifiedManifest, TrustError> {
+    let mut value = manifest_value();
+    value["key_status_id"] = serde_json::json!(id);
+    edit(&mut value);
+    let (doc, sig) = signed_manifest(&value);
+    verify_manifest(&doc, &sig, under, &anchors(), NOW)
+}
+
+/// The default manifest issued together with `status`.
+pub fn manifest_for(status: &VerifiedKeyStatus) -> VerifiedManifest {
+    manifest_under(status.status().statement_id, status, |_| {}).unwrap()
 }
 
 /// A fresh context: `state`, the test clock and the Windows installer channel.

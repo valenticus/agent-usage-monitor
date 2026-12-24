@@ -1,0 +1,670 @@
+//! Minimal Windows Portable channel gate, `target-<tx>.json` sidecar,
+//! `_aum-update/<tx>` rename-swap, rollback, and deferred cleanup.
+//!
+//! Preserves:
+//! - exact `aum-portable.json` schema-1 validation (matches `New-PortableZip.ps1`);
+//! - positive Portable gate (NTFS/ReFS fixed volume, link-free chain, DELETE right);
+//! - rename-to-`old\` then rename-`new\`-into-place in `SWAP_ORDER` (marker last,
+//!   tolerating a running `agent-usage-monitor-claude-bridge.exe`);
+//! - DP-6 (foreign leftovers in `_aum-update\` block updates untouched);
+//! - DP-8 (only explicit `--enable-claude-bridge` carried on restart);
+//! - schema-1 `target-<tx>.json` & `_aum-update/<tx>/manifest.json` compatibility.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use agent_usage_monitor_core::update::{
+    Channel, Journal, TxId, read_bounded_nofollow, write_atomic_nofollow,
+};
+use serde::{Deserialize, Serialize};
+use windows_sys::Win32::Storage::FileSystem::{
+    DELETE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_READ_ATTRIBUTES,
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW, SetFileAttributesW,
+};
+
+use super::win_fs::{
+    FileIdentity, dir_identity, hash_file, hash_reader, open_for_move, open_held_readonly, pin_dir,
+    reject_reparse_chain, remove_tree_nofollow, rename_held, rename_no_replace, sha256_bytes, wide,
+};
+use crate::portable_channel::{APP_EXE, BRIDGE_EXE, MARKER_FILE, PortableMarker, parse_marker};
+use crate::portable_zip::{PortablePackage, read_package};
+pub const UPDATE_SUBDIR: &str = "_aum-update";
+pub const MANIFEST_FILE: &str = "manifest.json";
+pub const SWAP_ORDER: [&str; 5] = [BRIDGE_EXE, APP_EXE, "LICENSE", "README.md", MARKER_FILE];
+pub const HASH_BUDGET: Duration = Duration::from_secs(90);
+const DRIVE_FIXED: u32 = 3;
+const MAX_MARKER_BYTES: usize = 4096;
+const MAX_TARGET_BYTES: usize = 8192;
+const MAX_MANIFEST_BYTES: usize = 16 * 1024;
+const SPACE_FLOOR_BYTES: u64 = 64 * 1024 * 1024;
+
+pub fn read_marker(dir: &Path) -> Option<PortableMarker> {
+    let bytes = read_bounded_nofollow(&dir.join(MARKER_FILE), MAX_MARKER_BYTES).ok()?;
+    parse_marker(&bytes).ok()
+}
+
+pub fn free_bytes_available(dir: &Path) -> Option<u64> {
+    let mut avail = 0u64;
+    let w = wide(dir);
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            w.as_ptr(),
+            &mut avail,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(avail)
+}
+
+pub fn required_free_bytes(archive_bytes: u64) -> Option<u64> {
+    let scaled = archive_bytes.checked_mul(6)?.div_ceil(5);
+    scaled.checked_add(SPACE_FLOOR_BYTES)
+}
+
+fn volume_ok(dir: &Path) -> bool {
+    let Some(root) = dir.components().next() else {
+        return false;
+    };
+    let mut root_path = PathBuf::from(root.as_os_str());
+    root_path.push("\\");
+    let w = wide(&root_path);
+    if unsafe { GetDriveTypeW(w.as_ptr()) } != DRIVE_FIXED {
+        return false;
+    }
+    let mut fs_name = [0u16; 64];
+    let ok = unsafe {
+        GetVolumeInformationW(
+            w.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            fs_name.as_mut_ptr(),
+            fs_name.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return false;
+    }
+    let len = fs_name
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(fs_name.len());
+    let fs = String::from_utf16_lossy(&fs_name[..len]);
+    fs.eq_ignore_ascii_case("NTFS") || fs.eq_ignore_ascii_case("ReFS")
+}
+
+fn can_rename_exe(path: &Path) -> bool {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    let Ok(f) = std::fs::OpenOptions::new()
+        .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+        .share_mode(0x7)
+        .custom_flags(0x0020_0000)
+        .open(path)
+    else {
+        return false;
+    };
+    f.metadata()
+        .is_ok_and(|m| m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_READONLY == 0)
+}
+
+pub fn check_folder(
+    dir: &Path,
+    expected_version: Option<&str>,
+) -> Result<PortableMarker, &'static str> {
+    if reject_reparse_chain(dir, false).is_err() {
+        return Err("reparse point");
+    }
+    if !volume_ok(dir) {
+        return Err("unsupported volume");
+    }
+    let marker = read_marker(dir).ok_or("missing/invalid marker")?;
+    if let Some(ver) = expected_version
+        && marker.version != ver
+    {
+        return Err("version mismatch");
+    }
+    for mf in [&marker.app, &marker.bridge] {
+        let p = dir.join(&mf.name);
+        let meta = std::fs::symlink_metadata(&p).map_err(|_| "missing exe")?;
+        if !meta.is_file() || meta.len() != mf.size || !can_rename_exe(&p) {
+            return Err("exe check failed");
+        }
+    }
+    Ok(marker)
+}
+
+/// Demotes `Channel::WindowsPortable` to `Unmanaged` unless positive evidence passes.
+pub fn apply_gate(channel: Channel, exe: &Path, expected_version: Option<&str>) -> Channel {
+    if channel != Channel::WindowsPortable {
+        return channel;
+    }
+    let Some(dir) = exe.parent() else {
+        return Channel::Unmanaged;
+    };
+    if check_folder(dir, expected_version).is_ok() {
+        Channel::WindowsPortable
+    } else {
+        Channel::Unmanaged
+    }
+}
+
+pub fn verify_hashes(dir: &Path, marker: &PortableMarker, budget: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + budget;
+    for mf in [&marker.app, &marker.bridge] {
+        if Instant::now() >= deadline {
+            return Err("hash timeout".to_string());
+        }
+        let (len, sha) = hash_file(&dir.join(&mf.name)).map_err(|e| e.to_string())?;
+        if len != mf.size || sha != mf.sha256 {
+            return Err(format!("hash mismatch for {}", mf.name));
+        }
+    }
+    Ok(())
+}
+
+// ------------------------------------------------ target-<tx>.json sidecar
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetIdentity {
+    pub directory: FileIdentity,
+    pub exe: FileIdentity,
+    pub marker_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetFile {
+    pub schema: u32,
+    pub tx: String,
+    pub from_version: String,
+    pub to_version: String,
+    pub dir: String,
+    pub identity: TargetIdentity,
+    pub enable_claude_bridge: bool,
+}
+
+pub fn target_name(tx: &TxId) -> String {
+    format!("target-{}.json", tx.as_str())
+}
+
+pub fn capture_identity(dir: &Path) -> Result<TargetIdentity, String> {
+    let directory = dir_identity(dir).map_err(|e| e.to_string())?;
+    let exe_file = open_held_readonly(&dir.join(APP_EXE)).map_err(|e| e.to_string())?;
+    let exe = super::win_fs::file_identity_of(&exe_file).map_err(|e| e.to_string())?;
+    let marker_bytes = read_bounded_nofollow(&dir.join(MARKER_FILE), MAX_MARKER_BYTES)
+        .map_err(|e| e.to_string())?;
+    Ok(TargetIdentity {
+        directory,
+        exe,
+        marker_sha256: sha256_bytes(&marker_bytes),
+    })
+}
+
+pub fn write_target(
+    update_dir: &Path,
+    journal: &Journal,
+    portable_dir: &Path,
+    carry_bridge: bool,
+) -> Result<TargetFile, String> {
+    let identity = capture_identity(portable_dir)?;
+    let tf = TargetFile {
+        schema: 1,
+        tx: journal.tx_id.as_str().to_string(),
+        from_version: journal.from_version.clone(),
+        to_version: journal.to_version.clone(),
+        dir: portable_dir.to_string_lossy().into_owned(),
+        identity,
+        enable_claude_bridge: carry_bridge,
+    };
+    let bytes = serde_json::to_vec(&tf).map_err(|e| e.to_string())?;
+    write_atomic_nofollow(&update_dir.join(target_name(&journal.tx_id)), &bytes)
+        .map_err(|e| e.to_string())?;
+    Ok(tf)
+}
+
+pub fn read_target(update_dir: &Path, journal: &Journal) -> Result<TargetFile, String> {
+    let bytes = read_bounded_nofollow(
+        &update_dir.join(target_name(&journal.tx_id)),
+        MAX_TARGET_BYTES,
+    )
+    .map_err(|e| e.to_string())?;
+    let tf: TargetFile = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if tf.schema != 1
+        || tf.tx != journal.tx_id.as_str()
+        || tf.from_version != journal.from_version
+        || tf.to_version != journal.to_version
+    {
+        return Err("target sidecar mismatch".to_string());
+    }
+    let dir = Path::new(&tf.dir);
+    if dir_identity(dir).map_err(|e| e.to_string())? != tf.identity.directory {
+        return Err("portable directory identity changed".to_string());
+    }
+    Ok(tf)
+}
+
+/// What `_aum-update` holds besides the folder of transaction `own_tx`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Leftovers {
+    Clean,
+    Foreign,
+    /// It exists and cannot be listed: never taken for clean.
+    Unreadable,
+}
+
+pub fn leftovers(portable_dir: &Path, own_tx: Option<&TxId>) -> Leftovers {
+    let root = portable_dir.join(UPDATE_SUBDIR);
+    let entries = match std::fs::read_dir(&root) {
+        Ok(entries) => entries,
+        // A junction that leads nowhere also lists as "not found".
+        Err(_) => {
+            return match std::fs::symlink_metadata(&root) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Leftovers::Clean,
+                _ => Leftovers::Unreadable,
+            };
+        }
+    };
+    let own = own_tx.map(TxId::as_str);
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return Leftovers::Unreadable;
+        };
+        if own != Some(entry.file_name().to_string_lossy().as_ref()) {
+            return Leftovers::Foreign;
+        }
+    }
+    Leftovers::Clean
+}
+
+pub fn has_foreign_leftovers(portable_dir: &Path, own_tx: Option<&TxId>) -> bool {
+    leftovers(portable_dir, own_tx) != Leftovers::Clean
+}
+
+// ------------------------------------------------ _aum-update/<tx> swap
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Digest {
+    size: u64,
+    sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManifestFile {
+    name: String,
+    old: Option<Digest>,
+    new: Digest,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SwapManifest {
+    schema: u32,
+    tx: String,
+    from_version: String,
+    to_version: String,
+    files: Vec<ManifestFile>,
+}
+
+fn entry_bytes<'a>(pkg: &'a PortablePackage, name: &str) -> &'a [u8] {
+    match name {
+        BRIDGE_EXE => &pkg.bridge,
+        APP_EXE => &pkg.app,
+        "LICENSE" => &pkg.license,
+        "README.md" => &pkg.readme,
+        MARKER_FILE => &pkg.marker,
+        _ => &[],
+    }
+}
+
+fn digest_of(bytes: &[u8]) -> Digest {
+    Digest {
+        size: bytes.len() as u64,
+        sha256: sha256_bytes(bytes),
+    }
+}
+
+fn digest_of_file(path: &Path) -> Option<Digest> {
+    let (size, sha256) = hash_file(path).ok()?;
+    Some(Digest { size, sha256 })
+}
+
+pub fn prepare_swap(
+    portable_dir: &Path,
+    update_dir: &Path,
+    journal: &Journal,
+    zip_bytes: &[u8],
+) -> Result<(), String> {
+    let marker = check_folder(portable_dir, Some(&journal.from_version)).map_err(str::to_string)?;
+    verify_hashes(portable_dir, &marker, HASH_BUDGET)?;
+    if has_foreign_leftovers(portable_dir, Some(&journal.tx_id)) {
+        return Err("foreign leftovers in _aum-update".to_string());
+    }
+    let pkg = read_package(zip_bytes, &journal.to_version).map_err(|e| format!("{e:?}"))?;
+    let need = required_free_bytes(zip_bytes.len() as u64).ok_or("size overflow")?;
+    if free_bytes_available(portable_dir).is_none_or(|b| b < need) {
+        return Err("insufficient free space".to_string());
+    }
+    let _ = update_dir;
+
+    let root = portable_dir.join(UPDATE_SUBDIR);
+    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let w = wide(&root);
+    unsafe { SetFileAttributesW(w.as_ptr(), FILE_ATTRIBUTE_HIDDEN) };
+
+    let tx_dir = root.join(journal.tx_id.as_str());
+    let new_dir = tx_dir.join("new");
+    let old_dir = tx_dir.join("old");
+    std::fs::create_dir_all(&new_dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&old_dir).map_err(|e| e.to_string())?;
+
+    let mut files = Vec::new();
+    for name in SWAP_ORDER {
+        let bytes = entry_bytes(&pkg, name);
+        write_atomic_nofollow(&new_dir.join(name), bytes).map_err(|e| e.to_string())?;
+        let old = digest_of_file(&portable_dir.join(name));
+        let new = digest_of(bytes);
+        let (len, sha) = hash_file(&new_dir.join(name)).map_err(|e| e.to_string())?;
+        if len != new.size || sha != new.sha256 {
+            return Err("staged file hash mismatch".to_string());
+        }
+        files.push(ManifestFile {
+            name: name.to_string(),
+            old,
+            new,
+        });
+    }
+    let manifest = SwapManifest {
+        schema: 1,
+        tx: journal.tx_id.as_str().to_string(),
+        from_version: journal.from_version.clone(),
+        to_version: journal.to_version.clone(),
+        files,
+    };
+    let bytes = serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
+    write_atomic_nofollow(&tx_dir.join(MANIFEST_FILE), &bytes).map_err(|e| e.to_string())
+}
+
+fn load_manifest(
+    portable_dir: &Path,
+    journal: &Journal,
+) -> Result<(PathBuf, SwapManifest), String> {
+    let tx_dir = portable_dir
+        .join(UPDATE_SUBDIR)
+        .join(journal.tx_id.as_str());
+    let bytes = read_bounded_nofollow(&tx_dir.join(MANIFEST_FILE), MAX_MANIFEST_BYTES)
+        .map_err(|e| e.to_string())?;
+    let m: SwapManifest = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if m.schema != 1
+        || m.tx != journal.tx_id.as_str()
+        || m.from_version != journal.from_version
+        || m.to_version != journal.to_version
+        || m.files.len() != SWAP_ORDER.len()
+    {
+        return Err("invalid swap manifest".to_string());
+    }
+    Ok((tx_dir, m))
+}
+
+/// Keeps the three directories of a swap in place while files are moved.
+fn pin_swap(portable_dir: &Path, tx_dir: &Path) -> Result<[std::fs::File; 3], String> {
+    let pin = |path: &Path| pin_dir(path).map_err(|e| e.to_string());
+    Ok([
+        pin(portable_dir)?,
+        pin(&tx_dir.join("new"))?,
+        pin(&tx_dir.join("old"))?,
+    ])
+}
+
+/// `package` comes from the signature-verified ZIP the helper still holds. All of
+/// manifest, live and staged files are checked against it before the first
+/// rename, and each staged file is moved through the handle that verified it.
+pub fn apply_swap(
+    portable_dir: &Path,
+    journal: &Journal,
+    package: &PortablePackage,
+) -> Result<(), String> {
+    let (tx_dir, manifest) = load_manifest(portable_dir, journal)?;
+    let new_dir = tx_dir.join("new");
+    let old_dir = tx_dir.join("old");
+    let _pins = pin_swap(portable_dir, &tx_dir)?;
+    let mut staged = Vec::new();
+    for name in SWAP_ORDER {
+        let mf = manifest
+            .files
+            .iter()
+            .find(|f| f.name == name)
+            .ok_or("missing entry")?;
+        if mf.new != digest_of(entry_bytes(package, name)) {
+            return Err(format!("manifest does not match the package: {name}"));
+        }
+        if digest_of_file(&portable_dir.join(name)) != mf.old {
+            return Err(format!("installed file changed: {name}"));
+        }
+        if mf.old.as_ref() == Some(&mf.new) {
+            continue;
+        }
+        let mut file = open_for_move(&new_dir.join(name)).map_err(|e| e.to_string())?;
+        let (size, sha256) = hash_reader(&mut file).map_err(|e| e.to_string())?;
+        if (Digest { size, sha256 }) != mf.new {
+            return Err(format!("staged file changed: {name}"));
+        }
+        staged.push((name, file));
+    }
+    for (name, file) in staged {
+        let live = portable_dir.join(name);
+        if live.exists() {
+            rename_no_replace(&live, &old_dir.join(name)).map_err(|e| e.to_string())?;
+        }
+        rename_held(&file, &live).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+pub fn restore_swap(portable_dir: &Path, journal: &Journal) -> Result<(), String> {
+    let (tx_dir, manifest) = load_manifest(portable_dir, journal)?;
+    let new_dir = tx_dir.join("new");
+    let old_dir = tx_dir.join("old");
+    let _pins = pin_swap(portable_dir, &tx_dir)?;
+    for name in SWAP_ORDER.iter().rev() {
+        let mf = manifest
+            .files
+            .iter()
+            .find(|f| f.name == *name)
+            .ok_or("missing entry")?;
+        if mf.old.as_ref() == Some(&mf.new) {
+            continue;
+        }
+        let live = portable_dir.join(name);
+        let live_d = digest_of_file(&live);
+        if live_d.as_ref() == Some(&mf.new) {
+            rename_no_replace(&live, &new_dir.join(name)).map_err(|e| e.to_string())?;
+        } else if live_d.is_some() && live_d != mf.old {
+            return Err(format!("unknown live file {name}; refusing to overwrite"));
+        }
+        if let Some(old_d) = &mf.old
+            && digest_of_file(&live).as_ref() != Some(old_d)
+        {
+            let bak = old_dir.join(name);
+            if digest_of_file(&bak).as_ref() != Some(old_d) {
+                return Err(format!("backup missing/corrupt for {name}"));
+            }
+            rename_no_replace(&bak, &live).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+pub fn matches_old_backup(portable_dir: &Path, journal: &Journal) -> bool {
+    let Ok((_, manifest)) = load_manifest(portable_dir, journal) else {
+        return false;
+    };
+    manifest.files.iter().all(|f| {
+        let live_d = digest_of_file(&portable_dir.join(&f.name));
+        live_d == f.old
+    })
+}
+
+pub fn backup_loadable(portable_dir: &Path, journal: &Journal) -> bool {
+    load_manifest(portable_dir, journal).is_ok()
+}
+
+pub fn cleanup_swap(portable_dir: &Path, update_dir: &Path, tx_id: &TxId) {
+    let root = portable_dir.join(UPDATE_SUBDIR);
+    let tx_dir = root.join(tx_id.as_str());
+    let mut removed = false;
+    for attempt in 0..3 {
+        if !tx_dir.exists() || remove_tree_nofollow(&tx_dir, 4).is_ok() {
+            removed = true;
+            break;
+        }
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+    if removed {
+        let _ = std::fs::remove_dir(&root);
+        let _ = std::fs::remove_file(update_dir.join(target_name(tx_id)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marker_matches_packaging_script_format() {
+        let script = include_str!("../../../../packaging/windows/New-PortableZip.ps1");
+        assert!(script.contains("windows-portable"));
+        let sha = "a".repeat(64);
+        let json = format!(
+            r#"{{"schema":1,"channel":"windows-portable","version":"0.5.0","files":[{{"name":"{APP_EXE}","size":10,"sha256":"{sha}"}},{{"name":"{BRIDGE_EXE}","size":20,"sha256":"{sha}"}}]}}"#
+        );
+        let m = parse_marker(json.as_bytes()).unwrap();
+        assert_eq!(m.version, "0.5.0");
+        assert!(parse_marker(format!("\u{feff}{json}").as_bytes()).is_err());
+    }
+
+    #[test]
+    fn swap_restore_dp6_and_unknown_live_file_refusal() {
+        let temp = tempfile::tempdir().unwrap();
+        let pdir = temp.path().join("portable");
+        let udir = temp.path().join("update");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::create_dir_all(&udir).unwrap();
+        let tx = TxId::from_bytes([0x66; 16]).unwrap();
+        let mut journal = Journal::new(
+            Channel::WindowsPortable,
+            "0.5.0",
+            "0.5.1",
+            tx.clone(),
+            1_000,
+        )
+        .unwrap();
+        journal.record_staged().unwrap();
+        journal.record_backup(true).unwrap();
+
+        // Write initial live files + _aum-update/<tx>/{new,old,manifest.json}.
+        let tx_dir = pdir.join(UPDATE_SUBDIR).join(tx.as_str());
+        let new_dir = tx_dir.join("new");
+        let old_dir = tx_dir.join("old");
+        std::fs::create_dir_all(&new_dir).unwrap();
+        std::fs::create_dir_all(&old_dir).unwrap();
+        let mut files = Vec::new();
+        for name in SWAP_ORDER {
+            let old_b = format!("old-{name}");
+            let new_b = format!("new-{name}");
+            std::fs::write(pdir.join(name), old_b.as_bytes()).unwrap();
+            std::fs::write(new_dir.join(name), new_b.as_bytes()).unwrap();
+            files.push(ManifestFile {
+                name: name.to_string(),
+                old: Some(digest_of(old_b.as_bytes())),
+                new: digest_of(new_b.as_bytes()),
+            });
+        }
+        let manifest = SwapManifest {
+            schema: 1,
+            tx: tx.as_str().to_string(),
+            from_version: "0.5.0".into(),
+            to_version: "0.5.1".into(),
+            files,
+        };
+        std::fs::write(
+            tx_dir.join(MANIFEST_FILE),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        // DP-6: foreign entry in _aum-update blocks.
+        assert!(!has_foreign_leftovers(&pdir, Some(&tx)));
+        std::fs::create_dir(pdir.join(UPDATE_SUBDIR).join("foreign")).unwrap();
+        assert!(has_foreign_leftovers(&pdir, Some(&tx)));
+        std::fs::remove_dir(pdir.join(UPDATE_SUBDIR).join("foreign")).unwrap();
+
+        // Forward swap moves all 5 files; marker swaps last.
+        assert_eq!(SWAP_ORDER[4], MARKER_FILE);
+        let new = |name: &str| format!("new-{name}").into_bytes();
+        let package = PortablePackage {
+            version: "0.5.1".into(),
+            bridge: new(BRIDGE_EXE),
+            app: new(APP_EXE),
+            license: new("LICENSE"),
+            readme: new("README.md"),
+            marker: new(MARKER_FILE),
+        };
+        // H1: a staged or installed file changed after `prepare` installs nothing.
+        for tampered in [new_dir.join(APP_EXE), pdir.join(APP_EXE)] {
+            let original = std::fs::read(&tampered).unwrap();
+            std::fs::write(&tampered, b"TAMPERED").unwrap();
+            assert!(apply_swap(&pdir, &journal, &package).is_err());
+            for name in SWAP_ORDER.iter().filter(|n| **n != APP_EXE) {
+                assert_eq!(
+                    std::fs::read_to_string(pdir.join(name)).unwrap(),
+                    format!("old-{name}")
+                );
+            }
+            std::fs::write(&tampered, original).unwrap();
+        }
+        // A manifest rewritten to match a tampered staged file is refused too.
+        let mut forged = manifest.clone();
+        forged.files[1].new = digest_of(b"TAMPERED");
+        let manifest_path = tx_dir.join(MANIFEST_FILE);
+        std::fs::write(&manifest_path, serde_json::to_vec(&forged).unwrap()).unwrap();
+        std::fs::write(new_dir.join(APP_EXE), b"TAMPERED").unwrap();
+        assert!(apply_swap(&pdir, &journal, &package).is_err());
+        std::fs::write(new_dir.join(APP_EXE), new(APP_EXE)).unwrap();
+        std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+        apply_swap(&pdir, &journal, &package).unwrap();
+        for name in SWAP_ORDER {
+            assert_eq!(
+                std::fs::read_to_string(pdir.join(name)).unwrap(),
+                format!("new-{name}")
+            );
+        }
+
+        // Rollback restores exact old files without requiring forward authorization.
+        restore_swap(&pdir, &journal).unwrap();
+        assert!(matches_old_backup(&pdir, &journal));
+        for name in SWAP_ORDER {
+            assert_eq!(
+                std::fs::read_to_string(pdir.join(name)).unwrap(),
+                format!("old-{name}")
+            );
+        }
+
+        // Unknown live file is never overwritten by rollback.
+        std::fs::write(pdir.join(APP_EXE), b"user-modified").unwrap();
+        assert!(restore_swap(&pdir, &journal).is_err());
+        assert_eq!(std::fs::read(pdir.join(APP_EXE)).unwrap(), b"user-modified");
+
+        // Cleanup removes tx directory and empty _aum-update root.
+        cleanup_swap(&pdir, &udir, &tx);
+        assert!(!pdir.join(UPDATE_SUBDIR).exists());
+    }
+}
