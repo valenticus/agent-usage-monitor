@@ -1,5 +1,9 @@
 # v0.6.0 release order and offline signing
 
+> **Superseded (2026-12-25).** v0.6.0 reached only the Microsoft Store; its GitHub release is an
+> unpublished draft. The Mac/DMG signing steps below were **not** used. The verified Windows
+> procedure with two USB sticks is in [release-v0.6.1.md](release-v0.6.1.md).
+
 Status: **draft for the owner's approval.** Nothing here authorises a merge, tag, signature or
 publication; each is a separate owner decision. The commands below have not been run.
 Keys: [update-key-management.md](update-key-management.md).

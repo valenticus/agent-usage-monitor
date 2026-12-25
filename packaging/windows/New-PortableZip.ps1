@@ -19,7 +19,7 @@
   and all content hashes are runtime independent).
 
 .EXAMPLE
-  pwsh -File packaging\windows\New-PortableZip.ps1 -StageDirectory C:\out\stage -Version 0.6.0 -OutputZip C:\out\AUM.zip
+  pwsh -File packaging\windows\New-PortableZip.ps1 -StageDirectory C:\out\stage -Version 0.6.1 -OutputZip C:\out\AUM.zip
 #>
 [CmdletBinding()]
 param(

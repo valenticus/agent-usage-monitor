@@ -2,7 +2,12 @@
 
 ## English
 
-### v0.6.0 — unreleased
+### v0.6.1 — unreleased
+
+- Fixed: the Claude reset countdown no longer disappears when the reset falls in another year (Claude Code then prints the year).
+- The first GitHub release that carries the v0.6.0 changes listed below.
+
+### v0.6.0 — Microsoft Store only, no GitHub release
 
 - Fixed: a subfolder in the program folder no longer breaks the in-app update of the Windows Installer edition.
 - Fixed: Windows Portable, folders marked read-only by OneDrive no longer block the next update.
@@ -19,7 +24,12 @@
 
 ## Українська
 
-### v0.6.0 — ще не випущено
+### v0.6.1 — ще не випущено
+
+- Виправлено: час до скидання ліміту Claude більше не зникає, коли скидання припадає на інший рік (тоді Claude Code пише рік).
+- Перший реліз на GitHub зі змінами v0.6.0, переліченими нижче.
+
+### v0.6.0 — лише Microsoft Store, без релізу на GitHub
 
 - Виправлено: підпапка в папці програми більше не ламає вбудоване оновлення Windows Installer.
 - Виправлено: Windows Portable, папки «лише читання» від OneDrive більше не блокують наступне оновлення.
@@ -36,7 +46,12 @@
 
 ## Polski
 
-### v0.6.0 — jeszcze niewydane
+### v0.6.1 — jeszcze niewydane
+
+- Naprawiono: czas do resetu limitu Claude nie znika już, gdy reset przypada w innym roku (Claude Code podaje wtedy rok).
+- Pierwsze wydanie na GitHubie ze zmianami v0.6.0 wymienionymi poniżej.
+
+### v0.6.0 — tylko Microsoft Store, bez wydania na GitHubie
 
 - Naprawiono: podfolder w folderze programu nie psuje już wbudowanej aktualizacji wersji Windows Installer.
 - Naprawiono: Windows Portable, foldery tylko do odczytu ustawione przez OneDrive nie blokują już kolejnej aktualizacji.
@@ -53,7 +68,12 @@
 
 ## Русский
 
-### v0.6.0 — ещё не выпущено
+### v0.6.1 — ещё не выпущено
+
+- Исправлено: время до сброса лимита Claude больше не пропадает, когда сброс приходится на другой год (тогда Claude Code пишет год).
+- Первый релиз на GitHub с изменениями v0.6.0, перечисленными ниже.
+
+### v0.6.0 — только Microsoft Store, без релиза на GitHub
 
 - Исправлено: вложенная папка в папке программы больше не ломает встроенное обновление Windows Installer.
 - Исправлено: Windows Portable, папки «только для чтения» от OneDrive больше не блокируют следующее обновление.
