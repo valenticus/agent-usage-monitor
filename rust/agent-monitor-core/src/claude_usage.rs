@@ -212,12 +212,24 @@ fn parse_reset(text: &str, observed_at: i64) -> Option<i64> {
         .single()?
         .with_timezone(&zone);
     let mut candidate = None;
-    // Older CLIs print `Jul 13, 3:29pm`; current ones print `Dec 15 at 1:30am`.
-    let (month_day, time_text) = date_and_time
-        .split_once(", ")
-        .or_else(|| date_and_time.split_once(" at "))?;
-    let (month_day, time_text) = (month_day.trim(), time_text.trim());
-    for year in [base.year(), base.year().saturating_add(1)] {
+    // Seen forms: `Jul 13, 3:29pm` and `Dec 15 at 1:30am`. Either may carry an
+    // explicit year after the day (`Jan 1, 2027, 8pm`), which Claude Code
+    // prints when the reset falls in another year.
+    let (date_text, time_text) = date_and_time
+        .split_once(" at ")
+        .or_else(|| date_and_time.rsplit_once(", "))?;
+    let time_text = time_text.trim();
+    let (month_day, years) = match date_text.split_once(", ") {
+        Some((month_day, year)) => {
+            let year = parse_cli_year(year.trim())?;
+            (month_day.trim(), [Some(year), None])
+        }
+        None => (
+            date_text.trim(),
+            [Some(base.year()), Some(base.year().saturating_add(1))],
+        ),
+    };
+    for year in years.into_iter().flatten() {
         let date_text = format!("{month_day} {year}");
         let date = NaiveDate::parse_from_str(&date_text, "%b %d %Y")
             .or_else(|_| NaiveDate::parse_from_str(&date_text, "%b %e %Y"))
@@ -235,6 +247,14 @@ fn parse_reset(text: &str, observed_at: i64) -> Option<i64> {
         }
     }
     candidate
+}
+
+/// Exactly four ASCII digits; anything else leaves the reset unavailable.
+fn parse_cli_year(input: &str) -> Option<i32> {
+    if input.len() != 4 || !input.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    input.parse().ok()
 }
 
 fn parse_cli_time(input: &str) -> Option<NaiveTime> {
@@ -536,5 +556,108 @@ mod tests {
             ),
             (Some(1_798_876_800), None)
         );
+    }
+
+    const OBSERVED_2026_12_25: i64 = 1_798_235_051; // 2026-12-25 21:44:11 UTC
+
+    #[test]
+    fn parses_claude_code_2_1_332_response_with_a_next_year_weekly_reset() {
+        // Header and quota lines exactly as printed by Claude Code 2.1.332; the
+        // statistics after them are shortened and use made-up numbers.
+        let input = concat!(
+            "You are currently using your subscription to power your Claude Code usage\n\n",
+            "Current session: 12% used · resets Dec 26, 2am (Europe/Warsaw)\n",
+            "Current week (all models): 3% used · resets Jan 1, 2027, 8pm (Europe/Warsaw)\n\n",
+            "What's contributing to your usage?\n",
+            "Approximate · sessions on this machine only · shares overlap\n\n",
+            "Last 24h · 10 requests · 1 session\n",
+            "  50%  Start fresh when you switch tasks · run /clear\n",
+        );
+        let parsed = parse_claude_cli_usage(input, OBSERVED_2026_12_25);
+        assert_eq!(parsed.five_hour.as_ref().unwrap().used_percent, Some(12.0));
+        assert_eq!(parsed.weekly.as_ref().unwrap().used_percent, Some(3.0));
+        // 2026-12-26 02:00 and 2027-01-01 20:00 in Europe/Warsaw (UTC+1).
+        assert_eq!(
+            resets(input, OBSERVED_2026_12_25),
+            (Some(1_798_246_800), Some(1_798_830_000))
+        );
+        assert!(claude_cli_usage_has_reset_text(
+            input,
+            "Current week (all models):"
+        ));
+    }
+
+    #[test]
+    fn explicit_year_is_accepted_with_both_separators() {
+        for separator in [", ", " at "] {
+            let input = format!(
+                "Current session: 12% used · 1h of 5h · resets Dec 26, 2026{separator}2:00am (Europe/Warsaw)\nCurrent week (all models): 3% used · day 1 of 7 · resets Jan 1, 2027{separator}8pm (Europe/Warsaw)"
+            );
+            assert_eq!(
+                resets(&input, OBSERVED_2026_12_25),
+                (Some(1_798_246_800), Some(1_798_830_000)),
+                "separator {separator:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_year_works_on_both_sides_of_new_year() {
+        // Observed 2026-12-31 22:00 UTC, reset after midnight.
+        assert_eq!(
+            resets(
+                "Current session: 5% used · resets Jan 1, 2027, 1am (Europe/Warsaw)",
+                1_798_754_400
+            )
+            .0,
+            Some(1_798_761_600)
+        );
+        // Observed 2027-01-01 00:00 UTC, reset shortly before it, in the old year.
+        assert_eq!(
+            resets(
+                "Current session: 5% used · resets Dec 31, 2026 at 11pm (Europe/Warsaw)",
+                1_798_761_600
+            )
+            .0,
+            Some(1_798_754_400)
+        );
+    }
+
+    #[test]
+    fn explicit_year_keeps_zone_range_dst_and_value_checks() {
+        for reset in [
+            // The stated year is never replaced by a nearby one.
+            "Jan 1, 2026, 8pm (Europe/Warsaw)",
+            "Jan 1, 2028, 8pm (Europe/Warsaw)",
+            // Outside the accepted range (more than 8 days ahead).
+            "Jan 5, 2027, 8pm (Europe/Warsaw)",
+            // Malformed year, date or time.
+            "Jan 1, 27, 8pm (Europe/Warsaw)",
+            "Jan 1, 02027, 8pm (Europe/Warsaw)",
+            "Jan 1, +027, 8pm (Europe/Warsaw)",
+            "Jan 1, 20x7, 8pm (Europe/Warsaw)",
+            "Jan 1, 2027, 2027, 8pm (Europe/Warsaw)",
+            "Jan 1, 2027 (Europe/Warsaw)",
+            "Jan 1, 2027, 25pm (Europe/Warsaw)",
+            "Dec 32, 2026, 8pm (Europe/Warsaw)",
+            // Zone problems.
+            "Jan 1, 2027, 8pm (Unknown/Zone)",
+            "Jan 1, 2027, 8pm",
+        ] {
+            let input = format!("Current week (all models): 3% used · resets {reset}");
+            let weekly = parse_claude_cli_usage(&input, OBSERVED_2026_12_25)
+                .weekly
+                .unwrap();
+            assert_eq!(weekly.used_percent, Some(3.0), "{reset}");
+            assert_eq!(weekly.resets_at, None, "{reset}");
+        }
+        // 02:30 is skipped on 2026-03-29 and repeated on 2026-10-25 in Warsaw.
+        for (reset, observed) in [
+            ("Mar 29, 2026, 2:30am", 1_774_699_200),
+            ("Oct 25, 2026 at 2:30am", 1_792_836_000),
+        ] {
+            let input = format!("Current session: 5% used · resets {reset} (Europe/Warsaw)");
+            assert_eq!(resets(&input, observed), (None, None), "{reset}");
+        }
     }
 }
