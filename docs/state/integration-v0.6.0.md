@@ -195,6 +195,39 @@ it byte for byte.
   signed commit and a push, with no merge and no release. CI for this commit is not recorded here: see
   the run of the commit on GitHub.
 
+## Release risk: updating from macOS v0.5.x (S1, open)
+During an upgrade the helper of the **installed old version** runs, and the parent waits 15 s for it
+to report ready (`HELPER_READY_WAIT`, the same in v0.5.0 and v0.5.2). Released builds cannot be fixed.
+
+R2 physical session, 2026-12-19, Intel MacBookPro12,1, QA-0.5.0 (tag plus test trust root) to QA-0.6.0
+built from 5c1e389:
+- Run 1: **FAIL**, readiness timed out at 15020 ms (steps not timed).
+- Run 2 (QA-0.5.0 with diagnostic logging): **FAIL**, timed out at 15003 ms.
+  `MacChannelOps::for_forward_handoff` alone took 11574 ms; which inner call dominates is unknown.
+  It re-verifies the staged bundle and DMG, so the cost depends on the 0.6.0 package and the machine.
+- Both failed safely: journal `failed`/`prepare`, the old version unchanged, the UI said the previous
+  version was restored.
+- Between the two, one targeted retry was BLOCKED before S1 (`hdiutil create` waiting on DiskImages).
+
+2026-12-25, same model, QA-0.5.2 to the unfixed 0.6.0: passed, helper ready in 3164 and 3703 ms. Why
+the timings differ is not established, so the risk stays open. Mitigation: the v0.6.0 release notes
+tell macOS users to install the official DMG by hand if the in-app update fails.
+
+Scenarios of the R2 protocol and what covers them:
+- **Not run:** S1a (install under an administrator-owned folder), S3 (0.5.x helper dies before the
+  swap), S5 (orphaned `ditto`), S6 (renamed transaction folder), S7 (published binary).
+- **Partly, on 2026-12-25 with QA-0.5.2:** S4, health-timeout rollback to 0.5.2 restored the files,
+  but the restored app was not relaunched (seen once, not repeated). S2 was run with the 0.6.0 helper
+  only, after the swap fix.
+- A real update from the published 0.5.x binaries can only be seen after the release: they do not
+  accept a test feed.
+- The protocol (`docs/qa/r2-intel-physical-qa-protocol.md`) predates the merged updater: its QA hooks
+  `aum-qa-suppress-health` and `aum-qa-crash-helper-before-install` exist in v0.5.x only.
+- Evidence (outside the repository): `~/Documents/AUM-QA/v0.6.0/r2-physical-qa-report.md`,
+  `r2-qa-evidence/`, `r2-readiness-20261219/`. The uncommitted 2026-12-19/23 edits of the two
+  `feat/v0.6.0-optimization` documents are archived in
+  `uncommitted-docs-feat-v0.6.0-optimization-2026-12-25/` (patches, copies, `SHA256SUMS`).
+
 ## Open checklist
 Items not ticked were not verified physically on the merged tree; PASS results from the experiment
 branches are for earlier builds and do not close them.
@@ -335,8 +368,9 @@ before this entry. The owner approved a signed commit, a push and the automatic 
 no release. CI for this commit is not recorded here: see the run of the commit on GitHub.
 
 ## Next actions
-- Check the CI run of the swap fix commit (both macOS jobs; the first aarch64 build of the fix).
+- CI run 51818211095 of the swap fix (8e064c0), when last read on 2026-12-25: `windows-x64`,
+  `windows-packaging` and `macos-arm64` passed, `macos-intel` had not finished. Check its result.
   Then waiting for the owner. No merge, release or tags.
-- Open before release: the two macOS UI defects above; the two observations from the Windows GUI check;
+- Open before release: the macOS v0.5.x update risk (S1); the two macOS UI defects above; the two observations from the Windows GUI check;
   the `UnfinishedTransaction` message (0.5.2 said "busy", 0.6.0 says the folder cannot be used); the F2
   note could also quote the 0.5.2 text shown on a repeated attempt.
