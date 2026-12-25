@@ -4602,12 +4602,19 @@ mod tests {
             Channel::Homebrew,
             Channel::Unmanaged,
         ] {
-            // Never in QA isolation (without the feature) or demo mode.
             assert!(update_service_enabled(false, false, channel), "{channel:?}");
-            for (qa_isolated, demo_mode) in [(true, false), (false, true), (true, true)] {
+            // QA isolation runs it only with the `macos-qa` feature, which
+            // exists to update an isolated profile.
+            assert_eq!(
+                update_service_enabled(true, false, channel),
+                cfg!(feature = "macos-qa"),
+                "{channel:?}"
+            );
+            // Demo mode never does.
+            for qa_isolated in [false, true] {
                 assert!(
-                    !update_service_enabled(qa_isolated, demo_mode, channel),
-                    "{channel:?} qa={qa_isolated} demo={demo_mode}"
+                    !update_service_enabled(qa_isolated, true, channel),
+                    "{channel:?} qa={qa_isolated}"
                 );
             }
         }

@@ -151,6 +151,50 @@ Recorded on 2026-12-24 from the owner's message. Audited patch:
 byte for byte before this entry was added. The owner approved a signed commit, a push and the
 automatic CI. CI for this commit is not recorded here: see the run of the commit on GitHub.
 
+## macOS QA of 0e2310e and the swap fix (2026-12-25, Intel, macOS 15.8.1)
+Full report (outside the repository): `~/Documents/AUM-QA/v0.6.0/final-0e2310e/REPORT.md`.
+- Blocker found on 0e2310e: every in-app update from 0.6.0 ended `rolled_back install` (3/3).
+  `volume_supports_swap` read the `fgetattrlist` reply into 32 bytes and took the reply length for a
+  capability word, so it refused every volume. CI did not exercise a real swap. ARM64 runs the same code.
+- Fix: the v0.5.2 reading again (length
+  check, words 2 and 6, a read error is reported as such), parser split into `swap_supported`. The
+  swap call, the same-volume check and the refusal of an unsupported volume are unchanged.
+- Tests: `swap_capability_is_read_from_the_interfaces_words`, `atomic_swap_exchanges_bundles_on_apfs`
+  (real exchange and exchange back; it failed before the fix).
+- Checks on the Mac: fmt, `clippy -D warnings` (also `macos-qa`), `cargo test --workspace --locked`
+  (core 329, UI 401 + 2 ignored, bridge 15, others 6 + 1 ignored), F9.6 harness, packaging tests: pass. `macos-qa`
+  UI tests: 400 pass, 1 fails: `app_updates_run_only_for_channels_that_may_contact_the_release_server`
+  expects QA isolation to disable updates, which the feature deliberately enables (`main.rs` untouched;
+  CI does not test with this feature). aarch64 was not compiled (no target installed).
+- Physical, QA builds 0.6.0/0.6.1/0.6.2 with the fix, throw-away keys, local feed: 0.6.0 -> 0.6.1 ->
+  0.6.2; health timeout rollback; helper killed before the swap (the next start resumes the install),
+  after the swap (new app finalizes) and during rollback (next start finishes it). A later update
+  succeeded after the rollback and after the interruptions before the swap and during rollback. All PASS.
+- Correction: the first QA pass reported "rolled back" for a helper killed before the swap; that was the
+  resumed install failing on the blocker.
+- LOC (non-blank): +18 production, +77 tests, all updater. Updater 14381 production and 12821 tests;
+  total Rust 35319 production (app 20938) and 27386 tests (app 14565).
+- Audit patch: `aum-v0.6.0-macos-swap-fix-on-0e2310e.patch` next to the report (code and tests only),
+  SHA-256 `5121dfc3f0251edc81db00f82ae31bd82d1442993d9975f53c11f59684dc812c`.
+- Not fixed by the owner's decision: Settings has no minimum height on macOS; High Contrast Dark
+  contrast 2.28:1 (both also in 0.5.2).
+- Not verified: physical ARM64, Developer ID/notarization, browser-download Gatekeeper, autostart
+  (needs the production bundle ID), logout/login, several displays, admin-owned install, Homebrew.
+
+## Independent audit of the macOS swap fix: PASS (2026-12-25)
+Recorded from the owner's message. Audited patch: SHA-256
+`5121dfc3f0251edc81db00f82ae31bd82d1442993d9975f53c11f59684dc812c`; `macos_runtime.rs` still matches
+it byte for byte.
+- After the audit, approved by the owner, tests only: the `macos-qa` failure above is fixed by making
+  `app_updates_run_only_for_channels_that_may_contact_the_release_server` expect the service in QA
+  isolation when the feature is on. Production logic unchanged. The test passes with and without the
+  feature; fmt, `git diff --check`, `clippy -D warnings` (both ways) pass. No physical QA rerun.
+- LOC (non-blank): this test change +7 app tests. Updater 14381 production and 12821 tests; total
+  Rust 35319 production (app 20938) and 27393 tests (app 14572).
+- HEAD before the swap fix commit: 0e2310e1c2643ff6d827d09d21d90177d96b9b93. The owner approved a
+  signed commit and a push, with no merge and no release. CI for this commit is not recorded here: see
+  the run of the commit on GitHub.
+
 ## Open checklist
 Items not ticked were not verified physically on the merged tree; PASS results from the experiment
 branches are for earlier builds and do not close them.
@@ -291,7 +335,8 @@ before this entry. The owner approved a signed commit, a push and the automatic 
 no release. CI for this commit is not recorded here: see the run of the commit on GitHub.
 
 ## Next actions
-- Waiting for the owner. No merge, release or tags.
-- Open before release, none blocks this commit: the two observations from the GUI check; the
-  `UnfinishedTransaction` message (0.5.2 said "busy", 0.6.0 says the folder cannot be used); the F2
+- Check the CI run of the swap fix commit (both macOS jobs; the first aarch64 build of the fix).
+  Then waiting for the owner. No merge, release or tags.
+- Open before release: the two macOS UI defects above; the two observations from the Windows GUI check;
+  the `UnfinishedTransaction` message (0.5.2 said "busy", 0.6.0 says the folder cannot be used); the F2
   note could also quote the 0.5.2 text shown on a repeated attempt.

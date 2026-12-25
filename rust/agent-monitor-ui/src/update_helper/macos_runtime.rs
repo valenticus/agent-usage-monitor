@@ -416,10 +416,25 @@ fn verify_bundle_contents(
     Ok(())
 }
 
-fn volume_supports_swap(dir: &Path) -> bool {
-    let Ok(f) = File::open(dir) else {
-        return false;
-    };
+/// Reply of the volume capabilities query: a `u32` total length (itself
+/// included), then `vol_capabilities_attr_t`, with room to spare.
+type VolumeReply = [u32; 16];
+
+/// `RENAME_SWAP` is supported only if the volume both reports the capability and
+/// marks that bit as valid. A reply too short to hold both is an error.
+fn swap_supported(reply: &VolumeReply) -> io::Result<bool> {
+    let length = reply[0] as usize;
+    if length < 4 + VOL_CAPABILITIES_ATTR_SIZE || length > std::mem::size_of::<VolumeReply>() {
+        return Err(io::Error::from(io::ErrorKind::InvalidData));
+    }
+    // Four capability words follow the length, then four validity words; the
+    // interfaces word is the second of each.
+    let (interfaces, valid_interfaces) = (reply[2], reply[6]);
+    Ok(valid_interfaces & interfaces & VOL_CAP_INT_RENAME_SWAP != 0)
+}
+
+fn volume_supports_swap(dir: &Path) -> io::Result<bool> {
+    let f = File::open(dir)?;
     let mut attrs = AttrList {
         bitmapcount: 5,
         reserved: 0,
@@ -429,17 +444,20 @@ fn volume_supports_swap(dir: &Path) -> bool {
         fileattr: 0,
         forkattr: 0,
     };
-    let mut buf = [0u32; VOL_CAPABILITIES_ATTR_SIZE / 4];
+    let mut reply: VolumeReply = [0; 16];
     let rc = unsafe {
         fgetattrlist(
             f.as_raw_fd(),
             &mut attrs,
-            buf.as_mut_ptr().cast(),
-            VOL_CAPABILITIES_ATTR_SIZE,
+            reply.as_mut_ptr().cast(),
+            std::mem::size_of_val(&reply),
             0,
         )
     };
-    rc == 0 && (buf[4] & VOL_CAP_INT_RENAME_SWAP != 0) && (buf[0] & VOL_CAP_INT_RENAME_SWAP != 0)
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    swap_supported(&reply)
 }
 
 fn atomic_swap_bundles(target: &Path, staged: &Path) -> Result<(), String> {
@@ -450,7 +468,9 @@ fn atomic_swap_bundles(target: &Path, staged: &Path) -> Result<(), String> {
     if t_meta.dev() != s_meta.dev() {
         return Err("target and staging are on different volumes".into());
     }
-    if !volume_supports_swap(t_parent) {
+    if !volume_supports_swap(t_parent)
+        .map_err(|e| format!("cannot read volume capabilities: {e}"))?
+    {
         return Err("volume does not support atomic RENAME_SWAP".into());
     }
     let tp = File::open(t_parent).map_err(|e| e.to_string())?;
@@ -1339,6 +1359,89 @@ mod integration_tests {
         // start and report health instead of deadlocking on Busy!
         assert!(macos_startup_recovery_gate(&update_dir, "0.6.0"));
         assert!(!macos_startup_recovery_gate(&update_dir, "0.5.0"));
+    }
+
+    /// Guards the word positions read from the reply: 0.6.0 took the reply
+    /// length for a capability word and refused every volume.
+    #[test]
+    fn swap_capability_is_read_from_the_interfaces_words() {
+        const BIT: u32 = VOL_CAP_INT_RENAME_SWAP;
+        let reply = |length: u32, words: &[(usize, u32)]| {
+            let mut reply: VolumeReply = [0; 16];
+            reply[0] = length;
+            for &(index, value) in words {
+                reply[index] = value;
+            }
+            swap_supported(&reply).map_err(|e| e.kind())
+        };
+        // As returned by an APFS volume on macOS 15.
+        let apfs = [(1, 0x019b_6edf), (2, 0x00af_6fc7), (6, 0x00ff_ffff)];
+        assert_eq!(reply(36, &apfs), Ok(true));
+        assert_eq!(reply(36, &[(2, BIT), (6, BIT)]), Ok(true));
+        // Reported but not valid, valid but not reported.
+        assert_eq!(reply(36, &[(2, BIT)]), Ok(false));
+        assert_eq!(reply(36, &[(6, BIT)]), Ok(false));
+        // The same bit in any other word means something else.
+        for other in [1, 3, 4, 5, 7, 8] {
+            assert_eq!(reply(36, &[(other, BIT), (6, BIT)]), Ok(false), "{other}");
+            assert_eq!(
+                reply(36, &[(2, BIT), (other, BIT)]),
+                Ok(other == 6),
+                "{other}"
+            );
+        }
+        // A truncated or oversized reply is not evidence of anything.
+        for length in [0, 32, 35, 65] {
+            assert_eq!(
+                reply(length, &[(2, BIT), (6, BIT)]),
+                Err(io::ErrorKind::InvalidData),
+                "{length}"
+            );
+        }
+    }
+
+    fn filesystem_name(dir: &Path) -> String {
+        let path = CString::new(dir.as_os_str().as_bytes()).unwrap();
+        let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::statfs(path.as_ptr(), &mut stat) }, 0);
+        unsafe { CStr::from_ptr(stat.f_fstypename.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// The exchange the updater and its rollback perform, on a real volume.
+    #[test]
+    fn atomic_swap_exchanges_bundles_on_apfs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        assert_eq!(filesystem_name(&root), "apfs", "this test needs APFS");
+        let slot = root.join(".aum-tx");
+        let target = root.join(APP_BUNDLE_NAME);
+        let staged = slot.join(APP_BUNDLE_NAME);
+        for (bundle, content) in [(&target, "old"), (&staged, "new")] {
+            std::fs::create_dir_all(bundle.join("Contents")).unwrap();
+            std::fs::write(bundle.join("Contents/marker"), content).unwrap();
+        }
+        let marker = |bundle: &Path| std::fs::read_to_string(bundle.join("Contents/marker"));
+        let inode = |path: &Path| std::fs::symlink_metadata(path).unwrap().ino();
+        let (old, new) = (inode(&target), inode(&staged));
+        assert!(volume_supports_swap(&root).unwrap());
+
+        atomic_swap_bundles(&target, &staged).unwrap();
+        assert_eq!((inode(&target), inode(&staged)), (new, old));
+        assert_eq!(marker(&target).unwrap(), "new");
+        assert_eq!(marker(&staged).unwrap(), "old");
+
+        // Rollback is the same exchange again.
+        atomic_swap_bundles(&target, &staged).unwrap();
+        assert_eq!((inode(&target), inode(&staged)), (old, new));
+        assert_eq!(marker(&target).unwrap(), "old");
+
+        // A missing side fails without touching the other one.
+        std::fs::remove_dir_all(&staged).unwrap();
+        assert!(atomic_swap_bundles(&target, &staged).is_err());
+        assert_eq!(inode(&target), old);
+        assert_eq!(marker(&target).unwrap(), "old");
     }
 
     fn test_dmg(root: &Path, content: &str) -> PathBuf {
