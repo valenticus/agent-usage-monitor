@@ -5,11 +5,11 @@ function Scenario-n1 {
     $o.Timeline | ForEach-Object { Write-Host "   $_" }
     $f = New-Object System.Collections.Generic.List[string]
     Write-Host "   available: $($o.AvailableText)"; $o.States | ForEach-Object { Write-Host "   state: $_" }
-    Check ($o.AvailableText -match '0\.5\.1') 'the new version is detected from the signed documents' $f
+    Check ($o.AvailableText -match '0\.6\.1') 'the new version is detected from the signed documents' $f
     Check ($o.Wizards -gt 0) 'the Inno Setup progress window was visible' $f
     Check ($o.Uac -eq 0) 'no UAC/consent prompt appeared' $f
-    Check ($o.Final.Version -eq '0.5.1') "DisplayVersion is 0.5.1 (got $($o.Final.Version))" $f
-    Check ($o.Final.Hash -eq $o.NewHash) 'the installed executable is the 0.5.1 one' $f
+    Check ($o.Final.Version -eq '0.6.1') "DisplayVersion is 0.6.1 (got $($o.Final.Version))" $f
+    Check ($o.Final.Hash -eq $o.NewHash) 'the installed executable is the 0.6.1 one' $f
     Check ($o.Final.Phase -eq 'healthy') "the journal is terminal Healthy ($($o.Final.Phase))" $f
     Check ($o.Final.Helpers.Count -eq 0) 'no update helper remains after success' $f
     $staging = Join-Path $Lab.Data 'update\staging'
@@ -26,7 +26,7 @@ function Scenario-n1 {
         $checkClick = Ui-Child 'click' $updatedPid 'Check for updates'
         Check ($checkClick -in @('invoke', 'mouse')) "the subsequent check was activated ($checkClick)" $f
         $latestText = Wait-Until { $t = Updates-Text $updatedPid; if ($t -match 'up to date') { $t } } 25 100
-        Check ([bool]$latestText) "the updated 0.5.1 application reports up to date from the same signed feed ($latestText)" $f
+        Check ([bool]$latestText) "the updated 0.6.1 application reports up to date from the same signed feed ($latestText)" $f
         Check ((Ui-Child 'button' $updatedPid 'Update') -ne 'YES') 'no Update action is offered at the current signed version' $f
         [void](Shot 'n1-up-to-date' $updatesPage.Handle)
     }
@@ -44,7 +44,7 @@ function Scenario-n1 {
 function Show-Timeline($o) { $o.Timeline | ForEach-Object { Write-Host "   $_" }; $o.States | ForEach-Object { Write-Host "   state: $_" } }
 function Verdict($id, $title, $f, $o) { Record $id $title $(if ($f.Count) { 'FAIL' } else { 'PASS' }) (($f -join '; ') + " | phases: $($o.Phases -join '>') | $($o.Elapsed)s") }
 function Old-Restored($o, $f) {
-    Check ($o.Final.Version -eq '0.5.0') "DisplayVersion is back at 0.5.0 (got $($o.Final.Version))" $f
+    Check ($o.Final.Version -eq '0.6.0') "DisplayVersion is back at 0.6.0 (got $($o.Final.Version))" $f
     Check ($o.Final.Hash -eq $o.OldHash) 'the executable is byte-identical to the old one' $f
     Check ((Tree-Hash $Lab.Programs) -eq $o.OldTree) 'the whole install folder is byte-identical to before' $f
 }
@@ -70,13 +70,16 @@ function Scenario-k2 {   # helper killed while Setup runs, then the application 
     $o = Invoke-Cycle 'k2' 'kill-helper' 60; Show-Timeline $o
     $f = New-Object System.Collections.Generic.List[string]
     Start-Sleep 3
+    Check ($o.SetupUnderHelper -eq $true) 'the Setup tree hung under the helper that was killed' $f
+    Check ($o.SetupInner -ge 1) "the Setup working copy in %TEMP% was a member of the tree ($($o.SetupInner))" $f
+    Check ($o.SetupTree -and @(Get-TreePids $o.SetupTree).Count -eq 0) 'no member of the Setup tree outlived the killed helper' $f
     $before = "version=$(Installed-Version) phase=$(Phase-Now) apps=$(@(Lab-App).Count)"; Write-Host "   after the crash: $before"
     $env:AUM_LAB_DIR = $Lab.Feed
     $second = Start-Lab; Write-Host '   application started again (restart after the interruption)'
     $done = Wait-Until { $p = Phase-Now; (-not $p) -or $p -in @('healthy','rolledback','failed') } 120 500
     Start-Sleep 5
     $after = "version=$(Installed-Version) phase=$(Phase-Now) apps=$(@(Lab-App).Count) helpers=$(@(Lab-Helper).Count)"; Write-Host "   after the restart: $after"
-    $good = ((Installed-Version) -eq '0.5.1' -and (Exe-Hash) -eq $o.NewHash) -or ((Installed-Version) -eq '0.5.0' -and (Exe-Hash) -eq $o.OldHash -and (Tree-Hash $Lab.Programs) -eq $o.OldTree)
+    $good = ((Installed-Version) -eq '0.6.1' -and (Exe-Hash) -eq $o.NewHash) -or ((Installed-Version) -eq '0.6.0' -and (Exe-Hash) -eq $o.OldHash -and (Tree-Hash $Lab.Programs) -eq $o.OldTree)
     Check $good 'after the restart the installation is consistent: fully new or byte-identical old' $f
     Check ([bool](Wait-Until { Lab-App } 40)) 'an application is running at the end' $f
     Check (@(Lab-Helper).Count -eq 0) 'no helper is left running' $f
@@ -93,7 +96,7 @@ function Scenario-h1 {   # helper hangs
     Check ($apps -eq 0) 'the application refuses to start while an update transaction is active (no second instance, no second update)' $f
     if ($helper) { Resume-Pid $helper.ProcessId }
     $done = Wait-Until { (Phase-Now) -in @('healthy', 'rolledback', 'failed') -or -not (Phase-Now) } 120 500; Start-Sleep 5
-    Check ((Installed-Version) -in @('0.5.1', '0.5.0')) 'the transaction ends in a definite version after the helper resumes' $f
+    Check ((Installed-Version) -in @('0.6.1', '0.6.0')) 'the transaction ends in a definite version after the helper resumes' $f
     Check ([bool](Wait-Until { Lab-App } 40)) 'an application is running afterwards' $f
     Record 'H1' 'helper hangs: transaction stays active, no second instance, completes when the helper resumes' $(if ($f.Count) { 'FAIL' } else { 'PASS' }) (($f -join '; ') + " | final version $(Installed-Version) phase $(Phase-Now)")
 }
@@ -114,7 +117,7 @@ function Scenario-x1 {   # the application cannot exit (its UI thread is frozen:
     $alive = Get-Process -Id $o.OldPid -ErrorAction SilentlyContinue
     Check ([bool]$alive) "after the UI thread was released the original process $($o.OldPid) is still alive (the late quit was void)" $f
     Check (@(Lab-App).Count -eq 1) 'exactly one application process runs' $f
-    Check ((Installed-Version) -eq '0.5.0') 'the installed version is still 0.5.0' $f
+    Check ((Installed-Version) -eq '0.6.0') 'the installed version is still 0.6.0' $f
     $text = Ui-Child 'text' $o.OldPid
     Write-Host "   UI after release: $text"
     Check ([bool]$text -and $text -ne 'NOWINDOW' -or [bool]$alive) 'the application still answers (UI reachable)' $f
@@ -140,22 +143,22 @@ function Scenario-i1 {   # interactive install, interactive update, interactive 
     Reset-Lab; Plant-Settings
     $f = New-Object System.Collections.Generic.List[string]
     $un = 0
-    $p = Start-Process (Join-Path $Lab.Root 'out\AUMLab-0.5.0-setup.exe') -PassThru
-    $pages = Drive-Wizard 'i1-install' 150
+    $p = Start-Process (Join-Path $Lab.Root 'out\AUMLab-0.6.0-setup.exe') -PassThru
+    $pages = Drive-Wizard $p 'i1-install' 150
     Write-Host "   install pages: $($pages.Count)"; $pages | ForEach-Object { Write-Host "     $_" }
-    Check ((Installed-Version) -eq '0.5.0') "interactive install produced 0.5.0 (got $(Installed-Version))" $f
+    Check ((Installed-Version) -eq '0.6.0') "interactive install produced 0.6.0 (got $(Installed-Version))" $f
     Check (@(Get-Process consent -ErrorAction SilentlyContinue).Count -eq 0) 'no UAC prompt' $f
     $settings = Get-Content (Join-Path $Lab.Data 'settings.json') -Raw -ErrorAction SilentlyContinue
     Check ($settings -match '"warning_threshold":\s*37') 'settings kept by the interactive install' $f
     Stop-Lab
-    $p = Start-Process (Join-Path $Lab.Root 'out\AUMLab-0.5.1-setup.exe') -PassThru
-    $pages = Drive-Wizard 'i1-update' 150
+    $p = Start-Process (Join-Path $Lab.Root 'out\AUMLab-0.6.1-setup.exe') -PassThru
+    $pages = Drive-Wizard $p 'i1-update' 150
     Write-Host "   update pages: $($pages.Count)"; $pages | ForEach-Object { Write-Host "     $_" }
-    Check ((Installed-Version) -eq '0.5.1') "interactive update produced 0.5.1 (got $(Installed-Version))" $f
+    Check ((Installed-Version) -eq '0.6.1') "interactive update produced 0.6.1 (got $(Installed-Version))" $f
     Stop-Lab
     $unins = Get-ChildItem $Lab.Programs -Filter 'unins*.exe' | Select-Object -First 1
     $p = Start-Process $unins.FullName -PassThru
-    $pages = Drive-Wizard 'i1-uninstall' 90
+    $pages = Drive-Wizard $p 'i1-uninstall' 90
     Write-Host "   uninstall pages: $($pages.Count)"; $pages | ForEach-Object { Write-Host "     $_" }
     Start-Sleep 3
     Check ($null -eq (Installed-Version)) 'interactive uninstall removed the uninstall key' $f
@@ -166,10 +169,10 @@ function Scenario-i1 {   # interactive install, interactive update, interactive 
 function Scenario-u1 {   # interactive uninstall through the real uninstaller; user data stays
     Reset-Lab; Plant-Settings
     $f = New-Object System.Collections.Generic.List[string]
-    if ((Run-Setup '0.5.1') -ne 0) { throw 'baseline install failed' }
+    if ((Run-Setup '0.6.1') -ne 0) { throw 'baseline install failed' }
     $unins = Get-ChildItem $Lab.Programs -Filter 'unins*.exe' | Select-Object -First 1
-    [void](Start-Process $unins.FullName -PassThru)
-    $pages = Drive-Wizard 'u1-uninstall' 90
+    $p = Start-Process $unins.FullName -PassThru
+    $pages = Drive-Wizard $p 'u1-uninstall' 90
     Write-Host "   uninstall pages: $($pages.Count)"; $pages | ForEach-Object { Write-Host "     $_" }
     Start-Sleep 3
     Check ($pages.Count -gt 0) 'the uninstaller showed its own window(s) that were driven by real clicks' $f

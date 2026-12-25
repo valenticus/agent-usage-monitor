@@ -160,7 +160,7 @@ fn read_marker() -> Result<Option<Marker>, String> {
     let result = unsafe {
         RegOpenKeyExW(
             HKEY_CURRENT_USER,
-            wide(KEY).as_ptr(),
+            crate::notifications::wide(KEY).as_ptr(),
             0,
             KEY_QUERY_VALUE,
             &mut key,
@@ -172,9 +172,9 @@ fn read_marker() -> Result<Option<Marker>, String> {
     if result != 0 {
         return Err(format!("could not open migration marker ({result})"));
     }
-    let state = query_string(key, "State");
-    let executable = query_string(key, "InstallExe");
-    let bridge = query_string(key, "BridgeOptIn");
+    let state = crate::notifications::query_registry_string(key, "State", false);
+    let executable = crate::notifications::query_registry_string(key, "InstallExe", false);
+    let bridge = crate::notifications::query_registry_string(key, "BridgeOptIn", false);
     unsafe { RegCloseKey(key) };
     let state_value = state?;
     let executable_value = executable?;
@@ -199,98 +199,7 @@ fn read_marker() -> Result<Option<Marker>, String> {
 
 #[cfg(windows)]
 fn mark_done() -> Result<(), String> {
-    use windows_sys::Win32::System::Registry::{
-        HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegSetValueExW,
-    };
-    let mut key = std::ptr::null_mut();
-    let result = unsafe {
-        RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            wide(KEY).as_ptr(),
-            0,
-            std::ptr::null(),
-            0,
-            KEY_SET_VALUE,
-            std::ptr::null(),
-            &mut key,
-            std::ptr::null_mut(),
-        )
-    };
-    if result != 0 {
-        return Err(format!(
-            "could not open migration marker for update ({result})"
-        ));
-    }
-    let mut state: Vec<u16> = "Done".encode_utf16().chain(Some(0)).collect();
-    let result = unsafe {
-        RegSetValueExW(
-            key,
-            wide("State").as_ptr(),
-            0,
-            REG_SZ,
-            state.as_mut_ptr().cast(),
-            (state.len() * 2) as u32,
-        )
-    };
-    unsafe { RegCloseKey(key) };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(format!("could not mark migration complete ({result})"))
-    }
-}
-
-#[cfg(windows)]
-fn query_string(
-    key: windows_sys::Win32::System::Registry::HKEY,
-    name: &str,
-) -> Result<Option<String>, String> {
-    use windows_sys::Win32::System::Registry::{REG_SZ, RegQueryValueExW};
-    let mut kind = 0;
-    let mut bytes = 0u32;
-    let value_name = wide(name);
-    let mut result = unsafe {
-        RegQueryValueExW(
-            key,
-            value_name.as_ptr(),
-            std::ptr::null(),
-            &mut kind,
-            std::ptr::null_mut(),
-            &mut bytes,
-        )
-    };
-    if result == 2 {
-        return Ok(None);
-    }
-    if result != 0 || kind != REG_SZ || bytes < 2 || bytes % 2 != 0 {
-        return Err(format!("invalid migration marker value {name} ({result})"));
-    }
-    let mut value = vec![0u16; (bytes / 2) as usize];
-    result = unsafe {
-        RegQueryValueExW(
-            key,
-            value_name.as_ptr(),
-            std::ptr::null(),
-            &mut kind,
-            value.as_mut_ptr().cast(),
-            &mut bytes,
-        )
-    };
-    if result != 0 || kind != REG_SZ {
-        return Err(format!(
-            "could not read migration marker value {name} ({result})"
-        ));
-    }
-    let len = value
-        .iter()
-        .position(|unit| *unit == 0)
-        .unwrap_or(value.len());
-    Ok(Some(String::from_utf16_lossy(&value[..len])))
-}
-
-#[cfg(windows)]
-fn wide(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain(Some(0)).collect()
+    crate::notifications::set_registry_string(KEY, "State", "Done")
 }
 
 #[cfg(test)]

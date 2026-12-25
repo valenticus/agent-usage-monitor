@@ -95,9 +95,28 @@ try {
     $issPath = Join-Path $work 'isolated.iss'
     [IO.File]::WriteAllText($issPath, $iss, (New-Object Text.UTF8Encoding($true)))
 
-    # The patch itself must be present, in both places.
-    $patchLines = ([regex]::Matches($iss, 'NextButton\.Visible := WizardSilent;')).Count
-    Check ($patchLines -eq 2) 'the silent-mode patch is present at both places of the real script'
+    # The silent-mode patch and the no-flash rule, checked in the real script. A silent run needs a
+    # visible (but zero-size) Next on every page so that Inno can click it. An interactive run keeps
+    # Next visible until Inno has skipped the disabled Welcome page (hiding it earlier flashes that
+    # page) and hides it afterwards.
+    function Count-Of([string]$text, [string]$pattern) { ([regex]::Matches($text, $pattern)).Count }
+    function Body([string]$name) {
+        [regex]::Match($script:iss, "(?ms)^procedure $name\b.*?^end;").Value
+    }
+    $init = Body 'InitializeWizard'
+    $changed = Body 'CurPageChanged'
+    $zeroSize = 'if WizardSilent then WizardForm\.NextButton\.SetBounds\(0, 0, 0, 0\);'
+    $pageRule = 'WizardForm\.NextButton\.Visible := WizardSilent or \(CurPageID = wpWelcome\);'
+    Check ((Count-Of $iss '(?m)^DisableWelcomePage=yes\r?$') -eq 1) 'the Welcome page is disabled'
+    Check ($init -and (Count-Of $init 'NextButton\.Visible\s*:=') -eq 0) 'InitializeWizard never hides Next (no Welcome flash)'
+    Check ((Count-Of $init $zeroSize) -eq 1) 'InitializeWizard gives Next no size in silent runs'
+    Check ((Count-Of $changed $pageRule) -eq 1) 'CurPageChanged keeps Next for silent runs and the Welcome page only'
+    Check ((Count-Of $changed $zeroSize) -eq 1) 'CurPageChanged gives Next no size in silent runs'
+    # No other assignment may hide Next from a silent run: the whole script has two that show it, the
+    # page rule, and one that hides it in the interactive retry state only.
+    Check ((Count-Of $iss 'NextButton\.Visible\s*:=') -eq 4) 'no further assignment of Next visibility'
+    Check ((Count-Of $iss 'NextButton\.Visible := True;') -eq 2) 'two assignments show Next'
+    Check ((Count-Of $iss 'if PrepareFailurePending and not WizardSilent then begin\s+WizardForm\.NextButton\.Visible := False;') -eq 1) 'the only hiding assignment excludes silent runs'
 
     # One installer per version; the version tag changes the executables.
     foreach ($version in '9.0.1', '9.0.2', '9.0.3') {

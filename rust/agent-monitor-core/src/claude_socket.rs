@@ -7,20 +7,18 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
-
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use crate::ClaudeStatusLineSnapshot;
-use crate::claude_pipe::{MAX_PIPE_MESSAGE_BYTES, now_unix_seconds, parse_pipe_message};
+use crate::claude_ipc::{
+    CONNECT_TIME, Refusal, encode_snapshot, exchange_framed_snapshot, now_unix_seconds,
+    serve_framed_snapshot,
+};
 
 const TEMP_ROOT: &str = "/private/tmp";
-const CONNECT_TIME: Duration = Duration::from_millis(750);
-const IO_TIME: Duration = Duration::from_secs(2);
 const SOCKET_NAME: &std::ffi::CStr = c"claude.sock";
 
 unsafe extern "C" {
@@ -275,38 +273,12 @@ async fn run(
             result = async {
                 let (mut stream, _) = listener.accept().await?;
                 if verify_peer(&stream, owner).is_ok() {
-                    let _ = timeout(IO_TIME, serve(&mut stream, &updates)).await;
+                    serve_framed_snapshot(&mut stream, &updates, Refusal::AnswerRejected).await;
                 }
                 Ok::<(), io::Error>(())
             } => result?,
         }
     }
-}
-
-async fn serve(
-    stream: &mut UnixStream,
-    updates: &mpsc::Sender<ClaudeStatusLineSnapshot>,
-) -> io::Result<()> {
-    let accepted = receive_snapshot(stream, updates).await.is_ok();
-    stream.write_all(&[u8::from(accepted)]).await
-}
-
-async fn receive_snapshot(
-    stream: &mut UnixStream,
-    updates: &mpsc::Sender<ClaudeStatusLineSnapshot>,
-) -> io::Result<()> {
-    let length = stream.read_u32_le().await? as usize;
-    if !(1..=MAX_PIPE_MESSAGE_BYTES).contains(&length) {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    let mut bytes = vec![0; length];
-    stream.read_exact(&mut bytes).await?;
-    let snapshot =
-        parse_pipe_message(&bytes, now_unix_seconds()).map_err(|_| io::ErrorKind::InvalidData)?;
-    updates
-        .send(snapshot)
-        .await
-        .map_err(|_| io::ErrorKind::BrokenPipe.into())
 }
 
 pub async fn send_claude_status_snapshot(snapshot: &ClaudeStatusLineSnapshot) -> io::Result<()> {
@@ -315,13 +287,7 @@ pub async fn send_claude_status_snapshot(snapshot: &ClaudeStatusLineSnapshot) ->
 }
 
 async fn send(path: &Path, owner: u32, snapshot: &ClaudeStatusLineSnapshot) -> io::Result<()> {
-    snapshot
-        .validate(now_unix_seconds())
-        .map_err(|_| io::ErrorKind::InvalidInput)?;
-    let bytes = serde_json::to_vec(snapshot).map_err(|_| io::ErrorKind::InvalidData)?;
-    if !(1..=MAX_PIPE_MESSAGE_BYTES).contains(&bytes.len()) {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
+    let bytes = encode_snapshot(snapshot, now_unix_seconds())?;
     let directory = RuntimeDirectory::open(path, owner, false)?;
     let metadata = directory.socket_metadata(path)?;
     if !private_mode(&metadata, owner, 0o600) {
@@ -335,25 +301,15 @@ async fn send(path: &Path, owner: u32, snapshot: &ClaudeStatusLineSnapshot) -> i
     {
         return Err(denied());
     }
-    exchange(&mut stream, &bytes).await
-}
-
-async fn exchange(stream: &mut UnixStream, bytes: &[u8]) -> io::Result<()> {
-    timeout(IO_TIME, async {
-        stream.write_u32_le(bytes.len() as u32).await?;
-        stream.write_all(bytes).await?;
-        if stream.read_u8().await? != 1 {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        Ok(())
-    })
-    .await?
+    exchange_framed_snapshot(&mut stream, &bytes).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::claude_ipc::{IO_TIME, exchange_framed_snapshot};
     use std::os::unix::fs::{PermissionsExt, symlink};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn fixture() -> (tempfile::TempDir, PathBuf) {
         let temp = tempfile::tempdir_in(TEMP_ROOT).unwrap();
@@ -488,14 +444,7 @@ mod tests {
             for _ in 0..3 {
                 send(&path, uid(), &snapshot()).await.unwrap();
                 let delivered = receiver.recv().await.unwrap();
-                assert_eq!(
-                    delivered.to_provider_snapshot().limits[0]
-                        .primary
-                        .as_ref()
-                        .unwrap()
-                        .remaining_percent(),
-                    76.5
-                );
+                assert_eq!(delivered.five_hour_remaining_percent, Some(76.5));
             }
             cancellation.cancel();
             task.await.unwrap().unwrap();
@@ -539,7 +488,10 @@ mod tests {
 
         let (mut client, _silent_peer) = UnixStream::pair().unwrap();
         assert_eq!(
-            exchange(&mut client, b"{}").await.unwrap_err().kind(),
+            exchange_framed_snapshot(&mut client, b"{}")
+                .await
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::TimedOut
         );
         let (mut client, _nonreading_peer) = UnixStream::pair().unwrap();
@@ -554,7 +506,10 @@ mod tests {
             }
         }
         assert_eq!(
-            exchange(&mut client, b"{}").await.unwrap_err().kind(),
+            exchange_framed_snapshot(&mut client, b"{}")
+                .await
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::TimedOut
         );
     }

@@ -473,6 +473,54 @@ fn malformed_weak_and_duplicate_trust_anchors_fail_closed_without_shrinking_the_
     );
 }
 
+#[test]
+fn a_qa_root_override_is_one_valid_non_production_key_or_fails_closed() {
+    let (doc, sig) = signed_status(&status_value());
+    let hex = |key: [u8; 32]| {
+        key.iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let good = TrustAnchors::from_qa_override(&hex(public(ROOT)));
+    assert_eq!(good.channel(), TrustChannel::Test);
+    assert!(verify_key_status(&doc, &sig, &good, NOW, &TrustState::default()).is_ok());
+    assert!(
+        TrustAnchors::from_qa_override(&hex(public(ROOT)).to_uppercase()).root_key_ids()
+            == good.root_key_ids()
+    );
+    let production = TrustAnchors::production_root_hex();
+    let bad = [
+        String::new(),
+        "zz".repeat(32),
+        hex(public(ROOT))[..62].to_owned(),
+        format!("{}00", hex(public(ROOT))),
+        format!(" {}", &hex(public(ROOT))[..63]),
+        hex([0; 32]),
+        production,
+    ];
+    for candidate in bad {
+        let anchors = TrustAnchors::from_qa_override(&candidate);
+        assert!(
+            !anchors.is_empty(),
+            "{candidate:?} must not look like an empty set"
+        );
+        assert_eq!(
+            verify_key_status(&doc, &sig, &anchors, NOW, &TrustState::default()),
+            Err(TrustError::InvalidTrustAnchors),
+            "{candidate:?}"
+        );
+    }
+}
+
+#[cfg(not(feature = "macos-qa"))]
+#[test]
+fn without_the_qa_feature_the_test_channel_has_no_root_and_production_keeps_its_key() {
+    assert!(TrustAnchors::for_channel(TrustChannel::Test).is_empty());
+    let production = TrustAnchors::production();
+    assert_eq!(production.channel(), TrustChannel::Production);
+    assert_eq!(production.root_key_ids(), ["750c0e542ff0ff4a"]);
+}
+
 // ------------------------------------------------------- manifest parsing
 
 #[test]
@@ -1040,4 +1088,76 @@ fn the_persisted_state_round_trips_and_rejects_unknown_fields() {
     assert_eq!(back, next);
     let with_extra = text.replacen('{', "{\"extra\":1,", 1);
     assert!(serde_json::from_str::<TrustState>(&with_extra).is_err());
+}
+
+// ------------------------------------------------- published v0.5.0 documents
+
+/// The four signed documents of the published v0.5.0 release, byte for byte.
+const V0_5_0_STATUS: &[u8] = include_bytes!("../../tests/fixtures/v0.5.0/key-status.json");
+const V0_5_0_STATUS_SIG: &[u8] = include_bytes!("../../tests/fixtures/v0.5.0/key-status.json.sig");
+const V0_5_0_MANIFEST: &[u8] = include_bytes!("../../tests/fixtures/v0.5.0/release-manifest.json");
+const V0_5_0_MANIFEST_SIG: &[u8] =
+    include_bytes!("../../tests/fixtures/v0.5.0/release-manifest.json.sig");
+
+#[test]
+fn the_published_v0_5_0_documents_verify_under_the_production_anchors() {
+    use super::manifest::{Arch, Distribution, Platform};
+
+    let anchors = TrustAnchors::production();
+    let now = 1_797_553_305 + 86_400;
+    let status = verify_key_status(
+        V0_5_0_STATUS,
+        V0_5_0_STATUS_SIG,
+        &anchors,
+        now,
+        &TrustState::default(),
+    )
+    .unwrap();
+    assert_eq!(status.status().statement_id, 1);
+    assert_eq!(
+        status.digest(),
+        "d5a3f075cc0aaa6700f54ba9505a05f14eaa557da984f3537eb7d361f9696f37"
+    );
+
+    let manifest =
+        verify_manifest(V0_5_0_MANIFEST, V0_5_0_MANIFEST_SIG, &status, &anchors, now).unwrap();
+    assert_eq!(
+        manifest.digest(),
+        "8fcc6c9b2d2d708658ff462e84574fa5b63b17bb5fae725edcfee5f10a9f5649"
+    );
+    let manifest = manifest.manifest();
+    assert_eq!(manifest.version.to_string(), "0.5.0");
+    assert_eq!((manifest.sequence, manifest.key_status_id), (1, 1));
+    let keys: Vec<_> = manifest
+        .artifacts
+        .iter()
+        .map(|a| (a.key.platform, a.key.arch, a.key.distribution))
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            (Platform::Macos, Arch::X86_64, Distribution::Dmg),
+            (Platform::Macos, Arch::Arm64, Distribution::Dmg),
+            (Platform::Windows, Arch::X86_64, Distribution::Installer),
+            (Platform::Windows, Arch::X86_64, Distribution::Portable),
+        ]
+    );
+    for (channel, name) in [
+        (
+            Channel::MacDmgIntel,
+            "Agent-Usage-Monitor-0.5.0-macOS-Intel.dmg",
+        ),
+        (
+            Channel::MacDmgArm64,
+            "Agent-Usage-Monitor-0.5.0-macOS-Apple-Silicon.dmg",
+        ),
+    ] {
+        assert_eq!(
+            select_in(&manifest.artifacts, channel)
+                .unwrap()
+                .name
+                .as_str(),
+            name
+        );
+    }
 }

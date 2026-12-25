@@ -18,11 +18,8 @@
 //!   version produces one notification.
 //!
 //! Everything here is blocking and runs on a worker thread; the UI layer maps
-//! [`Event`]s back to the event loop. `APP_UPDATES_ENABLED` stays false in
-//! production, so no part of this runs there.
-#![allow(dead_code)]
+//! [`Event`]s back to the event loop.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,9 +27,8 @@ use std::sync::{Arc, Mutex};
 use agent_usage_monitor_core::update::{
     AUTOMATIC_CHECK_INTERVAL, AttemptLedger, AuthorizedOffer, CancelFlag, Channel, CheckBlocked,
     CheckError, CheckMode, CheckPermit, Clock, ConditionSource, DownloadError, GuardedTransport,
-    OfferRejected, Response, Timeouts, TransactionRoot, Transport, TransportError, TrustAnchors,
-    TrustStore, TxName, UpdateConsent, UpdateEnv, UpdateUrl, VerifiedPackage, check_for_update,
-    download_package,
+    OfferRejected, TransactionRoot, Transport, TransportError, TrustAnchors, TrustStore, TxName,
+    UpdateConsent, UpdateEnv, VerifiedPackage, check_for_update, download_package,
 };
 
 /// A verified offer as the interface sees it.
@@ -68,13 +64,20 @@ pub enum Failure {
     Cancelled,
     /// The automatic schedule says "not now". Never shown.
     NotDue,
+    /// An earlier attempt to install this version failed, so it may not be
+    /// repeated yet (`retry_blocked`).
+    RetryBlocked,
     /// No installer is ready for this channel.
     NotReady,
     /// The installation failed and the previous version is confirmed intact.
     Reverted,
     /// The installation failed and the installed version could not be confirmed.
     Unconfirmed,
+    /// Nothing was installed: `_aum-update` holds files AUM does not own.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    ForeignLeftovers,
     /// The persisted update journal is corrupt; automatic recovery stopped.
+    #[cfg_attr(not(windows), allow(dead_code))]
     CorruptJournal,
 }
 
@@ -108,6 +111,7 @@ pub enum Phase {
 }
 
 impl Phase {
+    #[cfg(test)]
     /// A step that is running right now (the interface offers no new action).
     pub fn is_busy(&self) -> bool {
         matches!(
@@ -167,6 +171,9 @@ pub enum InstallError {
     Reverted,
     /// Failed, and the adapter could not confirm the state of the installed version.
     Unconfirmed,
+    /// Refused before anything was installed: foreign files in `_aum-update`.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    ForeignLeftovers,
 }
 
 /// The seam to the platform installers (F9.4-F9.6).
@@ -465,6 +472,7 @@ impl Controller {
                     InstallError::NotReady => Failure::NotReady,
                     InstallError::Reverted => Failure::Reverted,
                     InstallError::Unconfirmed => Failure::Unconfirmed,
+                    InstallError::ForeignLeftovers => Failure::ForeignLeftovers,
                 };
                 self.set(
                     Phase::Failed {
@@ -503,6 +511,7 @@ struct NotifiedFile {
 
 impl NotifiedStore {
     /// Memory only (tests, or no usable folder).
+    #[cfg(test)]
     pub fn in_memory() -> Self {
         NotifiedStore {
             path: None,
@@ -547,42 +556,19 @@ impl NotifiedStore {
         let Some(path) = &self.path else {
             return;
         };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
         let Ok(bytes) = serde_json::to_vec(&NotifiedFile {
             version: self.last.clone().unwrap_or_default(),
         }) else {
             return;
         };
-        let temp = path.with_extension("json.tmp");
-        let written = (|| -> std::io::Result<()> {
-            // The folder may not exist yet (it is normally created by the
-            // trust store first); without it the version would be announced
-            // again at every launch.
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let mut file = std::fs::File::create(&temp)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            std::fs::rename(&temp, path)
-        })();
-        if written.is_err() {
-            let _ = std::fs::remove_file(&temp);
-        }
+        let _ = agent_usage_monitor_core::update::write_atomic_nofollow(path, &bytes);
     }
 }
 
-// ------------------------------------------------- signed documents (F9.4c)
-
-/// The four signed documents the offer was verified from, byte for byte. They
-/// travel with the staged package so the helper can verify the very same
-/// chain again in its own process (it never trusts the application's word).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SignedBundle {
-    pub manifest: Vec<u8>,
-    pub manifest_sig: Vec<u8>,
-    pub status: Vec<u8>,
-    pub status_sig: Vec<u8>,
-}
+pub use agent_usage_monitor_core::update::SignedBundle;
 
 /// Where a verified package is staged and how the transaction is recorded. The
 /// Windows installer channel implements it (`update_helper::staging`); other
@@ -603,164 +589,6 @@ pub trait StagingPolicy: Send + Sync {
     fn failed(&self, failure: Failure);
 }
 
-/// Largest signed document that is kept (the core limits are far below it).
-const MAX_RECORDED_DOCUMENT: usize = 256 * 1024;
-/// Pending redirect targets kept at once (four documents, a few hops each).
-const MAX_RECORDED_HOPS: usize = 16;
-
-#[derive(Default)]
-struct Capture {
-    generation: u64,
-    slots: [Option<(Vec<u8>, bool)>; 4],
-    /// Redirect targets of a signed document, by exact `Location` text: GitHub
-    /// answers `latest/download/<file>` with two redirects before the final 200.
-    next_hops: Vec<(String, usize)>,
-}
-
-/// Wraps the real transport and keeps the bodies of the four signed documents
-/// the core fetches during a check. It only copies bytes: every decision about
-/// them is still the core's.
-pub struct RecordingTransport {
-    inner: Arc<dyn Transport>,
-    urls: [String; 4],
-    capture: Arc<Mutex<Capture>>,
-}
-
-const DOCUMENTS: [agent_usage_monitor_core::update::TrustDocument; 4] = [
-    agent_usage_monitor_core::update::TrustDocument::KeyStatus,
-    agent_usage_monitor_core::update::TrustDocument::KeyStatusSignature,
-    agent_usage_monitor_core::update::TrustDocument::Manifest,
-    agent_usage_monitor_core::update::TrustDocument::ManifestSignature,
-];
-
-fn recorded_trust_url(document: agent_usage_monitor_core::update::TrustDocument) -> UpdateUrl {
-    #[cfg(feature = "macos-qa")]
-    {
-        UpdateUrl::macos_qa_trust_document(document)
-    }
-    #[cfg(not(feature = "macos-qa"))]
-    {
-        UpdateUrl::trust_document(document)
-    }
-}
-
-impl RecordingTransport {
-    pub fn new(inner: Arc<dyn Transport>) -> Self {
-        RecordingTransport {
-            inner,
-            urls: DOCUMENTS.map(|document| recorded_trust_url(document).as_str().to_string()),
-            capture: Arc::new(Mutex::new(Capture::default())),
-        }
-    }
-
-    /// A new check starts: whatever an earlier one recorded is forgotten.
-    pub fn begin(&self) {
-        if let Ok(mut capture) = self.capture.lock() {
-            capture.generation += 1;
-            capture.slots = Default::default();
-            capture.next_hops.clear();
-        }
-    }
-
-    /// The four documents of the current check, only when each arrived completely.
-    pub fn take(&self) -> Option<SignedBundle> {
-        let capture = self.capture.lock().ok()?;
-        let mut parts = Vec::with_capacity(4);
-        for slot in &capture.slots {
-            match slot {
-                Some((bytes, true)) => parts.push(bytes.clone()),
-                _ => return None,
-            }
-        }
-        let mut parts = parts.into_iter();
-        Some(SignedBundle {
-            status: parts.next()?,
-            status_sig: parts.next()?,
-            manifest: parts.next()?,
-            manifest_sig: parts.next()?,
-        })
-    }
-}
-
-struct TeeReader {
-    inner: Box<dyn std::io::Read + Send>,
-    capture: Arc<Mutex<Capture>>,
-    generation: u64,
-    slot: usize,
-}
-
-impl std::io::Read for TeeReader {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let read = self.inner.read(buffer)?;
-        if let Ok(mut capture) = self.capture.lock()
-            && capture.generation == self.generation
-        {
-            let slot = &mut capture.slots[self.slot];
-            if read == 0 {
-                if let Some((_, complete)) = slot {
-                    *complete = true;
-                }
-            } else if let Some((bytes, _)) = slot {
-                if bytes.len() + read > MAX_RECORDED_DOCUMENT {
-                    *slot = None;
-                } else {
-                    bytes.extend_from_slice(&buffer[..read]);
-                }
-            }
-        }
-        Ok(read)
-    }
-}
-
-impl Transport for RecordingTransport {
-    fn fetch(&self, url: &UpdateUrl, timeouts: &Timeouts) -> Result<Response, TransportError> {
-        // A signed document is requested at its fixed URL; the core then follows
-        // the redirects hop by hop, so the 200 arrives at a later URL that was
-        // announced by an earlier answer for the same document.
-        let document = self
-            .urls
-            .iter()
-            .position(|known| known == url.as_str())
-            .or_else(|| {
-                let mut capture = self.capture.lock().ok()?;
-                let at = capture
-                    .next_hops
-                    .iter()
-                    .position(|(next, _)| next == url.as_str())?;
-                Some(capture.next_hops.swap_remove(at).1)
-            });
-        let mut response = self.inner.fetch(url, timeouts)?;
-        if let (Some(slot), true, Some(next)) = (
-            document,
-            matches!(response.status, 301 | 302 | 303 | 307 | 308),
-            response.location.as_ref(),
-        ) && let Ok(mut capture) = self.capture.lock()
-            && capture.next_hops.len() < MAX_RECORDED_HOPS
-        {
-            capture.next_hops.push((next.clone(), slot));
-        }
-        if response.status == 200
-            && let Some(slot) = document
-        {
-            let generation = {
-                let mut capture = self
-                    .capture
-                    .lock()
-                    .map_err(|_| TransportError::Io(std::io::ErrorKind::Other))?;
-                capture.slots[slot] = Some((Vec::new(), false));
-                capture.generation
-            };
-            response.body = Box::new(TeeReader {
-                inner: response.body,
-                capture: self.capture.clone(),
-                generation,
-                slot,
-            });
-        }
-        Ok(response)
-    }
-}
-
 // ----------------------------------------------------------- the real engine
 
 /// The production engine: the accepted core, wired to its collaborators.
@@ -769,9 +597,7 @@ pub struct CoreEngine {
     ledger: AttemptLedger,
     clock: Arc<dyn Clock>,
     transport: Arc<dyn Transport>,
-    recorder: Arc<RecordingTransport>,
     staging: Option<Arc<dyn StagingPolicy>>,
-    bundle: Mutex<Option<SignedBundle>>,
     anchors: TrustAnchors,
     source: Arc<dyn ConditionSource>,
     channel: Channel,
@@ -796,15 +622,12 @@ impl CoreEngine {
         std::fs::create_dir_all(dir).map_err(|_| Failure::Storage)?;
         let staging = dir.join("staging");
         std::fs::create_dir_all(&staging).map_err(|_| Failure::Storage)?;
-        let recorder = Arc::new(RecordingTransport::new(transport));
         Ok(CoreEngine {
             store: TrustStore::open(&dir.join("trust")).map_err(|_| Failure::Storage)?,
             ledger: AttemptLedger::open(&dir.join("trust")).map_err(|_| Failure::Storage)?,
             clock,
-            transport: recorder.clone(),
-            recorder,
+            transport,
             staging: None,
-            bundle: Mutex::new(None),
             anchors,
             source,
             channel,
@@ -926,17 +749,12 @@ impl UpdateEngine for CoreEngine {
             cancel: &cancel,
             anchors: &self.anchors,
         };
-        self.recorder.begin();
         match check_for_update(&env, permit, &*self.source, &self.installed) {
             Ok(offer) => {
                 let info = OfferInfo {
                     version: offer.target().to_string(),
                     current_revoked: offer.current_revoked(),
                 };
-                // The documents this very offer was verified from.
-                if let Ok(mut slot) = self.bundle.lock() {
-                    *slot = self.recorder.take();
-                }
                 if let Ok(mut slot) = self.offer.lock() {
                     *slot = Some(offer);
                 }
@@ -1007,8 +825,8 @@ impl UpdateEngine for CoreEngine {
                 policy.failed(failure);
                 return Err(failure);
             }
-            let stored = match self.bundle.lock().ok().and_then(|slot| slot.clone()) {
-                Some(bundle) => policy.verified(&bundle),
+            let stored = match authorized.documents() {
+                Some(bundle) => policy.verified(bundle),
                 // Without the signed documents the helper could never verify it.
                 None => Err(Failure::Unverified),
             };
@@ -1364,6 +1182,7 @@ pub(crate) mod tests {
         for (error, failure) in [
             (InstallError::Reverted, Failure::Reverted),
             (InstallError::Unconfirmed, Failure::Unconfirmed),
+            (InstallError::ForeignLeftovers, Failure::ForeignLeftovers),
         ] {
             let engine = FakeEngine::new();
             engine.push_check(Ok(CheckOutcome::Available(offer("0.5.1"))));
@@ -1639,266 +1458,5 @@ pub(crate) mod tests {
         assert_eq!(transport.1.load(Ordering::SeqCst), 1);
         // A manual check does not depend on the schedule.
         assert_eq!(second.check(CheckKind::Manual), Err(Failure::Offline));
-    }
-
-    // -- F9.4c: the signed documents are recorded exactly as received
-
-    struct Routes(Mutex<Vec<(String, u16, Vec<u8>)>>);
-
-    impl Transport for Routes {
-        fn fetch(&self, url: &UpdateUrl, _timeouts: &Timeouts) -> Result<Response, TransportError> {
-            let routes = self.0.lock().unwrap();
-            let (_, status, body) = routes
-                .iter()
-                .find(|(known, _, _)| known == url.as_str())
-                .cloned()
-                .ok_or(TransportError::Offline)?;
-            Ok(Response {
-                status,
-                location: None,
-                content_length: Some(body.len() as u64),
-                body: Box::new(std::io::Cursor::new(body)),
-            })
-        }
-    }
-
-    fn document_url(document: agent_usage_monitor_core::update::TrustDocument) -> UpdateUrl {
-        recorded_trust_url(document)
-    }
-
-    fn timeouts() -> Timeouts {
-        Timeouts {
-            connect: std::time::Duration::from_secs(1),
-            read: std::time::Duration::from_secs(1),
-            total: std::time::Duration::from_secs(1),
-            cancel: CancelFlag::new(),
-        }
-    }
-
-    fn read_all(response: Response) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut { response.body }, &mut bytes).unwrap();
-        bytes
-    }
-
-    fn routes(sizes: &[(usize, u16)]) -> Arc<Routes> {
-        let mut list = Vec::new();
-        for (index, document) in DOCUMENTS.iter().enumerate() {
-            let (size, status) = sizes[index];
-            list.push((
-                document_url(*document).as_str().to_string(),
-                status,
-                vec![index as u8 + 1; size],
-            ));
-        }
-        Arc::new(Routes(Mutex::new(list)))
-    }
-
-    fn fetch_all(recorder: &RecordingTransport) {
-        for document in DOCUMENTS {
-            let response = recorder
-                .fetch(&document_url(document), &timeouts())
-                .unwrap();
-            read_all(response);
-        }
-    }
-
-    #[test]
-    fn the_four_signed_documents_are_recorded_byte_for_byte() {
-        let recorder =
-            RecordingTransport::new(routes(&[(10, 200), (20, 200), (30, 200), (40, 200)]));
-        recorder.begin();
-        fetch_all(&recorder);
-        let bundle = recorder.take().expect("all four arrived");
-        assert_eq!(bundle.status, vec![1; 10]);
-        assert_eq!(bundle.status_sig, vec![2; 20]);
-        assert_eq!(bundle.manifest, vec![3; 30]);
-        assert_eq!(bundle.manifest_sig, vec![4; 40]);
-    }
-
-    #[test]
-    fn a_partly_read_or_missing_document_is_never_a_bundle() {
-        let recorder =
-            RecordingTransport::new(routes(&[(10, 200), (20, 200), (30, 200), (40, 200)]));
-        recorder.begin();
-        // Three documents complete, the fourth never fetched.
-        for document in &DOCUMENTS[..3] {
-            read_all(
-                recorder
-                    .fetch(&document_url(*document), &timeouts())
-                    .unwrap(),
-            );
-        }
-        assert!(recorder.take().is_none());
-        // The fourth is fetched but not read to its end.
-        let response = recorder
-            .fetch(&document_url(DOCUMENTS[3]), &timeouts())
-            .unwrap();
-        let mut one = [0u8; 1];
-        std::io::Read::read_exact(&mut { response.body }, &mut one).unwrap();
-        assert!(recorder.take().is_none());
-    }
-
-    #[test]
-    fn a_new_check_forgets_the_old_documents_and_a_stale_reader_cannot_write() {
-        let recorder =
-            RecordingTransport::new(routes(&[(10, 200), (20, 200), (30, 200), (40, 200)]));
-        recorder.begin();
-        let stale = recorder
-            .fetch(&document_url(DOCUMENTS[0]), &timeouts())
-            .unwrap();
-        recorder.begin();
-        // The old reader finishes after the new check began: it records nothing.
-        read_all(stale);
-        assert!(recorder.take().is_none());
-        fetch_all(&recorder);
-        assert!(recorder.take().is_some());
-        recorder.begin();
-        assert!(recorder.take().is_none(), "forgotten at the next check");
-    }
-
-    #[test]
-    fn redirects_and_oversized_bodies_are_not_documents() {
-        let recorder =
-            RecordingTransport::new(routes(&[(10, 302), (20, 200), (30, 200), (40, 200)]));
-        recorder.begin();
-        fetch_all(&recorder);
-        assert!(
-            recorder.take().is_none(),
-            "a redirect answer is not a document"
-        );
-        // An oversized body is dropped, never truncated.
-        let big = RecordingTransport::new(routes(&[
-            (MAX_RECORDED_DOCUMENT + 1, 200),
-            (20, 200),
-            (30, 200),
-            (40, 200),
-        ]));
-        big.begin();
-        fetch_all(&big);
-        assert!(big.take().is_none());
-    }
-}
-
-#[cfg(test)]
-mod redirect_chain_tests {
-    use super::*;
-    use agent_usage_monitor_core::update::{CancelFlag, Fetcher, Limits, SystemClock};
-    use std::time::Duration;
-
-    /// The production chain observed with curl: latest/download -> 302 ->
-    /// releases/download/<tag> -> 302 -> release-assets CDN -> 200.
-    struct GithubChain;
-
-    impl Transport for GithubChain {
-        fn fetch(&self, url: &UpdateUrl, _t: &Timeouts) -> Result<Response, TransportError> {
-            let text = url.as_str();
-            let name = text
-                .rsplit('/')
-                .next()
-                .unwrap()
-                .split('?')
-                .next()
-                .unwrap()
-                .to_string();
-            if text.contains("/releases/latest/download/") {
-                return Ok(redirect(format!(
-                    "https://github.com/valenticus/agent-usage-monitor/releases/download/v0.5.1/{name}"
-                )));
-            }
-            if text.contains("/releases/download/") {
-                return Ok(redirect(format!(
-                    "https://release-assets.githubusercontent.com/github-production-release-asset/1/{name}?sp=r"
-                )));
-            }
-            let body = vec![7u8; 100];
-            Ok(Response {
-                status: 200,
-                location: None,
-                content_length: Some(body.len() as u64),
-                body: Box::new(std::io::Cursor::new(body)),
-            })
-        }
-    }
-
-    fn redirect(location: String) -> Response {
-        Response {
-            status: 302,
-            location: Some(location),
-            content_length: Some(0),
-            body: Box::new(std::io::empty()),
-        }
-    }
-
-    #[test]
-    fn signed_documents_fetched_through_the_real_github_redirect_chain_are_recorded() {
-        let recorder = RecordingTransport::new(Arc::new(GithubChain));
-        recorder.begin();
-        let cancel = CancelFlag::new();
-        let clock = SystemClock::new();
-        for document in DOCUMENTS {
-            let fetcher = Fetcher::new(&recorder, &clock, &cancel);
-            let limits = Limits {
-                max_bytes: 1024,
-                expected_len: None,
-                budget: Duration::from_secs(10),
-                stall: Duration::from_secs(5),
-            };
-            let mut got = 0u64;
-            fetcher
-                .stream(&recorded_trust_url(document), &limits, &mut |c| {
-                    got += c.len() as u64;
-                    Ok(())
-                })
-                .unwrap();
-            assert_eq!(got, 100);
-        }
-        assert!(
-            recorder.take().is_some(),
-            "all four documents arrived after two redirects and must be recorded; otherwise the download ends in Failure::Unverified"
-        );
-    }
-}
-
-#[cfg(test)]
-mod redirect_chain_negative_tests {
-    use super::*;
-    use agent_usage_monitor_core::update::{CancelFlag, Fetcher, Limits, SystemClock};
-    use std::time::Duration;
-
-    struct Plain(&'static str);
-
-    impl Transport for Plain {
-        fn fetch(&self, _url: &UpdateUrl, _t: &Timeouts) -> Result<Response, TransportError> {
-            let body = self.0.as_bytes().to_vec();
-            Ok(Response {
-                status: 200,
-                location: None,
-                content_length: Some(body.len() as u64),
-                body: Box::new(std::io::Cursor::new(body)),
-            })
-        }
-    }
-
-    #[test]
-    fn a_package_or_unannounced_url_is_never_recorded_as_a_document() {
-        let recorder = RecordingTransport::new(Arc::new(Plain("package bytes")));
-        recorder.begin();
-        let cancel = CancelFlag::new();
-        let clock = SystemClock::new();
-        let url = UpdateUrl::release_asset(
-            "https://github.com/valenticus/agent-usage-monitor/releases/download/v0.5.1/AgentUsageMonitor-0.5.1-win-x64-setup.exe",
-        )
-        .unwrap();
-        let limits = Limits {
-            max_bytes: 1024,
-            expected_len: None,
-            budget: Duration::from_secs(10),
-            stall: Duration::from_secs(5),
-        };
-        Fetcher::new(&recorder, &clock, &cancel)
-            .stream(&url, &limits, &mut |_| Ok(()))
-            .unwrap();
-        assert!(recorder.take().is_none());
     }
 }

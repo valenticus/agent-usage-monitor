@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use super::consent::UpdateConsent;
-use super::state::FailureKind;
+use super::journal::FailureKind;
 
 pub const AUTOMATIC_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const CLOCK_SKEW_TOLERANCE_SECONDS: i64 = 5 * 60;
@@ -111,23 +111,6 @@ pub fn automatic_check_gate(
     Ok(())
 }
 
-/// Runs one automatic check. The attempt timestamp is persisted **before** the
-/// request; when that fails the request closure is never called, so an
-/// unwritable store cannot turn into a request on every timer tick.
-pub fn run_automatic_check<T>(
-    consent: UpdateConsent,
-    storage: StorageHealth,
-    due: bool,
-    persist_attempt: impl FnOnce() -> bool,
-    request: impl FnOnce() -> T,
-) -> Result<T, CheckBlocked> {
-    automatic_check_gate(consent, storage, due)?;
-    if !persist_attempt() {
-        return Err(CheckBlocked::TimestampNotPersisted);
-    }
-    Ok(request())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,48 +208,6 @@ mod tests {
                 Err(Storage(storage))
             );
         }
-    }
-
-    #[test]
-    fn the_request_never_runs_when_a_gate_or_the_timestamp_write_fails() {
-        use std::cell::Cell;
-        let requested = Cell::new(0);
-        let persisted = Cell::new(0);
-        let run = |consent, storage, due, persist_ok: bool| {
-            run_automatic_check(
-                consent,
-                storage,
-                due,
-                || {
-                    persisted.set(persisted.get() + 1);
-                    persist_ok
-                },
-                || requested.set(requested.get() + 1),
-            )
-        };
-        // Success: persisted first, then requested.
-        assert_eq!(
-            run(UpdateConsent::Enabled, StorageHealth::Writable, true, true),
-            Ok(())
-        );
-        assert_eq!((persisted.get(), requested.get()), (1, 1));
-        // The timestamp could not be saved: no request.
-        assert_eq!(
-            run(UpdateConsent::Enabled, StorageHealth::Writable, true, false),
-            Err(CheckBlocked::TimestampNotPersisted)
-        );
-        assert_eq!((persisted.get(), requested.get()), (2, 1));
-        // Gate failures do not even touch the store.
-        for (consent, storage, due) in [
-            (UpdateConsent::Disabled, StorageHealth::Writable, true),
-            (UpdateConsent::Enabled, StorageHealth::Corrupt, true),
-            (UpdateConsent::Enabled, StorageHealth::Unavailable, true),
-            (UpdateConsent::Enabled, StorageHealth::NotWritable, true),
-            (UpdateConsent::Enabled, StorageHealth::Writable, false),
-        ] {
-            assert!(run(consent, storage, due, true).is_err());
-        }
-        assert_eq!((persisted.get(), requested.get()), (2, 1));
     }
 
     #[test]

@@ -89,11 +89,32 @@ impl ClaudeRefreshFailure {
     }
 }
 
+#[cfg(target_os = "macos")]
+impl From<agent_usage_monitor_core::macos_discovery::DiscoveryError> for ClaudeRefreshFailure {
+    fn from(error: agent_usage_monitor_core::macos_discovery::DiscoveryError) -> Self {
+        use agent_usage_monitor_core::macos_discovery::DiscoveryError;
+        match error {
+            DiscoveryError::Missing => Self::CliMissing,
+            DiscoveryError::InvalidOverride => Self::InvalidOverride,
+            DiscoveryError::PermissionDenied => Self::PermissionDenied,
+            DiscoveryError::UnsafeExecutable
+            | DiscoveryError::InvalidExtension
+            | DiscoveryError::AmbiguousExtension
+            | DiscoveryError::InvalidSignature => Self::UntrustedExecutable,
+            DiscoveryError::UnsupportedExecutable => Self::UnsupportedExecutable,
+            DiscoveryError::Incompatible => Self::IncompatibleCli,
+            DiscoveryError::Timeout | DiscoveryError::VerificationTimeout => Self::Timeout,
+            DiscoveryError::Cancelled => Self::Cancelled,
+            DiscoveryError::Internal => Self::DiscoveryFailure,
+        }
+    }
+}
+
 /// Error text when no Claude CLI is resolved (the refresh fails closed).
 const CLI_NOT_FOUND: &str = "Claude CLI not found on PATH";
 
 #[cfg(not(target_os = "macos"))]
-pub async fn refresh_once(
+async fn refresh_once(
     cancel: &CancellationToken,
     request_id: Option<u64>,
     observed_at: i64,
@@ -112,7 +133,7 @@ pub async fn refresh_once(
 
 #[cfg(target_os = "macos")]
 async fn refresh_once_with_discovery(
-    discovery: &crate::macos_claude::MacosClaudeDiscovery,
+    discovery: &agent_usage_monitor_core::macos_discovery::MacosClaudeDiscovery,
     cancel: &CancellationToken,
     request_id: Option<u64>,
     observed_at: i64,
@@ -146,12 +167,6 @@ fn claude_command(resolved: Option<std::path::PathBuf>) -> Result<Command, Strin
         command.args(CLAUDE_ARGUMENTS);
         Ok(command)
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let mut command = Command::new("claude");
-        command.args(CLAUDE_ARGUMENTS);
-        return Ok(command);
-    }
     #[cfg(windows)]
     {
         let executable = resolved.ok_or(CLI_NOT_FOUND)?;
@@ -168,10 +183,12 @@ fn claude_command(resolved: Option<std::path::PathBuf>) -> Result<Command, Strin
                 command.args(CLAUDE_ARGUMENTS);
                 Ok(command)
             }
-            #[cfg(windows)]
             Some("cmd") => {
                 use std::os::windows::process::CommandExt;
-                let line = cmd_shim_command_line(&executable)?;
+                let line = agent_usage_monitor_core::cmd_shim_command_line(
+                    &executable,
+                    &CLAUDE_ARGUMENTS,
+                )?;
                 let mut command =
                     Command::new(agent_usage_monitor_core::system_tool_path("cmd.exe")?);
                 // Passed verbatim: Rust's argument quoting is not cmd.exe's.
@@ -184,31 +201,11 @@ fn claude_command(resolved: Option<std::path::PathBuf>) -> Result<Command, Strin
             )),
         }
     }
-}
-
-/// `cmd.exe` arguments that run one batch file by its full path:
-/// `/D` (no AutoRun), `/V:OFF` (no `!` expansion), `/S /C ""<path>" <args>"`.
-/// With `/S` cmd strips only the outer quotes, so the path stays quoted and
-/// `& | < > ^ ( )` in it are literal. `%` is still expanded inside quotes and
-/// `"` cannot be quoted, so paths containing them (or control characters) are
-/// refused.
-#[cfg(windows)]
-fn cmd_shim_command_line(path: &std::path::Path) -> Result<String, String> {
-    let text = path
-        .to_str()
-        .ok_or("Claude CLI path is not valid Unicode")?;
-    if text
-        .chars()
-        .any(|character| matches!(character, '%' | '"') || character.is_control())
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
-        return Err(format!(
-            "Claude CLI path contains characters cmd.exe cannot pass safely: {text}"
-        ));
+        let _ = resolved;
+        Err(CLI_NOT_FOUND.into())
     }
-    Ok(format!(
-        "/D /V:OFF /S /C \"\"{text}\" {}\"",
-        CLAUDE_ARGUMENTS.join(" ")
-    ))
 }
 
 async fn run_command(
@@ -225,8 +222,9 @@ async fn run_command(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        command.as_std_mut().creation_flags(CREATE_NO_WINDOW);
+        command
+            .as_std_mut()
+            .creation_flags(agent_usage_monitor_core::CREATE_NO_WINDOW);
     }
     #[cfg(target_os = "macos")]
     command.process_group(0);
@@ -350,35 +348,9 @@ async fn run_command(
     Ok(snapshot)
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 async fn terminate_tree(pid: Option<u32>, child: &mut tokio::process::Child) {
-    // Without a verified taskkill path only the direct child is killed below;
-    // a bare "taskkill.exe" is never started.
-    if let (Some(pid), Ok(taskkill_path)) = (
-        pid,
-        agent_usage_monitor_core::system_tool_path("taskkill.exe"),
-    ) {
-        let mut taskkill = Command::new(taskkill_path);
-        taskkill
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            taskkill.as_std_mut().creation_flags(CREATE_NO_WINDOW);
-        }
-        let _ = taskkill.status().await;
-    }
-    let _ = child.kill().await;
-    let _ = child.wait().await;
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-async fn terminate_tree(_pid: Option<u32>, child: &mut tokio::process::Child) {
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+    let _ = agent_usage_monitor_core::terminate_child_tree(pid, child).await;
 }
 
 pub async fn run(
@@ -389,10 +361,12 @@ pub async fn run(
 ) {
     #[cfg(target_os = "macos")]
     {
-        let discovery = std::sync::Arc::new(crate::macos_claude::MacosClaudeDiscovery::new(
-            settings.borrow().macos_claude_executable_override.clone(),
-        ));
-        run_with_intervals(
+        let discovery = std::sync::Arc::new(
+            agent_usage_monitor_core::macos_discovery::MacosClaudeDiscovery::new(
+                settings.borrow().macos_claude_executable_override.clone(),
+            ),
+        );
+        run_with_intervals_observed(
             settings,
             sender,
             refresh_requests,
@@ -405,12 +379,13 @@ pub async fn run(
                     refresh_once_with_discovery(&discovery, &cancel, request_id, observed_at).await
                 })
             },
+            || {},
         )
         .await;
     }
     #[cfg(not(target_os = "macos"))]
     {
-        run_with_intervals(
+        run_with_intervals_observed(
             settings,
             sender,
             refresh_requests,
@@ -420,6 +395,7 @@ pub async fn run(
             |cancel, request_id, observed_at| {
                 Box::pin(async move { refresh_once(&cancel, request_id, observed_at).await })
             },
+            || {},
         )
         .await;
     }
@@ -434,30 +410,6 @@ enum WaitResult {
     Manual(ManualRefreshRequest),
     Disabled,
     Cancelled,
-}
-
-async fn run_with_intervals<F>(
-    settings: tokio::sync::watch::Receiver<crate::settings::AppSettings>,
-    sender: tokio::sync::mpsc::Sender<ClaudeRefreshEvent>,
-    refresh_requests: tokio::sync::mpsc::Receiver<ManualRefreshRequest>,
-    cancellation: CancellationToken,
-    refresh_interval: Duration,
-    failure_cooldown: Duration,
-    refresh: F,
-) where
-    F: FnMut(CancellationToken, Option<u64>, i64) -> RefreshFuture,
-{
-    run_with_intervals_observed(
-        settings,
-        sender,
-        refresh_requests,
-        cancellation,
-        refresh_interval,
-        failure_cooldown,
-        refresh,
-        || {},
-    )
-    .await;
 }
 
 // Keep the worker's independent channels, timings and test observer explicit.
@@ -664,17 +616,14 @@ async fn wait_for_next<H: FnMut()>(
 }
 
 fn now_unix() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or_default()
+    agent_usage_monitor_core::now_unix_seconds()
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         ClaudeRefreshEvent, ClaudeRefreshFailure, ManualRefreshRequest, RefreshFuture, run_command,
-        run_with_intervals, run_with_intervals_observed,
+        run_with_intervals_observed,
     };
     use agent_usage_monitor_core::parse_claude_cli_usage;
     use std::sync::{
@@ -848,7 +797,8 @@ mod tests {
         let shim = super::claude_command(Some(shim_path.to_path_buf())).unwrap();
         assert!(program(&shim).ends_with(r"\system32\cmd.exe"), "{shim:?}");
         assert_eq!(
-            super::cmd_shim_command_line(shim_path).unwrap(),
+            agent_usage_monitor_core::cmd_shim_command_line(shim_path, &super::CLAUDE_ARGUMENTS)
+                .unwrap(),
             format!(
                 "/D /V:OFF /S /C \"\"{}\" -p --no-session-persistence /usage\"",
                 shim_path.display()
@@ -926,17 +876,6 @@ mod tests {
         assert!(super::claude_command(resolved).is_err());
     }
 
-    #[test]
-    fn parses_sanitized_report_and_leaves_missing_windows_unavailable() {
-        let report = "Current session: 8% used · resets Jul 13, 3:29pm (Europe/Warsaw)\nCurrent week (all models): 67% used · resets Jul 16, 9:59am (Europe/Warsaw)\nCurrent week (Fable): 2% used";
-        let snapshot = parse_claude_cli_usage(report, 1_783_000_000);
-        assert_eq!(snapshot.five_hour.unwrap().used_percent, Some(8.0));
-        assert_eq!(snapshot.weekly.unwrap().used_percent, Some(67.0));
-        let partial = parse_claude_cli_usage("Current session: 23% used", 1_783_000_000);
-        assert_eq!(partial.five_hour.unwrap().resets_at, None);
-        assert!(partial.weekly.is_none());
-    }
-
     #[tokio::test]
     async fn default_disabled_scheduler_does_not_call_the_refresher() {
         let (settings_tx, settings_rx) = watch::channel(crate::settings::AppSettings::default());
@@ -945,7 +884,7 @@ mod tests {
         let cancellation = CancellationToken::new();
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = calls.clone();
-        let task = tokio::spawn(run_with_intervals(
+        let task = tokio::spawn(run_with_intervals_observed(
             settings_rx,
             sender,
             request_receiver,
@@ -957,6 +896,7 @@ mod tests {
                 Box::pin(async { Ok(parse_claude_cli_usage("Current session: 2% used", 100)) })
                     as RefreshFuture
             },
+            || {},
         ));
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -977,7 +917,7 @@ mod tests {
         let (second_started_tx, second_started_rx) = tokio::sync::oneshot::channel();
         let second_started_tx = Arc::new(std::sync::Mutex::new(Some(second_started_tx)));
         let started = second_started_tx.clone();
-        let task = tokio::spawn(run_with_intervals(
+        let task = tokio::spawn(run_with_intervals_observed(
             settings_rx,
             sender,
             request_receiver,
@@ -1000,6 +940,7 @@ mod tests {
                     ))
                 }) as RefreshFuture
             },
+            || {},
         ));
         let mut enabled = initial;
         enabled.claude_cli_refresh_enabled = true;
@@ -1106,7 +1047,7 @@ mod tests {
         let cancellation = CancellationToken::new();
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = calls.clone();
-        let task = tokio::spawn(run_with_intervals(
+        let task = tokio::spawn(run_with_intervals_observed(
             settings_rx,
             sender,
             request_receiver,
@@ -1126,6 +1067,7 @@ mod tests {
                     }
                 }) as RefreshFuture
             },
+            || {},
         ));
         assert!(matches!(
             receiver.recv().await,
@@ -1181,7 +1123,7 @@ mod tests {
         let cancellation = CancellationToken::new();
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = calls.clone();
-        let task = tokio::spawn(run_with_intervals(
+        let task = tokio::spawn(run_with_intervals_observed(
             settings_rx,
             sender,
             request_receiver,
@@ -1193,6 +1135,7 @@ mod tests {
                 Box::pin(async { Ok(parse_claude_cli_usage("Current session: 2% used", 100)) })
                     as RefreshFuture
             },
+            || {},
         ));
         // Timer (start-up/background) refresh succeeded.
         assert!(matches!(
@@ -1245,7 +1188,7 @@ mod tests {
         let cancellation = CancellationToken::new();
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = calls.clone();
-        let task = tokio::spawn(run_with_intervals(
+        let task = tokio::spawn(run_with_intervals_observed(
             settings_rx,
             sender,
             request_receiver,
@@ -1262,6 +1205,7 @@ mod tests {
                     }
                 }) as RefreshFuture
             },
+            || {},
         ));
         assert!(matches!(
             receiver.recv().await,
@@ -1298,7 +1242,7 @@ mod tests {
         let cancellation = CancellationToken::new();
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = calls.clone();
-        let task = tokio::spawn(run_with_intervals(
+        let task = tokio::spawn(run_with_intervals_observed(
             settings_rx,
             sender,
             request_receiver,
@@ -1318,6 +1262,7 @@ mod tests {
                     }
                 }) as RefreshFuture
             },
+            || {},
         ));
         assert!(matches!(
             receiver.recv().await,

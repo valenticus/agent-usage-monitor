@@ -405,77 +405,105 @@ pub fn request_test_macos(
     authorized: impl FnOnce() + Send + 'static,
     permission_pending: impl FnOnce() + Send + 'static,
 ) {
-    let completion = std::sync::Arc::new(std::sync::Mutex::new(Some(
-        Box::new(completion) as Box<dyn FnOnce(MacNotificationStatus) + Send>
-    )));
-    let authorized = std::sync::Arc::new(std::sync::Mutex::new(Some(
-        Box::new(authorized) as Box<dyn FnOnce() + Send>
-    )));
-    let permission_pending = std::sync::Arc::new(std::sync::Mutex::new(Some(Box::new(
-        permission_pending,
-    )
-        as Box<dyn FnOnce() + Send>)));
+    let completion = once_slot(completion);
+    let authorized = once_slot(authorized);
+    let permission_pending = once_slot(permission_pending);
     if !has_main_bundle_identity() {
-        complete_mac(&completion, MacNotificationStatus::Unavailable);
+        if let Some(cb) = take_once(&completion) {
+            cb(MacNotificationStatus::Unavailable);
+        }
         return;
     }
     let Some(reservation) = NotificationReservation::acquire(&identifier, macos_in_flight_set())
     else {
-        complete_mac(&completion, MacNotificationStatus::Duplicate);
+        if let Some(cb) = take_once(&completion) {
+            cb(MacNotificationStatus::Duplicate);
+        }
         return;
     };
     check_macos_authorization(true, move |status, sound_enabled| match status {
         MacNotificationStatus::Accepted | MacNotificationStatus::BannersDisabled => {
-            schedule_macos_notification(
+            schedule_test_macos(
                 &title,
                 &message,
                 &identifier,
                 sound_enabled,
-                move |result| {
-                    let result =
-                        mac_scheduling_result(status, result == MacNotificationStatus::Accepted);
-                    reservation.finish(|| complete_mac(&completion, result));
-                    complete_once(&authorized);
-                },
+                status,
+                reservation,
+                completion,
+                authorized,
             );
         }
         MacNotificationStatus::PermissionRequestRequired => {
             request_macos_authorization(
                 move |granted| {
-                    if granted {
-                        check_macos_authorization(false, move |status, sound_enabled| {
-                            if mac_status_is_schedulable(status) {
-                                schedule_macos_notification(
-                                    &title,
-                                    &message,
-                                    &identifier,
-                                    sound_enabled,
-                                    move |result| {
-                                        let result = mac_scheduling_result(
-                                            status,
-                                            result == MacNotificationStatus::Accepted,
-                                        );
-                                        reservation.finish(|| complete_mac(&completion, result));
-                                        complete_once(&authorized);
-                                    },
-                                );
+                    check_macos_authorization(false, move |status, sound_enabled| {
+                        if granted && mac_status_is_schedulable(status) {
+                            schedule_test_macos(
+                                &title,
+                                &message,
+                                &identifier,
+                                sound_enabled,
+                                status,
+                                reservation,
+                                completion,
+                                authorized,
+                            );
+                        } else {
+                            let result = if granted {
+                                status
                             } else {
-                                reservation.finish(|| complete_mac(&completion, status));
-                                complete_once(&authorized);
+                                mac_status_after_unsuccessful_request(status)
+                            };
+                            reservation.finish(|| {
+                                if let Some(cb) = take_once(&completion) {
+                                    cb(result);
+                                }
+                            });
+                            if granted && let Some(cb) = take_once(&authorized) {
+                                cb();
                             }
-                        });
-                    } else {
-                        check_macos_authorization(false, move |status, _| {
-                            let result = mac_status_after_unsuccessful_request(status);
-                            reservation.finish(|| complete_mac(&completion, result));
-                        });
+                        }
+                    });
+                },
+                move || {
+                    if let Some(cb) = take_once(&permission_pending) {
+                        cb();
                     }
                 },
-                move || complete_once(&permission_pending),
             );
         }
         other => {
-            reservation.finish(|| complete_mac(&completion, other));
+            reservation.finish(|| {
+                if let Some(cb) = take_once(&completion) {
+                    cb(other);
+                }
+            });
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+fn schedule_test_macos(
+    title: &str,
+    message: &str,
+    identifier: &str,
+    sound_enabled: bool,
+    status: MacNotificationStatus,
+    reservation: NotificationReservation,
+    completion: OnceSlot<impl FnOnce(MacNotificationStatus) + Send + 'static>,
+    authorized: OnceSlot<impl FnOnce() + Send + 'static>,
+) {
+    schedule_macos_notification(title, message, identifier, sound_enabled, move |result| {
+        let result = mac_scheduling_result(status, result == MacNotificationStatus::Accepted);
+        reservation.finish(|| {
+            if let Some(cb) = take_once(&completion) {
+                cb(result);
+            }
+        });
+        if let Some(cb) = take_once(&authorized) {
+            cb();
         }
     });
 }
@@ -531,9 +559,7 @@ fn check_macos_authorization(
 ) {
     use objc2_user_notifications::{UNNotificationSettings, UNUserNotificationCenter};
 
-    let callback = std::sync::Arc::new(std::sync::Mutex::new(Some(
-        Box::new(callback) as Box<dyn FnOnce(MacNotificationStatus, bool) + Send>
-    )));
+    let callback = once_slot(callback);
     let block = block2::RcBlock::new(move |settings: std::ptr::NonNull<UNNotificationSettings>| {
         let settings = unsafe { settings.as_ref() };
         let authorization = mac_authorization(settings.authorizationStatus());
@@ -549,7 +575,9 @@ fn check_macos_authorization(
             alerts_enabled,
             notification_center_enabled,
         );
-        complete_once_with(&callback, status, sound_enabled);
+        if let Some(cb) = take_once(&callback) {
+            cb(status, sound_enabled);
+        }
     });
     UNUserNotificationCenter::currentNotificationCenter()
         .getNotificationSettingsWithCompletionHandler(&block);
@@ -574,13 +602,13 @@ fn request_macos_authorization(
     if !begin_permission_request(&REQUEST_PENDING, pending) {
         return;
     }
-    let completion = std::sync::Arc::new(std::sync::Mutex::new(Some(
-        Box::new(completion) as Box<dyn FnOnce(bool) + Send>
-    )));
+    let completion = once_slot(completion);
     let completion_for_system = completion.clone();
     let response = block2::RcBlock::new(move |granted: Bool, error: *mut NSError| {
         REQUEST_PENDING.store(false, std::sync::atomic::Ordering::Release);
-        complete_bool(&completion_for_system, granted.as_bool() && error.is_null());
+        if let Some(cb) = take_once(&completion_for_system) {
+            cb(granted.as_bool() && error.is_null());
+        }
     });
     UNUserNotificationCenter::currentNotificationCenter()
         .requestAuthorizationWithOptions_completionHandler(
@@ -614,53 +642,14 @@ fn begin_permission_request(
 }
 
 #[cfg(target_os = "macos")]
-type MacBoolCompletion = std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce(bool) + Send>>>>;
+type OnceSlot<F> = std::sync::Arc<std::sync::Mutex<Option<F>>>;
 #[cfg(target_os = "macos")]
-type MacStatusCompletion =
-    std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce(MacNotificationStatus) + Send>>>>;
-#[cfg(target_os = "macos")]
-type MacCompletion = std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
-#[cfg(target_os = "macos")]
-type MacStatusSoundCompletion =
-    std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce(MacNotificationStatus, bool) + Send>>>>;
-#[cfg(target_os = "macos")]
-fn complete_bool(completion: &MacBoolCompletion, result: bool) {
-    if let Ok(mut slot) = completion.lock()
-        && let Some(callback) = slot.take()
-    {
-        callback(result);
-    }
+fn once_slot<F>(callback: F) -> OnceSlot<F> {
+    std::sync::Arc::new(std::sync::Mutex::new(Some(callback)))
 }
-
 #[cfg(target_os = "macos")]
-fn complete_mac(completion: &MacStatusCompletion, status: MacNotificationStatus) {
-    if let Ok(mut slot) = completion.lock()
-        && let Some(callback) = slot.take()
-    {
-        callback(status);
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn complete_once(completion: &MacCompletion) {
-    if let Ok(mut slot) = completion.lock()
-        && let Some(callback) = slot.take()
-    {
-        callback();
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn complete_once_with(
-    completion: &MacStatusSoundCompletion,
-    status: MacNotificationStatus,
-    sound_enabled: bool,
-) {
-    if let Ok(mut slot) = completion.lock()
-        && let Some(callback) = slot.take()
-    {
-        callback(status, sound_enabled);
-    }
+fn take_once<F>(slot: &OnceSlot<F>) -> Option<F> {
+    slot.lock().ok()?.take()
 }
 
 #[cfg(target_os = "macos")]
@@ -707,17 +696,18 @@ fn schedule_macos_notification(
         &content,
         None,
     );
-    let callback = std::sync::Arc::new(std::sync::Mutex::new(Some(
-        Box::new(completion) as Box<dyn FnOnce(MacNotificationStatus) + Send>
-    )));
+    let callback = once_slot(completion);
     let callback_for_system = callback.clone();
     let completion = block2::RcBlock::new(move |error: *mut NSError| {
-        if error.is_null() {
+        let status = if error.is_null() {
             eprintln!("NOTIFY: macOS notification scheduling accepted");
-            complete_mac(&callback_for_system, MacNotificationStatus::Accepted);
+            MacNotificationStatus::Accepted
         } else {
             eprintln!("NOTIFY: macOS notification scheduling rejected");
-            complete_mac(&callback_for_system, MacNotificationStatus::Failed);
+            MacNotificationStatus::Failed
+        };
+        if let Some(cb) = take_once(&callback_for_system) {
+            cb(status);
         }
     });
     UNUserNotificationCenter::currentNotificationCenter()
@@ -1212,7 +1202,7 @@ fn write_icon_png() -> Result<std::path::PathBuf, String> {
 }
 
 #[cfg(windows)]
-fn set_registry_string(key: &str, name: &str, value: &str) -> Result<(), String> {
+pub(crate) fn set_registry_string(key: &str, name: &str, value: &str) -> Result<(), String> {
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
         RegCreateKeyExW, RegSetValueExW,
@@ -1255,8 +1245,92 @@ fn set_registry_string(key: &str, name: &str, value: &str) -> Result<(), String>
     Ok(())
 }
 
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RegistryProbe {
+    Missing,
+    Read,
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn classify_registry_probe(
+    name: &str,
+    result: u32,
+    kind: u32,
+    bytes: u32,
+    reg_sz: u32,
+    treat_malformed_as_missing: bool,
+) -> Result<RegistryProbe, String> {
+    if result == 2 {
+        return Ok(RegistryProbe::Missing);
+    }
+    if result != 0 {
+        return Err(format!("could not read registry value {name} ({result})"));
+    }
+    if kind != reg_sz || bytes < 2 || bytes % 2 != 0 {
+        return if treat_malformed_as_missing {
+            Ok(RegistryProbe::Missing)
+        } else {
+            Err(format!("invalid registry value {name} ({result})"))
+        };
+    }
+    Ok(RegistryProbe::Read)
+}
+
 #[cfg(windows)]
-fn wide(value: &str) -> Vec<u16> {
+pub(crate) fn query_registry_string(
+    key: windows_sys::Win32::System::Registry::HKEY,
+    name: &str,
+    treat_malformed_as_missing: bool,
+) -> Result<Option<String>, String> {
+    use windows_sys::Win32::System::Registry::{REG_SZ, RegQueryValueExW};
+    let mut kind = 0;
+    let mut bytes = 0u32;
+    let value_name = wide(name);
+    let mut result = unsafe {
+        RegQueryValueExW(
+            key,
+            value_name.as_ptr(),
+            std::ptr::null(),
+            &mut kind,
+            std::ptr::null_mut(),
+            &mut bytes,
+        )
+    };
+    if classify_registry_probe(
+        name,
+        result,
+        kind,
+        bytes,
+        REG_SZ,
+        treat_malformed_as_missing,
+    )? == RegistryProbe::Missing
+    {
+        return Ok(None);
+    }
+    let mut value = vec![0u16; (bytes / 2) as usize];
+    result = unsafe {
+        RegQueryValueExW(
+            key,
+            value_name.as_ptr(),
+            std::ptr::null(),
+            &mut kind,
+            value.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if result != 0 || kind != REG_SZ {
+        return Err(format!("could not read registry value {name} ({result})"));
+    }
+    let len = value
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(value.len());
+    Ok(Some(String::from_utf16_lossy(&value[..len])))
+}
+
+#[cfg(windows)]
+pub(crate) fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 

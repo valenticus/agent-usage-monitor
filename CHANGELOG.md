@@ -2,11 +2,33 @@
 
 ## English
 
+### v0.6.0 — unreleased
+
+- Fixed: a subfolder in the program folder no longer breaks the in-app update of the Windows Installer edition.
+- Fixed: Windows Portable, folders marked read-only by OneDrive no longer block the next update.
+- Fixed: the Windows installer no longer flashes the Welcome page when it opens.
+- Changed: a paused retry after a failed update now has its own message; Windows Portable names the folder when foreign files stop an update.
+- Changed: a simpler updater with the same signature, size and SHA-256 checks and rollback. On Windows the reason of a failed preparation is written to `update\update-last-error.txt`.
+- Changed: less background activity while idle; updates to the hidden Settings window are deferred until it is shown.
+- Security: macOS tool discovery checks one open file, and a DMG is mounted only from a sealed private copy.
+- Internal: Rust production code 48,120 → 35,319 non-blank lines and tests 42,625 → 27,393, compared with the pre-optimisation baseline `5c1e389`.
+
 ### v0.5.2 — 2026-12-22
 
 - Fixed bounded redirect handling for GitHub release downloads in the signed updater.
 
 ## Українська
+
+### v0.6.0 — ще не випущено
+
+- Виправлено: підпапка в папці програми більше не ламає вбудоване оновлення Windows Installer.
+- Виправлено: Windows Portable, папки «лише читання» від OneDrive більше не блокують наступне оновлення.
+- Виправлено: інсталятор Windows більше не блимає сторінкою привітання під час відкриття.
+- Змінено: тимчасово заблокований повтор після невдалого оновлення має власне повідомлення; Windows Portable називає папку, коли оновленню заважають сторонні файли.
+- Змінено: простіший механізм оновлення з тими самими перевірками підпису, розміру й SHA-256 та відкотом. У Windows причина невдалої підготовки записується в `update\update-last-error.txt`.
+- Змінено: менше фонової активності під час простою; оновлення прихованого вікна налаштувань відкладаються до його показу.
+- Безпека: пошук інструментів на macOS перевіряє один відкритий файл, а DMG монтується лише з опечатаної приватної копії.
+- Внутрішнє: робочий Rust-код 48 120 → 35 319 непорожніх рядків, тести 42 625 → 27 393, порівняно з базою до оптимізації `5c1e389`.
 
 ### v0.5.2 — 2026-12-22
 
@@ -14,11 +36,33 @@
 
 ## Polski
 
+### v0.6.0 — jeszcze niewydane
+
+- Naprawiono: podfolder w folderze programu nie psuje już wbudowanej aktualizacji wersji Windows Installer.
+- Naprawiono: Windows Portable, foldery tylko do odczytu ustawione przez OneDrive nie blokują już kolejnej aktualizacji.
+- Naprawiono: instalator Windows nie mruga już stroną powitalną przy otwieraniu.
+- Zmieniono: wstrzymane ponowienie po nieudanej aktualizacji ma własny komunikat; Windows Portable podaje folder, gdy aktualizację zatrzymują obce pliki.
+- Zmieniono: prostszy aktualizator z tymi samymi kontrolami podpisu, rozmiaru i SHA-256 oraz przywracaniem. W Windows przyczyna nieudanego przygotowania trafia do `update\update-last-error.txt`.
+- Zmieniono: mniejsza aktywność w tle podczas bezczynności; aktualizacje ukrytego okna ustawień są odkładane do chwili jego wyświetlenia.
+- Bezpieczeństwo: wykrywanie narzędzi w macOS sprawdza jeden otwarty plik, a DMG montowany jest tylko z zapieczętowanej prywatnej kopii.
+- Wewnętrzne: kod produkcyjny Rust 48 120 → 35 319 niepustych linii, testy 42 625 → 27 393, względem bazy sprzed optymalizacji `5c1e389`.
+
 ### v0.5.2 — 2026-12-22
 
 - Naprawiono obsługę przekierowań podczas pobierania wydań GitHub przez podpisany mechanizm aktualizacji.
 
 ## Русский
+
+### v0.6.0 — ещё не выпущено
+
+- Исправлено: вложенная папка в папке программы больше не ломает встроенное обновление Windows Installer.
+- Исправлено: Windows Portable, папки «только для чтения» от OneDrive больше не блокируют следующее обновление.
+- Исправлено: установщик Windows больше не мигает страницей приветствия при открытии.
+- Изменено: временно заблокированный повтор после неудачного обновления получил своё сообщение; Windows Portable называет папку, когда обновлению мешают посторонние файлы.
+- Изменено: более простой механизм обновления с теми же проверками подписи, размера и SHA-256 и откатом. В Windows причина неудачной подготовки записывается в `update\update-last-error.txt`.
+- Изменено: меньше фоновой активности в простое; обновления скрытого окна настроек откладываются до его показа.
+- Безопасность: поиск инструментов в macOS проверяет один открытый файл, а DMG монтируется только из опечатанной приватной копии.
+- Внутреннее: рабочий Rust-код 48 120 → 35 319 непустых строк, тесты 42 625 → 27 393, по сравнению с базой до оптимизации `5c1e389`.
 
 ### v0.5.2 — 2026-12-22
 

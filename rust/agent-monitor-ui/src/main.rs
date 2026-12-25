@@ -14,11 +14,7 @@ mod localization;
 #[cfg(target_os = "macos")]
 mod macos_appearance;
 #[cfg(target_os = "macos")]
-mod macos_claude;
-#[cfg(target_os = "macos")]
-mod macos_codex;
-#[cfg(target_os = "macos")]
-mod macos_discovery;
+pub use agent_usage_monitor_core::macos_discovery;
 #[cfg(target_os = "macos")]
 mod macos_flyout;
 #[cfg(target_os = "macos")]
@@ -39,6 +35,8 @@ mod portable_channel;
 mod portable_zip;
 mod provider_icons;
 mod settings;
+mod settings_geometry;
+mod settings_ui;
 mod theme;
 mod transport_macos;
 #[cfg(windows)]
@@ -51,12 +49,9 @@ mod update_checker;
 #[cfg(windows)]
 mod update_helper;
 
-pub mod update_orchestration;
-// Compile the same transaction Engine on non-Windows targets so the shared
-// policy cannot silently acquire a Windows-only dependency.
-#[cfg(any(target_os = "macos", test))]
-#[path = "update_helper/macos_recovery.rs"]
-mod macos_recovery;
+use settings_geometry::*;
+use settings_ui::*;
+
 #[cfg(target_os = "macos")]
 #[path = "update_helper/macos_handoff.rs"]
 pub mod macos_update_handoff;
@@ -64,7 +59,7 @@ pub mod macos_update_handoff;
 #[path = "update_helper/macos_runtime.rs"]
 pub mod macos_update_runtime;
 #[cfg(not(windows))]
-#[path = "update_helper/engine.rs"]
+#[path = "update_helper/tx.rs"]
 pub mod shared_update_engine;
 mod update_service;
 mod update_ui;
@@ -74,15 +69,15 @@ mod winrt;
 slint::include_modules!();
 
 use std::cell::RefCell;
-use std::path::{Path, PathBuf};
+#[cfg(all(target_os = "macos", any(debug_assertions, test)))]
+use std::path::Path;
+use std::path::PathBuf;
 #[cfg(any(windows, target_os = "macos"))]
 use std::rc::Rc;
-#[cfg(target_os = "macos")]
-use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 #[cfg(not(target_os = "macos"))]
 use agent_usage_monitor_core::run_claude_status_pipe as run_claude_status_bridge;
@@ -96,11 +91,16 @@ use agent_usage_monitor_core::{
     ProviderError, ProviderState, ProviderStatus, RateLimitProvider,
 };
 #[cfg(not(target_os = "macos"))]
-use agent_usage_monitor_core::{CodexAppServerClient, CodexClientConfig, CodexRateLimitProvider};
+use agent_usage_monitor_core::{CodexAppServerClient, CodexClientConfig};
 use localization::Locale;
-use settings::{AppSettings, Language, ThemeMode};
+use settings::AppSettings;
+#[cfg(any(debug_assertions, test))]
+use settings::Language;
+#[cfg(any(not(target_os = "macos"), debug_assertions, test))]
+use settings::ThemeMode;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
+#[cfg(any(debug_assertions, test))]
 use update_checker::Distribution;
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -110,16 +110,14 @@ const UPDATE_DISTRIBUTION_VISIBLE: bool = !cfg!(target_os = "macos");
 #[cfg(windows)]
 const RESUME_REFRESH_DELAY: Duration = Duration::from_secs(10);
 type SharedSettings = Arc<Mutex<AppSettings>>;
-type SharedLocale = Arc<Mutex<Locale>>;
 type SharedSnapshot = Arc<Mutex<adapter::UiSnapshot>>;
 type SharedAlerts = Arc<Mutex<AlertRuntime>>;
 static NEXT_REFRESH_ID: AtomicU64 = AtomicU64::new(1);
 static QA_ISOLATED: AtomicBool = AtomicBool::new(false);
-#[cfg(any(debug_assertions, test))]
+#[cfg(debug_assertions)]
 static QA_ABOUT_PREVIEW: std::sync::Mutex<Option<AboutPreview>> = std::sync::Mutex::new(None);
 #[cfg(debug_assertions)]
 static QA_GEOMETRY: AtomicBool = AtomicBool::new(false);
-static SETTINGS_OPEN_PENDING: AtomicBool = AtomicBool::new(false);
 static DEMO_MODE: AtomicBool = AtomicBool::new(false);
 static AUTO_UPDATE_CHECK_REQUESTED: AtomicBool = AtomicBool::new(false);
 const AUTO_UPDATE_RETRY_FLOOR: Duration = Duration::from_secs(60 * 60);
@@ -138,19 +136,14 @@ enum MacAuthorizationFeedback {
 static MACOS_NOTIFICATION_AUTH_STATUS: std::sync::Mutex<Option<MacAuthorizationFeedback>> =
     std::sync::Mutex::new(None);
 static SETTINGS_MUTATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-#[cfg(windows)]
-static SETTINGS_LAYOUT: std::sync::Mutex<SettingsLayoutSnapshot> =
-    std::sync::Mutex::new(SettingsLayoutSnapshot::new());
 thread_local! {
     static PREVIEW_WINDOW: RefCell<Option<slint::Weak<MainWindow>>> = const { RefCell::new(None) };
 }
 
-#[cfg(any(windows, test))]
-const SETTINGS_MARGIN_LOGICAL: f32 = 16.0;
-#[cfg(any(windows, test))]
-const SETTINGS_CAPTION_LOGICAL: f32 = 32.0;
-#[cfg(any(windows, test))]
-const SETTINGS_MIN_HEIGHT_LOGICAL: f32 = 420.0;
+#[cfg(any(debug_assertions, test))]
+fn arg_value<'a>(args: &'a [String], prefix: &str) -> Option<&'a str> {
+    args.iter().find_map(|arg| arg.strip_prefix(prefix))
+}
 
 #[cfg(any(debug_assertions, test))]
 #[derive(Clone, Copy)]
@@ -160,7 +153,7 @@ struct AboutPreview {
 }
 
 #[cfg(any(debug_assertions, test))]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AboutPreviewStatus {
     Idle,
     Checking,
@@ -185,80 +178,71 @@ enum AboutPreviewStatus {
     FailedInstall,
     /// The installer could not confirm the installed version after a failure.
     FailedInstallUnconfirmed,
+    /// The update was refused because of foreign files in `_aum-update`.
+    FailedInstallLeftovers,
 }
 
 #[cfg(any(debug_assertions, test))]
 impl AboutPreviewStatus {
-    /// Every preview state, for the QA screenshot sweep and the geometry tests.
-    const ALL: [AboutPreviewStatus; 20] = [
-        AboutPreviewStatus::Idle,
-        AboutPreviewStatus::Checking,
-        AboutPreviewStatus::Available,
-        AboutPreviewStatus::AvailableReady,
-        AboutPreviewStatus::Current,
-        AboutPreviewStatus::Long,
-        AboutPreviewStatus::Offline,
-        AboutPreviewStatus::Http,
-        AboutPreviewStatus::Invalid,
-        AboutPreviewStatus::Timeout,
-        AboutPreviewStatus::Unverified,
-        AboutPreviewStatus::Invitation,
-        AboutPreviewStatus::Downloading,
-        AboutPreviewStatus::Verifying,
-        AboutPreviewStatus::Preparing,
-        AboutPreviewStatus::Installing,
-        AboutPreviewStatus::Restarting,
-        AboutPreviewStatus::FailedDownload,
-        AboutPreviewStatus::FailedInstall,
-        AboutPreviewStatus::FailedInstallUnconfirmed,
+    const ENTRIES: [(Self, &'static str); 21] = [
+        (Self::Idle, "idle"),
+        (Self::Checking, "checking"),
+        (Self::Available, "available"),
+        (Self::AvailableReady, "available-ready"),
+        (Self::Current, "current"),
+        (Self::Long, "long"),
+        (Self::Offline, "offline"),
+        (Self::Http, "http"),
+        (Self::Invalid, "invalid"),
+        (Self::Timeout, "timeout"),
+        (Self::Unverified, "unverified"),
+        (Self::Invitation, "invitation"),
+        (Self::Downloading, "downloading"),
+        (Self::Verifying, "verifying"),
+        (Self::Preparing, "preparing"),
+        (Self::Installing, "installing"),
+        (Self::Restarting, "restarting"),
+        (Self::FailedDownload, "failed-download"),
+        (Self::FailedInstall, "failed-install"),
+        (Self::FailedInstallUnconfirmed, "failed-install-unconfirmed"),
+        (Self::FailedInstallLeftovers, "failed-install-leftovers"),
     ];
 
-    fn name(self) -> &'static str {
-        match self {
-            AboutPreviewStatus::Idle => "idle",
-            AboutPreviewStatus::Checking => "checking",
-            AboutPreviewStatus::Available => "available",
-            AboutPreviewStatus::AvailableReady => "available-ready",
-            AboutPreviewStatus::Current => "current",
-            AboutPreviewStatus::Long => "long",
-            AboutPreviewStatus::Offline => "offline",
-            AboutPreviewStatus::Http => "http",
-            AboutPreviewStatus::Invalid => "invalid",
-            AboutPreviewStatus::Timeout => "timeout",
-            AboutPreviewStatus::Unverified => "unverified",
-            AboutPreviewStatus::Invitation => "invitation",
-            AboutPreviewStatus::Downloading => "downloading",
-            AboutPreviewStatus::Verifying => "verifying",
-            AboutPreviewStatus::Preparing => "preparing",
-            AboutPreviewStatus::Installing => "installing",
-            AboutPreviewStatus::Restarting => "restarting",
-            AboutPreviewStatus::FailedDownload => "failed-download",
-            AboutPreviewStatus::FailedInstall => "failed-install",
-            AboutPreviewStatus::FailedInstallUnconfirmed => "failed-install-unconfirmed",
+    /// Every preview state, for the QA screenshot sweep and the geometry tests.
+    #[cfg(test)]
+    const ALL: [Self; Self::ENTRIES.len()] = {
+        let mut all = [Self::Idle; Self::ENTRIES.len()];
+        let mut i = 0;
+        while i < Self::ENTRIES.len() {
+            all[i] = Self::ENTRIES[i].0;
+            i += 1;
         }
+        all
+    };
+
+    #[cfg(test)]
+    fn name(self) -> &'static str {
+        Self::ENTRIES
+            .into_iter()
+            .find_map(|(status, name)| (status == self).then_some(name))
+            .unwrap_or("idle")
     }
 }
 
 #[cfg(any(debug_assertions, test))]
 impl AboutPreview {
     fn from_args(args: &[String]) -> Option<Self> {
-        let distribution = match args
-            .iter()
-            .find_map(|arg| arg.strip_prefix("--qa-about-distribution="))
-        {
+        let distribution = match arg_value(args, "--qa-about-distribution=") {
             Some("portable") => Distribution::GitHubPortable,
             Some("installer") => Distribution::GitHubInstaller,
             Some("store") => Distribution::MicrosoftStore,
             _ => return None,
         };
-        let status = match args
-            .iter()
-            .find_map(|arg| arg.strip_prefix("--qa-about-status="))
-        {
+        let status = match arg_value(args, "--qa-about-status=") {
             None => AboutPreviewStatus::Idle,
-            Some(name) => AboutPreviewStatus::ALL
+            Some(name) => AboutPreviewStatus::ENTRIES
                 .into_iter()
-                .find(|status| status.name() == name)?,
+                .find_map(|(status, key)| (key == name).then_some(status))?,
         };
         Some(Self {
             distribution,
@@ -274,139 +258,10 @@ fn about_display_distribution(
     preview: Option<AboutPreview>,
 ) -> Distribution {
     if qa_isolated {
-        preview
-            .map(|preview| preview.distribution)
-            .unwrap_or(production_distribution)
+        preview.map_or(production_distribution, |preview| preview.distribution)
     } else {
         production_distribution
     }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[cfg(any(windows, test))]
-struct PhysicalWorkArea {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[cfg(any(windows, test))]
-struct SettingsScreenSignature {
-    monitor: usize,
-    work_area: PhysicalWorkArea,
-    scale_bits: u32,
-}
-
-#[cfg(windows)]
-#[derive(Debug, Clone, Copy, Default)]
-struct SettingsLayoutSnapshot {
-    #[cfg(windows)]
-    screen: Option<SettingsScreenSignature>,
-    #[cfg(any(windows, test))]
-    size_ownership: SettingsSizeOwnership,
-}
-
-#[cfg(windows)]
-impl SettingsLayoutSnapshot {
-    const fn new() -> Self {
-        Self {
-            #[cfg(windows)]
-            screen: None,
-            #[cfg(any(windows, test))]
-            size_ownership: SettingsSizeOwnership::new(),
-        }
-    }
-}
-
-/// Windows-only tracker for whether the Settings size was chosen by the user.
-/// Only a native modal size loop that contains `WM_SIZING` counts: Windows sends
-/// `WM_SIZING` solely while the user drags a border or sizes the window from
-/// the keyboard. App-requested `SetWindowPos` resizes (including Winit's
-/// asynchronous `set_size`), DPI changes, maximize and snap never send it, so
-/// none of them turn an automatic size into a retained one.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-#[cfg(any(windows, test))]
-struct SettingsSizeOwnership {
-    in_size_move: bool,
-    user_sizing_seen: bool,
-    user_size: Option<(f32, f32)>,
-}
-
-#[cfg(any(windows, test))]
-impl SettingsSizeOwnership {
-    const fn new() -> Self {
-        Self {
-            in_size_move: false,
-            user_sizing_seen: false,
-            user_size: None,
-        }
-    }
-
-    /// `WM_ENTERSIZEMOVE`: a native move or size loop starts.
-    fn enter_size_move(&mut self) {
-        self.in_size_move = true;
-        self.user_sizing_seen = false;
-    }
-
-    /// `WM_SIZING`: the user is changing the size inside that loop.
-    fn user_sizing(&mut self) {
-        if self.in_size_move {
-            self.user_sizing_seen = true;
-        }
-    }
-
-    /// `WM_EXITSIZEMOVE` with the final logical client size. Returns the
-    /// user-selected size if this Windows loop resized the window.
-    fn exit_size_move(&mut self, client_logical: (f32, f32)) -> Option<(f32, f32)> {
-        let user_resized = self.in_size_move && self.user_sizing_seen;
-        self.in_size_move = false;
-        self.user_sizing_seen = false;
-        let valid = client_logical.0.is_finite()
-            && client_logical.1.is_finite()
-            && client_logical.0 > 0.0
-            && client_logical.1 > 0.0;
-        if user_resized && valid {
-            self.user_size = Some(client_logical);
-            return self.user_size;
-        }
-        None
-    }
-
-    fn user_size(&self) -> Option<(f32, f32)> {
-        self.user_size
-    }
-}
-
-/// Which monitor bounds a Settings geometry pass. A hidden window is opened
-/// on the monitor under the cursor; a visible window is fitted on the monitor
-/// that contains it, so a post-show remeasure cannot follow the mouse to
-/// another display.
-#[cfg(any(windows, test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SettingsMonitor {
-    Cursor,
-    Window,
-}
-
-#[cfg(any(windows, test))]
-fn settings_fit_monitor(window_visible: bool) -> SettingsMonitor {
-    if window_visible {
-        SettingsMonitor::Window
-    } else {
-        SettingsMonitor::Cursor
-    }
-}
-
-#[cfg(any(windows, test))]
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct SettingsGeometry {
-    width: f32,
-    height: f32,
-    minimum_height: f32,
-    x: i32,
-    y: i32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -493,22 +348,16 @@ impl AlertRuntime {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", test))]
 fn macos_notification_feedback(
     status: notifications::MacNotificationStatus,
     labels: &localization::SettingsStrings,
 ) -> Option<(&'static str, bool)> {
-    use notifications::MacNotificationStatus as Status;
-    match status {
-        Status::PermissionPending => Some((labels.notification_permission_pending, false)),
-        Status::PermissionRequired => Some((labels.notification_permission_required, true)),
-        Status::Denied => Some((labels.notification_denied, true)),
-        Status::BannersDisabled => Some((labels.notification_banners_disabled, false)),
-        Status::PresentationDisabled => Some((labels.notification_presentation_disabled, true)),
-        Status::Unavailable => Some((labels.notification_unavailable, true)),
-        Status::RequestFailed => Some((labels.notification_request_failed, true)),
-        Status::Failed => Some((labels.notification_failed, true)),
-        Status::Accepted | Status::PermissionRequestRequired | Status::Duplicate => None,
+    if status == notifications::MacNotificationStatus::Failed {
+        Some((labels.notification_failed, true))
+    } else {
+        macos_authorization_feedback(status)
+            .map(|feedback| macos_authorization_feedback_copy(feedback, labels))
     }
 }
 
@@ -609,7 +458,7 @@ fn render_macos_alerts_row(window: &SettingsWindow, labels: &localization::Setti
 #[cfg(target_os = "macos")]
 fn apply_macos_authorization_state(
     window: slint::Weak<SettingsWindow>,
-    locale: SharedLocale,
+    config: SharedSettings,
     status: notifications::MacNotificationStatus,
     alerts_enabled: bool,
 ) {
@@ -618,8 +467,8 @@ fn apply_macos_authorization_state(
     }
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(window) = window.upgrade() {
-            let labels = lock_locale(&locale).settings();
-            render_macos_alerts_row(&window, &labels);
+            let labels = locale_of(&config).settings();
+            render_macos_alerts_row(&window, labels);
         }
     });
 }
@@ -629,17 +478,17 @@ fn apply_macos_authorization_state(
 #[cfg(target_os = "macos")]
 fn set_macos_test_feedback(
     window: slint::Weak<SettingsWindow>,
-    locale: SharedLocale,
+    config: SharedSettings,
     status: notifications::MacNotificationStatus,
 ) {
     use notifications::MacNotificationStatus as Status;
     if !matches!(status, Status::Accepted | Status::Duplicate) {
-        set_macos_notification_feedback(window, locale, status);
+        set_macos_notification_feedback(window, config, status);
         return;
     }
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(window) = window.upgrade() {
-            let labels = lock_locale(&locale).settings();
+            let labels = locale_of(&config).settings();
             let text = if status == Status::Accepted {
                 labels.notification_test_sent
             } else {
@@ -694,14 +543,15 @@ fn refresh_macos_notification_state() {
 #[cfg(target_os = "macos")]
 fn set_macos_notification_feedback(
     window: slint::Weak<SettingsWindow>,
-    locale: SharedLocale,
+    config: SharedSettings,
     status: notifications::MacNotificationStatus,
 ) {
-    if status == notifications::MacNotificationStatus::Duplicate {
+    use notifications::MacNotificationStatus as Status;
+    if status == Status::Duplicate {
         return;
     }
     if let Ok(mut current) = MACOS_NOTIFICATION_AUTH_STATUS.lock() {
-        if status == notifications::MacNotificationStatus::Accepted {
+        if status == Status::Accepted {
             *current = None;
         } else if let Some(feedback) = macos_authorization_feedback(status) {
             *current = Some(feedback);
@@ -709,30 +559,23 @@ fn set_macos_notification_feedback(
     }
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(window) = window.upgrade() {
-            let labels = lock_locale(&locale).settings();
-            let feedback = if status == notifications::MacNotificationStatus::Accepted {
-                MACOS_NOTIFICATION_AUTH_STATUS
+            let labels = locale_of(&config).settings();
+            if status == Status::Failed {
+                render_macos_alerts_row(&window, labels);
+                window.set_alerts_description(labels.notification_failed.into());
+                window.set_alerts_error(true);
+            } else if status != Status::PermissionRequestRequired {
+                render_macos_alerts_row(&window, labels);
+            } else {
+                let offers_settings = MACOS_NOTIFICATION_AUTH_STATUS
                     .lock()
                     .ok()
                     .and_then(|current| *current)
-                    .map(|current| macos_authorization_feedback_copy(current, &labels))
-            } else {
-                macos_notification_feedback(status, &labels)
-            };
-            if let Some((text, error)) = feedback {
-                window.set_alerts_description(text.into());
-                window.set_alerts_error(error);
-            } else if status == notifications::MacNotificationStatus::Accepted {
-                window.set_alerts_description(labels.alerts_description.into());
-                window.set_alerts_error(false);
+                    .is_some_and(macos_feedback_offers_system_settings);
+                window.set_notification_settings_visible(offers_settings);
+                window
+                    .set_open_notification_settings_label(labels.open_notification_settings.into());
             }
-            let offers_settings = MACOS_NOTIFICATION_AUTH_STATUS
-                .lock()
-                .ok()
-                .and_then(|current| *current)
-                .is_some_and(macos_feedback_offers_system_settings);
-            window.set_notification_settings_visible(offers_settings);
-            window.set_open_notification_settings_label(labels.open_notification_settings.into());
         }
     });
 }
@@ -742,7 +585,6 @@ fn recheck_current_macos_alerts(
     alerts: SharedAlerts,
     snapshot: SharedSnapshot,
     settings: SharedSettings,
-    locale: SharedLocale,
     status_window: slint::Weak<SettingsWindow>,
 ) {
     let latest = match snapshot.lock() {
@@ -753,16 +595,7 @@ fn recheck_current_macos_alerts(
         Ok(mut runtime) => runtime.refresh(&latest, &lock_settings(&settings), now_unix()),
         Err(_) => return,
     };
-    deliver_alerts(
-        &None,
-        candidates,
-        lock_locale(&locale),
-        alerts,
-        snapshot,
-        settings,
-        status_window,
-        locale,
-    );
+    deliver_macos_alerts(candidates, alerts, snapshot, settings, status_window);
 }
 
 fn alert_settings(settings: &AppSettings) -> AlertSettings {
@@ -818,106 +651,94 @@ fn alert_notification_copy(event: &AlertEvent, locale: Locale) -> (String, Strin
     (format!("{provider} · {window} · {severity}"), message)
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "The shared entry point carries the Windows notifier and the macOS async recheck context"
-)]
-fn deliver_alerts(
-    notifier: &Option<tray::TrayNotifier>,
-    events: Vec<RuntimeAlert>,
-    locale: Locale,
-    alerts: SharedAlerts,
-    current_snapshot: SharedSnapshot,
-    settings: SharedSettings,
-    status_window: slint::Weak<SettingsWindow>,
-    status_locale: SharedLocale,
-) {
+fn deliver_alerts(context: &WorkerUiContext, events: Vec<RuntimeAlert>) {
+    #[cfg(not(target_os = "macos"))]
+    let locale = locale_of(&context.config);
     #[cfg(windows)]
     {
-        let _ = (
-            alerts,
-            current_snapshot,
-            settings,
-            status_window,
-            status_locale,
-        );
-        let Some(notifier) = notifier else { return };
+        let Some(notifier) = &context.notifier else {
+            return;
+        };
         for event in events {
             let (title, message) = alert_notification_copy(&event, locale);
             notifier.notify(&title, &message, event.popup_duration_seconds);
         }
     }
     #[cfg(target_os = "macos")]
-    {
-        let _ = notifier;
-        for candidate in events {
-            let alerts = alerts.clone();
-            let current_snapshot = current_snapshot.clone();
-            let settings = settings.clone();
-            let locale_for_retry = status_locale.clone();
-            let status_window = status_window.clone();
-            let status_locale = status_locale.clone();
-            let event = candidate.event.clone();
-            let (title, message) = alert_notification_copy(&event, locale);
-            let identifier = mac_notification_identifier(&event);
-            let scope = mac_notification_scope(&event);
-            if slint::invoke_from_event_loop(move || {
-                notifications::show_macos(title, message, identifier, scope, move |outcome| {
-                    #[cfg(all(target_os = "macos", debug_assertions))]
-                    qa_notification_log(&format!(
-                        "QA_NOTIFY_OUTCOME: provider={} window={:?} severity={:?} status={outcome:?}",
-                        candidate.event.key.provider_id,
-                        candidate.event.key.window,
-                        candidate.event.severity,
-                    ));
-                    if matches!(
+    deliver_macos_alerts(
+        events,
+        context.alerts.clone(),
+        context.current.clone(),
+        context.config.clone(),
+        context.settings_window.clone(),
+    );
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = (events, locale);
+}
+
+#[cfg(target_os = "macos")]
+fn deliver_macos_alerts(
+    events: Vec<RuntimeAlert>,
+    alerts: SharedAlerts,
+    current: SharedSnapshot,
+    config: SharedSettings,
+    status_window: slint::Weak<SettingsWindow>,
+) {
+    let locale = locale_of(&config);
+    for candidate in events {
+        let alerts = alerts.clone();
+        let current_snapshot = current.clone();
+        let settings = config.clone();
+        let status_window = status_window.clone();
+        let status_config = config.clone();
+        let event = candidate.event.clone();
+        let (title, message) = alert_notification_copy(&event, locale);
+        let identifier = mac_notification_identifier(&event);
+        let scope = mac_notification_scope(&event);
+        if slint::invoke_from_event_loop(move || {
+            notifications::show_macos(title, message, identifier, scope, move |outcome| {
+                #[cfg(all(target_os = "macos", debug_assertions))]
+                qa_notification_log(&format!(
+                    "QA_NOTIFY_OUTCOME: provider={} window={:?} severity={:?} status={outcome:?}",
+                    candidate.event.key.provider_id,
+                    candidate.event.key.window,
+                    candidate.event.severity,
+                ));
+                if matches!(
+                    outcome,
+                    notifications::MacNotificationStatus::Accepted
+                        | notifications::MacNotificationStatus::BannersDisabled
+                ) {
+                    set_macos_notification_feedback(
+                        status_window.clone(),
+                        status_config.clone(),
                         outcome,
-                        notifications::MacNotificationStatus::Accepted
-                            | notifications::MacNotificationStatus::BannersDisabled
-                    ) {
-                        set_macos_notification_feedback(
-                            status_window.clone(),
-                            status_locale.clone(),
-                            outcome,
-                        );
-                        let accepted = if let Ok(mut runtime) = alerts.lock() {
-                            runtime.mark_accepted(&candidate)
-                        } else {
-                            false
-                        };
-                        return accepted.then_some(move || {
-                            let _ = slint::invoke_from_event_loop(move || {
-                                recheck_current_macos_alerts(
-                                    alerts,
-                                    current_snapshot,
-                                    settings,
-                                    locale_for_retry,
-                                    status_window,
-                                );
-                            });
+                    );
+                    let accepted = if let Ok(mut runtime) = alerts.lock() {
+                        runtime.mark_accepted(&candidate)
+                    } else {
+                        false
+                    };
+                    return accepted.then_some(move || {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            recheck_current_macos_alerts(
+                                alerts,
+                                current_snapshot,
+                                settings,
+                                status_window,
+                            );
                         });
-                    }
-                    set_macos_notification_feedback(status_window, status_locale, outcome);
-                    None
-                });
-            })
-            .is_err()
-            {
-                eprintln!("NOTIFY: macOS event loop unavailable; notification dropped");
-            }
+                    });
+                }
+                set_macos_notification_feedback(status_window, status_config, outcome);
+                None
+            });
+        })
+        .is_err()
+        {
+            eprintln!("NOTIFY: macOS event loop unavailable; notification dropped");
         }
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let _ = (
-        notifier,
-        events,
-        locale,
-        alerts,
-        current_snapshot,
-        settings,
-        status_window,
-        status_locale,
-    );
 }
 
 #[cfg(all(target_os = "macos", debug_assertions))]
@@ -925,7 +746,6 @@ fn start_qa_notification_sequence(
     alerts: SharedAlerts,
     current: SharedSnapshot,
     config: SharedSettings,
-    locale: SharedLocale,
     main_window: slint::Weak<MainWindow>,
     status_window: slint::Weak<SettingsWindow>,
 ) {
@@ -1024,27 +844,39 @@ fn start_qa_notification_sequence(
         "QA_NOTIFICATION_SEQUENCE: steps={} interval_seconds=3 providers=codex,claude; live providers disabled",
         steps.len()
     ));
-    if let Some(window) = main_window.upgrade() {
-        let _ = window.window().hide();
-    }
-    if let Some(window) = status_window.upgrade() {
-        let _ = window.window().hide();
-    }
+    let hide_window = |window: Option<&slint::Window>| {
+        window.is_none_or(|window| {
+            let _ = window.hide();
+            !window.is_visible()
+        })
+    };
+    let _ = hide_window(
+        main_window
+            .upgrade()
+            .as_ref()
+            .map(slint::ComponentHandle::window),
+    );
+    let _ = hide_window(
+        status_window
+            .upgrade()
+            .as_ref()
+            .map(slint::ComponentHandle::window),
+    );
     let main_window_to_hide = main_window.clone();
     let status_window_to_hide = status_window.clone();
     slint::Timer::single_shot(Duration::from_millis(750), move || {
-        let main_hidden = if let Some(window) = main_window_to_hide.upgrade() {
-            let _ = window.window().hide();
-            !window.window().is_visible()
-        } else {
-            true
-        };
-        let settings_hidden = if let Some(window) = status_window_to_hide.upgrade() {
-            let _ = window.window().hide();
-            !window.window().is_visible()
-        } else {
-            true
-        };
+        let main_hidden = hide_window(
+            main_window_to_hide
+                .upgrade()
+                .as_ref()
+                .map(slint::ComponentHandle::window),
+        );
+        let settings_hidden = hide_window(
+            status_window_to_hide
+                .upgrade()
+                .as_ref()
+                .map(slint::ComponentHandle::window),
+        );
         qa_notification_log(&format!(
             "QA_WINDOWS: main_hidden={main_hidden} settings_hidden={settings_hidden}"
         ));
@@ -1092,7 +924,6 @@ fn start_qa_notification_sequence(
             let step_alerts = alerts.clone();
             let step_current = current.clone();
             let step_config = config.clone();
-            let step_locale = locale.clone();
             let step_window = status_window.clone();
             if slint::invoke_from_event_loop(move || {
                 if let Ok(mut current) = step_current.lock() {
@@ -1117,15 +948,12 @@ fn start_qa_notification_sequence(
                     name,
                     candidates.len()
                 ));
-                deliver_alerts(
-                    &None,
+                deliver_macos_alerts(
                     candidates,
-                    lock_locale(&step_locale),
                     step_alerts,
                     step_current,
                     step_config,
                     step_window,
-                    step_locale,
                 );
             })
             .is_err()
@@ -1231,9 +1059,42 @@ struct WorkerUiContext {
     settings_window: slint::Weak<SettingsWindow>,
     current: SharedSnapshot,
     config: SharedSettings,
-    locale: SharedLocale,
     alerts: SharedAlerts,
+    #[cfg_attr(
+        not(windows),
+        allow(dead_code, reason = "macOS notifies through its own center")
+    )]
     notifier: Option<tray::TrayNotifier>,
+}
+
+impl WorkerUiContext {
+    fn commit_snapshot(
+        &self,
+        mutate: impl FnOnce(&adapter::UiSnapshot) -> adapter::UiSnapshot,
+        request_id: Option<u64>,
+    ) {
+        let updated = if let Ok(mut current) = self.current.lock() {
+            let next = mutate(&current);
+            *current = next.clone();
+            Some(next)
+        } else {
+            None
+        };
+        if let Some(updated) = updated {
+            if let Ok(mut alert_runtime) = self.alerts.lock() {
+                let events =
+                    alert_runtime.refresh(&updated, &lock_settings(&self.config), now_unix());
+                deliver_alerts(self, events);
+            }
+            queue_ui_snapshot_for_refresh(
+                self.window.clone(),
+                self.settings_window.clone(),
+                self.current.clone(),
+                self.config.clone(),
+                request_id,
+            );
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1396,6 +1257,23 @@ fn qa_font_probe() {
     main.global::<Typography>().set_family("".into());
 }
 
+#[cfg(all(debug_assertions, any(windows, target_os = "macos")))]
+fn write_window_snapshot_png(window: &slint::Window, path: &std::path::Path) -> bool {
+    let Ok(buffer) = window.take_snapshot() else {
+        return false;
+    };
+    let Ok(file) = std::fs::File::create(path) else {
+        return false;
+    };
+    let mut encoder = png::Encoder::new(file, buffer.width(), buffer.height());
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder
+        .write_header()
+        .and_then(|mut writer| writer.write_image_data(buffer.as_bytes()))
+        .is_ok()
+}
+
 /// Debug-only macOS QA aid: renders the real Usage and Settings windows with
 /// Slint's own renderer into `<directory>/<name>-<appearance>.png`. It captures
 /// the Slint content (not the native title bar) and needs no Screen Recording
@@ -1407,21 +1285,12 @@ fn qa_snapshot_windows(directory: &Path, appearance: &str) {
         return;
     };
     let write = |name: &str, window: &slint::Window| {
-        let Ok(buffer) = window.take_snapshot() else {
-            eprintln!("QA_SNAPSHOT: {name} could not be rendered");
-            return;
-        };
         let path = directory.join(format!("{name}-{appearance}.png"));
-        let Ok(file) = std::fs::File::create(&path) else {
-            return;
-        };
-        let mut encoder = png::Encoder::new(file, buffer.width(), buffer.height());
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        if let Ok(mut writer) = encoder.write_header() {
-            let _ = writer.write_image_data(buffer.as_bytes());
+        if write_window_snapshot_png(window, &path) {
+            eprintln!("QA_SNAPSHOT: wrote {}", path.display());
+        } else {
+            eprintln!("QA_SNAPSHOT: {name} could not be rendered");
         }
-        eprintln!("QA_SNAPSHOT: wrote {}", path.display());
     };
     if let Some(main) = main.upgrade() {
         write("usage", main.window());
@@ -1590,10 +1459,7 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     #[cfg(all(target_os = "macos", debug_assertions))]
-    if let Some(fixture) = args
-        .iter()
-        .find_map(|arg| arg.strip_prefix("--qa-validate-synthetic-settings="))
-    {
+    if let Some(fixture) = arg_value(&args, "--qa-validate-synthetic-settings=") {
         let result = settings::settings_path()
             .ok_or("settings_unavailable")
             .and_then(|path| validate_synthetic_settings(&path, Path::new(fixture)));
@@ -1609,7 +1475,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
     #[cfg(all(target_os = "macos", debug_assertions))]
     if args.iter().any(|arg| arg == "--qa-claude-discovery") {
-        let discovery = macos_claude::MacosClaudeDiscovery::new(None);
+        let discovery = macos_discovery::MacosClaudeDiscovery::new(None);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1630,7 +1496,7 @@ fn main() -> Result<(), slint::PlatformError> {
             Err(failure) => {
                 eprintln!(
                     "CLAUDE_QA_DISCOVERY: result=failed category={}",
-                    failure.category()
+                    claude_refresher::ClaudeRefreshFailure::from(failure).category()
                 );
                 std::process::exit(2);
             }
@@ -1638,7 +1504,7 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     #[cfg(all(target_os = "macos", debug_assertions))]
     if args.iter().any(|arg| arg == "--qa-codex-discovery") {
-        let provider = macos_codex::MacosCodexRateLimitProvider::new(None);
+        let provider = macos_discovery::MacosCodexRateLimitProvider::new(None);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1652,7 +1518,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 Ok(())
             }
             Err(error) => {
-                eprintln!("CODEX_QA_DISCOVERY: {}", error.code);
+                eprintln!("CODEX_QA_DISCOVERY: {}", error.codex_provider_error().code);
                 std::process::exit(2);
             }
         };
@@ -1731,10 +1597,7 @@ fn main() -> Result<(), slint::PlatformError> {
         eprintln!("NOTIFY: app identity registration failed: {error}");
     }
     #[cfg(debug_assertions)]
-    if let Some(state) = args
-        .iter()
-        .find_map(|arg| arg.strip_prefix("--preview-startup="))
-    {
+    if let Some(state) = arg_value(&args, "--preview-startup=") {
         let _ = PREVIEW_STARTUP.set(state.to_owned());
     }
     let demo_mode = args.iter().any(|arg| arg == "--demo");
@@ -1807,25 +1670,18 @@ fn main() -> Result<(), slint::PlatformError> {
     // Empty path = no persistent storage (Store data folder unavailable or
     // unknown identity): defaults in memory, every save refused and reported
     // in Settings. Never a %TEMP% or EXE-folder fallback.
-    let data_directory = {
+    let data_directory = if cfg!(target_os = "macos") && qa_isolated && !cfg!(feature = "macos-qa")
+    {
+        None
+    } else {
         #[cfg(all(target_os = "macos", debug_assertions))]
-        {
-            if qa_isolated && !cfg!(feature = "macos-qa") {
-                None
-            } else if let Some(profile) = qa_notification_profile.as_ref() {
-                Some(profile.settings_directory.clone())
-            } else {
-                settings::settings_directory()
-            }
+        if let Some(profile) = qa_notification_profile.as_ref() {
+            Some(profile.settings_directory.clone())
+        } else {
+            settings::settings_directory()
         }
         #[cfg(not(all(target_os = "macos", debug_assertions)))]
-        {
-            if cfg!(target_os = "macos") && qa_isolated && !cfg!(feature = "macos-qa") {
-                None
-            } else {
-                settings::settings_directory()
-            }
-        }
+        settings::settings_directory()
     };
     let settings_path = if data_directory.is_some() {
         settings::settings_path().unwrap_or_default()
@@ -1907,35 +1763,31 @@ fn main() -> Result<(), slint::PlatformError> {
             return Ok(());
         }
     }
-    // Debug-only visual review aid: override the theme in memory (never saved).
+    // Debug-only visual review aid: override the theme/language in memory (never saved).
     #[cfg(debug_assertions)]
-    if let Some(theme) = args
-        .iter()
-        .find_map(|arg| arg.strip_prefix("--preview-theme="))
     {
-        if let Ok(mut current) = config.lock() {
-            current.theme_mode = match theme {
-                "light" => ThemeMode::Light,
-                "bluish" => ThemeMode::BluishDark,
-                _ => ThemeMode::Graphite,
-            };
+        let preview_theme = arg_value(&args, "--preview-theme=");
+        let preview_language = arg_value(&args, "--preview-language=");
+        if (preview_theme.is_some() || preview_language.is_some())
+            && let Ok(mut current) = config.lock()
+        {
+            if let Some(theme) = preview_theme {
+                current.theme_mode = match theme {
+                    "light" => ThemeMode::Light,
+                    "bluish" => ThemeMode::BluishDark,
+                    _ => ThemeMode::Graphite,
+                };
+            }
+            if let Some(language) = preview_language {
+                current.language = match language {
+                    "en" => Language::English,
+                    "pl" => Language::Polish,
+                    "ru" => Language::Russian,
+                    _ => Language::Ukrainian,
+                };
+            }
         }
     }
-    #[cfg(debug_assertions)]
-    if let Some(language) = args
-        .iter()
-        .find_map(|arg| arg.strip_prefix("--preview-language="))
-    {
-        if let Ok(mut current) = config.lock() {
-            current.language = match language {
-                "en" => Language::English,
-                "pl" => Language::Polish,
-                "ru" => Language::Russian,
-                _ => Language::Ukrainian,
-            };
-        }
-    }
-    let locale: SharedLocale = Arc::new(Mutex::new(resolve_locale(&lock_settings(&config))));
     let initial_snapshot = initial_snapshot(
         demo_mode,
         use_live,
@@ -2022,39 +1874,18 @@ fn main() -> Result<(), slint::PlatformError> {
     window.set_refresh_enabled(use_live);
     preview_window.set_refresh_enabled(use_live);
     settings_window.set_window_icon(theme::aum_icon_image(64));
-    adapter::apply_config(
-        &window,
-        &initial_snapshot,
-        now_unix(),
-        &lock_settings(&config),
-        lock_locale(&locale),
-        system_light(&lock_settings(&config)),
-    );
-    adapter::apply_config(
-        &preview_window,
-        &initial_snapshot,
-        now_unix(),
-        &lock_settings(&config),
-        lock_locale(&locale),
-        system_light(&lock_settings(&config)),
-    );
-    update_settings_window(
-        &settings_window,
-        &lock_settings(&config),
-        lock_locale(&locale),
-        system_light(&lock_settings(&config)),
-        &initial_snapshot,
-        now_unix(),
-    );
-    let update_distribution = Distribution::current();
-    #[cfg(debug_assertions)]
-    let update_display_distribution = about_display_distribution(
-        update_distribution,
-        qa_isolated,
-        QA_ABOUT_PREVIEW.lock().ok().and_then(|preview| *preview),
-    );
-    #[cfg(not(debug_assertions))]
-    let update_display_distribution = update_distribution;
+    apply_current_to_both(&window, &initial_snapshot, &config);
+    {
+        let settings = lock_settings(&config);
+        update_settings_window(
+            &settings_window,
+            &settings,
+            resolve_locale(&settings),
+            system_light(&settings),
+            &initial_snapshot,
+            now_unix(),
+        );
+    }
 
     let (settings_sender, settings_receiver) = watch::channel(lock_settings(&config));
     window.on_open_settings({
@@ -2110,475 +1941,40 @@ fn main() -> Result<(), slint::PlatformError> {
             let _ = dispatcher(RefreshOrigin::Manual);
         }
     });
-    settings_window.window().on_close_requested({
-        let panel = settings_window.as_weak();
-        move || {
-            // Windows retains an explicitly user-resized size. macOS always
-            // recalculates its content-based height and stores no manual size.
-            if let Some(panel) = panel.upgrade() {
-                // Closing Settings with the one-time invitation on screen (About
-                // tab) is "no answer": saved as a refusal, never asked again.
-                if invitation_closed_unanswered(
-                    panel.get_updates_ui_visible(),
-                    panel.get_update_invitation_visible(),
-                    panel.get_selected_tab(),
-                ) {
-                    panel.invoke_decline_update_invitation();
-                }
-                let _ = panel.hide();
-            }
-            slint::CloseRequestResponse::HideWindow
-        }
-    });
-    #[cfg(windows)]
-    settings_window.on_required_height_changed({
-        let panel = settings_window.as_weak();
-        move || {
-            if let Some(panel) = panel.upgrade() {
-                windows_refit_settings_height(&panel);
-            }
-        }
-    });
-    #[cfg(target_os = "macos")]
-    settings_window.on_required_height_changed({
-        let panel = settings_window.as_weak();
-        move || {
-            if let Some(panel) = panel.upgrade()
-                && panel.window().is_visible()
-            {
-                macos_fit_settings_height(&panel, "content");
-            }
-        }
-    });
-    settings_window.on_select_tab({
-        let panel = settings_window.as_weak();
-        move |tab| {
-            if valid_settings_tab(tab) {
-                if let Some(panel) = panel.upgrade() {
-                    // Tab changes reset only the active page's scroll position.
-                    panel.invoke_select_settings_tab(tab);
-                }
-            }
-        }
-    });
-    settings_window.on_theme_selected({
-        let values = callback_context(
-            &config,
-            &settings_path,
-            &locale,
-            &settings_sender,
-            &window,
-            &settings_window,
-            &current,
-        );
-        move |value| {
-            let locale = lock_locale(&values.2);
-            save_setting_change(&values, |settings| set_theme(settings, &value, locale));
-        }
-    });
-    settings_window.on_language_selected({
-        let values = callback_context(
-            &config,
-            &settings_path,
-            &locale,
-            &settings_sender,
-            &window,
-            &settings_window,
-            &current,
-        );
-        move |value| {
-            let locale = lock_locale(&values.2);
-            save_setting_change(&values, |settings| set_language(settings, &value, locale));
-        }
-    });
-    settings_window.on_toggle_codex({
-        let values = callback_context(
-            &config,
-            &settings_path,
-            &locale,
-            &settings_sender,
-            &window,
-            &settings_window,
-            &current,
-        );
-        move || save_setting_change(&values, toggle_codex)
-    });
-    settings_window.on_toggle_claude({
-        let values = callback_context(
-            &config,
-            &settings_path,
-            &locale,
-            &settings_sender,
-            &window,
-            &settings_window,
-            &current,
-        );
-        move || save_setting_change(&values, toggle_claude)
-    });
-    settings_window.on_toggle_claude_cli_refresh({
-        let values = callback_context(
-            &config,
-            &settings_path,
-            &locale,
-            &settings_sender,
-            &window,
-            &settings_window,
-            &current,
-        );
-        move || {
-            save_setting_change(&values, |settings| {
-                settings.claude_cli_refresh_enabled = !settings.claude_cli_refresh_enabled
-            })
-        }
-    });
-    settings_window.on_toggle_claude_bridge_listener({
-        let values = callback_context(
-            &config,
-            &settings_path,
-            &locale,
-            &settings_sender,
-            &window,
-            &settings_window,
-            &current,
-        );
-        move || toggle_claude_bridge_listener(&values, claude_bridge_enabled)
-    });
-    settings_window.on_copy_statusline_setting({
-        let panel = settings_window.as_weak();
-        move || {
-            if let Some(panel) = panel.upgrade() {
-                copy_statusline_setting(&panel);
-            }
-        }
-    });
-    settings_window.on_import_exe_settings({
-        let values = callback_context(
-            &config,
-            &settings_path,
-            &locale,
-            &settings_sender,
-            &window,
-            &settings_window,
-            &current,
-        );
-        move || import_exe_settings(&values)
-    });
-    // MSIX StartupTask / macOS SMAppService: results arrive on the
-    // controller's worker thread and are applied on the UI thread. At launch
-    // the registration is only read, never changed.
-    if let Some(controller) = startup_controller() {
-        let values = callback_context(
-            &config,
-            &settings_path,
-            &locale,
-            &settings_sender,
-            &window,
-            &settings_window,
-            &current,
-        );
-        let values = Mutex::new(values);
-        controller.set_listener(move |request, result| {
-            #[cfg(target_os = "macos")]
-            let result_received_at = std::time::Instant::now();
-            let Ok(values) = values.lock().map(|values| values.clone()) else {
-                return;
-            };
-            let result = result.clone();
-            #[cfg(target_os = "macos")]
-            let enqueue_started_at = std::time::Instant::now();
-            let _ = slint::invoke_from_event_loop(move || {
-                #[cfg(target_os = "macos")]
-                autostart::trace_macos_timing(
-                    "event-loop-result-wait",
-                    result_received_at.elapsed(),
-                );
-                #[cfg(target_os = "macos")]
-                let ui_started_at = std::time::Instant::now();
-                apply_packaged_startup_result(&values, request, result);
-                #[cfg(target_os = "macos")]
-                autostart::trace_macos_timing("actual-ui-update", ui_started_at.elapsed());
-            });
-            #[cfg(target_os = "macos")]
-            autostart::trace_macos_timing("event-loop-enqueue-call", enqueue_started_at.elapsed());
-        });
-        #[cfg(target_os = "macos")]
-        let request = Some(autostart::StartupRequest::Refresh);
-        #[cfg(not(target_os = "macos"))]
-        let request = launch_startup_request(packaged::state());
-        if let Some(request) = request {
-            controller.submit(request);
-        }
-    }
-    if !qa_isolated && (!cfg!(target_os = "macos") || startup_controller().is_some()) {
-        settings_window.on_toggle_startup({
-            let values = callback_context(
-                &config,
-                &settings_path,
-                &locale,
-                &settings_sender,
-                &window,
-                &settings_window,
-                &current,
-            );
-            move || toggle_autostart(&values)
-        });
-    } else {
-        settings_window.set_startup_state_known(false);
-        settings_window.set_startup_busy(false);
-        settings_window.set_startup_enabled(false);
-    }
-    settings_window.on_toggle_alerts({
-        let values = callback_context(
-            &config,
-            &settings_path,
-            &locale,
-            &settings_sender,
-            &window,
-            &settings_window,
-            &current,
-        );
-        #[cfg(target_os = "macos")]
-        let (enable_config, enable_locale, enable_alerts, enable_snapshot, enable_window) = (
-            config.clone(),
-            locale.clone(),
-            alerts.clone(),
-            current.clone(),
-            settings_window.as_weak(),
-        );
-        move || {
-            save_setting_change(&values, |settings| {
-                settings.alerts_enabled = !settings.alerts_enabled
-            });
-            #[cfg(target_os = "macos")]
-            {
-                // Turning notifications on is the explicit moment to ask
-                // macOS for permission; turning them off clears the guidance.
-                let enabled = lock_settings(&enable_config).alerts_enabled;
-                if !enabled {
-                    apply_macos_authorization_state(
-                        enable_window.clone(),
-                        enable_locale.clone(),
-                        notifications::MacNotificationStatus::Accepted,
-                        false,
-                    );
-                    return;
-                }
-                let state_window = enable_window.clone();
-                let state_locale = enable_locale.clone();
-                let state_alerts = enable_alerts.clone();
-                let state_snapshot = enable_snapshot.clone();
-                let state_config = enable_config.clone();
-                let pending_window = enable_window.clone();
-                let pending_locale = enable_locale.clone();
-                notifications::request_enable_macos(
-                    move |status| {
-                        apply_macos_authorization_state(
-                            state_window.clone(),
-                            state_locale.clone(),
-                            status,
-                            true,
-                        );
-                        if matches!(
-                            status,
-                            notifications::MacNotificationStatus::Accepted
-                                | notifications::MacNotificationStatus::BannersDisabled
-                        ) {
-                            let _ = slint::invoke_from_event_loop(move || {
-                                recheck_current_macos_alerts(
-                                    state_alerts,
-                                    state_snapshot,
-                                    state_config,
-                                    state_locale,
-                                    state_window,
-                                );
-                            });
-                        }
-                    },
-                    move || {
-                        set_macos_notification_feedback(
-                            pending_window,
-                            pending_locale,
-                            notifications::MacNotificationStatus::PermissionPending,
-                        );
-                    },
-                );
-            }
-        }
-    });
+    let app_context = AppContext {
+        config: config.clone(),
+        path: settings_path.clone(),
+        sender: settings_sender.clone(),
+        window: window.as_weak(),
+        panel: settings_window.as_weak(),
+        snapshot: current.clone(),
+    };
+    register_settings_sync(app_context.clone());
+    wire_settings_callbacks(
+        &settings_window,
+        &app_context,
+        qa_isolated,
+        claude_bridge_enabled,
+        &alerts,
+    );
     #[cfg(target_os = "macos")]
     wire_open_notification_settings(&settings_window, open_macos_notification_settings);
     #[cfg(target_os = "macos")]
     {
         let config = config.clone();
-        let locale = locale.clone();
         let window = settings_window.as_weak();
         let refresh: Rc<dyn Fn()> = Rc::new(move || {
             let alerts_enabled = lock_settings(&config).alerts_enabled;
             let window = window.clone();
-            let locale = locale.clone();
+            let config = config.clone();
             notifications::refresh_macos_authorization(move |status| {
-                apply_macos_authorization_state(window, locale, status, alerts_enabled);
+                apply_macos_authorization_state(window, config, status, alerts_enabled);
             });
         });
         MACOS_NOTIFICATION_REFRESH.with(|slot| *slot.borrow_mut() = Some(refresh));
     }
-    settings_window.on_warning_selected({
-        let values = callback_context(
-            &config,
-            &settings_path,
-            &locale,
-            &settings_sender,
-            &window,
-            &settings_window,
-            &current,
-        );
-        move |value| {
-            if let Ok(threshold) = value.trim_end_matches('%').parse::<u8>() {
-                save_setting_change(&values, |settings| {
-                    set_warning_threshold(settings, threshold)
-                });
-            }
-        }
-    });
-    settings_window.on_critical_selected({
-        let values = callback_context(
-            &config,
-            &settings_path,
-            &locale,
-            &settings_sender,
-            &window,
-            &settings_window,
-            &current,
-        );
-        move |value| {
-            if let Ok(threshold) = value.trim_end_matches('%').parse::<u8>() {
-                save_setting_change(&values, |settings| {
-                    set_critical_threshold(settings, threshold)
-                });
-            }
-        }
-    });
-    settings_window.on_toggle_exhausted_alerts({
-        let values = callback_context(
-            &config,
-            &settings_path,
-            &locale,
-            &settings_sender,
-            &window,
-            &settings_window,
-            &current,
-        );
-        move || {
-            save_setting_change(&values, |settings| {
-                settings.exhausted_alerts_enabled = !settings.exhausted_alerts_enabled
-            })
-        }
-    });
-    settings_window.on_toggle_weekly({
-        let values = callback_context(
-            &config,
-            &settings_path,
-            &locale,
-            &settings_sender,
-            &window,
-            &settings_window,
-            &current,
-        );
-        move || {
-            save_setting_change(&values, |settings| {
-                settings.include_weekly = !settings.include_weekly
-            })
-        }
-    });
-    settings_window.on_duration_selected({
-        let values = callback_context(
-            &config,
-            &settings_path,
-            &locale,
-            &settings_sender,
-            &window,
-            &settings_window,
-            &current,
-        );
-        move |value| {
-            if let Some(seconds) = value
-                .split_whitespace()
-                .next()
-                .and_then(|v| v.parse::<u16>().ok())
-            {
-                save_setting_change(&values, |settings| {
-                    set_notification_duration(settings, seconds);
-                });
-            }
-        }
-    });
-    settings_window.on_open_repository(move || {
-        if !qa_isolated {
-            open_repository();
-        }
-    });
-    settings_window.on_open_issues(move || {
-        if !qa_isolated {
-            open_issues();
-        }
-    });
-    settings_window.set_update_distribution_label(
-        update_checker::distribution_label(update_display_distribution, lock_locale(&locale))
-            .into(),
-    );
-    settings_window.set_update_distribution_visible(UPDATE_DISTRIBUTION_VISIBLE);
-    let labels = lock_locale(&locale).settings();
-    settings_window.set_update_auto_label(labels.update_auto.into());
-    settings_window
-        .set_automatic_update_checks_enabled(lock_settings(&config).update_checks_requested());
     settings_window
         .set_updates_ui_visible(update_checker::APP_UPDATES_ENABLED || cfg!(feature = "macos-qa"));
-    #[cfg(target_os = "macos")]
-    settings_window.on_toggle_macos_update_management({
-        use agent_usage_monitor_core::update::MacUpdateManagementConsent;
-        let context = callback_context(
-            &config,
-            &settings_path,
-            &locale,
-            &settings_sender,
-            &window,
-            &settings_window,
-            &current,
-        );
-        move || {
-            let existing = lock_settings(&context.0).macos_update_management_consent;
-            let (identity, granted) = match existing.as_ref() {
-                Some(consent)
-                    if macos_update_runtime::MacOps::fresh_consented_identity(consent).is_ok() =>
-                {
-                    (consent.identity().clone(), false)
-                }
-                _ => match macos_update_runtime::MacOps::current_install_identity() {
-                    Ok(identity) => (identity, true),
-                    Err(error) => {
-                        eprintln!(
-                            "MACOS_UPDATE_CONSENT: unable to establish app identity: {error}"
-                        );
-                        return;
-                    }
-                },
-            };
-            save_setting_change(&context, move |settings| {
-                settings.macos_update_management_consent =
-                    Some(MacUpdateManagementConsent::record(identity, granted));
-            });
-            let persisted_consent = settings::load(&context.1)
-                .ok()
-                .and_then(|settings| settings.macos_update_management_consent)
-                .is_some_and(|consent| {
-                    macos_update_runtime::MacOps::fresh_consented_identity(&consent).is_ok()
-                });
-            if let Ok(mut update_ui) = UPDATE_UI.lock() {
-                update_ui.installer_ready = persisted_consent;
-            }
-        }
-    });
-    // The isolated QA About preview shows the block although updates are off.
     #[cfg(debug_assertions)]
     if qa_isolated
         && QA_ABOUT_PREVIEW
@@ -2587,56 +1983,8 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         settings_window.set_updates_ui_visible(true);
     }
-    settings_window.on_toggle_automatic_update_checks({
-        let context = callback_context(
-            &config,
-            &settings_path,
-            &locale,
-            &settings_sender,
-            &window,
-            &settings_window,
-            &current,
-        );
-        move || {
-            let mut enabled = false;
-            save_setting_change(&context, |settings| {
-                enabled = !settings.update_checks_requested();
-                settings.set_update_checks_choice(enabled);
-            });
-            if enabled {
-                AUTO_UPDATE_CHECK_REQUESTED.store(true, Ordering::Release);
-            }
-        }
-    });
-    // The one-time invitation of a legacy profile: an explicit answer is saved
-    // as the user's choice and never asked again.
-    for answer in [true, false] {
-        let context = callback_context(
-            &config,
-            &settings_path,
-            &locale,
-            &settings_sender,
-            &window,
-            &settings_window,
-            &current,
-        );
-        let save_answer = move || {
-            save_setting_change(&context, |settings| {
-                settings.set_update_checks_choice(answer);
-            });
-            if answer {
-                AUTO_UPDATE_CHECK_REQUESTED.store(true, Ordering::Release);
-            }
-        };
-        if answer {
-            settings_window.on_accept_update_invitation(save_answer);
-        } else {
-            settings_window.on_decline_update_invitation(save_answer);
-        }
-    }
-
     #[cfg(windows)]
-    let (native_tray, tray_events) = match tray::NativeTray::start(lock_locale(&locale)) {
+    let native_tray = match tray::NativeTray::start() {
         Ok(result) => result,
         Err(error) => {
             eprintln!("Windows tray initialization failed: {error}. The application will exit.");
@@ -2644,42 +1992,48 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     };
     #[cfg(windows)]
+    {
+        let _ = TRAY_NOTIFIER.set(native_tray.notifier());
+        update_installed_tray_icon(&initial_snapshot, &lock_settings(&config));
+    }
+    #[cfg(windows)]
     if !qa_isolated {
         settings_window.on_show_test_notification({
             let notifier = native_tray.notifier();
-            let locale = locale.clone();
             let config = config.clone();
             move || {
-                let labels = lock_locale(&locale).settings();
-                let duration = lock_settings(&config).popup_duration_seconds;
-                notifier.notify(labels.test_title, labels.test_message, duration);
+                let settings = lock_settings(&config);
+                let labels = resolve_locale(&settings).settings();
+                notifier.notify(
+                    labels.test_title,
+                    labels.test_message,
+                    settings.popup_duration_seconds,
+                );
             }
         });
     }
     #[cfg(target_os = "macos")]
     settings_window.on_show_test_notification({
-        let locale = locale.clone();
         let current = current.clone();
         let alerts = alerts.clone();
         let config = config.clone();
         let status_window = settings_window.as_weak();
         move || {
-            let labels = lock_locale(&locale).settings();
+            let labels = locale_of(&config).settings();
             let result_window = status_window.clone();
-            let result_locale = locale.clone();
+            let result_config = config.clone();
             let authorized_window = status_window.clone();
-            let authorized_locale = locale.clone();
             let authorized_alerts = alerts.clone();
             let authorized_snapshot = current.clone();
             let authorized_settings = config.clone();
             let pending_window = status_window.clone();
-            let pending_locale = locale.clone();
+            let pending_config = config.clone();
             notifications::request_test_macos(
                 labels.test_title.into(),
                 labels.test_message.into(),
                 "aum.test".into(),
                 move |status| {
-                    set_macos_test_feedback(result_window, result_locale, status);
+                    set_macos_test_feedback(result_window, result_config, status);
                 },
                 move || {
                     let _ = slint::invoke_from_event_loop(move || {
@@ -2687,7 +2041,6 @@ fn main() -> Result<(), slint::PlatformError> {
                             authorized_alerts,
                             authorized_snapshot,
                             authorized_settings,
-                            authorized_locale,
                             authorized_window,
                         );
                     });
@@ -2695,7 +2048,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 move || {
                     set_macos_notification_feedback(
                         pending_window,
-                        pending_locale,
+                        pending_config,
                         notifications::MacNotificationStatus::PermissionPending,
                     );
                 },
@@ -2708,33 +2061,17 @@ fn main() -> Result<(), slint::PlatformError> {
     let worker_notifier = None;
     // F9.3: the update flow. Off (and not even probed) while
     // `APP_UPDATES_ENABLED` is false or in a demo/QA process.
-    let _update_timer = start_update_service(
-        UpdateWiring {
-            panel: settings_window.as_weak(),
-            config: config.clone(),
-            locale: locale.clone(),
-            settings_path: settings_path.clone(),
-            qa_isolated,
-            demo_mode,
-            notifier: worker_notifier.clone(),
-        },
-        &settings_window,
-    );
-    #[cfg(all(any(windows, target_os = "macos"), debug_assertions))]
-    let _qa_update_offer = qa_update_offer(
-        &args,
+    let update_wiring = UpdateWiring {
+        panel: settings_window.as_weak(),
+        config: config.clone(),
+        settings_path: settings_path.clone(),
         qa_isolated,
-        &UpdateWiring {
-            panel: settings_window.as_weak(),
-            config: config.clone(),
-            locale: locale.clone(),
-            settings_path: settings_path.clone(),
-            qa_isolated,
-            demo_mode,
-            notifier: worker_notifier.clone(),
-        },
-        &settings_window,
-    );
+        demo_mode,
+        notifier: worker_notifier.clone(),
+    };
+    let _update_timer = start_update_service(&update_wiring, &settings_window);
+    #[cfg(all(any(windows, target_os = "macos"), debug_assertions))]
+    let _qa_update_offer = qa_update_offer(&args, qa_isolated, &update_wiring, &settings_window);
 
     #[cfg(target_os = "macos")]
     let macos_menu_slot = Rc::new(RefCell::new(
@@ -2743,40 +2080,31 @@ fn main() -> Result<(), slint::PlatformError> {
 
     // The main and hover-preview windows reuse the same Slint component and
     // shared snapshot, but their lifecycle controllers own different HWNDs.
-    #[cfg(windows)]
-    let flyout = {
-        let notifier = native_tray.notifier();
-        flyout::Flyout::new(&window, move || notifier.icon_rect())
+    let icon_rect: Rc<dyn Fn() -> Option<tray::IconRect>> = {
+        #[cfg(windows)]
+        {
+            let notifier = native_tray.notifier();
+            Rc::new(move || notifier.icon_rect())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let slot = macos_menu_slot.clone();
+            Rc::new(move || {
+                slot.borrow()
+                    .as_ref()
+                    .and_then(std::rc::Weak::upgrade)
+                    .and_then(|manager| manager.icon_rect())
+            })
+        }
+        #[cfg(all(not(windows), not(target_os = "macos")))]
+        Rc::new(|| None)
     };
-    #[cfg(target_os = "macos")]
-    let flyout = {
-        let slot = macos_menu_slot.clone();
-        flyout::Flyout::new(&window, move || {
-            slot.borrow()
-                .as_ref()
-                .and_then(std::rc::Weak::upgrade)
-                .and_then(|manager| manager.icon_rect())
-        })
-    };
-    #[cfg(all(not(windows), not(target_os = "macos")))]
-    let flyout = flyout::Flyout::new(&window, || None);
-    #[cfg(windows)]
-    let hover_preview = {
-        let notifier = native_tray.notifier();
-        flyout::Flyout::new_with_main(&preview_window, Some(&window), move || notifier.icon_rect())
-    };
-    #[cfg(target_os = "macos")]
-    let hover_preview = {
-        let slot = macos_menu_slot.clone();
-        flyout::Flyout::new_with_main(&preview_window, Some(&window), move || {
-            slot.borrow()
-                .as_ref()
-                .and_then(std::rc::Weak::upgrade)
-                .and_then(|manager| manager.icon_rect())
-        })
-    };
-    #[cfg(all(not(windows), not(target_os = "macos")))]
-    let hover_preview = flyout::Flyout::new_with_main(&preview_window, Some(&window), || None);
+    let flyout = flyout::Flyout::new(&window, {
+        let icon_rect = icon_rect.clone();
+        move || icon_rect()
+    });
+    let hover_preview =
+        flyout::Flyout::new_with_main(&preview_window, Some(&window), move || icon_rect());
     #[cfg(target_os = "macos")]
     let macos_hover_slot = Rc::new(RefCell::new(None::<std::rc::Weak<macos_hover::MacosHover>>));
 
@@ -2784,9 +2112,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let macos_hover_controller = {
         let snapshot = current.clone();
         let config = config.clone();
-        let locale = locale.clone();
         macos_hover::MacosHover::new(hover_preview.clone(), &window, move || {
-            apply_latest_to_preview(&snapshot, &config, &locale);
+            apply_latest_to_preview(&snapshot, &config);
         })
     };
     // AppKit tracking needs Slint's native NSView. A hidden Slint window has
@@ -2809,7 +2136,6 @@ fn main() -> Result<(), slint::PlatformError> {
         let open_window = window.as_weak();
         let open_snapshot = current.clone();
         let open_config = config.clone();
-        let open_locale = locale.clone();
         let refresh_request = request_refresh.clone();
         let settings = settings_window.as_weak();
         let quit = Rc::new(|| {
@@ -2817,7 +2143,7 @@ fn main() -> Result<(), slint::PlatformError> {
         });
         let actions = macos_menu_bar::MenuActions {
             open: Rc::new(move || {
-                apply_latest_to_window(&open_window, &open_snapshot, &open_config, &open_locale);
+                apply_latest_to_window(&open_window, &open_snapshot, &open_config);
                 hover.open_full();
                 open_flyout.open_full();
             }),
@@ -2832,8 +2158,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 let settings = settings.clone();
                 Rc::new(move || {
                     if let Some(settings) = settings.upgrade() {
-                        settings.invoke_select_settings_tab(UPDATES_TAB as i32);
-                        show_settings_centered(&settings);
+                        open_update_in_settings(&settings);
                     }
                 })
             },
@@ -2870,7 +2195,7 @@ fn main() -> Result<(), slint::PlatformError> {
         };
         let mtm = objc2_foundation::MainThreadMarker::new()
             .expect("native menu-bar setup must run on the main thread");
-        match macos_menu_bar::MacosMenuBar::new(mtm, actions, lock_locale(&locale)) {
+        match macos_menu_bar::MacosMenuBar::new(mtm, actions, locale_of(&config)) {
             Ok(manager) => {
                 *macos_menu_slot.borrow_mut() = Some(Rc::downgrade(&manager));
                 manager.update_from_snapshot(&initial_snapshot, &lock_settings(&config));
@@ -2985,13 +2310,15 @@ fn main() -> Result<(), slint::PlatformError> {
     #[cfg(windows)]
     let resume_timer = Rc::new(slint::Timer::default());
     #[cfg(windows)]
+    let icon_retry_timer = Rc::new(slint::Timer::default());
+    #[cfg(windows)]
     let dispatch: Rc<dyn Fn(tray::TrayEvent)> = {
         let resume_timer = resume_timer.clone();
+        let icon_retry_timer = icon_retry_timer.clone();
         let settings = settings_window.as_weak();
         let live_window = window.as_weak();
         let live_snapshot = current.clone();
         let live_config = config.clone();
-        let live_locale = locale.clone();
         let flyout = flyout.clone();
         let hover_preview = hover_preview.clone();
         let menu = tray_menu.as_weak();
@@ -3005,17 +2332,17 @@ fn main() -> Result<(), slint::PlatformError> {
                 {
                     return;
                 }
-                apply_latest_to_preview(&live_snapshot, &live_config, &live_locale);
+                apply_latest_to_preview(&live_snapshot, &live_config);
                 hover_preview.hover();
             }
             tray::TrayEvent::Pointer => hover_preview.pointer_over_icon(),
             tray::TrayEvent::OpenFull => {
-                apply_latest_to_window(&live_window, &live_snapshot, &live_config, &live_locale);
+                apply_latest_to_window(&live_window, &live_snapshot, &live_config);
                 hover_preview.dismiss_preview();
                 flyout.open_full();
             }
             tray::TrayEvent::Refresh => {
-                apply_latest_to_window(&live_window, &live_snapshot, &live_config, &live_locale);
+                apply_latest_to_window(&live_window, &live_snapshot, &live_config);
                 hover_preview.menu_refresh(|| request_refresh(RefreshOrigin::Manual));
             }
             tray::TrayEvent::OpenSettings => {
@@ -3042,10 +2369,13 @@ fn main() -> Result<(), slint::PlatformError> {
                 hover_preview.dismiss_preview();
                 let settings = lock_settings(&live_config);
                 let theme = adapter::theme_kind(settings.theme_mode, system_light(&settings));
-                let locale = lock_locale(&live_locale);
+                let locale = resolve_locale(&settings);
                 tray_menu::open(&menu, (x, y), theme, locale);
             }
             tray::TrayEvent::Resumed => {
+                if let Ok(snapshot) = live_snapshot.lock() {
+                    update_installed_tray_icon(&snapshot, &lock_settings(&live_config));
+                }
                 // Background refresh shortly after wake-up (network first),
                 // without showing the flyout. The worker queues are bounded,
                 // so this also coalesces with any pending manual refresh.
@@ -3058,6 +2388,39 @@ fn main() -> Result<(), slint::PlatformError> {
                         let _ = request_refresh(RefreshOrigin::Resume);
                     },
                 );
+            }
+            tray::TrayEvent::IconRefresh { retry_delay_ms } => {
+                if retry_delay_ms == 0 {
+                    if let Ok(snapshot) = live_snapshot.lock() {
+                        update_installed_tray_icon(&snapshot, &lock_settings(&live_config));
+                    }
+                    // Explorer restarted: re-assert tool-window style on any visible popup.
+                    if let Some(popup) = live_window.upgrade()
+                        && popup.window().is_visible()
+                    {
+                        let _ = apply_popup_taskbar_style(&popup);
+                    }
+                    PREVIEW_WINDOW.with(|preview| {
+                        if let Some(preview) =
+                            preview.borrow().as_ref().and_then(slint::Weak::upgrade)
+                            && preview.window().is_visible()
+                        {
+                            let _ = apply_popup_taskbar_style(&preview);
+                        }
+                    });
+                } else {
+                    let snapshot = live_snapshot.clone();
+                    let config = live_config.clone();
+                    icon_retry_timer.start(
+                        slint::TimerMode::SingleShot,
+                        Duration::from_millis(retry_delay_ms),
+                        move || {
+                            if let Ok(snapshot) = snapshot.lock() {
+                                update_installed_tray_icon(&snapshot, &lock_settings(&config));
+                            }
+                        },
+                    );
+                }
             }
         })
     };
@@ -3098,21 +2461,10 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     #[cfg(windows)]
-    let _tray_timer = {
-        let tray_timer = slint::Timer::default();
-        let events = tray_events;
+    {
         let dispatch = dispatch.clone();
-        tray_timer.start(
-            slint::TimerMode::Repeated,
-            Duration::from_millis(50),
-            move || {
-                while let Ok(event) = events.try_recv() {
-                    dispatch(event);
-                }
-            },
-        );
-        tray_timer
-    };
+        native_tray.install_dispatcher(move |event| dispatch(event));
+    }
     #[cfg(not(windows))]
     let _ = request_refresh;
 
@@ -3126,14 +2478,13 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak_window = window.as_weak();
         let weak_panel = settings_window.as_weak();
         let config = config.clone();
-        let locale = locale.clone();
         let current = current.clone();
         let refresh: Rc<dyn Fn()> = Rc::new(move || {
             let settings = lock_settings(&config);
             if !macos_sync_appearance(&settings) {
                 return;
             }
-            apply_latest_to_window(&weak_window, &current, &config, &locale);
+            apply_latest_to_window(&weak_window, &current, &config);
             #[cfg(debug_assertions)]
             if let Some(directory) = QA_SNAPSHOT_DIRECTORY.get() {
                 let light = MACOS_NATIVE_LIGHT.load(Ordering::Acquire);
@@ -3143,37 +2494,40 @@ fn main() -> Result<(), slint::PlatformError> {
                 });
             }
             if let (Some(panel), Ok(snapshot)) = (weak_panel.upgrade(), current.lock()) {
-                update_settings_window(
-                    &panel,
-                    &settings,
-                    lock_locale(&locale),
-                    system_light(&settings),
-                    &snapshot,
-                    now_unix(),
-                );
+                if panel.window().is_visible() {
+                    update_settings_window(
+                        &panel,
+                        &settings,
+                        resolve_locale(&settings),
+                        system_light(&settings),
+                        &snapshot,
+                        now_unix(),
+                    );
+                } else {
+                    mark_settings_dirty();
+                }
             }
         });
-        let immediate = Rc::new(slint::Timer::default());
-        let settle = Rc::new(slint::Timer::default());
+        let timer = Rc::new(slint::Timer::default());
         let mtm = objc2_foundation::MainThreadMarker::new()
             .expect("the UI thread is the macOS main thread");
         macos_appearance::observe_changes(mtm, move || {
             eprintln!("APPEARANCE: change signal");
-            for (timer, delay) in [(&immediate, 0), (&settle, 400)] {
+            let refresh = refresh.clone();
+            let settle = timer.clone();
+            timer.start(slint::TimerMode::SingleShot, Duration::ZERO, move || {
+                refresh();
                 let refresh = refresh.clone();
-                timer.start(
+                settle.start(
                     slint::TimerMode::SingleShot,
-                    Duration::from_millis(delay),
+                    Duration::from_millis(400),
                     move || refresh(),
                 );
-            }
+            });
         })
     };
     #[cfg(all(target_os = "macos", debug_assertions))]
-    if let Some(directory) = args
-        .iter()
-        .find_map(|arg| arg.strip_prefix("--qa-snapshot="))
-    {
+    if let Some(directory) = arg_value(&args, "--qa-snapshot=") {
         let directory = PathBuf::from(directory);
         let _ = std::fs::create_dir_all(&directory);
         let _ = QA_SNAPSHOT_DIRECTORY.set(directory.clone());
@@ -3218,29 +2572,19 @@ fn main() -> Result<(), slint::PlatformError> {
     // About tab with Slint's own renderer into `<directory>/about.png`, reports
     // whether the page needs a scrollbar, then quits. Never in a release build.
     #[cfg(all(windows, debug_assertions))]
-    if qa_isolated
-        && let Some(directory) = args
-            .iter()
-            .find_map(|arg| arg.strip_prefix("--qa-snapshot="))
-    {
+    if qa_isolated && let Some(directory) = arg_value(&args, "--qa-snapshot=") {
         let directory = PathBuf::from(directory);
         let _ = std::fs::create_dir_all(&directory);
-        if let Some((w, h)) = args
-            .iter()
-            .find_map(|arg| arg.strip_prefix("--qa-work-area="))
+        if let Some((w, h)) = arg_value(&args, "--qa-work-area=")
             .and_then(|value| value.split_once('x'))
             .and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?)))
         {
             let _ = QA_WORK_AREA.set((w, h));
         }
-        let tab: i32 = args
-            .iter()
-            .find_map(|arg| arg.strip_prefix("--qa-snapshot-tab="))
+        let tab: i32 = arg_value(&args, "--qa-snapshot-tab=")
             .and_then(|value| value.parse().ok())
             .unwrap_or(UPDATES_TAB as i32);
-        let name = args
-            .iter()
-            .find_map(|arg| arg.strip_prefix("--qa-snapshot-name="))
+        let name = arg_value(&args, "--qa-snapshot-name=")
             .unwrap_or("about")
             .to_owned();
         show_settings_centered(&settings_window);
@@ -3261,16 +2605,10 @@ fn main() -> Result<(), slint::PlatformError> {
                     panel.get_settings_scroll_viewport_height(),
                     panel.get_settings_scroll_content_height(),
                 );
-                if let Ok(buffer) = panel.window().take_snapshot()
-                    && let Ok(file) = std::fs::File::create(directory.join(format!("{name}.png")))
-                {
-                    let mut encoder = png::Encoder::new(file, buffer.width(), buffer.height());
-                    encoder.set_color(png::ColorType::Rgba);
-                    encoder.set_depth(png::BitDepth::Eight);
-                    if let Ok(mut writer) = encoder.write_header() {
-                        let _ = writer.write_image_data(buffer.as_bytes());
-                    }
-                }
+                let _ = write_window_snapshot_png(
+                    panel.window(),
+                    &directory.join(format!("{name}.png")),
+                );
             }
             let _ = slint::quit_event_loop();
         });
@@ -3317,16 +2655,13 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let worker = if use_live {
         #[cfg(target_os = "macos")]
-        let provider = macos_codex::MacosCodexRateLimitProvider::new(
+        let provider = macos_discovery::MacosCodexRateLimitProvider::new(
             lock_settings(&config).macos_codex_executable_override,
         );
         #[cfg(not(target_os = "macos"))]
-        let codex_config = CodexClientConfig::default();
-        #[cfg(not(target_os = "macos"))]
-        let provider = CodexRateLimitProvider::new(CodexAppServerClient::new(codex_config));
+        let provider = CodexAppServerClient::new(CodexClientConfig::default());
         let worker_snapshot = current.clone();
         let worker_config = config.clone();
-        let worker_locale = locale.clone();
         let worker_alerts = alerts.clone();
         let worker_window = window.as_weak();
         let worker_settings_window = settings_window.as_weak();
@@ -3343,7 +2678,6 @@ fn main() -> Result<(), slint::PlatformError> {
                     settings_window: worker_settings_window,
                     current: worker_snapshot,
                     config: worker_config,
-                    locale: worker_locale,
                     alerts: worker_alerts,
                     notifier: worker_notifier,
                 },
@@ -3364,7 +2698,6 @@ fn main() -> Result<(), slint::PlatformError> {
             alerts.clone(),
             current.clone(),
             config.clone(),
-            locale.clone(),
             window.as_weak(),
             settings_window.as_weak(),
         );
@@ -3373,7 +2706,6 @@ fn main() -> Result<(), slint::PlatformError> {
     let countdown_window = window.as_weak();
     let countdown_snapshot = current.clone();
     let countdown_config = config.clone();
-    let countdown_locale = locale.clone();
     let countdown_timer = slint::Timer::default();
     countdown_timer.start(
         slint::TimerMode::Repeated,
@@ -3382,96 +2714,11 @@ fn main() -> Result<(), slint::PlatformError> {
             if let (Some(window), Ok(snapshot)) =
                 (countdown_window.upgrade(), countdown_snapshot.lock())
             {
-                apply_current_to_both(&window, &snapshot, &countdown_config, &countdown_locale);
-                #[cfg(target_os = "macos")]
-                macos_menu_bar::MacosMenuBar::update_installed_icon(
-                    &snapshot,
-                    &lock_settings(&countdown_config),
-                );
+                apply_current_to_both(&window, &snapshot, &countdown_config);
+                sync_tray_icon(&snapshot, &lock_settings(&countdown_config));
             }
         },
     );
-
-    #[cfg(windows)]
-    let _tray_icon_timer = {
-        let tray_display_notifier = native_tray.notifier();
-        let tray_display_snapshot = current.clone();
-        let tray_display_config = config.clone();
-        let tray_icon_timer = slint::Timer::default();
-        tray_icon_timer.start(
-            slint::TimerMode::Repeated,
-            Duration::from_secs(1),
-            move || {
-                if let Ok(snapshot) = tray_display_snapshot.lock() {
-                    let settings = lock_settings(&tray_display_config);
-                    tray_display_notifier.update_icon(
-                        snapshot.tray_values(
-                            settings.codex_enabled,
-                            settings.claude_enabled,
-                            now_unix(),
-                        ),
-                        !system_light(&settings),
-                        settings.warning_threshold,
-                        settings.critical_threshold,
-                    );
-                }
-            },
-        );
-        tray_icon_timer
-    };
-
-    // Windows-only: reads the DWM accent colour. macOS takes its accent from
-    // NSColor through the appearance backend and never polls.
-    #[cfg(windows)]
-    let theme_window = window.as_weak();
-    #[cfg(windows)]
-    let theme_preview = preview_window.as_weak();
-    #[cfg(windows)]
-    let theme_panel = settings_window.as_weak();
-    #[cfg(windows)]
-    let theme_timer = slint::Timer::default();
-    #[cfg(windows)]
-    theme_timer.start(
-        slint::TimerMode::Repeated,
-        Duration::from_secs(2),
-        move || {
-            let accent = theme::system_accent_color();
-            if let Some(window) = theme_window.upgrade() {
-                window.set_accent_color(accent);
-            }
-            if let Some(preview) = theme_preview.upgrade() {
-                preview.set_accent_color(accent);
-            }
-            if let Some(panel) = theme_panel.upgrade() {
-                panel.set_accent_color(accent);
-            }
-        },
-    );
-
-    #[cfg(windows)]
-    let _popup_style_timer = {
-        let popup = window.as_weak();
-        let compact_popup = preview_window.as_weak();
-        let flyout = flyout.clone();
-        let hover_preview = hover_preview.clone();
-        let timer = slint::Timer::default();
-        timer.start(
-            slint::TimerMode::Repeated,
-            Duration::from_millis(50),
-            move || {
-                let Some(popup) = popup.upgrade() else {
-                    return;
-                };
-                let _ = apply_popup_taskbar_style(&popup);
-                if let Some(compact_popup) = compact_popup.upgrade() {
-                    let _ = apply_popup_taskbar_style(&compact_popup);
-                }
-                flyout.tick();
-                hover_preview.tick();
-            },
-        );
-        timer
-    };
 
     // Debug-only visual review aid: open windows without tray interaction.
     #[cfg(debug_assertions)]
@@ -3489,9 +2736,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
             });
         }
-        if let Some(tab) = args
-            .iter()
-            .find_map(|arg| arg.strip_prefix("--preview-settings="))
+        if let Some(tab) = arg_value(&args, "--preview-settings=")
             .and_then(|tab| tab.parse::<i32>().ok())
             .filter(|tab| valid_settings_tab(*tab))
         {
@@ -3499,10 +2744,7 @@ fn main() -> Result<(), slint::PlatformError> {
             show_settings_centered(&settings_window);
         }
         // Font audit: render with another family (in memory only).
-        if let Some(family) = args
-            .iter()
-            .find_map(|arg| arg.strip_prefix("--preview-font="))
-        {
+        if let Some(family) = arg_value(&args, "--preview-font=") {
             let family = slint::SharedString::from(family);
             window.global::<Typography>().set_family(family.clone());
             preview_window
@@ -3532,28 +2774,9 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     // Both platform presentations start hidden; Windows shows them from its
-    // tray dispatcher and macOS from the native status-item callbacks.
-    #[cfg(windows)]
-    let settings_layout_timer = {
-        let panel = settings_window.as_weak();
-        let timer = slint::Timer::default();
-        timer.start(
-            slint::TimerMode::Repeated,
-            Duration::from_millis(500),
-            move || {
-                if let Some(panel) = panel.upgrade() {
-                    if panel.window().is_visible() {
-                        refresh_settings_layout_if_screen_changed(&panel);
-                        #[cfg(debug_assertions)]
-                        if QA_GEOMETRY.load(Ordering::Acquire) {
-                            log_settings_native_geometry(&panel);
-                        }
-                    }
-                }
-            },
-        );
-        timer
-    };
+    // tray dispatcher and macOS from the native status-item callbacks. Windows
+    // monitor/DPI/work-area layout updates are event-driven through the
+    // Settings window subclass (`settings_geometry.rs`), with no polling timer.
 
     #[cfg(target_os = "macos")]
     let worker = Arc::new(Mutex::new(worker));
@@ -3580,8 +2803,6 @@ fn main() -> Result<(), slint::PlatformError> {
     let result = slint::run_event_loop_until_quit();
     #[cfg(all(target_os = "macos", feature = "macos-qa"))]
     eprintln!("MACOS_UPDATE_QA_SHUTDOWN: event loop returned");
-    #[cfg(windows)]
-    drop(settings_layout_timer);
     #[cfg(target_os = "macos")]
     notifications::shutdown_macos();
     #[cfg(target_os = "macos")]
@@ -3633,9 +2854,11 @@ fn configure_macos_qa_stderr() {
     if !metadata.is_file()
         || metadata.uid() != unsafe { libc::geteuid() }
         || metadata.mode() & 0o077 != 0
-        || unsafe { libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&file), libc::STDERR_FILENO) } == -1
     {
         return;
+    }
+    unsafe {
+        libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&file), libc::STDERR_FILENO);
     }
 }
 
@@ -3657,7 +2880,7 @@ fn run_one_shot_codex_qa() -> Result<(), &'static str> {
         return Err("codex_disabled");
     }
     let provider =
-        macos_codex::MacosCodexRateLimitProvider::new(settings.macos_codex_executable_override);
+        macos_discovery::MacosCodexRateLimitProvider::new(settings.macos_codex_executable_override);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -3668,17 +2891,16 @@ fn run_one_shot_codex_qa() -> Result<(), &'static str> {
         tokio::pin!(request);
         let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             .map_err(|_| "signal_unavailable")?;
+        let wait_signal = async {
+            tokio::select! {
+                result = tokio::signal::ctrl_c() => result.map_err(|_| "signal_unavailable"),
+                _ = sigterm.recv() => Ok(()),
+            }
+        };
         let result = tokio::select! {
             result = &mut request => result.map(|_| ()),
-            result = tokio::signal::ctrl_c() => {
-                result.map_err(|_| "signal_unavailable")?;
-                cancellation.cancel();
-                tokio::time::timeout(Duration::from_secs(8), &mut request)
-                    .await
-                    .map_err(|_| "cleanup_timeout")?
-                    .map(|_| ())
-            }
-            _ = sigterm.recv() => {
+            signal = wait_signal => {
+                signal?;
                 cancellation.cancel();
                 tokio::time::timeout(Duration::from_secs(8), &mut request)
                     .await
@@ -3709,127 +2931,8 @@ fn stop_live_worker(cancellation: &CancellationToken, worker: Option<thread::Joi
     }
 }
 
-/// Debug-only QA trace that separates the native HWND rectangles from Slint's
-/// logical client/Flickable measurements. It runs only for an explicitly
-/// isolated preview process.
 #[cfg(all(windows, debug_assertions))]
-fn log_settings_native_geometry(window: &SettingsWindow) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::Foundation::RECT;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
-
-    let handle = window.window().window_handle();
-    let Ok(handle) = handle.window_handle() else {
-        return;
-    };
-    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-        return;
-    };
-    let hwnd = handle.hwnd.get() as _;
-    let mut client = RECT::default();
-    let mut outer = RECT::default();
-    let (client_ok, outer_ok) = unsafe {
-        (
-            GetClientRect(hwnd, &mut client) != 0,
-            GetWindowRect(hwnd, &mut outer) != 0,
-        )
-    };
-    let scale = window.window().scale_factor().max(0.5);
-    let logical_window = window.window().size().to_logical(scale);
-    eprintln!(
-        "QA_GEOMETRY tab={} scale={scale:.4} slint_logical={:.2}x{:.2} native_client={}x{} client_delta_logical_h={:.2} native_outer={}x{} flickable_viewport={:.2} content={:.2} scroll_extent={:.2} content_y={:.2} required={} page_required={:.2} general={:.2} notifications={:.2} about_preferred={:.2} about_window_required={:.2} about_paddings={:.1}/{:.1} button_y={:.2} status_y={:.2} status_text_h={:.2} status_expansion={:.2} reclaimed={:.2} hero_h={:.2} features_y_h={:.2}/{:.2} feature_rows={:.2}/{:.2}/{:.2} distribution_h={:.2} links_h={:.2} legal_y_h={:.2}/{:.2} copyright_h={:.2} footer_bottom={:.2}",
-        window.get_selected_tab(),
-        logical_window.width,
-        logical_window.height,
-        if client_ok {
-            client.right - client.left
-        } else {
-            -1
-        },
-        if client_ok {
-            client.bottom - client.top
-        } else {
-            -1
-        },
-        if client_ok {
-            (client.bottom - client.top) as f32 / scale - logical_window.height
-        } else {
-            f32::NAN
-        },
-        if outer_ok {
-            outer.right - outer.left
-        } else {
-            -1
-        },
-        if outer_ok {
-            outer.bottom - outer.top
-        } else {
-            -1
-        },
-        window.get_settings_scroll_viewport_height(),
-        window.get_settings_scroll_content_height(),
-        window.get_settings_scroll_max_extent(),
-        window.get_settings_scroll_y(),
-        window.get_required_settings_height(),
-        window.get_active_page_required_height(),
-        window.get_general_page_required_height(),
-        window.get_notifications_page_required_height(),
-        window.get_about_page_required_height(),
-        window.get_about_page_window_required_height(),
-        window.get_settings_about_top_padding(),
-        window.get_settings_about_bottom_padding(),
-        window.get_settings_about_update_actions_y(),
-        window.get_settings_about_status_y(),
-        window.get_settings_about_status_text_height(),
-        window.get_settings_about_status_layout_expansion(),
-        window.get_settings_about_status_space_reclaimed(),
-        window.get_settings_about_hero_height(),
-        window.get_settings_about_features_y(),
-        window.get_settings_about_features_height(),
-        window.get_settings_about_feature_tray_height(),
-        window.get_settings_about_feature_local_height(),
-        window.get_settings_about_feature_agents_height(),
-        window.get_settings_about_distribution_height(),
-        window.get_settings_about_links_height(),
-        window.get_settings_about_legal_note_y(),
-        window.get_settings_about_legal_note_height(),
-        window.get_settings_about_copyright_height(),
-        window.get_settings_about_footer_bottom(),
-    );
-}
-
-/// Threshold legend in the same left-to-right order as the scale:
-/// [critical (<= critical), warning (critical..=warning), normal (> warning)],
-/// built from the configured thresholds.
-fn threshold_legend(
-    labels: &localization::SettingsStrings,
-    warning_threshold: u8,
-    critical_threshold: u8,
-) -> [String; 3] {
-    [
-        format!("{} {}%", labels.legend_critical, critical_threshold),
-        // U+2060 WORD JOINER around the dash: the range "10–25%" never breaks
-        // across lines when a narrow legend wraps (only between words).
-        format!(
-            "{} {}\u{2060}–\u{2060}{}%",
-            labels.legend_warning, critical_threshold, warning_threshold
-        ),
-        format!("{} {}%", labels.legend_normal, warning_threshold),
-    ]
-}
-
-/// Debug-only `--preview-startup=on|error`: Settings shows that startup-row
-/// state regardless of the registry (visual review only).
-#[cfg(debug_assertions)]
-static PREVIEW_STARTUP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-
-#[cfg(all(windows, debug_assertions))]
-fn cursor_position() -> Option<(i32, i32)> {
-    use windows_sys::Win32::Foundation::POINT;
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
-    let mut point = POINT { x: 0, y: 0 };
-    (unsafe { GetCursorPos(&mut point) } != 0).then_some((point.x, point.y))
-}
+use tray::cursor_position;
 
 #[cfg(windows)]
 struct SingleInstance(windows_sys::Win32::Foundation::HANDLE);
@@ -3869,818 +2972,6 @@ impl Drop for SingleInstance {
     }
 }
 
-type CallbackContext = (
-    SharedSettings,
-    std::path::PathBuf,
-    SharedLocale,
-    watch::Sender<AppSettings>,
-    slint::Weak<MainWindow>,
-    slint::Weak<SettingsWindow>,
-    SharedSnapshot,
-);
-
-fn callback_context(
-    config: &SharedSettings,
-    path: &Path,
-    locale: &SharedLocale,
-    sender: &watch::Sender<AppSettings>,
-    window: &MainWindow,
-    panel: &SettingsWindow,
-    current: &SharedSnapshot,
-) -> CallbackContext {
-    (
-        config.clone(),
-        path.to_path_buf(),
-        locale.clone(),
-        sender.clone(),
-        window.as_weak(),
-        panel.as_weak(),
-        current.clone(),
-    )
-}
-
-fn save_setting_change(context: &CallbackContext, change: impl FnOnce(&mut AppSettings)) {
-    let _mutation = settings_mutation_guard();
-    let (config, path, ..) = context;
-    let mut updated = lock_settings(config);
-    change(&mut updated);
-    if let Err(error) = settings::save(path, &updated) {
-        #[cfg(not(target_os = "macos"))]
-        let _ = error;
-        #[cfg(target_os = "macos")]
-        {
-            eprintln!("SETTINGS: change was not saved: {error:#}");
-            if !path.as_os_str().is_empty() {
-                MACOS_SETTINGS_STORAGE.set(MacosSettingsStorage::SaveFailed);
-            }
-            refresh_settings_panel(context);
-        }
-        return;
-    }
-    #[cfg(target_os = "macos")]
-    MACOS_SETTINGS_STORAGE.set(MacosSettingsStorage::Ready);
-    publish_settings(context, updated);
-}
-
-/// The one rule for the Claude status-line listener: it runs only while the
-/// Claude provider is enabled **and** the user explicitly opted in. The opt-in
-/// is an explicit EXE Settings choice or the current-process CLI override,
-/// and in the MSIX build the independent
-/// `claude_bridge_listener_enabled` setting. Disabling Claude or the opt-in
-/// stops the listener; neither ever turns the other on.
-fn claude_bridge_wanted(bridge_argument: bool, settings: &AppSettings) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = bridge_argument;
-        settings.claude_enabled && settings.macos_claude_bridge_enabled
-    }
-    #[cfg(not(target_os = "macos"))]
-    claude_bridge_wanted_for(packaged::is_packaged(), bridge_argument, settings)
-}
-
-#[cfg(any(not(target_os = "macos"), test))]
-fn claude_bridge_wanted_for(packaged: bool, bridge_argument: bool, settings: &AppSettings) -> bool {
-    let opted_in = if packaged {
-        settings.claude_bridge_listener_enabled
-    } else {
-        bridge_argument || settings.exe_claude_bridge_enabled.unwrap_or(false)
-    };
-    settings.claude_enabled && opted_in
-}
-
-#[cfg(any(not(target_os = "macos"), test))]
-fn exe_bridge_cli_override_active(bridge_argument: bool, settings: &AppSettings) -> bool {
-    bridge_argument && settings.exe_claude_bridge_enabled != Some(true)
-}
-
-#[cfg(any(not(target_os = "macos"), test))]
-fn exe_bridge_toggle_state(bridge_argument: bool, settings: &AppSettings) -> (bool, bool) {
-    (
-        bridge_argument || settings.exe_claude_bridge_enabled.unwrap_or(false),
-        exe_bridge_cli_override_active(bridge_argument, settings),
-    )
-}
-
-/// `--enable-claude-bridge` was passed to this process.
-fn claude_bridge_argument() -> bool {
-    static ARGUMENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ARGUMENT.get_or_init(|| std::env::args().any(|argument| argument == "--enable-claude-bridge"))
-}
-
-/// Flip the distribution-specific persisted listener opt-in. The CLI override
-/// is session-only and is deliberately not persisted by the Settings control.
-fn toggle_claude_bridge_listener(context: &CallbackContext, bridge_argument: bool) {
-    let _mutation = settings_mutation_guard();
-    #[cfg(not(target_os = "macos"))]
-    if !packaged::is_packaged()
-        && exe_bridge_cli_override_active(bridge_argument, &lock_settings(&context.0))
-    {
-        return;
-    }
-    let (config, path, _, _, _, _, snapshot) = context;
-    let mut updated = lock_settings(config);
-    #[cfg(target_os = "macos")]
-    {
-        updated.macos_claude_bridge_enabled = !updated.macos_claude_bridge_enabled;
-    }
-    #[cfg(not(target_os = "macos"))]
-    if packaged::is_packaged() {
-        updated.claude_bridge_listener_enabled = !updated.claude_bridge_listener_enabled;
-    } else {
-        updated.exe_claude_bridge_enabled =
-            Some(!updated.exe_claude_bridge_enabled.unwrap_or(false));
-    }
-    if let Err(error) = settings::save(path, &updated) {
-        eprintln!("CLAUDE_BRIDGE: listener preference could not be saved: {error}");
-        return;
-    }
-    if let Ok(mut current) = snapshot.lock() {
-        *current = current.with_claude_bridge(claude_bridge_wanted(bridge_argument, &updated));
-    }
-    publish_settings(context, updated);
-}
-
-/// Waits until the listener's wanted state is `want`. Returns false when the
-/// app is shutting down (or the settings channel closed).
-async fn wait_for_claude_bridge(
-    settings: &mut watch::Receiver<AppSettings>,
-    wanted: &(impl Fn(&AppSettings) -> bool + ?Sized),
-    want: bool,
-    cancellation: &CancellationToken,
-) -> bool {
-    loop {
-        if cancellation.is_cancelled() {
-            return false;
-        }
-        if wanted(&settings.borrow_and_update()) == want {
-            return true;
-        }
-        tokio::select! {
-            _ = cancellation.cancelled() => return false,
-            changed = settings.changed() => {
-                if changed.is_err() {
-                    cancellation.cancelled().await;
-                    return false;
-                }
-            }
-        }
-    }
-}
-
-/// Runs the status-line listener exactly while `wanted(settings)` holds.
-///
-/// * At most one listener future exists at a time: a new one is created only
-///   after the previous one has returned or been dropped, so its pipe handle is
-///   closed before the next `first_pipe_instance` server is created.
-/// * When the wanted state turns false, the listener's token is cancelled and
-///   its future is dropped immediately, including mid-message: nothing more is
-///   accepted or parsed.
-/// * A listener error is reported once through `on_failure`; the listener is
-///   retried only after the wanted state turned false and true again (no
-///   busy restart loop).
-/// * Application cancellation stops everything and never restarts.
-async fn run_bridge_lifecycle<L, F>(
-    mut settings: watch::Receiver<AppSettings>,
-    wanted: impl Fn(&AppSettings) -> bool,
-    cancellation: CancellationToken,
-    mut listen: L,
-    mut on_failure: impl FnMut(),
-) where
-    L: FnMut(CancellationToken) -> F,
-    F: std::future::Future<Output = std::io::Result<()>>,
-{
-    loop {
-        if !wait_for_claude_bridge(&mut settings, &wanted, true, &cancellation).await {
-            return;
-        }
-        let listener = cancellation.child_token();
-        let mut stop_settings = settings.clone();
-        let failed = tokio::select! {
-            result = listen(listener.clone()) => result.is_err(),
-            running = wait_for_claude_bridge(&mut stop_settings, &wanted, false, &cancellation) => {
-                listener.cancel();
-                if !running { return; }
-                false
-            }
-        };
-        if cancellation.is_cancelled() {
-            return;
-        }
-        if failed {
-            on_failure();
-            if !wait_for_claude_bridge(&mut settings, &wanted, false, &cancellation).await {
-                return;
-            }
-        }
-    }
-}
-
-/// Store build only: the explicit one-time import from the EXE build.
-fn import_exe_settings(context: &CallbackContext) {
-    let _mutation = settings_mutation_guard();
-    // Needs the Store build's own persistent folder; never imports into memory only.
-    let Some(destination) = settings::settings_directory().filter(|_| packaged::is_packaged())
-    else {
-        return;
-    };
-    let (config, path, ..) = context;
-    let report = settings::import_unpackaged_settings(
-        &settings::unpackaged_settings_directory(),
-        &destination,
-        &provider_icons::all_candidate_names(),
-        provider_icons::MAX_ICON_BYTES,
-    );
-    match report {
-        Ok(report) => {
-            eprintln!(
-                "SETTINGS_IMPORT: settings={:?} provider_icons={}",
-                report.settings, report.provider_icons
-            );
-            if report.settings == settings::ImportOutcome::Imported {
-                match settings::load(path) {
-                    Ok(mut imported) => {
-                        // Windows owns the startup task state; keep what was read.
-                        imported.launch_at_startup = lock_settings(config).launch_at_startup;
-                        publish_settings(context, imported);
-                        return;
-                    }
-                    Err(error) => eprintln!("SETTINGS_IMPORT: imported file unreadable: {error}"),
-                }
-            }
-        }
-        Err(error) => eprintln!("SETTINGS_IMPORT: failed: {error}"),
-    }
-    refresh_settings_panel(context);
-}
-
-/// Store build: whether the import row is shown (EXE settings were valid at
-/// launch and the Store build has no settings of its own yet).
-static STORE_IMPORT_SOURCE_VALID: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-
-fn store_import_available() -> bool {
-    packaged::is_packaged()
-        && STORE_IMPORT_SOURCE_VALID.get().copied().unwrap_or(false)
-        && settings::settings_path().is_some_and(|path| !path.exists())
-}
-
-/// Re-renders the Settings window from the current settings without
-/// publishing a change to the workers.
-fn refresh_settings_panel(context: &CallbackContext) {
-    let (config, _, locale, _, _, panel, snapshot) = context;
-    let settings = lock_settings(config);
-    if let (Some(panel), Ok(snapshot)) = (panel.upgrade(), snapshot.lock()) {
-        update_settings_window(
-            &panel,
-            &settings,
-            lock_locale(locale),
-            system_light(&settings),
-            &snapshot,
-            now_unix(),
-        );
-    }
-}
-
-/// macOS: this process is the stable AUM bundle and may offer launch at login.
-#[cfg(target_os = "macos")]
-static MACOS_LOGIN_ITEM_AVAILABLE: AtomicBool = AtomicBool::new(false);
-/// Keeps a failed macOS login-item change visible if Settings was closed
-/// before its worker returned. A successful retry clears the notice.
-#[cfg(target_os = "macos")]
-static MACOS_STARTUP_FAILURE_PENDING: AtomicBool = AtomicBool::new(false);
-/// AUM keeps the control looking normal while ServiceManagement finishes.
-/// A second click replaces the queued target; only one native request runs at
-/// a time and the eventual OS state is always reconciled below.
-#[cfg(target_os = "macos")]
-static MACOS_STARTUP_OPTIMISTIC_TARGET: AtomicU8 = AtomicU8::new(0);
-#[cfg(target_os = "macos")]
-static MACOS_STARTUP_QUEUED_TARGET: AtomicU8 = AtomicU8::new(0);
-#[cfg(target_os = "macos")]
-static MACOS_STARTUP_CONFIRMED_STATUS: std::sync::OnceLock<
-    Mutex<Option<autostart::StartupStatus>>,
-> = std::sync::OnceLock::new();
-
-#[cfg(target_os = "macos")]
-fn encode_macos_startup_target(target: Option<bool>) -> u8 {
-    match target {
-        None => 0,
-        Some(false) => 1,
-        Some(true) => 2,
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn decode_macos_startup_target(value: u8) -> Option<bool> {
-    match value {
-        1 => Some(false),
-        2 => Some(true),
-        _ => None,
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn macos_startup_optimistic_target() -> Option<bool> {
-    decode_macos_startup_target(MACOS_STARTUP_OPTIMISTIC_TARGET.load(Ordering::Acquire))
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn macos_startup_click_target(
-    queued: Option<bool>,
-    optimistic: Option<bool>,
-    confirmed: Option<bool>,
-) -> Option<bool> {
-    queued.or(optimistic).or(confirmed).map(|enabled| !enabled)
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn macos_startup_follow_up(
-    actual: autostart::StartupStatus,
-    queued: Option<bool>,
-) -> Option<autostart::StartupRequest> {
-    queued
-        .filter(|want| *want != actual.enabled && actual.control == autostart::StartupControl::App)
-        .map(autostart::StartupRequest::Set)
-}
-
-#[cfg(any(target_os = "macos", test))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct MacosStartupFailureTransition {
-    follow_up: Option<autostart::StartupRequest>,
-    requeued_target: Option<bool>,
-    optimistic_target: Option<bool>,
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn macos_startup_failure_transition(
-    request: autostart::StartupRequest,
-    queued: Option<bool>,
-    confirmed: Option<autostart::StartupStatus>,
-) -> MacosStartupFailureTransition {
-    match (request, queued) {
-        (autostart::StartupRequest::Set(_), Some(target)) => MacosStartupFailureTransition {
-            follow_up: Some(autostart::StartupRequest::Refresh),
-            requeued_target: Some(target),
-            optimistic_target: Some(target),
-        },
-        _ => MacosStartupFailureTransition {
-            follow_up: None,
-            requeued_target: None,
-            optimistic_target: confirmed.map(|status| status.enabled),
-        },
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn macos_startup_confirmed_status() -> Option<autostart::StartupStatus> {
-    MACOS_STARTUP_CONFIRMED_STATUS
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .ok()
-        .and_then(|status| *status)
-}
-
-#[cfg(target_os = "macos")]
-fn set_macos_startup_confirmed_status(status: autostart::StartupStatus) {
-    if let Ok(mut confirmed) = MACOS_STARTUP_CONFIRMED_STATUS
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-    {
-        *confirmed = Some(status);
-    }
-}
-
-/// The asynchronous sign-in registration controller: the MSIX StartupTask, or
-/// the macOS `SMAppService.mainApp` login item. EXE builds use the HKCU `Run`
-/// value synchronously instead (None).
-fn startup_controller() -> Option<&'static autostart::StartupController> {
-    #[cfg(target_os = "macos")]
-    if MACOS_LOGIN_ITEM_AVAILABLE.load(Ordering::Acquire) {
-        return Some(autostart::macos_controller());
-    }
-    packaged::is_packaged().then(autostart::packaged_controller)
-}
-
-/// Requests submitted at launch: the MSIX startup task is only read, never
-/// changed. EXE builds reconcile their Run value synchronously instead.
-#[cfg(any(not(target_os = "macos"), test))]
-fn launch_startup_request(state: packaged::PackageState) -> Option<autostart::StartupRequest> {
-    (state == packaged::PackageState::Packaged).then_some(autostart::StartupRequest::Refresh)
-}
-
-/// UI thread: applies a finished StartupTask (MSIX) or login item (macOS)
-/// request. The system registration is the source of truth.
-fn apply_packaged_startup_result(
-    context: &CallbackContext,
-    request: autostart::StartupRequest,
-    result: autostart::StartupResult,
-) {
-    #[cfg(target_os = "macos")]
-    let apply_started_at = std::time::Instant::now();
-    let _mutation = settings_mutation_guard();
-    let (config, path, ..) = context;
-    let mut updated = lock_settings(config);
-    #[cfg(target_os = "macos")]
-    let follow_up;
-    match &result {
-        Ok(status) => {
-            #[cfg(target_os = "macos")]
-            eprintln!("AUTOSTART: login item {request:?} -> {status:?}");
-            #[cfg(target_os = "macos")]
-            {
-                set_macos_startup_confirmed_status(*status);
-                match request {
-                    autostart::StartupRequest::Set(_) => {
-                        MACOS_STARTUP_FAILURE_PENDING.store(false, Ordering::Release);
-                        let queued = decode_macos_startup_target(
-                            MACOS_STARTUP_QUEUED_TARGET.swap(0, Ordering::AcqRel),
-                        );
-                        follow_up = macos_startup_follow_up(*status, queued);
-                        if let Some(autostart::StartupRequest::Set(want)) = follow_up {
-                            MACOS_STARTUP_OPTIMISTIC_TARGET
-                                .store(encode_macos_startup_target(Some(want)), Ordering::Release);
-                        } else {
-                            MACOS_STARTUP_OPTIMISTIC_TARGET.store(0, Ordering::Release);
-                        }
-                    }
-                    autostart::StartupRequest::Refresh => {
-                        let queued = decode_macos_startup_target(
-                            MACOS_STARTUP_QUEUED_TARGET.swap(0, Ordering::AcqRel),
-                        );
-                        follow_up = macos_startup_follow_up(*status, queued);
-                        if let Some(autostart::StartupRequest::Set(want)) = follow_up {
-                            MACOS_STARTUP_OPTIMISTIC_TARGET
-                                .store(encode_macos_startup_target(Some(want)), Ordering::Release);
-                        } else if queued.is_some() {
-                            MACOS_STARTUP_OPTIMISTIC_TARGET.store(0, Ordering::Release);
-                        }
-                    }
-                }
-            }
-            updated.launch_at_startup = status.enabled;
-            if let autostart::StartupRequest::Set(want) = request {
-                if status.enabled != want {
-                    eprintln!("AUTOSTART: Windows kept the startup task as {status:?}");
-                }
-                // Only a user's change is persisted; reads stay in memory.
-                if let Err(error) = settings::save(path, &updated) {
-                    eprintln!("AUTOSTART: preference could not be saved: {error}");
-                }
-            }
-        }
-        Err(error) => {
-            eprintln!("AUTOSTART: startup task {request:?} failed: {error}");
-            #[cfg(target_os = "macos")]
-            {
-                MACOS_STARTUP_FAILURE_PENDING.store(true, Ordering::Release);
-                let queued = decode_macos_startup_target(
-                    MACOS_STARTUP_QUEUED_TARGET.swap(0, Ordering::AcqRel),
-                );
-                let transition = macos_startup_failure_transition(
-                    request,
-                    queued,
-                    macos_startup_confirmed_status(),
-                );
-                MACOS_STARTUP_QUEUED_TARGET.store(
-                    encode_macos_startup_target(transition.requeued_target),
-                    Ordering::Release,
-                );
-                MACOS_STARTUP_OPTIMISTIC_TARGET.store(
-                    encode_macos_startup_target(transition.optimistic_target),
-                    Ordering::Release,
-                );
-                follow_up = transition.follow_up;
-            }
-        }
-    }
-    publish_settings(context, updated);
-    #[cfg(target_os = "macos")]
-    {
-        drop(_mutation);
-        if let Some(request) = follow_up {
-            if !autostart::macos_controller().submit(request) {
-                MACOS_STARTUP_OPTIMISTIC_TARGET.store(0, Ordering::Release);
-                MACOS_STARTUP_FAILURE_PENDING.store(true, Ordering::Release);
-                refresh_settings_panel(context);
-            }
-        }
-    }
-    #[cfg(target_os = "macos")]
-    autostart::trace_macos_timing("result-apply-publish-settings", apply_started_at.elapsed());
-}
-
-fn toggle_autostart(context: &CallbackContext) {
-    #[cfg(target_os = "macos")]
-    let callback_started_at = std::time::Instant::now();
-    #[cfg(target_os = "macos")]
-    let mutation_lock_started_at = std::time::Instant::now();
-    let _mutation = settings_mutation_guard();
-    #[cfg(target_os = "macos")]
-    autostart::trace_macos_timing("ui-mutation-lock-wait", mutation_lock_started_at.elapsed());
-    if let Some(controller) = startup_controller() {
-        #[cfg(target_os = "macos")]
-        {
-            let confirmed = controller
-                .last()
-                .and_then(|result| result.ok().map(|status| status.enabled));
-            let Some(want) = macos_startup_click_target(
-                decode_macos_startup_target(MACOS_STARTUP_QUEUED_TARGET.load(Ordering::Acquire)),
-                macos_startup_optimistic_target(),
-                confirmed,
-            ) else {
-                // The row is non-interactive until an initial status read
-                // confirms a state, so this is only a defensive guard.
-                return;
-            };
-            if macos_startup_optimistic_target().is_some() || controller.busy() {
-                MACOS_STARTUP_QUEUED_TARGET
-                    .store(encode_macos_startup_target(Some(want)), Ordering::Release);
-                MACOS_STARTUP_OPTIMISTIC_TARGET
-                    .store(encode_macos_startup_target(Some(want)), Ordering::Release);
-                refresh_settings_panel(context);
-                return;
-            }
-            let request = autostart::StartupRequest::Set(want);
-            MACOS_STARTUP_OPTIMISTIC_TARGET
-                .store(encode_macos_startup_target(Some(want)), Ordering::Release);
-            MACOS_STARTUP_FAILURE_PENDING.store(false, Ordering::Release);
-            let submitted = controller.submit(request);
-            autostart::trace_macos_timing(
-                "click-callback-to-controller-submit",
-                callback_started_at.elapsed(),
-            );
-            refresh_settings_panel(context);
-            if !submitted {
-                MACOS_STARTUP_OPTIMISTIC_TARGET.store(0, Ordering::Release);
-                refresh_settings_panel(context);
-            }
-            return;
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let request = autostart::toggle_request(controller.last().as_ref());
-            if controller.submit(request) {
-                refresh_settings_panel(context);
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        return;
-    }
-    let (config, path, ..) = context;
-    let mut updated = lock_settings(config);
-    let executable = match std::env::current_exe() {
-        Ok(path) => path,
-        Err(error) => {
-            eprintln!("AUTOSTART: could not resolve executable: {error}");
-            show_autostart_unverified(context);
-            return;
-        }
-    };
-    let actual_before = match autostart::is_enabled_for(&executable) {
-        Ok(actual) => actual,
-        Err(error) => {
-            eprintln!("AUTOSTART: could not read current registration state: {error}");
-            show_autostart_unverified(context);
-            return;
-        }
-    };
-    let requested = !actual_before;
-    if let Err(error) = autostart::set_enabled(requested, &executable) {
-        eprintln!("AUTOSTART: registration change failed: {error}");
-        show_autostart_unverified(context);
-        return;
-    }
-    let actual = match autostart::is_enabled_for(&executable) {
-        Ok(actual) => actual,
-        Err(error) => {
-            eprintln!("AUTOSTART: registration changed but could not verify it: {error}");
-            requested
-        }
-    };
-    if actual != requested {
-        eprintln!("AUTOSTART: requested state did not match the registered state");
-    }
-    updated.launch_at_startup = actual;
-    if let Err(error) = settings::save(path, &updated) {
-        eprintln!("AUTOSTART: registry changed but preference could not be saved: {error}");
-    }
-    publish_settings(context, updated);
-}
-
-fn show_autostart_unverified(context: &CallbackContext) {
-    let (_, _, locale, _, _, panel, _) = context;
-    if let Some(panel) = panel.upgrade() {
-        let labels = lock_locale(locale).settings();
-        let row = startup_row_error();
-        panel.set_startup_state_known(row.interactive);
-        panel.set_startup_busy(row.busy);
-        panel.set_startup_enabled(row.enabled);
-        panel.set_startup_description(startup_text(&labels, row.text).into());
-    }
-}
-
-/// Which explanation the sign-in row shows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StartupText {
-    Normal,
-    WindowsControlled,
-    Policy,
-    Error,
-    Checking,
-}
-
-/// What the sign-in row shows. `interactive` maps to `startup-state-known`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct StartupRow {
-    enabled: bool,
-    interactive: bool,
-    busy: bool,
-    text: StartupText,
-}
-
-/// Maps the last known state (and whether a request is in flight) to the row.
-/// A locked state (Windows or policy) is shown as it is and is not operable.
-fn startup_row(last: Option<&autostart::StartupResult>, busy: bool) -> StartupRow {
-    use autostart::StartupControl;
-    if busy || last.is_none() {
-        return StartupRow {
-            enabled: matches!(last, Some(Ok(status)) if status.enabled),
-            interactive: false,
-            busy: true,
-            text: StartupText::Checking,
-        };
-    }
-    match last {
-        Some(Ok(status)) => StartupRow {
-            enabled: status.enabled,
-            interactive: status.control == StartupControl::App,
-            busy: false,
-            text: match status.control {
-                StartupControl::App => StartupText::Normal,
-                StartupControl::DisabledInWindows => StartupText::WindowsControlled,
-                StartupControl::Policy => StartupText::Policy,
-            },
-        },
-        _ => StartupRow {
-            enabled: false,
-            interactive: false,
-            busy: false,
-            text: StartupText::Error,
-        },
-    }
-}
-
-fn startup_row_error() -> StartupRow {
-    startup_row(Some(&Err(String::new())), false)
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn startup_row_with_pending_error(mut row: StartupRow, pending: bool) -> StartupRow {
-    if pending {
-        row.text = StartupText::Error;
-    }
-    row
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn startup_row_with_optimistic_target(mut row: StartupRow, target: Option<bool>) -> StartupRow {
-    if let Some(enabled) = target {
-        row.enabled = enabled;
-        row.interactive = true;
-        row.busy = false;
-        row.text = StartupText::Normal;
-    }
-    row
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn startup_row_with_confirmed_status(
-    row: StartupRow,
-    confirmed: Option<autostart::StartupStatus>,
-) -> StartupRow {
-    if !row.busy && row.text == StartupText::Error {
-        if let Some(status) = confirmed {
-            return startup_row(Some(&Ok(status)), false);
-        }
-    }
-    row
-}
-
-fn startup_text(labels: &localization::SettingsStrings, text: StartupText) -> &'static str {
-    match text {
-        StartupText::Normal => labels.startup_description,
-        StartupText::WindowsControlled => labels.startup_windows_controlled,
-        StartupText::Policy => labels.startup_policy_controlled,
-        StartupText::Error => labels.startup_error,
-        StartupText::Checking => labels.startup_checking,
-    }
-}
-
-/// Whether launch-time reconciliation may write the sign-in registration.
-/// EXE builds rewrite their HKCU `Run` value so it follows a moved or updated
-/// executable. The MSIX startup task survives Store updates and belongs to
-/// Windows: at launch it is only read (asynchronously, see
-/// `launch_startup_request`), and it is enabled solely by the user's own
-/// toggle. Without confirmed package identity nothing is written either.
-#[cfg(any(not(target_os = "macos"), test))]
-fn launch_reconcile_writes_registration(state: packaged::PackageState) -> bool {
-    state == packaged::PackageState::Unpackaged
-}
-
-#[cfg(not(target_os = "macos"))]
-fn reconcile_autostart(config: &SharedSettings, path: &Path) {
-    let _mutation = settings_mutation_guard();
-    if packaged::is_packaged() {
-        // Read later by the StartupTask controller, off the UI thread.
-        return;
-    }
-    let Ok(executable) = std::env::current_exe() else {
-        eprintln!("AUTOSTART: could not resolve executable; registration was not changed");
-        return;
-    };
-    let mut settings = lock_settings(config);
-    if !launch_reconcile_writes_registration(packaged::state()) {
-        // Unknown identity: show the Run value as it is, change nothing, save nothing.
-        match autostart::is_enabled_for(&executable) {
-            Ok(actual) => settings.launch_at_startup = actual,
-            Err(error) => eprintln!("AUTOSTART: registration state could not be read: {error}"),
-        }
-        if let Ok(mut current) = config.lock() {
-            *current = settings;
-        }
-        return;
-    }
-    if let Err(error) = autostart::set_enabled(settings.launch_at_startup, &executable) {
-        eprintln!("AUTOSTART: startup registration could not be reconciled: {error}");
-        if let Ok(actual) = autostart::is_enabled_for(&executable) {
-            settings.launch_at_startup = actual;
-        }
-    } else {
-        settings.launch_at_startup = match autostart::is_enabled_for(&executable) {
-            Ok(actual) => actual,
-            Err(error) => {
-                eprintln!("AUTOSTART: registration reconciled but verification failed: {error}");
-                settings.launch_at_startup
-            }
-        };
-    }
-    if let Err(error) = settings::save(path, &settings) {
-        eprintln!("AUTOSTART: actual registration state could not be saved: {error}");
-    }
-    if let Ok(mut current) = config.lock() {
-        *current = settings;
-    }
-}
-
-fn publish_settings(context: &CallbackContext, updated: AppSettings) {
-    let (config, _path, locale, sender, window, panel, snapshot) = context;
-    // A changed appearance preference re-resolves the native colours first, so
-    // the content below is rendered with the new light/dark state.
-    #[cfg(target_os = "macos")]
-    macos_sync_appearance(&updated);
-    if let Ok(mut current) = config.lock() {
-        *current = updated.clone();
-    }
-    let resolved = resolve_locale(&updated);
-    tray::set_locale(resolved);
-    #[cfg(target_os = "macos")]
-    macos_menu_bar::MacosMenuBar::installed_set_locale(resolved);
-    if let Ok(mut current_locale) = locale.lock() {
-        *current_locale = resolved;
-    }
-    let _ = sender.send(updated.clone());
-    // The "waiting for the status line" state follows the same rule as the
-    // listener (e.g. turning Claude off stops it).
-    if let Ok(mut current) = snapshot.lock() {
-        *current =
-            current.with_claude_bridge(claude_bridge_wanted(claude_bridge_argument(), &updated));
-    }
-    if let (Some(window), Ok(snapshot)) = (window.upgrade(), snapshot.lock()) {
-        #[cfg(target_os = "macos")]
-        macos_menu_bar::MacosMenuBar::update_installed_icon(&snapshot, &updated);
-        if let Some(panel) = panel.upgrade() {
-            update_settings_window(
-                &panel,
-                &updated,
-                resolved,
-                system_light(&updated),
-                &snapshot,
-                now_unix(),
-            );
-        }
-        apply_current_to_both(&window, &snapshot, config, locale);
-    } else if let (Some(panel), Ok(snapshot)) = (panel.upgrade(), snapshot.lock()) {
-        #[cfg(target_os = "macos")]
-        macos_menu_bar::MacosMenuBar::update_installed_icon(&snapshot, &updated);
-        update_settings_window(
-            &panel,
-            &updated,
-            resolved,
-            system_light(&updated),
-            &snapshot,
-            now_unix(),
-        );
-    }
-}
-
 async fn run_live_workers<P>(
     provider: P,
     context: WorkerUiContext,
@@ -4694,20 +2985,13 @@ async fn run_live_workers<P>(
 {
     let (sender, mut receiver) = mpsc::channel::<ClaudeStatusLineSnapshot>(4);
     let (cli_sender, mut cli_receiver) = mpsc::channel::<claude_refresher::ClaudeRefreshEvent>(2);
-    let claude_window = context.window.clone();
-    let claude_snapshot = context.current.clone();
-    let claude_config = context.config.clone();
-    let claude_locale = context.locale.clone();
+    let claude_ctx = context.clone();
     let claude_cancellation = cancellation.clone();
     let claude_settings = settings.clone();
     let cli_settings = settings.clone();
     let pipe_settings = settings.clone();
     let pipe_wait_cancellation = cancellation.clone();
-    let claude_alerts = context.alerts.clone();
-    let claude_settings_window = context.settings_window.clone();
-    let claude_notifier = context.notifier.clone();
     let claude_updates = async move {
-        let mut state = ProviderState::new("claude");
         // Always drained, so a listener started later never blocks on a full
         // channel; a message that arrives after the listener became unwanted
         // is dropped.
@@ -4718,62 +3002,28 @@ async fn run_live_workers<P>(
                 snapshot = receiver.recv(), if bridge_open => {
                     let Some(snapshot) = snapshot else { bridge_open = false; continue };
                     if !claude_bridge_wanted(claude_bridge_enabled, &claude_settings.borrow()) { continue; }
-                    let provider = snapshot.to_provider_snapshot();
-                    state.record_success(provider.limits, None, snapshot.snapshot_at);
-                    let updated = if let Ok(mut current) = claude_snapshot.lock() {
-                        *current = current.replace_claude(state.snapshot().clone(), snapshot);
-                        Some(current.clone())
-                    } else { None };
-                    if let Some(updated) = updated {
-                        if let Ok(mut alert_runtime) = claude_alerts.lock() {
-                            let events = alert_runtime.refresh(&updated, &lock_settings(&claude_config), now_unix());
-                            deliver_alerts(&claude_notifier, events, lock_locale(&claude_locale), claude_alerts.clone(), claude_snapshot.clone(), claude_config.clone(), claude_settings_window.clone(), claude_locale.clone());
-                        }
-                        queue_ui_snapshot(claude_window.clone(), claude_settings_window.clone(), claude_snapshot.clone(), claude_config.clone(), claude_locale.clone());
-                    }
+                    claude_ctx.commit_snapshot(|current| current.replace_claude(snapshot), None);
                 }
                 usage = cli_receiver.recv() => {
                     let Some(usage) = usage else { continue };
                     if !claude_settings.borrow().claude_enabled
                         || !claude_settings.borrow().claude_cli_refresh_enabled
                     { continue; }
-                    let (request_id, updated) = match usage {
+                    match usage {
                         claude_refresher::ClaudeRefreshEvent::Completed { request_id, snapshot } => {
                             let cache_started = std::time::Instant::now();
-                            let updated = if let Ok(mut current) = claude_snapshot.lock() {
-                                *current = current.merge_claude_usage(snapshot);
-                                Some(current.clone())
-                            } else { None };
+                            claude_ctx.commit_snapshot(|current| current.merge_claude_usage(snapshot), request_id);
                             eprintln!("CLAUDE_REFRESH: cache_updated request_id={} cache_ms={}", request_id.map_or_else(|| "background".into(), |id| id.to_string()), cache_started.elapsed().as_millis());
-                            (request_id, updated)
                         }
                         claude_refresher::ClaudeRefreshEvent::Failed { request_id, failure } => {
-                            let updated = if let Ok(mut current) = claude_snapshot.lock() {
-                                *current = match failure {
-                                    claude_refresher::ClaudeRefreshFailure::CliMissing => {
-                                        current.replace_claude_cli_missing()
-                                    }
-                                    failure => current.replace_claude_refresh_error(failure),
-                                };
-                                Some(current.clone())
-                            } else { None };
+                            claude_ctx.commit_snapshot(|current| match failure {
+                                claude_refresher::ClaudeRefreshFailure::CliMissing => {
+                                    current.replace_claude_cli_missing()
+                                }
+                                failure => current.replace_claude_refresh_error(failure),
+                            }, request_id);
                             eprintln!("CLAUDE_REFRESH: cache_updated request_id={} result=failed category={} retained_last_good=true", request_id.map_or_else(|| "background".into(), |id| id.to_string()), failure.category());
-                            (request_id, updated)
                         }
-                    };
-                    if let Some(updated) = updated {
-                        if let Ok(mut alert_runtime) = claude_alerts.lock() {
-                            let events = alert_runtime.refresh(&updated, &lock_settings(&claude_config), now_unix());
-                            deliver_alerts(&claude_notifier, events, lock_locale(&claude_locale), claude_alerts.clone(), claude_snapshot.clone(), claude_config.clone(), claude_settings_window.clone(), claude_locale.clone());
-                        }
-                        queue_ui_snapshot_for_refresh(
-                            claude_window.clone(),
-                            claude_settings_window.clone(),
-                            claude_snapshot.clone(),
-                            claude_config.clone(),
-                            claude_locale.clone(),
-                            request_id,
-                        );
                     }
                 }
             }
@@ -4783,7 +3033,6 @@ async fn run_live_workers<P>(
     let pipe_window = context.window.clone();
     let pipe_settings_window = context.settings_window.clone();
     let pipe_config = context.config.clone();
-    let pipe_locale = context.locale.clone();
     // The listener runs exactly while `claude_bridge_wanted` holds (Claude on
     // and explicitly opted in); see `run_bridge_lifecycle`.
     let pipe_updates = run_bridge_lifecycle(
@@ -4795,12 +3044,12 @@ async fn run_live_workers<P>(
             if let Ok(mut current) = pipe_snapshot.lock() {
                 *current = current.replace_claude_bridge_error();
             }
-            queue_ui_snapshot(
+            queue_ui_snapshot_for_refresh(
                 pipe_window.clone(),
                 pipe_settings_window.clone(),
                 pipe_snapshot.clone(),
                 pipe_config.clone(),
-                pipe_locale.clone(),
+                None,
             );
         },
     );
@@ -4960,52 +3209,9 @@ async fn refresh_codex<P: RateLimitProvider>(
         if succeeded { "completed" } else { "failed" },
         request_id.map_or_else(|| "background".into(), |id| id.to_string())
     );
-    let updated = if let Ok(mut current) = context.current.lock() {
-        *current = current.replace_codex(state.snapshot().clone());
-        Some(current.clone())
-    } else {
-        None
-    };
-    if let Some(updated) = updated {
-        if let Ok(mut alert_runtime) = context.alerts.lock() {
-            let events =
-                alert_runtime.refresh(&updated, &lock_settings(&context.config), now_unix());
-            deliver_alerts(
-                &context.notifier,
-                events,
-                lock_locale(&context.locale),
-                context.alerts.clone(),
-                context.current.clone(),
-                context.config.clone(),
-                context.settings_window.clone(),
-                context.locale.clone(),
-            );
-        }
-        queue_ui_snapshot(
-            context.window.clone(),
-            context.settings_window.clone(),
-            context.current.clone(),
-            context.config.clone(),
-            context.locale.clone(),
-        );
-    }
-}
-
-fn apply_current(
-    window: &MainWindow,
-    snapshot: &adapter::UiSnapshot,
-    config: &SharedSettings,
-    locale: &SharedLocale,
-) {
-    let settings = lock_settings(config);
-    let locale = lock_locale(locale);
-    adapter::apply_config(
-        window,
-        snapshot,
-        now_unix(),
-        &settings,
-        locale,
-        system_light(&settings),
+    context.commit_snapshot(
+        |current| current.replace_codex(state.snapshot().clone()),
+        None,
     );
 }
 
@@ -5013,12 +3219,15 @@ fn apply_current_to_both(
     main: &MainWindow,
     snapshot: &adapter::UiSnapshot,
     config: &SharedSettings,
-    locale: &SharedLocale,
 ) {
-    apply_current(main, snapshot, config, locale);
+    let settings = lock_settings(config);
+    let locale = resolve_locale(&settings);
+    let now = now_unix();
+    let light = system_light(&settings);
+    adapter::apply_config(main, snapshot, now, &settings, locale, light);
     PREVIEW_WINDOW.with(|preview| {
         if let Some(preview) = preview.borrow().as_ref().and_then(slint::Weak::upgrade) {
-            apply_current(&preview, snapshot, config, locale);
+            adapter::apply_config(&preview, snapshot, now, &settings, locale, light);
         }
     });
 }
@@ -5027,22 +3236,26 @@ fn apply_latest_to_window(
     window: &slint::Weak<MainWindow>,
     snapshot: &SharedSnapshot,
     config: &SharedSettings,
-    locale: &SharedLocale,
 ) {
     if let (Some(window), Ok(snapshot)) = (window.upgrade(), snapshot.lock()) {
-        apply_current_to_both(&window, &snapshot, config, locale);
+        apply_current_to_both(&window, &snapshot, config);
     }
 }
 
-fn apply_latest_to_preview(
-    snapshot: &SharedSnapshot,
-    config: &SharedSettings,
-    locale: &SharedLocale,
-) {
+fn apply_latest_to_preview(snapshot: &SharedSnapshot, config: &SharedSettings) {
     if let Ok(snapshot) = snapshot.lock() {
+        let settings = lock_settings(config);
+        let locale = resolve_locale(&settings);
         PREVIEW_WINDOW.with(|preview| {
             if let Some(preview) = preview.borrow().as_ref().and_then(slint::Weak::upgrade) {
-                apply_current(&preview, &snapshot, config, locale);
+                adapter::apply_config(
+                    &preview,
+                    &snapshot,
+                    now_unix(),
+                    &settings,
+                    locale,
+                    system_light(&settings),
+                );
             }
         });
     }
@@ -5051,22 +3264,11 @@ fn apply_latest_to_preview(
 /// Provider workers publish snapshots through Slint's event loop. The shared
 /// cache remains authoritative, so a flyout opened later can also apply its
 /// newest value even if it was hidden when this callback was queued.
-fn queue_ui_snapshot(
-    window: slint::Weak<MainWindow>,
-    panel: slint::Weak<SettingsWindow>,
-    snapshot: SharedSnapshot,
-    config: SharedSettings,
-    locale: SharedLocale,
-) {
-    queue_ui_snapshot_for_refresh(window, panel, snapshot, config, locale, None);
-}
-
 fn queue_ui_snapshot_for_refresh(
     window: slint::Weak<MainWindow>,
     panel: slint::Weak<SettingsWindow>,
     snapshot: SharedSnapshot,
     config: SharedSettings,
-    locale: SharedLocale,
     refresh_id: Option<u64>,
 ) {
     let queued_at = std::time::Instant::now();
@@ -5079,9 +3281,9 @@ fn queue_ui_snapshot_for_refresh(
             return;
         };
         let snapshot = snapshot.clone();
-        apply_current_to_both(&window, &snapshot, &config, &locale);
-        #[cfg(target_os = "macos")]
-        macos_menu_bar::MacosMenuBar::update_installed_icon(&snapshot, &lock_settings(&config));
+        apply_current_to_both(&window, &snapshot, &config);
+        let settings = lock_settings(&config);
+        sync_tray_icon(&snapshot, &settings);
         if let Some(id) = refresh_id {
             eprintln!(
                 "CLAUDE_REFRESH: ui_updated request_id={id} propagation_ms={}",
@@ -5090,408 +3292,9 @@ fn queue_ui_snapshot_for_refresh(
             window.invoke_refresh_finished();
         }
         if let Some(panel) = panel.upgrade() {
-            let settings = lock_settings(&config);
-            update_settings_window(
-                &panel,
-                &settings,
-                lock_locale(&locale),
-                system_light(&settings),
-                &snapshot,
-                now_unix(),
-            );
+            sync_settings_on_snapshot(&panel, &settings, &snapshot, now_unix());
         }
     });
-}
-
-fn update_settings_window(
-    window: &SettingsWindow,
-    settings: &AppSettings,
-    locale: Locale,
-    light: bool,
-    snapshot: &adapter::UiSnapshot,
-    now: i64,
-) {
-    #[cfg(target_os = "macos")]
-    let update_started_at = std::time::Instant::now();
-    let labels = locale.settings();
-    use slint::SharedString;
-    let production_distribution = Distribution::current();
-    #[cfg(debug_assertions)]
-    let preview = if QA_ISOLATED.load(Ordering::Acquire) {
-        QA_ABOUT_PREVIEW.lock().ok().and_then(|preview| *preview)
-    } else {
-        None
-    };
-    #[cfg(debug_assertions)]
-    let distribution = about_display_distribution(
-        production_distribution,
-        QA_ISOLATED.load(Ordering::Acquire),
-        preview,
-    );
-    #[cfg(not(debug_assertions))]
-    let distribution = production_distribution;
-    window.set_codex_enabled(settings.codex_enabled);
-    window.set_claude_enabled(settings.claude_enabled);
-    window.set_claude_cli_refresh_enabled(settings.claude_cli_refresh_enabled);
-    // The QA preview substitutes About-only values. Preserve actual runtime
-    // package identity for every Store-specific Settings control elsewhere.
-    window.set_store_build(packaged::is_packaged());
-    #[cfg(target_os = "macos")]
-    let (bridge_toggle_enabled, cli_override_active) =
-        (settings.macos_claude_bridge_enabled, false);
-    #[cfg(not(target_os = "macos"))]
-    let (bridge_toggle_enabled, cli_override_active) = if packaged::is_packaged() {
-        (settings.claude_bridge_listener_enabled, false)
-    } else {
-        exe_bridge_toggle_state(claude_bridge_argument(), settings)
-    };
-    window.set_claude_bridge_listener_enabled(bridge_toggle_enabled);
-    window.set_claude_bridge_cli_override(cli_override_active);
-    window.set_store_import_available(store_import_available());
-    // Visible, not silent: without persistent storage changes cannot be saved.
-    #[cfg(target_os = "macos")]
-    let storage_warning = macos_storage_warning(&labels);
-    #[cfg(not(target_os = "macos"))]
-    let storage_warning = if settings::storage_available() {
-        ""
-    } else {
-        labels.storage_unavailable
-    };
-    window.set_storage_warning(storage_warning.into());
-    // EXE: one synchronous HKCU `Run` read. MSIX: the StartupTask controller's
-    // last result, never a WinRT call on this (UI) thread; a locked task
-    // (Windows or policy) is shown with an explanation and is not operable.
-    // macOS without the stable bundle identity has no login item row.
-    let controller = startup_controller();
-    let startup_row = if QA_ISOLATED.load(Ordering::Acquire)
-        || (cfg!(target_os = "macos") && controller.is_none())
-    {
-        StartupRow {
-            enabled: false,
-            interactive: false,
-            busy: false,
-            text: StartupText::Normal,
-        }
-    } else if let Some(controller) = controller {
-        startup_row(controller.last().as_ref(), controller.busy())
-    } else {
-        let status = std::env::current_exe()
-            .map_err(|error| error.to_string())
-            .and_then(|executable| autostart::status_for(&executable))
-            .inspect_err(|error| {
-                eprintln!("AUTOSTART: could not read actual registration state: {error}");
-            });
-        startup_row(Some(&status), false)
-    };
-    // Debug-only visual review of the ON / unverified states (UI values only;
-    // the registry is neither read differently nor changed).
-    #[cfg(debug_assertions)]
-    let startup_row = if QA_ISOLATED.load(Ordering::Acquire) {
-        startup_row
-    } else {
-        match PREVIEW_STARTUP.get().map(String::as_str) {
-            Some("on") => StartupRow {
-                enabled: true,
-                interactive: true,
-                busy: false,
-                text: StartupText::Normal,
-            },
-            Some("error") => startup_row_error(),
-            _ => startup_row,
-        }
-    };
-    #[cfg(target_os = "macos")]
-    let confirmed_startup_status = macos_startup_confirmed_status();
-    #[cfg(target_os = "macos")]
-    let startup_row = startup_row_with_confirmed_status(startup_row, confirmed_startup_status);
-    #[cfg(target_os = "macos")]
-    let optimistic_target = match confirmed_startup_status {
-        Some(status) if status.control != autostart::StartupControl::App => None,
-        _ => macos_startup_optimistic_target(),
-    };
-    #[cfg(target_os = "macos")]
-    let startup_row = startup_row_with_pending_error(
-        startup_row_with_optimistic_target(startup_row, optimistic_target),
-        MACOS_STARTUP_FAILURE_PENDING.load(Ordering::Acquire),
-    );
-    window.set_startup_state_known(startup_row.interactive);
-    window.set_startup_busy(startup_row.busy);
-    window.set_startup_enabled(startup_row.enabled);
-    let icons = provider_icons::local();
-    let scale = window.window().scale_factor();
-    let codex_icon = icons.icon(provider_icons::Provider::Codex, light, 16.0, scale);
-    let claude_icon = icons.icon(provider_icons::Provider::Claude, light, 16.0, scale);
-    window.set_codex_icon_available(codex_icon.is_some());
-    window.set_codex_icon(codex_icon.unwrap_or_default());
-    window.set_claude_icon_available(claude_icon.is_some());
-    window.set_claude_icon(claude_icon.unwrap_or_default());
-    window.set_warning_threshold(i32::from(settings.warning_threshold));
-    window.set_critical_threshold(i32::from(settings.critical_threshold));
-    window.set_alerts_enabled(settings.alerts_enabled);
-    window.set_exhausted_alerts_enabled(settings.exhausted_alerts_enabled);
-    window.set_include_weekly(settings.include_weekly);
-    window.set_theme_kind(adapter::theme_kind(settings.theme_mode, light));
-    window.invoke_apply_theme_palette();
-    theme::apply_title_bar(window.window(), settings.theme_mode);
-    #[cfg(target_os = "macos")]
-    {
-        // Two native appearances; "System" is an automatic preference.
-        window.set_theme_options(
-            [
-                SharedString::from(labels.macos_appearance_system),
-                SharedString::from(labels.light),
-                SharedString::from(labels.macos_appearance_dark),
-            ]
-            .into(),
-        );
-        window.set_theme_index(
-            match settings::MacosAppearance::resolve(settings.macos_appearance, settings.theme_mode)
-            {
-                settings::MacosAppearance::System => 0,
-                settings::MacosAppearance::Light => 1,
-                settings::MacosAppearance::Dark => 2,
-            },
-        );
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        window.set_theme_options(
-            [
-                SharedString::from(labels.graphite),
-                SharedString::from(labels.navy),
-                SharedString::from(labels.light),
-            ]
-            .into(),
-        );
-        window.set_theme_index(match settings.theme_mode {
-            ThemeMode::Graphite => 0,
-            ThemeMode::BluishDark => 1,
-            ThemeMode::Light => 2,
-        });
-    }
-    window.set_language_options(
-        [
-            "Українська".into(),
-            "English".into(),
-            "Polski".into(),
-            "Русский".into(),
-        ]
-        .into(),
-    );
-    window.set_language_index(match settings.language {
-        Language::Ukrainian => 0,
-        Language::English => 1,
-        Language::Polish => 2,
-        Language::Russian => 3,
-    });
-    let warning_options: Vec<SharedString> = [25, 30, 40, 50, 75, 100]
-        .into_iter()
-        .map(|value| format!("{value}%").into())
-        .collect();
-    window.set_warning_options(warning_options.as_slice().into());
-    window.set_warning_index(
-        [25, 30, 40, 50, 75, 100]
-            .iter()
-            .position(|value| *value == settings.warning_threshold)
-            .unwrap_or(0) as i32,
-    );
-    let critical_values: Vec<u8> = [5, 10, 15, 20]
-        .into_iter()
-        .filter(|value| *value <= settings.warning_threshold)
-        .collect();
-    let critical_options: Vec<SharedString> = critical_values
-        .iter()
-        .map(|value| format!("{value}%").into())
-        .collect();
-    window.set_critical_options(critical_options.as_slice().into());
-    window.set_critical_index(
-        critical_values
-            .iter()
-            .position(|value| *value == settings.critical_threshold)
-            .unwrap_or(0) as i32,
-    );
-    let durations = [4, 8, 12, 20, 30];
-    let duration_options: Vec<SharedString> = durations
-        .into_iter()
-        .map(|value| format!("{value} {}", labels.popup_seconds).into())
-        .collect();
-    window.set_duration_options(duration_options.as_slice().into());
-    window.set_duration_index(
-        durations
-            .iter()
-            .position(|value| *value == settings.popup_duration_seconds)
-            .unwrap_or(1) as i32,
-    );
-
-    let (codex_state, codex_description) =
-        snapshot.settings_status("codex", settings.codex_enabled, now, locale);
-    window.set_codex_state(codex_state.into());
-    window.set_codex_description(codex_description.into());
-    window.set_codex_state_level(snapshot.settings_status_level(
-        "codex",
-        settings.codex_enabled,
-        now,
-    ));
-    let (claude_state, claude_description) =
-        snapshot.settings_status("claude", settings.claude_enabled, now, locale);
-    window.set_claude_state(claude_state.into());
-    window.set_claude_description(claude_description.into());
-    window.set_claude_state_level(snapshot.settings_status_level(
-        "claude",
-        settings.claude_enabled,
-        now,
-    ));
-
-    // Windows shows group headings in capitals; macOS keeps sentence case.
-    let section = |value: &str| {
-        if cfg!(target_os = "macos") {
-            SharedString::from(value)
-        } else {
-            SharedString::from(value.to_uppercase())
-        }
-    };
-    window.set_title_label(if QA_ISOLATED.load(Ordering::Acquire) {
-        format!("{} — QA", labels.title).into()
-    } else {
-        labels.title.into()
-    });
-    window.set_general_label(labels.general.into());
-    window.set_notifications_label(labels.notifications.into());
-    window.set_about_label(labels.about.into());
-    window.set_agents_label(labels.agents.into());
-    window.set_updates_label(labels.updates.into());
-    window.set_appearance_label(section(labels.appearance));
-    window.set_thresholds_label(section(labels.thresholds));
-    window.set_display_label(section(labels.display));
-    window.set_theme_name_label(labels.theme.into());
-    window.set_language_name_label(labels.language.into());
-    window.set_alerts_title(labels.alerts.into());
-    #[cfg(target_os = "macos")]
-    {
-        render_macos_alerts_row(window, &labels);
-        window.set_duration_setting_visible(false);
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        window.set_alerts_description(labels.alerts_description.into());
-        window.set_alerts_error(false);
-        window.set_duration_setting_visible(true);
-    }
-    window.set_warning_name_label(labels.warning.into());
-    window.set_warning_description(labels.warning_description.into());
-    window.set_critical_name_label(labels.critical.into());
-    window.set_critical_description(labels.critical_description.into());
-    window.set_exhausted_name_label(labels.exhausted.into());
-    window.set_exhausted_description(labels.exhausted_description.into());
-    window.set_weekly_name_label(labels.weekly.into());
-    window.set_weekly_description(labels.weekly_description.into());
-    window.set_duration_name_label(labels.duration.into());
-    window.set_duration_description(labels.duration_description.into());
-    let [critical, warning, normal] = threshold_legend(
-        &labels,
-        settings.warning_threshold,
-        settings.critical_threshold,
-    );
-    window.set_legend_normal(normal.into());
-    window.set_legend_warning(warning.into());
-    window.set_legend_critical(critical.into());
-    window.set_show_test_label(labels.show_test.into());
-    window.set_source_note(labels.claude_note.into());
-    window.set_claude_refresh_label(labels.claude_refresh.into());
-    window.set_claude_refresh_description(labels.claude_refresh_description.into());
-    window.set_claude_bridge_label(labels.claude_bridge.into());
-    window.set_claude_bridge_description(
-        if cli_override_active {
-            labels.claude_bridge_cli_override
-        } else {
-            labels.claude_bridge_description
-        }
-        .into(),
-    );
-    if let Ok(mut context) = STATUSLINE_CONTEXT.lock() {
-        *context = Some((
-            locale,
-            claude_bridge_wanted(claude_bridge_argument(), settings),
-        ));
-    }
-    apply_statusline_row(window);
-    window.set_startup_label(labels.startup.into());
-    window.set_startup_description(startup_text(&labels, startup_row.text).into());
-    window.set_import_label(labels.import_title.into());
-    window.set_import_description(labels.import_description.into());
-    window.set_import_button_label(labels.import_button.into());
-
-    let version = format!("v{APP_VERSION}");
-    window.set_app_version(version.as_str().into());
-    window.set_about_product("AgentUsageMonitor".into());
-    window.set_about_tagline(labels.about_tagline.into());
-    window.set_update_distribution_label(
-        update_checker::distribution_label(distribution, locale).into(),
-    );
-    window.set_update_distribution_visible(UPDATE_DISTRIBUTION_VISIBLE);
-    #[cfg(debug_assertions)]
-    let update_inputs = match preview {
-        Some(preview) => {
-            // The QA preview shows the update block although updates are off.
-            window.set_updates_ui_visible(true);
-            preview_inputs(preview)
-        }
-        None => update_ui_inputs(settings),
-    };
-    #[cfg(not(debug_assertions))]
-    let update_inputs = update_ui_inputs(settings);
-    render_update_block(window, locale, &update_inputs);
-    window.set_update_auto_label(labels.update_auto.into());
-    window.set_automatic_update_checks_enabled(settings.update_checks_requested());
-    #[cfg(target_os = "macos")]
-    {
-        let channel = update_channel::detect(
-            QA_ISOLATED.load(Ordering::Acquire),
-            DEMO_MODE.load(Ordering::Acquire),
-        );
-        let direct_channel = matches!(
-            channel,
-            agent_usage_monitor_core::update::Channel::MacDmgIntel
-                | agent_usage_monitor_core::update::Channel::MacDmgArm64
-        );
-        let management_granted = settings
-            .macos_update_management_consent
-            .as_ref()
-            .is_some_and(|consent| {
-                macos_update_runtime::MacOps::fresh_consented_identity(consent).is_ok()
-            });
-        let current_identity_available = direct_channel
-            && (management_granted
-                || macos_update_runtime::MacOps::current_install_identity().is_ok());
-        window.set_macos_update_management_visible(direct_channel && current_identity_available);
-        window.set_macos_update_management_title(labels.macos_update_management_title.into());
-        window.set_macos_update_management_description(
-            labels.macos_update_management_description.into(),
-        );
-        window.set_macos_update_management_button(
-            if management_granted {
-                labels.macos_update_management_disable
-            } else {
-                labels.macos_update_management_enable
-            }
-            .into(),
-        );
-    }
-    window.set_about_version(format!("{}  {APP_VERSION}", labels.version).into());
-    window.set_about_author(format!("{}  Valentyn Fetisov", labels.author).into());
-    window.set_about_repository(labels.repository.into());
-    window.set_about_report_issue(labels.report_issue.into());
-    window.set_about_license(labels.license.into());
-    window.set_about_technologies(labels.technologies.into());
-    window.set_about_feature_tray(labels.feature_tray.into());
-    window.set_about_feature_local(labels.feature_local.into());
-    window.set_about_feature_agents(labels.feature_agents.into());
-    window.set_codex_source(labels.codex_source.into());
-    window.set_claude_source(labels.claude_source.into());
-    window.set_legal_note(labels.legal.into());
-    window.set_copyright_line(format!("© 2026 Valentyn Fetisov · {}", labels.license).into());
-    #[cfg(target_os = "macos")]
-    autostart::trace_macos_timing("settings-window-render-update", update_started_at.elapsed());
 }
 
 /// What the About update block shows: the surface for the channel and the
@@ -5610,6 +3413,9 @@ fn preview_inputs(preview: AboutPreview) -> UpdateUiInputs {
         AboutPreviewStatus::FailedInstallUnconfirmed => {
             (failed(Stage::Install, Failure::Unconfirmed), true)
         }
+        AboutPreviewStatus::FailedInstallLeftovers => {
+            (failed(Stage::Install, Failure::ForeignLeftovers), true)
+        }
     };
     (update_service::surface(channel, consent), phase, ready)
 }
@@ -5630,7 +3436,6 @@ fn automatic_update_tick_due(due: bool, requested: bool, busy: bool) -> bool {
 struct UpdateWiring {
     panel: slint::Weak<SettingsWindow>,
     config: SharedSettings,
-    locale: SharedLocale,
     settings_path: PathBuf,
     qa_isolated: bool,
     demo_mode: bool,
@@ -5642,7 +3447,6 @@ struct UpdateWiring {
 struct UpdateEventContext {
     panel: slint::Weak<SettingsWindow>,
     config: SharedSettings,
-    locale: SharedLocale,
     controller: Arc<update_service::Controller>,
     #[cfg_attr(
         not(windows),
@@ -5651,18 +3455,12 @@ struct UpdateEventContext {
     notifier: Option<tray::TrayNotifier>,
 }
 
-/// The version of the update waiting for the user, for the tray item.
-static PENDING_UPDATE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-
 #[cfg_attr(
     not(windows),
     allow(dead_code, reason = "read by the Windows tray menu")
 )]
 fn pending_update_version() -> Option<String> {
-    PENDING_UPDATE
-        .lock()
-        .ok()
-        .and_then(|pending| pending.clone())
+    UPDATE_UI.lock().ok().and_then(|ui| ui.pending.clone())
 }
 
 /// Runs on the UI thread.
@@ -5674,21 +3472,16 @@ fn apply_update_event(event: update_service::Event, context: &UpdateEventContext
                 ui.phase = phase;
                 ui.pending = pending.clone();
             }
-            if let Ok(mut slot) = PENDING_UPDATE.lock() {
-                *slot = pending.clone();
-            }
+            let settings = lock_settings(&context.config);
+            let locale = resolve_locale(&settings);
             #[cfg(target_os = "macos")]
-            macos_menu_bar::MacosMenuBar::installed_set_update(
-                pending.as_deref(),
-                lock_locale(&context.locale),
-            );
+            macos_menu_bar::MacosMenuBar::installed_set_update(pending.as_deref(), locale);
             if let Some(panel) = context.panel.upgrade() {
-                let settings = lock_settings(&context.config);
-                render_update_block(
-                    &panel,
-                    lock_locale(&context.locale),
-                    &update_ui_inputs(&settings),
-                );
+                if panel.window().is_visible() {
+                    render_update_block(&panel, locale, &update_ui_inputs(&settings));
+                } else {
+                    mark_settings_dirty();
+                }
             }
         }
         update_service::Event::NewVersion(version) => {
@@ -5697,7 +3490,7 @@ fn apply_update_event(event: update_service::Event, context: &UpdateEventContext
             if !settings.alerts_enabled {
                 return;
             }
-            let locale = lock_locale(&context.locale);
+            let locale = resolve_locale(&settings);
             let title = update_ui::texts(locale).toast_title.to_string();
             let message = update_ui::toast_body(locale, &version);
             #[cfg(windows)]
@@ -5771,10 +3564,7 @@ fn qa_update_offer(
 ) -> Option<std::rc::Rc<slint::Timer>> {
     use update_service::{CheckKind, Controller, Event, NotifiedStore, UnavailableInstaller};
 
-    let version = args
-        .iter()
-        .find_map(|arg| arg.strip_prefix("--qa-update-offer="))?
-        .to_owned();
+    let version = arg_value(args, "--qa-update-offer=")?.to_owned();
     if !qa_isolated {
         eprintln!("QA_UPDATE: refused, --qa-isolated is required");
         return None;
@@ -5795,7 +3585,6 @@ fn qa_update_offer(
     let context = UpdateEventContext {
         panel: wiring.panel.clone(),
         config: wiring.config.clone(),
-        locale: wiring.locale.clone(),
         controller: controller.clone(),
         notifier: wiring.notifier.clone(),
     };
@@ -5836,7 +3625,7 @@ fn qa_update_offer(
                 1 => run(CheckKind::Automatic, "automatic-2"),
                 2 => run(CheckKind::Manual, "manual"),
                 3 => {
-                    let locale = lock_locale(&context.locale);
+                    let locale = locale_of(&context.config);
                     eprintln!(
                         "QA_UPDATE: tray_item={:?}",
                         pending_update_version()
@@ -5906,7 +3695,7 @@ fn windows_update_exit_app() -> update_helper::adapter::ExitApp {
 }
 
 fn start_update_service(
-    wiring: UpdateWiring,
+    wiring: &UpdateWiring,
     window: &SettingsWindow,
 ) -> Option<(slint::Timer, slint::Timer)> {
     use agent_usage_monitor_core::update::{
@@ -5935,11 +3724,14 @@ fn start_update_service(
     }
     // The Settings window is rendered before native package detection runs.
     // Refresh it now so the initial `Unknown` placeholder does not remain visible.
-    render_update_block(
-        window,
-        lock_locale(&wiring.locale),
-        &update_ui_inputs(&lock_settings(&wiring.config)),
-    );
+    {
+        let settings = lock_settings(&wiring.config);
+        render_update_block(
+            window,
+            resolve_locale(&settings),
+            &update_ui_inputs(&settings),
+        );
+    }
     if !update_service_enabled(qa_isolated, demo_mode, channel) {
         return None;
     }
@@ -6073,7 +3865,6 @@ fn start_update_service(
         let context = UpdateEventContext {
             panel: wiring.panel.clone(),
             config: wiring.config.clone(),
-            locale: wiring.locale.clone(),
             controller,
             notifier: wiring.notifier.clone(),
         };
@@ -6194,155 +3985,47 @@ fn settings_mutation_guard() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Last read Claude Code statusLine state; read when Settings opens, never
-/// on every UI refresh. `None` until the first read.
-#[cfg(not(target_os = "macos"))]
-static STATUSLINE_STATE: std::sync::Mutex<Option<claude_statusline::StatusLineState>> =
-    std::sync::Mutex::new(None);
-/// Locale and bridge opt-in used to render the statusLine row (kept from the
-/// last full Settings update, so `show_settings_centered` can re-render it).
-static STATUSLINE_CONTEXT: std::sync::Mutex<Option<(Locale, bool)>> = std::sync::Mutex::new(None);
-
-/// Re-reads the Claude Code statusLine setting (read-only, bounded).
-#[cfg(not(target_os = "macos"))]
-fn refresh_statusline_state() {
-    let state = claude_statusline::user_settings_path()
-        .map(|path| claude_statusline::inspect(&path))
-        .unwrap_or(claude_statusline::StatusLineState::SettingsNotFound);
-    if let Ok(mut current) = STATUSLINE_STATE.lock() {
-        *current = Some(state);
-    }
-}
-
-/// The command this AUM copy would suggest (None when its path is refused).
-fn bridge_command() -> Result<String, claude_statusline::CommandError> {
+fn sync_tray_icon(snapshot: &adapter::UiSnapshot, settings: &AppSettings) {
     #[cfg(target_os = "macos")]
-    return claude_statusline::suggested_macos_command(
-        std::env::current_exe()
-            .ok()
-            .and_then(|path| resolve_macos_bridge_path(&path))
-            .as_deref()
-            .and_then(Path::parent),
-    );
-    #[cfg(not(target_os = "macos"))]
-    {
-        let directory = std::env::current_exe()
-            .ok()
-            .and_then(|path| path.parent().map(Path::to_path_buf));
-        claude_statusline::suggested_command(packaged::is_packaged(), directory.as_deref())
+    macos_menu_bar::MacosMenuBar::update_installed_icon(snapshot, settings);
+    #[cfg(windows)]
+    update_installed_tray_icon(snapshot, settings);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = (snapshot, settings);
+}
+
+#[cfg(windows)]
+static TRAY_NOTIFIER: std::sync::OnceLock<tray::TrayNotifier> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+pub(crate) fn update_installed_tray_icon(snapshot: &adapter::UiSnapshot, settings: &AppSettings) {
+    if let Some(notifier) = TRAY_NOTIFIER.get() {
+        notifier.update_icon(
+            snapshot.tray_values(settings.codex_enabled, settings.claude_enabled, now_unix()),
+            !system_light(settings),
+            settings.warning_threshold,
+            settings.critical_threshold,
+        );
     }
 }
 
-/// Finds the bundled macOS Claude status-line helper from the running app
-/// executable. A native bundle keeps helpers in `Contents/Helpers`; cargo-run
-/// development builds keep it next to the main executable.
-#[cfg(target_os = "macos")]
-fn resolve_macos_bridge_path(executable: &Path) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-
-    let helper_name = claude_statusline::BRIDGE_EXE.trim_end_matches(".exe");
-    let executable_directory = executable.parent()?;
-    if executable_directory
-        .file_name()
-        .is_some_and(|name| name == "MacOS")
-        && let Some(contents) = executable_directory.parent()
-    {
-        let bundled = contents.join("Helpers").join(helper_name);
-        if std::fs::metadata(&bundled)
-            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-        {
-            return Some(bundled);
-        }
-    }
-
-    let sibling = executable_directory.join(helper_name);
-    std::fs::metadata(&sibling)
-        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-        .then_some(sibling)
-}
-
-/// (text, error, copy offered) for the statusLine row. `command_supported`
-/// is false when AUM's own path cannot be put into a shell command safely;
-/// then nothing is offered for copying. `store_build` picks the runtime's
-/// distribution context; both distributions use an explicit Settings opt-in,
-/// while EXE also retains the current-process `--enable-claude-bridge` flag.
-/// Another tool's status line is
-/// described generically; its program is never named in the UI.
-#[cfg(any(not(target_os = "macos"), test))]
-fn statusline_row(
-    state: &claude_statusline::StatusLineState,
-    labels: &localization::SettingsStrings,
-    bridge_wanted: bool,
-    command_supported: bool,
-    store_build: bool,
-) -> (String, bool, bool) {
-    use claude_statusline::StatusLineState as State;
-    match state {
-        State::ConfiguredForAum if bridge_wanted => (labels.statusline_aum.into(), false, false),
-        State::ConfiguredForAum if store_build => {
-            (labels.statusline_aum_inactive.into(), true, false)
-        }
-        State::ConfiguredForAum => (labels.statusline_aum_inactive_exe.into(), true, false),
-        State::NotConfigured | State::SettingsNotFound if !command_supported => {
-            (labels.statusline_path_unsupported.into(), true, false)
-        }
-        State::NotConfigured => (labels.statusline_free.into(), false, true),
-        State::SettingsNotFound => (labels.statusline_no_settings.into(), false, true),
-        State::OtherCommand { .. } => (labels.statusline_other.into(), true, false),
-        State::Unreadable => (labels.statusline_unreadable.into(), true, false),
-    }
-}
-
-fn apply_statusline_row(window: &SettingsWindow) {
-    let Some((locale, _bridge_wanted)) = STATUSLINE_CONTEXT.lock().ok().and_then(|c| *c) else {
-        return;
+/// Realized Win32 `HWND` of a Slint window, if available.
+#[cfg(windows)]
+pub(crate) fn win32_hwnd(window: &slint::Window) -> Option<windows_sys::Win32::Foundation::HWND> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = window.window_handle();
+    let handle = handle.window_handle().ok()?;
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return None;
     };
-    let labels = locale.settings();
-    window.set_statusline_label(labels.statusline_title.into());
-    window.set_statusline_copy_label(labels.statusline_copy.into());
-    #[cfg(target_os = "macos")]
-    let (text, error, can_copy) = if bridge_command().is_ok() {
-        (locale.macos_statusline_setup_hint().to_owned(), false, true)
-    } else {
-        (
-            locale.macos_statusline_helper_unavailable().to_owned(),
-            true,
-            false,
-        )
-    };
-    #[cfg(not(target_os = "macos"))]
-    let (text, error, can_copy) = {
-        let state = STATUSLINE_STATE.lock().ok().and_then(|state| state.clone());
-        let Some(state) = state else {
-            window.set_statusline_text("".into());
-            window.set_statusline_can_copy(false);
-            return;
-        };
-        statusline_row(
-            &state,
-            &labels,
-            _bridge_wanted,
-            bridge_command().is_ok(),
-            packaged::is_packaged(),
-        )
-    };
-    window.set_statusline_text(text.into());
-    window.set_statusline_error(error);
-    window.set_statusline_can_copy(can_copy);
+    Some(handle.hwnd.get() as windows_sys::Win32::Foundation::HWND)
 }
 
 /// Native window handle of a Slint window (0 when unavailable).
-fn native_window_handle(window: &slint::Window) -> isize {
+pub(crate) fn native_window_handle(window: &slint::Window) -> isize {
     #[cfg(windows)]
     {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let handle = window.window_handle();
-        if let Ok(handle) = handle.window_handle()
-            && let RawWindowHandle::Win32(handle) = handle.as_raw()
-        {
-            return handle.hwnd.get();
-        }
-        0
+        win32_hwnd(window).map_or(0, |hwnd| hwnd as isize)
     }
     #[cfg(not(windows))]
     {
@@ -6351,779 +4034,29 @@ fn native_window_handle(window: &slint::Window) -> isize {
     }
 }
 
-/// Copies the AUM `statusLine` setting for the user to paste themselves. The
-/// button shows the actual result ("Copied" or "Copy failed") for 2 s.
-fn copy_statusline_setting(window: &SettingsWindow) {
-    let result = bridge_command()
-        .map_err(|error| format!("{error:?}"))
-        .and_then(|command| {
-            claude_statusline::copy_to_clipboard(
-                native_window_handle(window.window()),
-                &claude_statusline::setting_snippet(&command),
-            )
-            .map_err(|error| format!("{error:?}"))
-        });
-    match &result {
-        Ok(()) => eprintln!("STATUSLINE: setting copied to the clipboard"),
-        Err(error) => eprintln!("STATUSLINE: copy failed: {error}"),
-    }
-    if let Some((locale, _)) = STATUSLINE_CONTEXT.lock().ok().and_then(|c| *c) {
-        let labels = locale.settings();
-        let label = if result.is_ok() {
-            labels.statusline_copied
-        } else {
-            labels.statusline_copy_failed
-        };
-        window.set_statusline_copy_label(label.into());
-    }
-    let weak = window.as_weak();
-    slint::Timer::single_shot(Duration::from_secs(2), move || {
-        if let Some(window) = weak.upgrade() {
-            apply_statusline_row(&window);
-        }
-    });
-}
-
-fn show_settings_centered(window: &SettingsWindow) {
-    #[cfg(target_os = "macos")]
-    refresh_macos_notification_state();
-    if window.window().is_visible() {
-        activate_window(window.window());
-        return;
-    }
-    if SETTINGS_OPEN_PENDING.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        refresh_statusline_state();
-        apply_statusline_row(window);
-    }
-    // MSIX / macOS: the user may have changed the registration in the
-    // system settings meanwhile; re-read it off the UI thread (the toggle
-    // waits until the result is in).
-    if startup_controller()
-        .is_some_and(|controller| controller.submit(autostart::StartupRequest::Refresh))
-    {
-        window.set_startup_busy(true);
-    }
-    // Give Slint one event-loop turn to lay out wrapped text at the intended
-    // width before measuring. The hidden window gets its final size before it
-    // is shown, avoiding a full-work-area first-open measurement and resize.
-    prepare_settings_content_measurement(window);
-    let weak = window.as_weak();
-    slint::Timer::single_shot(Duration::from_millis(16), move || {
-        if let Some(window) = weak.upgrade() {
-            show_settings_measured(&window);
-        }
-        SETTINGS_OPEN_PENDING.store(false, Ordering::Release);
-    });
-}
-
-/// Logical Settings client height on macOS: the tallest page's measured
-/// content height, limited to the display work area below the native title
-/// bar. Content scrolls only when it cannot fit in that space.
-#[cfg(any(target_os = "macos", test))]
-fn macos_settings_client_height(
-    required_content_height: f32,
-    work_area_height: Option<f64>,
-    title_bar_height: f64,
-) -> f32 {
-    let required = required_content_height.ceil().max(1.0);
-    match work_area_height {
-        Some(work) => required.min(((work - title_bar_height).floor() as f32).max(1.0)),
-        None => required,
-    }
-}
-
-/// Fits the Settings client to its measured content. Runs after the window is
-/// shown (native text metrics and the display scale are final only then) and
-/// whenever the measured content height changes. macOS sizing is always
-/// automatic; retained user sizing is a Windows-only behavior.
-#[cfg(target_os = "macos")]
-fn macos_fit_settings_height(window: &SettingsWindow, phase: &str) {
-    let native = macos_flyout::native_client_metrics(window.window());
-    let scale = window.window().scale_factor().max(0.5);
-    let current = window.window().size().to_logical(scale);
-    let target = macos_settings_client_height(
-        settings_window_height(
-            window.get_required_settings_height(),
-            current.width.max(window.get_default_width()),
-        ),
-        native.and_then(|metrics| metrics.work_area_height),
-        native.map_or(28.0, |metrics| metrics.title_bar_height),
-    );
-    let width = if current.width > 0.0 {
-        current.width
-    } else {
-        window.get_default_width()
-    };
-    if (window.get_settings_window_height() - target).abs() > 0.25 {
-        window.set_settings_window_height(target);
-    }
-    if (current.height - target).abs() > 0.25 {
-        window
-            .window()
-            .set_size(slint::LogicalSize::new(width, target));
-        macos_flyout::keep_inside_work_area(window.window());
-    }
-    trace_settings_geometry(window, phase);
-}
-
-/// Native Settings geometry trace (`AUM_TRACE_MENU_BAR`): AppKit frame and
-/// client height against Slint's viewport, content and scroll extent.
-#[cfg(target_os = "macos")]
-fn trace_settings_geometry(window: &SettingsWindow, phase: &str) {
-    if std::env::var_os("AUM_TRACE_MENU_BAR").is_none() {
-        return;
-    }
-    let scale = window.window().scale_factor().max(0.5);
-    let slint_size = window.window().size().to_logical(scale);
-    let native = macos_flyout::native_client_metrics(window.window());
-    macos_flyout::trace(&format!(
-        "settings geometry phase={phase} tab={} slint_scale={scale:.2} slint_client={:.2}x{:.2} native={native:?} viewport={:.2} content={:.2} scroll_extent={:.2} active_required={:.2} required_all={:.2} pages={:.2}/{:.2}/{:.2} window_height_prop={:.2}",
-        window.get_selected_tab(),
-        slint_size.width,
-        slint_size.height,
-        window.get_settings_scroll_viewport_height(),
-        window.get_settings_scroll_content_height(),
-        window.get_settings_scroll_max_extent(),
-        window.get_active_page_required_height(),
-        window.get_required_settings_height(),
-        window.get_general_page_required_height(),
-        window.get_notifications_page_required_height(),
-        window.get_about_page_window_required_height(),
-        window.get_settings_window_height(),
-    ));
-}
-
-fn show_settings_measured(window: &SettingsWindow) {
-    #[cfg(windows)]
-    SETTINGS_FIT_SETTLED.store(false, Ordering::Release);
-    #[cfg(windows)]
-    let pre_fit_logical_size = window
-        .window()
-        .size()
-        .to_logical(window.window().scale_factor().max(0.5));
-    let app_requested_size = recalculate_settings_layout(window, true, true);
-    #[cfg(not(windows))]
-    let _ = app_requested_size;
-    #[cfg(windows)]
-    let opened_with_automatic_size = retained_settings_window_size().is_none();
-    let _ = window.show();
-    #[cfg(target_os = "macos")]
-    {
-        macos_restrict_window_buttons(window.window());
-        macos_fit_settings_height(window, "shown");
-    }
-    #[cfg(windows)]
-    if !install_settings_size_tracker(window.window()) {
-        retry_settings_size_tracker(window.as_weak(), 20);
-    }
-    activate_window(window.window());
-    let mode = match window.get_theme_kind() {
-        1 => ThemeMode::BluishDark,
-        2 => ThemeMode::Light,
-        _ => ThemeMode::Graphite,
-    };
-    if !theme::apply_title_bar(window.window(), mode) {
-        retry_title_bar(window.as_weak(), mode, 20);
-    }
-    // Native text metrics can settle only after the window is shown. On every
-    // Windows open with an automatic size, remeasure and apply the common page
-    // height if the user has not resized the window meanwhile. Windows retains
-    // explicit user sizing; macOS always uses the measured content height.
-    //
-    // On Windows, Winit applies `set_size` asynchronously: `Window::size()`
-    // keeps the old value until `WindowEvent::Resized` arrives. A size read
-    // right after the first fit is therefore stale, and comparing against it
-    // misclassifies the app's own resize as a manual one. Compare against the
-    // sizes the app itself owns instead: the size it requested and the pre-fit
-    // size (in case the native resize has not landed yet).
-    #[cfg(windows)]
-    let weak = window.as_weak();
-    #[cfg(windows)]
-    slint::Timer::single_shot(Duration::from_millis(150), move || {
-        if let Some(window) = weak.upgrade() {
-            let scale = window.window().scale_factor().max(0.5);
-            let current = window.window().size().to_logical(scale);
-            let retained_size = retained_settings_window_size();
-            let resizing = settings_user_is_dragging_or_resizing();
-            let visible = window.window().is_visible();
-            let app_owned_sizes = native_first_show_app_owned_sizes(
-                (pre_fit_logical_size.width, pre_fit_logical_size.height),
-                app_requested_size,
-            );
-            let fit_allowed = native_first_show_remeasure_allowed(
-                opened_with_automatic_size && retained_size.is_none() && visible,
-                &app_owned_sizes,
-                (current.width, current.height),
-                resizing,
-            );
-            #[cfg(debug_assertions)]
-            if QA_GEOMETRY.load(Ordering::Acquire) {
-                eprintln!(
-                    "QA_GEOMETRY_POST_SHOW visible={visible} auto_size={} retained={retained_size:?} resizing={resizing} pre_fit={:.2}x{:.2} app_requested={app_requested_size:?} current={:.2}x{:.2} scale={scale:.4} fit_allowed={fit_allowed}",
-                    opened_with_automatic_size,
-                    pre_fit_logical_size.width,
-                    pre_fit_logical_size.height,
-                    current.width,
-                    current.height,
-                );
-            }
-            if fit_allowed {
-                #[cfg(debug_assertions)]
-                if QA_GEOMETRY.load(Ordering::Acquire) {
-                    eprintln!("QA_GEOMETRY_PHASE=post_show_before_native_fit");
-                    log_settings_native_geometry(&window);
-                }
-                let _ = recalculate_settings_layout(&window, true, false);
-                #[cfg(debug_assertions)]
-                if QA_GEOMETRY.load(Ordering::Acquire) {
-                    eprintln!("QA_GEOMETRY_PHASE=post_show_after_native_fit");
-                    log_settings_native_geometry(&window);
-                }
-            } else {
-                let _ = recalculate_settings_layout(&window, false, true);
-            }
-            // From now on a state change refits the height (see
-            // `windows_refit_settings_height`).
-            SETTINGS_FIT_SETTLED.store(true, Ordering::Release);
-        }
-    });
-}
-
-/// Windows: true once the first-show fit is final; false while the window is
-/// being opened or hidden.
+/// Marks a frameless popup/menu window as a tool window (no taskbar/Alt+Tab).
 #[cfg(windows)]
-static SETTINGS_FIT_SETTLED: AtomicBool = AtomicBool::new(false);
-
-/// Keeps the Settings height equal to the content after a state change (an
-/// update status, progress or invitation appearing, a language switch), so no
-/// page ever needs a scrollbar. A size the user chose is only ever **grown**,
-/// never shrunk, and the work area still caps the result.
-#[cfg(windows)]
-fn windows_refit_settings_height(window: &SettingsWindow) {
-    if !SETTINGS_FIT_SETTLED.load(Ordering::Acquire) || !window.window().is_visible() {
-        return;
-    }
-    let scale = window.window().scale_factor().max(0.5);
-    let current = window.window().size().to_logical(scale);
-    let Some(screen) = settings_screen_signature(window, false) else {
-        return;
-    };
-    let width = current.width;
-    let required = settings_window_height(window.get_required_settings_height(), width).ceil();
-    let target = match retained_settings_window_size() {
-        Some((_, height)) => height.max(required),
-        None => required,
-    };
-    if (current.height - target).abs() <= 0.5 && (current.width - width).abs() <= 0.5 {
-        return;
-    }
-    let geometry = settings_geometry(width, target, screen);
-    window.set_settings_window_height(geometry.height);
-    window.set_minimum_settings_window_height(geometry.minimum_height);
-    window
-        .window()
-        .set_size(slint::LogicalSize::new(geometry.width, geometry.height));
-    let position = clamp_settings_position(window, screen, geometry);
-    if window.window().position() != position {
-        window.window().set_position(position);
-    }
-}
-
-/// Sizes the app itself left or set on the Settings window during the first
-/// fit: the pre-fit size (the native resize may still be pending) and the
-/// clamped size the first fit requested.
-#[cfg(any(windows, test))]
-fn native_first_show_app_owned_sizes(
-    pre_fit_size: (f32, f32),
-    app_requested_size: Option<(f32, f32)>,
-) -> Vec<(f32, f32)> {
-    std::iter::once(pre_fit_size)
-        .chain(app_requested_size)
-        .collect()
-}
-
-/// A first-show remeasure may resize the window only while its size is still
-/// one the app owns; any other size means the user resized it.
-#[cfg(any(windows, test))]
-fn native_first_show_remeasure_allowed(
-    opened_with_automatic_size: bool,
-    app_owned_sizes: &[(f32, f32)],
-    current_size: (f32, f32),
-    user_is_resizing: bool,
-) -> bool {
-    opened_with_automatic_size
-        && !user_is_resizing
-        && app_owned_sizes.iter().any(|size| {
-            (current_size.0 - size.0).abs() <= 0.5 && (current_size.1 - size.1).abs() <= 0.5
-        })
-}
-
-#[cfg(windows)]
-const SETTINGS_SIZE_TRACKER_ID: usize = 0x4155_4d53; // "AUMS"
-
-/// Subclasses the Settings HWND to observe the native size loop. Installing
-/// the same proc/id again only updates it, so calling this on every show is
-/// safe. Returns false while the native window does not exist yet.
-#[cfg(windows)]
-fn install_settings_size_tracker(window: &slint::Window) -> bool {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::UI::Shell::SetWindowSubclass;
-    let handle = window.window_handle();
-    let Ok(handle) = handle.window_handle() else {
-        return false;
-    };
-    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-        return false;
+pub(crate) fn apply_tool_window_exstyle(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
     };
     unsafe {
-        SetWindowSubclass(
-            handle.hwnd.get() as _,
-            Some(settings_size_tracker_proc),
-            SETTINGS_SIZE_TRACKER_ID,
-            0,
-        ) != 0
-    }
-}
-
-#[cfg(windows)]
-fn retry_settings_size_tracker(window: slint::Weak<SettingsWindow>, attempts: u8) {
-    if attempts == 0 {
-        return;
-    }
-    slint::Timer::single_shot(Duration::from_millis(50), move || {
-        if let Some(panel) = window.upgrade()
-            && !install_settings_size_tracker(panel.window())
-        {
-            retry_settings_size_tracker(panel.as_weak(), attempts - 1);
-        }
-    });
-}
-
-/// Records only the size-loop facts; it never calls back into Slint or
-/// resizes the window, so it cannot start a resize loop. `try_lock` keeps a
-/// message dispatched while the layout lock is held from deadlocking.
-#[cfg(windows)]
-unsafe extern "system" fn settings_size_tracker_proc(
-    hwnd: windows_sys::Win32::Foundation::HWND,
-    message: u32,
-    wparam: windows_sys::Win32::Foundation::WPARAM,
-    lparam: windows_sys::Win32::Foundation::LPARAM,
-    _id: usize,
-    _data: usize,
-) -> windows_sys::Win32::Foundation::LRESULT {
-    use windows_sys::Win32::Foundation::RECT;
-    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_NCDESTROY, WM_SIZING,
-    };
-    match message {
-        WM_ENTERSIZEMOVE => {
-            if let Ok(mut layout) = SETTINGS_LAYOUT.try_lock() {
-                layout.size_ownership.enter_size_move();
-            }
-        }
-        WM_SIZING => {
-            if let Ok(mut layout) = SETTINGS_LAYOUT.try_lock() {
-                layout.size_ownership.user_sizing();
-            }
-        }
-        WM_EXITSIZEMOVE => {
-            let mut client = RECT::default();
-            let dpi = unsafe { GetDpiForWindow(hwnd) };
-            let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
-            let logical = if unsafe { GetClientRect(hwnd, &mut client) } != 0 {
-                (
-                    (client.right - client.left) as f32 / scale,
-                    (client.bottom - client.top) as f32 / scale,
-                )
-            } else {
-                (0.0, 0.0)
-            };
-            if let Ok(mut layout) = SETTINGS_LAYOUT.try_lock() {
-                let _recorded = layout.size_ownership.exit_size_move(logical);
-                #[cfg(debug_assertions)]
-                if QA_GEOMETRY.load(Ordering::Acquire) {
-                    eprintln!(
-                        "QA_GEOMETRY_SIZE_LOOP_END client_logical={:.2}x{:.2} user_size_recorded={_recorded:?}",
-                        logical.0, logical.1
-                    );
-                }
-            }
-        }
-        WM_NCDESTROY => unsafe {
-            RemoveWindowSubclass(
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let updated = (style | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW;
+        if style != updated {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, updated as isize);
+            let _ = SetWindowPos(
                 hwnd,
-                Some(settings_size_tracker_proc),
-                SETTINGS_SIZE_TRACKER_ID,
-            );
-        },
-        _ => {}
-    }
-    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
-}
-
-/// Requests ordinary foreground activation for a window opened by an explicit
-/// tray/menu action. The OS remains responsible for its normal foreground lock.
-fn activate_window(window: &slint::Window) {
-    #[cfg(windows)]
-    {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        use windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
-        let handle = window.window_handle();
-        let Ok(handle) = handle.window_handle() else {
-            return;
-        };
-        let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-            return;
-        };
-        unsafe {
-            let _ = SetForegroundWindow(handle.hwnd.get() as _);
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        use slint::winit_030::{WinitWindowAccessor, winit::window::WindowLevel};
-        window.with_winit_window(|native| {
-            native.set_window_level(WindowLevel::Normal);
-            native.focus_window();
-        });
-    }
-}
-
-/// Settings is a vertical (portrait) or at most square window: never wider
-/// than tall. The content height is raised to the window width when the
-/// tallest tab is shorter; the work area still caps the result.
-fn settings_window_height(required_content_height: f32, width: f32) -> f32 {
-    required_content_height.max(width)
-}
-
-/// Logical height the Settings client may use inside the work area (margins
-/// and caption already taken off). This, not the physical resolution, drives
-/// the adaptive About layout.
-#[cfg(any(windows, test))]
-fn settings_available_height(screen: SettingsScreenSignature) -> f32 {
-    let scale = f32::from_bits(screen.scale_bits).max(0.5);
-    let margin = (SETTINGS_MARGIN_LOGICAL * scale).round() as i32;
-    let caption = (SETTINGS_CAPTION_LOGICAL * scale).round() as i32;
-    let work_height = (screen.work_area.bottom - screen.work_area.top).max(1);
-    (work_height - 2 * margin - caption).max(1) as f32 / scale
-}
-
-#[cfg(any(windows, test))]
-fn settings_geometry(
-    requested_width: f32,
-    requested_height: f32,
-    screen: SettingsScreenSignature,
-) -> SettingsGeometry {
-    let scale = f32::from_bits(screen.scale_bits).max(0.5);
-    let margin = (SETTINGS_MARGIN_LOGICAL * scale).round() as i32;
-    let caption = (SETTINGS_CAPTION_LOGICAL * scale).round() as i32;
-    let work_width = (screen.work_area.right - screen.work_area.left).max(1);
-    let work_height = (screen.work_area.bottom - screen.work_area.top).max(1);
-    let max_width = (work_width - 2 * margin).max(1) as f32 / scale;
-    let max_height = settings_available_height(screen);
-    let width = requested_width.min(max_width).max(1.0);
-    let height = requested_height.min(max_height).max(1.0);
-    let minimum_height = SETTINGS_MIN_HEIGHT_LOGICAL.min(height);
-    let physical_width = (width * scale).round() as i32;
-    let physical_height = (height * scale).round() as i32;
-    let x = screen.work_area.left + ((work_width - physical_width).max(0) / 2);
-    let y = screen.work_area.top + ((work_height - physical_height - caption).max(0) / 2);
-    SettingsGeometry {
-        width,
-        height,
-        minimum_height,
-        x,
-        y,
-    }
-}
-
-fn prepare_settings_content_measurement(window: &SettingsWindow) {
-    let scale = window.window().scale_factor().max(0.5);
-    let current = window.window().size().to_logical(scale);
-    let retained_size = retained_settings_window_size();
-    let (width, retained_height) = settings_open_size(
-        window.get_default_width(),
-        window.get_settings_window_height(),
-        retained_size,
-    );
-    let height = retained_height.max(current.height).max(1.0);
-
-    // A newly created hidden Winit window can still have a zero-sized layout.
-    // Set its intended width while hidden so wrapped text is measured at the
-    // real content width, not at zero (which can inflate preferred heights).
-    if (current.width - width).abs() > 0.5 || current.height <= 0.0 {
-        window
-            .window()
-            .set_size(slint::LogicalSize::new(width, height));
-    }
-}
-
-/// Applies the Settings window geometry and returns the logical size it
-/// requested (after work-area/DPI clamping), if any. That size is the target
-/// even when the native resize lands later.
-fn recalculate_settings_layout(
-    window: &SettingsWindow,
-    use_common_size: bool,
-    center: bool,
-) -> Option<(f32, f32)> {
-    #[cfg(not(windows))]
-    let _ = center;
-    if use_common_size {
-        prepare_settings_content_measurement(window);
-    }
-    #[cfg(windows)]
-    let monitor = settings_fit_monitor(window.window().is_visible());
-    #[cfg(windows)]
-    let screen = settings_screen_signature(window, monitor == SettingsMonitor::Cursor);
-    let required_height = window.get_required_settings_height();
-    let (common_width, common_height) = settings_open_size(
-        window.get_default_width(),
-        settings_window_height(required_height, window.get_default_width()),
-        retained_settings_window_size(),
-    );
-    #[cfg(all(windows, debug_assertions))]
-    if QA_GEOMETRY.load(Ordering::Acquire) && screen.is_none() {
-        eprintln!(
-            "QA_GEOMETRY_NATIVE_FIT_SKIPPED reason=screen_lookup_failed common={use_common_size} monitor={monitor:?} required={required_height:.2}"
-        );
-    }
-    #[cfg(windows)]
-    if let Some(screen) = screen {
-        let (requested_width, requested_height) = if use_common_size {
-            (common_width, common_height)
-        } else {
-            let scale = f32::from_bits(screen.scale_bits);
-            let current = window.window().size().to_logical(scale);
-            (current.width, current.height)
-        };
-        let geometry = settings_geometry(requested_width, requested_height, screen);
-        window.set_settings_window_height(geometry.height);
-        window.set_minimum_settings_window_height(geometry.minimum_height);
-
-        let logical_size = slint::LogicalSize::new(geometry.width, geometry.height);
-        let current = window
-            .window()
-            .size()
-            .to_logical(f32::from_bits(screen.scale_bits));
-        let will_resize = (current.width - geometry.width).abs() > 0.5
-            || (current.height - geometry.height).abs() > 0.5;
-        #[cfg(debug_assertions)]
-        if QA_GEOMETRY.load(Ordering::Acquire) {
-            eprintln!(
-                "QA_GEOMETRY_NATIVE_FIT monitor={monitor:?} required={required_height:.2} requested={requested_width:.2}x{requested_height:.2} work_area={}x{}@{},{} scale={:.4} clamped={:.2}x{:.2} current={:.2}x{:.2} set_size={will_resize}",
-                screen.work_area.right - screen.work_area.left,
-                screen.work_area.bottom - screen.work_area.top,
-                screen.work_area.left,
-                screen.work_area.top,
-                f32::from_bits(screen.scale_bits),
-                geometry.width,
-                geometry.height,
-                current.width,
-                current.height,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
             );
         }
-        if will_resize {
-            window.window().set_size(logical_size);
-        }
-        #[cfg(debug_assertions)]
-        if QA_GEOMETRY.load(Ordering::Acquire) {
-            let after = window
-                .window()
-                .size()
-                .to_logical(f32::from_bits(screen.scale_bits));
-            eprintln!(
-                "QA_GEOMETRY_NATIVE_FIT_RESULT requested={:.2}x{:.2} immediate={:.2}x{:.2}",
-                geometry.width, geometry.height, after.width, after.height,
-            );
-        }
-        let position = if center {
-            slint::PhysicalPosition::new(geometry.x, geometry.y)
-        } else {
-            clamp_settings_position(window, screen, geometry)
-        };
-        if window.window().position() != position {
-            window.window().set_position(position);
-        }
-        if let Ok(mut layout) = SETTINGS_LAYOUT.lock() {
-            layout.screen = Some(screen);
-        }
-        return Some((geometry.width, geometry.height));
     }
-    #[cfg(not(windows))]
-    if use_common_size {
-        window.set_settings_window_height(common_height);
-        window
-            .window()
-            .set_size(slint::LogicalSize::new(common_width, common_height));
-        return Some((common_width, common_height));
-    }
-    None
-}
-
-fn settings_open_size(
-    default_width: f32,
-    required_height: f32,
-    retained_size: Option<(f32, f32)>,
-) -> (f32, f32) {
-    retained_size.unwrap_or((default_width, required_height))
-}
-
-#[cfg(windows)]
-fn retained_settings_window_size() -> Option<(f32, f32)> {
-    SETTINGS_LAYOUT
-        .lock()
-        .ok()
-        .and_then(|layout| layout.size_ownership.user_size())
-}
-
-#[cfg(not(windows))]
-fn retained_settings_window_size() -> Option<(f32, f32)> {
-    None
-}
-
-#[cfg(windows)]
-fn clamp_settings_position(
-    window: &SettingsWindow,
-    screen: SettingsScreenSignature,
-    geometry: SettingsGeometry,
-) -> slint::PhysicalPosition {
-    let scale = f32::from_bits(screen.scale_bits);
-    let width = (geometry.width * scale).round() as i32;
-    let height = (geometry.height * scale).round() as i32;
-    let caption = (SETTINGS_CAPTION_LOGICAL * scale).round() as i32;
-    let left = screen.work_area.left + (SETTINGS_MARGIN_LOGICAL * scale).round() as i32;
-    let top = screen.work_area.top + (SETTINGS_MARGIN_LOGICAL * scale).round() as i32;
-    let max_x = (screen.work_area.right - width - (SETTINGS_MARGIN_LOGICAL * scale).round() as i32)
-        .max(left);
-    let max_y = (screen.work_area.bottom
-        - height
-        - caption
-        - (SETTINGS_MARGIN_LOGICAL * scale).round() as i32)
-        .max(top);
-    let current = window.window().position();
-    slint::PhysicalPosition::new(current.x.clamp(left, max_x), current.y.clamp(top, max_y))
-}
-
-#[cfg(windows)]
-fn settings_screen_signature(
-    window: &SettingsWindow,
-    use_cursor: bool,
-) -> Option<SettingsScreenSignature> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::Foundation::{POINT, RECT};
-    use windows_sys::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
-    };
-    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
-
-    let monitor = unsafe {
-        if use_cursor {
-            let mut cursor = POINT { x: 0, y: 0 };
-            (GetCursorPos(&mut cursor) != 0)
-                .then(|| MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST))?
-        } else {
-            let handle = window.window().window_handle();
-            let Ok(handle) = handle.window_handle() else {
-                return None;
-            };
-            let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-                return None;
-            };
-            MonitorFromWindow(handle.hwnd.get() as _, MONITOR_DEFAULTTONEAREST)
-        }
-    };
-    if monitor.is_null() {
-        return None;
-    }
-    let mut info = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        rcMonitor: RECT::default(),
-        rcWork: RECT::default(),
-        dwFlags: 0,
-    };
-    if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
-        return None;
-    }
-    let mut dpi_x = 96;
-    let mut dpi_y = 96;
-    let hr = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
-    let scale = if hr >= 0 {
-        dpi_x as f32 / 96.0
-    } else {
-        window.window().scale_factor()
-    };
-    // Debug QA only (`--qa-work-area=<w>x<h>`, logical px): pretend the work
-    // area is that big, so a real window can be shown in a small-display mode.
-    #[cfg(debug_assertions)]
-    if let Some(&(width, height)) = QA_WORK_AREA.get() {
-        return Some(SettingsScreenSignature {
-            monitor: monitor as usize,
-            work_area: PhysicalWorkArea {
-                left: 0,
-                top: 0,
-                right: (width * scale).round() as i32,
-                bottom: (height * scale).round() as i32,
-            },
-            scale_bits: scale.to_bits(),
-        });
-    }
-    Some(SettingsScreenSignature {
-        monitor: monitor as usize,
-        work_area: PhysicalWorkArea {
-            left: info.rcWork.left,
-            top: info.rcWork.top,
-            right: info.rcWork.right,
-            bottom: info.rcWork.bottom,
-        },
-        scale_bits: scale.to_bits(),
-    })
-}
-
-/// Debug QA only: the logical work area set by `--qa-work-area=<w>x<h>`.
-#[cfg(all(windows, debug_assertions))]
-static QA_WORK_AREA: std::sync::OnceLock<(f32, f32)> = std::sync::OnceLock::new();
-
-#[cfg(windows)]
-fn refresh_settings_layout_if_screen_changed(window: &SettingsWindow) {
-    // If the user is dragging or resizing the native window between monitors,
-    // defer bounds adjustment until release so the timer cannot fight them.
-    if settings_user_is_dragging_or_resizing() {
-        return;
-    }
-    if let Some(current) = settings_screen_signature(window, false) {
-        let previous = SETTINGS_LAYOUT.lock().ok().and_then(|layout| layout.screen);
-        if previous != Some(current) {
-            let _ = recalculate_settings_layout(window, false, false);
-        }
-    }
-}
-
-#[cfg(windows)]
-fn settings_user_is_dragging_or_resizing() -> bool {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
-    unsafe { GetAsyncKeyState(VK_LBUTTON as i32) < 0 }
-}
-
-/// The native window can be created a few event-loop turns after show();
-/// retry the title-bar coloring briefly until the handle exists.
-fn retry_title_bar(window: slint::Weak<SettingsWindow>, mode: ThemeMode, attempts: u8) {
-    if attempts == 0 {
-        return;
-    }
-    slint::Timer::single_shot(Duration::from_millis(50), move || {
-        if let Some(panel) = window.upgrade() {
-            if !theme::apply_title_bar(panel.window(), mode) {
-                retry_title_bar(panel.as_weak(), mode, attempts - 1);
-            }
-        }
-    });
 }
 
 fn open_repository() {
@@ -7141,7 +4074,7 @@ fn open_url(address: &str) {
     unsafe {
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
         let operation: Vec<u16> = "open\0".encode_utf16().collect();
-        let url: Vec<u16> = address.encode_utf16().chain(std::iter::once(0)).collect();
+        let url = notifications::wide(address);
         let _ = ShellExecuteW(
             std::ptr::null_mut(),
             operation.as_ptr(),
@@ -7155,35 +4088,10 @@ fn open_url(address: &str) {
 
 #[cfg(windows)]
 fn apply_popup_taskbar_style(window: &MainWindow) -> bool {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
-    };
-    let window_handle = window.window().window_handle();
-    let Ok(handle) = window_handle.window_handle() else {
+    let Some(hwnd) = win32_hwnd(window.window()) else {
         return false;
     };
-    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-        return false;
-    };
-    let hwnd = handle.hwnd.get() as windows_sys::Win32::Foundation::HWND;
-    unsafe {
-        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        let updated = (style | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW;
-        if style != updated {
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, updated as isize);
-            let _ = SetWindowPos(
-                hwnd,
-                std::ptr::null_mut(),
-                0,
-                0,
-                0,
-                0,
-                SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
-            );
-        }
-    }
+    apply_tool_window_exstyle(hwnd);
     true
 }
 
@@ -7209,71 +4117,11 @@ fn lock_settings(settings: &SharedSettings) -> AppSettings {
         .map(|value| value.clone())
         .unwrap_or_default()
 }
-fn lock_locale(locale: &SharedLocale) -> Locale {
-    locale.lock().map(|value| *value).unwrap_or(Locale::En)
+pub(crate) fn locale_of(config: &SharedSettings) -> Locale {
+    resolve_locale(&lock_settings(config))
 }
 fn valid_settings_tab(tab: i32) -> bool {
     (0..=4).contains(&tab)
-}
-
-#[cfg(target_os = "macos")]
-fn set_theme(settings: &mut AppSettings, value: &str, locale: Locale) {
-    let labels = locale.settings();
-    // The legacy `theme_mode` is left untouched; the explicit macOS choice wins.
-    settings.macos_appearance = Some(if value == labels.light {
-        settings::MacosAppearance::Light
-    } else if value == labels.macos_appearance_dark {
-        settings::MacosAppearance::Dark
-    } else {
-        settings::MacosAppearance::System
-    });
-}
-#[cfg(not(target_os = "macos"))]
-fn set_theme(settings: &mut AppSettings, value: &str, locale: Locale) {
-    let labels = locale.settings();
-    settings.theme_mode = if value == labels.graphite {
-        ThemeMode::Graphite
-    } else if value == labels.navy {
-        ThemeMode::BluishDark
-    } else if value == labels.light {
-        ThemeMode::Light
-    } else {
-        ThemeMode::Graphite
-    };
-}
-fn set_language(settings: &mut AppSettings, value: &str, _locale: Locale) {
-    settings.language = if value == "Українська" {
-        Language::Ukrainian
-    } else if value == "English" {
-        Language::English
-    } else if value == "Polski" {
-        Language::Polish
-    } else if value == "Русский" {
-        Language::Russian
-    } else {
-        return;
-    };
-}
-fn toggle_codex(settings: &mut AppSettings) {
-    settings.codex_enabled = !settings.codex_enabled;
-}
-fn toggle_claude(settings: &mut AppSettings) {
-    settings.claude_enabled = !settings.claude_enabled;
-}
-fn set_warning_threshold(settings: &mut AppSettings, threshold: u8) {
-    if threshold >= settings.critical_threshold && threshold <= 100 {
-        settings.warning_threshold = threshold;
-    }
-}
-fn set_critical_threshold(settings: &mut AppSettings, threshold: u8) {
-    if threshold <= settings.warning_threshold {
-        settings.critical_threshold = threshold;
-    }
-}
-fn set_notification_duration(settings: &mut AppSettings, seconds: u16) {
-    if (1..=120).contains(&seconds) {
-        settings.popup_duration_seconds = seconds;
-    }
 }
 
 fn status_for(error: &ProviderError) -> ProviderStatus {
@@ -7284,10 +4132,7 @@ fn status_for(error: &ProviderError) -> ProviderStatus {
     }
 }
 fn now_unix() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or_default()
+    agent_usage_monitor_core::now_unix_seconds()
 }
 
 #[cfg(test)]
@@ -7565,7 +4410,6 @@ mod tests {
                 super::adapter::UiSnapshot::unavailable(),
             )),
             config: std::sync::Arc::new(std::sync::Mutex::new(settings.clone())),
-            locale: std::sync::Arc::new(std::sync::Mutex::new(super::Locale::En)),
             alerts: std::sync::Arc::new(std::sync::Mutex::new(super::AlertRuntime::new(
                 &settings, None,
             ))),
@@ -7640,6 +4484,23 @@ mod tests {
                 (title.into(), message.into())
             );
         }
+        let claude_weekly = agent_usage_monitor_core::AlertEvent {
+            key: AlertKey {
+                provider_id: "claude".into(),
+                window: AlertWindow::Weekly,
+            },
+            severity: AlertSeverity::Critical,
+            remaining_percent: 8,
+            reset_at: None,
+            popup_duration_seconds: 8,
+        };
+        let (title, message) = alert_notification_copy(&claude_weekly, Locale::Uk);
+        assert!(title.contains("Claude"));
+        assert!(title.contains("тижневий ліміт"));
+        assert_eq!(message, "Залишилося 8%");
+        let (title, message) = alert_notification_copy(&claude_weekly, Locale::Pl);
+        assert!(title.contains("limit tygodniowy"));
+        assert_eq!(message, "Pozostało 8%");
     }
 
     #[test]
@@ -7741,12 +4602,19 @@ mod tests {
             Channel::Homebrew,
             Channel::Unmanaged,
         ] {
-            // Never in QA isolation (without the feature) or demo mode.
             assert!(update_service_enabled(false, false, channel), "{channel:?}");
-            for (qa_isolated, demo_mode) in [(true, false), (false, true), (true, true)] {
+            // QA isolation runs it only with the `macos-qa` feature, which
+            // exists to update an isolated profile.
+            assert_eq!(
+                update_service_enabled(true, false, channel),
+                cfg!(feature = "macos-qa"),
+                "{channel:?}"
+            );
+            // Demo mode never does.
+            for qa_isolated in [false, true] {
                 assert!(
-                    !update_service_enabled(qa_isolated, demo_mode, channel),
-                    "{channel:?} qa={qa_isolated} demo={demo_mode}"
+                    !update_service_enabled(qa_isolated, true, channel),
+                    "{channel:?} qa={qa_isolated}"
                 );
             }
         }
@@ -9211,13 +6079,13 @@ mod tests {
         ));
         let labels = localization::Locale::En.settings();
         let (failed, failed_error) =
-            macos_authorization_feedback_copy(MacAuthorizationFeedback::RequestFailed, &labels);
+            macos_authorization_feedback_copy(MacAuthorizationFeedback::RequestFailed, labels);
         let (denied, denied_error) =
-            macos_authorization_feedback_copy(MacAuthorizationFeedback::Denied, &labels);
+            macos_authorization_feedback_copy(MacAuthorizationFeedback::Denied, labels);
         assert_ne!(failed, denied);
         assert!(failed_error && denied_error);
         assert_eq!(
-            macos_notification_feedback(Status::RequestFailed, &labels),
+            macos_notification_feedback(Status::RequestFailed, labels),
             Some((labels.notification_request_failed, true))
         );
         assert!(macos_feedback_offers_system_settings(
@@ -9275,14 +6143,19 @@ mod tests {
             ..Default::default()
         };
         let config = Arc::new(Mutex::new(settings.clone()));
-        let locale = Arc::new(Mutex::new(Locale::En));
         let (sender, _receiver) = watch::channel(settings.clone());
         let snapshot = Arc::new(Mutex::new(adapter::UiSnapshot::unavailable()));
-        let context =
-            callback_context(&config, &path, &locale, &sender, &window, &panel, &snapshot);
+        let context = AppContext {
+            config: config.clone(),
+            path: path.clone(),
+            sender,
+            window: window.as_weak(),
+            panel: panel.as_weak(),
+            snapshot,
+        };
 
-        save_setting_change(&context, |settings| settings.theme_mode = ThemeMode::Light);
-        refresh_settings_panel(&context);
+        context.save_setting(|settings| settings.theme_mode = ThemeMode::Light);
+        context.refresh_settings_panel();
         assert_eq!(lock_settings(&config), settings);
         assert_eq!(
             panel.get_storage_warning(),
@@ -9290,7 +6163,7 @@ mod tests {
         );
 
         std::fs::remove_file(parent).unwrap();
-        save_setting_change(&context, |settings| settings.theme_mode = ThemeMode::Light);
+        context.save_setting(|settings| settings.theme_mode = ThemeMode::Light);
         assert_eq!(settings::load(&path).unwrap().theme_mode, ThemeMode::Light);
         assert!(panel.get_storage_warning().is_empty());
     }
@@ -10196,7 +7069,7 @@ mod tests {
 
     #[test]
     fn threshold_legend_matches_scale_order_and_uses_configured_thresholds() {
-        let uk = threshold_legend(&Locale::Uk.settings(), 30, 15);
+        let uk = threshold_legend(Locale::Uk.settings(), 30, 15);
         assert_eq!(
             uk,
             [
@@ -10205,7 +7078,7 @@ mod tests {
                 "Норма понад 30%"
             ]
         );
-        let en = threshold_legend(&Locale::En.settings(), 25, 10);
+        let en = threshold_legend(Locale::En.settings(), 25, 10);
         assert_eq!(
             en,
             [
@@ -10215,7 +7088,7 @@ mod tests {
             ]
         );
         for locale in [Locale::Uk, Locale::Pl, Locale::En, Locale::Ru] {
-            let legend = threshold_legend(&locale.settings(), 25, 10);
+            let legend = threshold_legend(locale.settings(), 25, 10);
             assert!(legend[0].ends_with(" 10%"));
             assert!(legend[1].ends_with(" 10\u{2060}–\u{2060}25%"));
             // Only the space between label and range is a line-break opportunity.
@@ -10245,6 +7118,33 @@ mod tests {
         ));
         assert_eq!(receiver.try_recv().unwrap().id, 1);
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn lazy_settings_defer_rebuild_while_hidden_and_flush_on_show() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = MainWindow::new().unwrap();
+        let panel = SettingsWindow::new().unwrap();
+        let settings = AppSettings {
+            language: Language::English,
+            ..Default::default()
+        };
+        let config = Arc::new(Mutex::new(settings.clone()));
+        let (sender, _receiver) = watch::channel(settings.clone());
+        let snapshot = Arc::new(Mutex::new(adapter::UiSnapshot::unavailable()));
+        register_settings_sync(AppContext {
+            config: config.clone(),
+            path: PathBuf::new(),
+            sender,
+            window: window.as_weak(),
+            panel: panel.as_weak(),
+            snapshot,
+        });
+        assert!(!panel.window().is_visible());
+        sync_settings_on_snapshot(&panel, &settings, &adapter::UiSnapshot::demo(100), 100);
+        assert!(panel.get_labels().title.is_empty());
+        flush_settings_before_show(&panel);
+        assert_eq!(panel.get_labels().title, Locale::En.settings().title);
     }
 
     #[test]
@@ -10491,23 +7391,23 @@ mod tests {
         for locale in [Locale::Uk, Locale::En, Locale::Pl, Locale::Ru] {
             let labels = locale.settings();
             assert_eq!(
-                startup_text(&labels, StartupText::Normal),
+                startup_text(labels, StartupText::Normal),
                 labels.startup_description
             );
             assert_eq!(
-                startup_text(&labels, StartupText::WindowsControlled),
+                startup_text(labels, StartupText::WindowsControlled),
                 labels.startup_windows_controlled
             );
             assert_eq!(
-                startup_text(&labels, StartupText::Policy),
+                startup_text(labels, StartupText::Policy),
                 labels.startup_policy_controlled
             );
             assert_eq!(
-                startup_text(&labels, StartupText::Error),
+                startup_text(labels, StartupText::Error),
                 labels.startup_error
             );
             assert_eq!(
-                startup_text(&labels, StartupText::Checking),
+                startup_text(labels, StartupText::Checking),
                 labels.startup_checking
             );
         }
@@ -10865,7 +7765,7 @@ mod tests {
             let labels = locale.settings();
             for store in [true, false] {
                 let row =
-                    |state: State, bridge| statusline_row(&state, &labels, bridge, true, store);
+                    |state: State, bridge| statusline_row(&state, labels, bridge, true, store);
                 // Configured and receiving: confirmation, nothing to copy.
                 assert_eq!(
                     row(State::ConfiguredForAum, true),
@@ -10916,7 +7816,7 @@ mod tests {
                 // AUM's own path refused for a shell command: nothing to copy.
                 for state in [State::NotConfigured, State::SettingsNotFound] {
                     assert_eq!(
-                        statusline_row(&state, &labels, true, false, store),
+                        statusline_row(&state, labels, true, false, store),
                         (labels.statusline_path_unsupported.into(), true, false)
                     );
                 }
@@ -11127,41 +8027,5 @@ mod tests {
         assert!(!loaded.codex_enabled);
         assert!(!loaded.claude_enabled);
         assert!(loaded.alerts_enabled);
-    }
-
-    #[test]
-    fn alert_balloon_copy_is_localized_and_uses_real_remaining_values() {
-        let event = AlertEvent {
-            key: agent_usage_monitor_core::AlertKey {
-                provider_id: "claude".into(),
-                window: AlertWindow::Weekly,
-            },
-            severity: agent_usage_monitor_core::AlertSeverity::Critical,
-            remaining_percent: 8,
-            reset_at: None,
-            popup_duration_seconds: 8,
-        };
-        let (title, message) = alert_notification_copy(&event, Locale::Uk);
-        assert!(title.contains("Claude"));
-        assert!(title.contains("тижневий ліміт"));
-        assert_eq!(message, "Залишилося 8%");
-        let (title, message) = alert_notification_copy(&event, Locale::Pl);
-        assert!(title.contains("limit tygodniowy"));
-        assert_eq!(message, "Pozostało 8%");
-    }
-
-    #[test]
-    fn provider_selection_can_represent_all_four_valid_combinations() {
-        for (codex_enabled, claude_enabled) in
-            [(true, true), (true, false), (false, true), (false, false)]
-        {
-            let settings = AppSettings {
-                codex_enabled,
-                claude_enabled,
-                ..Default::default()
-            };
-            assert_eq!(settings.codex_enabled, codex_enabled);
-            assert_eq!(settings.claude_enabled, claude_enabled);
-        }
     }
 }
