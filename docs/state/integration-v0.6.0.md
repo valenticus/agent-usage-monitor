@@ -161,13 +161,12 @@ branches are for earlier builds and do not close them.
       The cancellation test passed on every platform that ran it.
 
 ### Windows updater QA (native QA, lab identity, throw-away keys)
-- [ ] (run on 00a463a; D1/D2 fixed and retested after the audit) Full native QA against the new architecture on a lab build of the merged tree: P1-P14, P1b,
-      C1, C2, X1, X1R, I1, U1, N1, L1, K1, K2 and the other installer scenarios, themes, tray, toast.
-      (On the updater branch, P1b, P2-P6, P8-P12, P14, N1 and most installer scenarios were not rerun
-      after the last fixes, P13 last ran before the leftovers change, and most scenarios were not
-      rerun after the process-ownership change in the harness.)
+- [x] Full native QA on the merged tree, lab identity: the whole updater matrix passed on the b7d8766 code
+      (audit retest plus the second pass below), themes, tray and toast included.
+- [x] Live update 0.5.2 (built from tag `v0.5.2`) -> 0.6.0 -> 0.6.1, installer and Portable, rollback to
+      0.5.2, and the 0.6.0 wizard over a used 0.5.2. Lab keys and local feed only.
 - [x] X1: the in-session verdict after the hand-over (covered only by this scenario).
-- [ ] P7 and an unlistable `_aum-update` (the latter has a unit test only).
+- [x] P7 and an unlistable `_aum-update` (P7U: nothing changed, foreign file intact).
 - [ ] Known behaviour to accept or change: a failed Portable preparation reports foreign files
       whenever they are there, even if it failed for another reason.
 - [x] OneDrive folder (p13c): 13/13 and two-update chains 5/5 after the
@@ -181,12 +180,18 @@ branches are for earlier builds and do not close them.
       `WM_SETTINGCHANGE`; manual size kept across close and reopen.
 - [ ] Icons at each DPI.
 - [ ] `WS_EX_NOACTIVATE` / `WS_EX_TOOLWINDOW`, Alt+Tab and taskbar behaviour under `WM_STYLECHANGING`.
-- [ ] Real Explorer restart (`TaskbarCreated`).
-- [ ] Sleep / resume (`WM_POWERBROADCAST`).
+- [x] Real Explorer restart (`TaskbarCreated`), owner-approved, 2026-12-25 (restarted twice): icon back
+      in about 3 s, same process, one instance; real hover on the restored icon 3/3 (control 3/3).
+- [x] Sleep / resume, owner-driven, 2026-12-25, about 12 min, S0 Modern Standby only (the machine has no
+      S3): same process, one instance, icon, real hover 3/3, data kept (shown as stale) and new
+      status-line data accepted, menu Refresh hold, Settings, update check and a full update
+      0.6.0 -> 0.6.1 after the wake. Delivery of `WM_POWERBROADCAST` itself is not observable from outside.
 - [ ] Startup tray buffer (`MAX_PENDING_TRAY_EVENTS = 32`): early `TaskbarCreated` / `Resumed` are not
-      dropped before `install_dispatcher`, and `Pointer` events stay out of the buffer.
-- [ ] Rapid tray hover / leave / refresh hold.
-- [ ] Lazy Settings; rapid login-item clicks.
+      dropped before `install_dispatcher`, and `Pointer` events stay out of the buffer. (A burst of 100
+      tray events right after the window appeared was survived 5/5; the pre-UI buffer itself cannot be
+      observed from outside, so this stays covered by unit tests only.)
+- [x] Rapid tray hover / leave / refresh hold (real cursor hover, menu refresh, 5 s hold).
+- [x] Lazy Settings; rapid login-item clicks.
 - [ ] MSIX runtime, including `StartupTask`.
 
 ### Packaging
@@ -223,5 +228,70 @@ branches are for earlier builds and do not close them.
 ### Release time
 - [ ] CHANGELOG entries, `docs/release-notes/v0.6.0.md`, README download links, Homebrew cask.
 
+## Second physical QA pass on b7d8766 (2026-12-24)
+
+CI run 51647496476 on b7d8766: all four jobs success, first attempt. Updater: UP1, UP1P, UP2, UP2P, UM
+and 28 further scenarios PASS. GUI: themes, toast, rollback text, update menu item, real hover, refresh
+hold, lazy Settings PASS. No production code changed; production AUM verified identical before and after.
+Details: `REPORT.md` in the QA folder outside the repository.
+
+Findings about update messages and v0.5.2, not fixed (owner decision; no code changed):
+- F1 (0.6.0, low, message). After a rollback, pressing Update for the same version within 24 h shows
+  "The update folder could not be used." The refusal itself is correct (24 h block, no side effects);
+  the folder is fine. Cause: `tx.rs`, `JournalStaging::begin`, maps every `Journal::begin` error,
+  including `RetryBlocked`, to `Failure::Storage`. Reproduced by scenario B1R.
+- F2 (released 0.5.2, installer channel, behaviour). Any sub-folder in the program folder makes the
+  0.5.2 auto-update fail every time: its backup refuses non-files (`fsx.rs` `list_files`, `NotAFile`),
+  the transaction ends `failed`/`prepare` before Setup, nothing changes. The message says "The update
+  could not be installed. The previous version was restored and is unchanged." 0.6.0 skips folders
+  (0.6.0 -> 0.6.1 passed with one present). The released 0.5.2 cannot be fixed; a 0.6.0 release note
+  should say: if the update fails, run the 0.6.0 setup manually (verified: scenario UM).
+- F3 (released 0.5.2, message). The same refused retry as F1 shows "Updates are not available for this
+  build right now."
+Correction: the "real hover PASS" of the second pass was invalid (the script clicked the icon first and
+moved the cursor with `SetCursorPos`, which Windows does not treat as a hover). It is replaced by the
+2026-12-25 results, taken with real mouse input, no click on the icon, and the preview absent before.
+
+Not verified: MSIX runtime and `StartupTask` (unsigned, Developer Mode off, no admin), classic S3 sleep,
+other DPI / two monitors, `WM_STYLECHANGING` with Alt+Tab, logout/reboot, clean machine, full disk,
+runtime of the CI artifacts (production identity).
+
+## F1-F3 decisions (owner, 2026-12-25)
+
+- F1 fixed: `Failure::RetryBlocked`; `tx.rs` maps `JournalError::RetryBlocked` to it,
+  other journal errors stay `Storage`. New text in uk/en/pl/ru covers both cases of the policy (24 h,
+  or after `MAX_ATTEMPTS` = 3 until a newer version). The policy itself is unchanged; the "Try again"
+  button is unchanged. Shared code, so macOS shows the same text.
+  Test `a_blocked_retry_is_reported_as_such_and_leaves_the_journal_alone` (fails with the old mapping);
+  the text is also in the translation and state-table tests.
+- F2: release note drafted in `docs/release-notes/v0.6.0.md` (four languages, that note only).
+- F3: documented above only; 0.5.2 is released, no change.
+- Checks on Windows: `cargo test --workspace --locked` core 321, UI 384 + 3 ignored, others 22, pass;
+  `cargo fmt --check`, `git diff --check`, `clippy -D warnings` for windows-msvc and both apple-darwin
+  targets clean. macOS tests not run (no Mac); no CI.
+- GUI check of the F1 text (2026-12-25, Windows, lab 0.6.0 built from this tree, real rolled-back
+  update to 0.6.1): PASS 36/36. 4 languages x graphite / bluish_dark / light x Settings at default
+  (736x759) and minimum (696x459) window size: message wraps in 2-3 lines with nothing clipped, "Try
+  again" and "Open release" enabled, inside the window and uncovered, auto-check switch visible; "Try
+  again" at minimum size keeps the message, the journal and version 0.6.0. 100% scaling only.
+- Seen during that check, not fixed, not tried with a physical mouse; спостереження не порівнювали зі
+  збіркою без F1:
+  - After "Check for updates", a synthetic press on "Update" with no pointer move since the previous
+    click was ignored in 3 of 4 tries; the second press worked, and 2 of 2 tries with a 1 px move
+    worked. The matrix moves the pointer before every click.
+  - The first programmatic shrink of Settings to its minimum height (696x459) is taken back to 696x719
+    within 50 ms; a second one stays. A border drag by hand was not tried.
+- LOC (non-blank): this change +12 production, +40 tests, all updater. Updater 14363 production and
+  12744 tests; total Rust 35301 production (app 20938) and 27309 tests (app 14565).
+
+## Independent audit of the F1 change: PASS (Antigravity, 2026-12-25)
+Audited patch: `v060-f1-final.patch` (outside the repository), SHA-256
+`26e1d653a9ba419d2aa1f5a41f097956a8e8e568a895deafe5e767dbe4be8fee`; the tree matched it byte for byte
+before this entry. The owner approved a signed commit, a push and the automatic CI, with no merge and
+no release. CI for this commit is not recorded here: see the run of the commit on GitHub.
+
 ## Next actions
-- Waiting for the owner: CI result of the D1-D3 fix commit, then the next decision. No merge, release or tags.
+- Waiting for the owner. No merge, release or tags.
+- Open before release, none blocks this commit: the two observations from the GUI check; the
+  `UnfinishedTransaction` message (0.5.2 said "busy", 0.6.0 says the folder cannot be used); the F2
+  note could also quote the 0.5.2 text shown on a repeated attempt.

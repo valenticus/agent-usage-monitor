@@ -64,6 +64,9 @@ pub enum Failure {
     Cancelled,
     /// The automatic schedule says "not now". Never shown.
     NotDue,
+    /// An earlier attempt to install this version failed, so it may not be
+    /// repeated yet (`retry_blocked`).
+    RetryBlocked,
     /// No installer is ready for this channel.
     NotReady,
     /// The installation failed and the previous version is confirmed intact.

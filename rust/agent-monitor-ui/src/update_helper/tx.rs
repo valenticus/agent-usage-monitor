@@ -202,7 +202,10 @@ impl StagingPolicy for JournalStaging {
             random_tx_id()?,
             unix_now(),
         )
-        .map_err(|_| Failure::Storage)?;
+        .map_err(|error| match error {
+            JournalError::RetryBlocked => Failure::RetryBlocked,
+            _ => Failure::Storage,
+        })?;
         journal.record_staged().map_err(|_| Failure::Storage)?;
         journal.write_atomic(&jpath).map_err(|_| Failure::Storage)?;
         journal.staged.ok_or(Failure::Storage)
@@ -1105,6 +1108,46 @@ mod tests {
     }
 
     use agent_usage_monitor_core::update::Channel;
+
+    #[test]
+    fn a_blocked_retry_is_reported_as_such_and_leaves_the_journal_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update-journal.json");
+        let staging = JournalStaging {
+            update_dir: dir.path().to_path_buf(),
+            journal_name: "update-journal.json",
+            channel: Channel::WindowsInstaller,
+            cleanup: |_, _| {},
+        };
+        let offer = OfferInfo {
+            version: "0.6.0".into(),
+            current_revoked: false,
+        };
+        let day = 24 * 3600;
+        let failed = |at: i64, attempt: u32| {
+            let mut j = installed_journal(
+                Channel::WindowsInstaller,
+                TxId::from_bytes([0x55; 16]).unwrap(),
+            );
+            j.fail(FailureKind::Relaunch, at).unwrap();
+            j.advance(JournalPhase::RolledBack, at).unwrap();
+            j.attempt = attempt;
+            j.write_atomic(&path).unwrap();
+            std::fs::read(&path).unwrap()
+        };
+
+        // Within 24 hours of the rollback, and for good after three failures.
+        for (at, attempt) in [(unix_now(), 1), (unix_now() - 30 * day, 3)] {
+            let before = failed(at, attempt);
+            assert_eq!(staging.begin(&offer, "0.5.0"), Err(Failure::RetryBlocked));
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+        // The policy itself is unchanged: after a day the version may be retried.
+        failed(unix_now() - day - 60, 1);
+        assert!(staging.begin(&offer, "0.5.0").is_ok());
+        // Any other refusal (here: that transaction is still unfinished) is not a retry block.
+        assert_eq!(staging.begin(&offer, "0.5.0"), Err(Failure::Storage));
+    }
 
     #[test]
     fn health_and_recovery_wire_schemas_reject_unknown_fields() {
