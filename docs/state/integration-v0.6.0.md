@@ -233,6 +233,8 @@ Items not ticked were not verified physically on the merged tree; PASS results f
 branches are for earlier builds and do not close them.
 
 ### CI
+- [x] Final integration CI on 5a0295fe2fd9e317644d27b86e6427e7bd22a2df: run 51819532003, first attempt,
+      `windows-x64`, `windows-packaging`, `macos-intel`, `macos-arm64` all pass (read 2026-12-25).
 - [x] Rust CI on 00a463a: `windows-x64`, `windows-packaging`, `macos-intel`, `macos-arm64` all pass
       (https://github.com/valenticus/agent-usage-monitor/actions/runs/51597946169, first attempt).
       The cancellation test passed on every platform that ran it.
@@ -282,14 +284,18 @@ branches are for earlier builds and do not close them.
       `extension_pin_invalidates_cache_and_rejects_escape_or_non_executable`,
       `macos_appearance::observe_changes`, `macos_hover`,
       `macos_settings_fit_leaves_no_scroll_on_any_page_or_language`, `compact_settings_fit_every_language`,
-      `MacosStartupState`, `only_the_authorized_dmg_content_is_accepted` (never run yet: folder rename
-      moves ctime on APFS, `hdiutil attach` leaves the sealed snapshot unchanged).
-- [ ] A real end-to-end update, including a quarantined DMG.
+      `MacosStartupState`.
+- [x] `only_the_authorized_dmg_content_is_accepted` (and `atomic_swap_exchanges_bundles_on_apfs`)
+      passed on Intel and Apple Silicon runners in CI run 51819532003 (job logs read 2026-12-25). This
+      is an automated test, not a physical update on Apple Silicon.
+- [x] Real end-to-end update on Intel with QA builds and a local feed (0.6.0 -> 0.6.1 -> 0.6.2, rollback,
+      interruptions; "macOS QA" above).
+- [ ] A quarantined (browser-downloaded) DMG, and any update on physical Apple Silicon.
 - [ ] GUI runtime on a Mac, including Apple Silicon: visible banners, real clicks, logout/login.
 - [ ] Visual check (Light, Dark, High Contrast, Reduce Transparency) before any replacement of
       `sample_window_surface`; the current implementation is kept until then.
 
-### TOCTOU boundaries (residual, to be accepted by the owner)
+### TOCTOU boundaries (residual, open: not accepted by the owner)
 - [ ] `macos_discovery.rs::validate_candidate`: checks use one open descriptor, but the child is run by
       path (`Command::new`, `/usr/bin/codesign`); mitigated by directory trust, `FileIdentity` recheck
       and `codesign`.
@@ -303,7 +309,10 @@ branches are for earlier builds and do not close them.
       `experiment/app-minimal`, not the merged tree.
 
 ### Release time
-- [ ] CHANGELOG entries, `docs/release-notes/v0.6.0.md`, README download links, Homebrew cask.
+- [x] CHANGELOG, `release-notes/v0.6.0.md`, `release-v0.6.0.md`: audited 2026-12-25 (PASS WITH
+      CONDITIONS; conditions added).
+- [ ] READMEs and `update-checker.md`: drafted, to be committed after publication.
+- [ ] Release date in CHANGELOG; Homebrew cask and tap (after publication).
 
 ## Second physical QA pass on b7d8766 (2026-12-24)
 
@@ -367,10 +376,51 @@ Audited patch: `v060-f1-final.patch` (outside the repository), SHA-256
 before this entry. The owner approved a signed commit, a push and the automatic CI, with no merge and
 no release. CI for this commit is not recorded here: see the run of the commit on GitHub.
 
+## Final state before release documentation (2026-12-25)
+- Code: 5a0295f (signed, verified by GitHub). Final CI 4/4 pass (see checklist). CI run 51818211095 of
+  8e064c0 ended cancelled (`macos-intel` cancelled, the other three passed); 5a0295f differs from it in
+  documents only and supersedes it.
+- Physical QA: Windows updater, GUI and F1 check on b7d8766 / the F1 tree; macOS Intel QA on 0e2310e
+  plus the swap fix. Not repeated for 5a0295f. No artifact built from the merge commit exists yet.
+- Release documentation drafted: CHANGELOG, release notes in four languages, READMEs,
+  `update-checker.md`, `docs/release-v0.6.0.md` (release order and offline signing).
+- Signing, by reading the code and public release data, no build and no private key: formats unchanged
+  since v0.5.2; v0.6.0 needs a new status statement 4 and manifest sequence 4, signed with the same
+  keys `B` and `P` (no key rotation, although the command is `key-status rotate`; not the v0.5.0
+  bootstrap commands);
+  the signer runs on Unix only; CI does not build `offline-signer`, so build and test it on the Mac
+  before the ceremony.
+- Published figures: only LOC (production 48120 -> 35319, tests 42625 -> 27393, baseline 5c1e389). The
+  idle and size measurements were taken on `experiment/app-minimal` with debug assertions, not on the
+  release binaries, so the release documents give no performance numbers.
+
+## Independent audit of the release documents: FAIL (2026-12-25)
+Recorded from the owner's message: 12 findings (Settings wording, DMG signing wording, DMG test state,
+residual risks shown as accepted, statement vs key rotation, one merge SHA for signer and artifacts,
+pre-signing comparison, strict four-package check, working directories, `release_signer` CLI tests,
+emergency procedure, quarantine / `SHA256SUMS.txt` / nine-file checks). Addressed in documentation
+only; the commands were not run.
+
+## Final audit of the release documents: PASS WITH CONDITIONS (2026-12-25)
+Recorded from the owner's message. Audited patch: `v060-release-docs-r2.patch` (outside the
+repository), SHA-256 `4f79b6fc9adfde7519bceee3c5d0adf2322cfdee466b3b1d9eb04fdc56431fb3`.
+Three conditions, added to `docs/release-v0.6.0.md` after the audit (those additions were not
+re-audited; no command was run):
+- all four packages are checked against the signed manifest after signing (step 10);
+- the maximum `statement_id` and `sequence` in the offline history are checked (steps 8 and 9);
+- the nine public files are checked after publication (step 13), and `latest` after an emergency hide.
+
+The audit does not accept any open risk.
+
 ## Next actions
-- CI run 51818211095 of the swap fix (8e064c0), when last read on 2026-12-25: `windows-x64`,
-  `windows-packaging` and `macos-arm64` passed, `macos-intel` had not finished. Check its result.
-  Then waiting for the owner. No merge, release or tags.
-- Open before release: the macOS v0.5.x update risk (S1); the two macOS UI defects above; the two observations from the Windows GUI check;
-  the `UnfinishedTransaction` message (0.5.2 said "busy", 0.6.0 says the folder cannot be used); the F2
-  note could also quote the 0.5.2 text shown on a repeated attempt.
+- Documentation prepared for a signed commit: CHANGELOG, release notes, this file and
+  `docs/release-v0.6.0.md`. READMEs, `docs/update-checker.md` and the Homebrew cask stay out until
+  publication. No commit, push, PR, merge, tag or release without the owner's request.
+- Open before release: the macOS v0.5.x update risk (S1; described in the release notes); offline
+  signer preflight, library and CLI tests; checks of the final packages from the exact merge SHA;
+  quarantine check of a browser-downloaded DMG; physical Apple Silicon.
+- Open risks, **none accepted**: S1; physical Apple Silicon not verified; macOS Settings minimum height
+  and High Contrast Dark contrast; the two observations from the Windows GUI check; the
+  `UnfinishedTransaction` message (0.5.2 said "busy", 0.6.0 says the folder cannot be used); Portable
+  foreign-files message; the TOCTOU boundaries. A risk is accepted only when the owner says so
+  explicitly, by name; an earlier "not fixed" decision is not acceptance.
