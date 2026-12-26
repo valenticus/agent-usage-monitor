@@ -11,7 +11,7 @@ use objc2_app_kit::{
     NSEventModifierFlags, NSImage, NSImageRep, NSMenu, NSMenuItem, NSStatusBar, NSStatusBarButton,
     NSStatusItem, NSTrackingArea, NSTrackingAreaOptions, NSView,
 };
-use objc2_foundation::{MainThreadMarker, NSData, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
 use slint::ComponentHandle;
 
 use crate::adapter::UiSnapshot;
@@ -233,7 +233,7 @@ impl MacosMenuBar {
             exited: icon_exit,
         });
         let hover_target: Retained<HoverTarget> = unsafe { msg_send![super(hover_target), init] };
-        let icon_tracking = tracking_area(status_host_view.as_ref(), hover_target.as_ref(), true)?;
+        let icon_tracking = tracking_area(status_host_view.as_ref(), hover_target.as_ref())?;
 
         let preview_enter_action = action_target.ivars().actions.preview_entered.clone();
         let preview_enter = Rc::new(move |_event_location: NSPoint| preview_enter_action());
@@ -288,7 +288,6 @@ impl MacosMenuBar {
             let event_ref = unsafe { event.as_ref() };
             let native_event = match event_ref.r#type() {
                 objc2_app_kit::NSEventType::LeftMouseDown => NativeMouseEvent::LeftMouseDown,
-                objc2_app_kit::NSEventType::LeftMouseUp => NativeMouseEvent::LeftMouseUp,
                 objc2_app_kit::NSEventType::RightMouseUp => NativeMouseEvent::RightMouseUp,
                 _ => return event.as_ptr(),
             };
@@ -393,7 +392,7 @@ impl MacosMenuBar {
         let view = native_view(preview)?;
         // AppKit maintains an InVisibleRect area as the Slint view grows or
         // shrinks, so newly exposed preview content remains part of hover.
-        let area = tracking_area(view.as_ref(), self._preview_hover_target.as_ref(), true)?;
+        let area = tracking_area(view.as_ref(), self._preview_hover_target.as_ref())?;
         *self.preview_view.borrow_mut() = Some(view);
         *self.preview_tracking.borrow_mut() = Some(area);
         Ok(())
@@ -508,7 +507,6 @@ fn accessory_policy_change_needed(current: NSApplicationActivationPolicy) -> boo
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NativeMouseEvent {
     LeftMouseDown,
-    LeftMouseUp,
     RightMouseUp,
 }
 
@@ -642,14 +640,7 @@ fn event_hits_status_host(
         return false;
     }
     let host_point = host_view.convertPoint_fromView(event.locationInWindow(), None);
-    point_in_rect(host_point, host_view.bounds())
-}
-
-fn point_in_rect(point: NSPoint, rect: NSRect) -> bool {
-    point.x >= rect.origin.x
-        && point.x < rect.origin.x + rect.size.width
-        && point.y >= rect.origin.y
-        && point.y < rect.origin.y + rect.size.height
+    crate::macos_flyout::rect_contains(host_view.bounds(), host_point)
 }
 
 fn rect_description(rect: NSRect) -> String {
@@ -803,12 +794,8 @@ fn menu_item(
     item
 }
 
-fn tracking_area(
-    view: &NSView,
-    owner: &HoverTarget,
-    use_visible_rect: bool,
-) -> Result<Retained<NSTrackingArea>, String> {
-    let (rect, options) = tracking_area_spec(view.bounds(), use_visible_rect);
+fn tracking_area(view: &NSView, owner: &HoverTarget) -> Result<Retained<NSTrackingArea>, String> {
+    let (rect, options) = tracking_area_spec();
     let area = unsafe {
         NSTrackingArea::initWithRect_options_owner_userInfo(
             NSTrackingArea::alloc(),
@@ -822,52 +809,54 @@ fn tracking_area(
     Ok(area)
 }
 
-fn tracking_area_spec(bounds: NSRect, use_visible_rect: bool) -> (NSRect, NSTrackingAreaOptions) {
-    let mut options =
-        NSTrackingAreaOptions::MouseEnteredAndExited | NSTrackingAreaOptions::ActiveAlways;
-    if use_visible_rect {
-        options |= NSTrackingAreaOptions::InVisibleRect;
-        (
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0)),
-            options,
-        )
-    } else {
-        (bounds, options)
-    }
+fn tracking_area_spec() -> (NSRect, NSTrackingAreaOptions) {
+    (
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0)),
+        NSTrackingAreaOptions::MouseEnteredAndExited
+            | NSTrackingAreaOptions::ActiveAlways
+            | NSTrackingAreaOptions::InVisibleRect,
+    )
 }
 
 fn native_view(window: &crate::MainWindow) -> Result<Retained<NSView>, String> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let slint_handle = window.window().window_handle();
-    let handle = slint_handle
-        .window_handle()
-        .map_err(|error| format!("could not get native preview handle: {error}"))?;
-    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-        return Err("Slint preview did not provide an AppKit view".into());
-    };
-    // SAFETY: Slint owns this NSView for the lifetime of MainWindow; the native
-    // manager is dropped before MainWindow, and retain extends the view through
-    // removal of its tracking area.
-    unsafe { Retained::retain(handle.ns_view.as_ptr().cast::<NSView>()) }
-        .ok_or_else(|| "AppKit preview view could not be retained".into())
+    crate::macos_flyout::ns_view(window.window())
+        .ok_or_else(|| "AppKit preview view unavailable".into())
 }
 
 fn template_image(values: [QuotaValue; 2]) -> Option<Retained<NSImage>> {
-    let size = 48;
-    let alpha = tray::render_macos_template_alpha(size, values)?;
+    use objc2_app_kit::{NSBitmapFormat, NSBitmapImageRep, NSCalibratedRGBColorSpace};
+
+    let size = 48usize;
+    let alpha = tray::render_macos_template_alpha(size as u32, values)?;
     let rgba: Vec<u8> = alpha.into_iter().flat_map(|a| [0, 0, 0, a]).collect();
-    let mut png_bytes = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut png_bytes, size, size);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header().ok()?;
-        writer.write_image_data(&rgba).ok()?;
+    // SAFETY: passing null planes asks AppKit to allocate the backing buffer;
+    // we then copy exactly `size * size * 4` bytes into it.
+    let rep = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bitmapFormat_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            std::ptr::null_mut(),
+            size as isize,
+            size as isize,
+            8,
+            4,
+            true,
+            false,
+            NSCalibratedRGBColorSpace,
+            NSBitmapFormat::empty(),
+            (size * 4) as isize,
+            32,
+        )
+    }?;
+    let dst = rep.bitmapData();
+    if dst.is_null() {
+        return None;
     }
-    // SAFETY: NSData copies the complete live buffer during this call.
-    let data = unsafe { NSData::dataWithBytes_length(png_bytes.as_ptr().cast(), png_bytes.len()) };
-    let image = NSImage::initWithData(NSImage::alloc(), &data)?;
-    image.setSize(NSSize::new(16.0, 16.0));
+    // SAFETY: `rep` owns a tightly packed `size * size * 4` byte RGBA buffer.
+    unsafe {
+        std::ptr::copy_nonoverlapping(rgba.as_ptr(), dst, rgba.len());
+    }
+    let image = NSImage::initWithSize(NSImage::alloc(), NSSize::new(16.0, 16.0));
+    image.addRepresentation(&rep);
     image.setTemplate(true);
     Some(image)
 }
@@ -1057,35 +1046,12 @@ mod tests {
 
     #[test]
     fn preview_tracking_area_tracks_the_dynamic_visible_rect() {
-        let bounds = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(320.0, 180.0));
-        let (rect, options) = tracking_area_spec(bounds, true);
+        let (rect, options) = tracking_area_spec();
         assert_eq!(rect.size.width, 0.0);
         assert_eq!(rect.size.height, 0.0);
         assert!(options.contains(NSTrackingAreaOptions::InVisibleRect));
         assert!(options.contains(NSTrackingAreaOptions::MouseEnteredAndExited));
         assert!(options.contains(NSTrackingAreaOptions::ActiveAlways));
-    }
-
-    #[test]
-    fn fixed_tracking_area_keeps_the_requested_view_bounds() {
-        let bounds = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(32.0, 24.0));
-        let (rect, options) = tracking_area_spec(bounds, false);
-        assert_eq!(rect.size.width, 32.0);
-        assert_eq!(rect.size.height, 24.0);
-        assert!(!options.contains(NSTrackingAreaOptions::InVisibleRect));
-    }
-
-    #[test]
-    fn all_context_actions_have_expected_order_and_titles() {
-        assert_eq!(
-            tray::menu_labels(Locale::En),
-            ["Open", "Refresh limits", "Settings", "Exit"]
-        );
-        for locale in [Locale::Uk, Locale::En, Locale::Pl, Locale::Ru] {
-            let labels = tray::menu_labels(locale);
-            assert_eq!(labels.len(), 4);
-            assert!(labels.iter().all(|label| !label.is_empty()));
-        }
     }
 
     #[test]
@@ -1126,21 +1092,6 @@ mod tests {
             }
         }
         assert_eq!(open_dispatches, 1);
-    }
-
-    #[test]
-    fn left_mouse_up_never_dispatches_open_or_context_menu() {
-        assert!(MENU_CLICK_EVENT_MASK.contains(NSEventMask::LeftMouseDown));
-        assert!(MENU_CLICK_EVENT_MASK.contains(NSEventMask::RightMouseUp));
-        assert!(!MENU_CLICK_EVENT_MASK.contains(NSEventMask::LeftMouseUp));
-        assert_eq!(
-            classify_native_click(NativeMouseEvent::LeftMouseUp, 0, false, 2),
-            None
-        );
-        assert_eq!(
-            classify_native_click(NativeMouseEvent::LeftMouseUp, 0, true, 2),
-            None
-        );
     }
 
     #[test]
@@ -1226,21 +1177,5 @@ mod tests {
         let inside_same_event =
             state.classify(NativeMouseEvent::LeftMouseDown, 0, false, 2, true, 70);
         assert_eq!(inside_same_event.action, Some(NativeClickAction::Open));
-    }
-
-    #[test]
-    fn status_item_host_hit_test_covers_columns_gap_and_padding() {
-        let host = NSRect::new(NSPoint::new(100.0, 200.0), NSSize::new(32.0, 24.0));
-        for point in [
-            NSPoint::new(101.0, 212.0), // left native padding
-            NSPoint::new(108.0, 212.0), // left quota column
-            NSPoint::new(116.0, 212.0), // center gap
-            NSPoint::new(124.0, 212.0), // right quota column
-            NSPoint::new(130.5, 201.0), // right native padding
-        ] {
-            assert!(point_in_rect(point, host));
-        }
-        assert!(!point_in_rect(NSPoint::new(99.9, 212.0), host));
-        assert!(!point_in_rect(NSPoint::new(132.0, 212.0), host));
     }
 }

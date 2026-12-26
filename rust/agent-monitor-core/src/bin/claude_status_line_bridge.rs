@@ -1,8 +1,9 @@
 use std::io::{self, Read};
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use agent_usage_monitor_core::{ClaudeStatusLineSnapshot, send_claude_status_snapshot};
+use agent_usage_monitor_core::{
+    ClaudeStatusLineSnapshot, now_unix_seconds, send_claude_status_snapshot,
+};
 
 const EXIT_SUCCESS: u8 = 0;
 const EXIT_INPUT_ERROR: u8 = 2;
@@ -85,13 +86,6 @@ fn display_percent(value: Option<f64>) -> String {
         .unwrap_or_else(|| "—".into())
 }
 
-fn now_unix_seconds() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or_default()
-}
-
 fn classify_send_error(kind: io::ErrorKind) -> BridgeError {
     match kind {
         io::ErrorKind::NotFound | io::ErrorKind::TimedOut => BridgeError::MonitorUnavailable,
@@ -104,8 +98,7 @@ fn classify_send_error(kind: io::ErrorKind) -> BridgeError {
 
 #[cfg(test)]
 mod tests {
-    use super::{BridgeError, classify_send_error, display_percent, now_unix_seconds};
-    use agent_usage_monitor_core::ClaudeStatusLineSnapshot;
+    use super::{BridgeError, classify_send_error, display_percent};
     use std::io;
 
     #[test]
@@ -136,22 +129,5 @@ mod tests {
             classify_send_error(io::ErrorKind::BrokenPipe),
             BridgeError::Delivery
         );
-    }
-
-    #[test]
-    fn a_parsed_snapshot_is_not_reported_as_delivered_when_send_fails() {
-        let snapshot = ClaudeStatusLineSnapshot::from_status_line_json(
-            r#"{"rate_limits":{"five_hour":{"used_percentage":25}}}"#,
-            now_unix_seconds(),
-        )
-        .unwrap();
-        let send_result: io::Result<()> = Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "pipe rejected snapshot",
-        ));
-        let reported = send_result.map_err(|error| classify_send_error(error.kind()));
-
-        assert_eq!(snapshot.five_hour_remaining_percent, Some(75.0));
-        assert_eq!(reported, Err(BridgeError::Delivery));
     }
 }

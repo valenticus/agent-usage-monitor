@@ -7,12 +7,7 @@ use std::time::Duration;
 use slint::{ComponentHandle, Timer, TimerMode};
 
 use crate::MainWindow;
-use crate::flyout::Flyout;
-
-const HOVER_DELAY: Duration = Duration::from_millis(400);
-const LEAVE_DELAY: Duration = Duration::from_secs(2);
-const REFRESH_HOLD: Duration = Duration::from_secs(5);
-const REFRESH_TIMEOUT: Duration = Duration::from_secs(60);
+use crate::flyout::{Flyout, HOVER_DELAY, LEAVE_DELAY, REFRESH_HOLD, REFRESH_TIMEOUT};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HoverTimer {
@@ -45,19 +40,13 @@ pub struct MacosHover {
     preview: Rc<Flyout>,
     main: slint::Weak<MainWindow>,
     refresh_preview: Rc<dyn Fn()>,
-    icon_hovered: Cell<bool>,
-    preview_hovered: Cell<bool>,
-    preview_interacted_during_refresh: Cell<bool>,
-    refresh_pending: Cell<bool>,
-    menu_open: Cell<bool>,
     /// Main was just opened from the status item. The pointer is still on
     /// the icon, so the preview waits for it to leave and re-enter instead
     /// of covering the new Main toolbar at the shared anchor.
-    awaiting_exit: Cell<bool>,
-    show_timer: Timer,
-    hide_timer: Timer,
+    flags: Cell<HoverFlags>,
+    /// Mutually exclusive preview lifecycle timer (Enter, Leave, RefreshHold).
+    lifecycle_timer: Timer,
     refresh_timer: Timer,
-    hold_timer: Timer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,24 +126,22 @@ impl HoverFlags {
 
 impl MacosHover {
     fn flags(&self) -> HoverFlags {
-        HoverFlags {
-            icon_hovered: self.icon_hovered.get(),
-            preview_hovered: self.preview_hovered.get(),
-            preview_interacted_during_refresh: self.preview_interacted_during_refresh.get(),
-            refresh_pending: self.refresh_pending.get(),
-            menu_open: self.menu_open.get(),
-            awaiting_exit: self.awaiting_exit.get(),
-        }
+        self.flags.get()
     }
 
     fn set_flags(&self, flags: HoverFlags) {
-        self.icon_hovered.set(flags.icon_hovered);
-        self.preview_hovered.set(flags.preview_hovered);
-        self.preview_interacted_during_refresh
-            .set(flags.preview_interacted_during_refresh);
-        self.refresh_pending.set(flags.refresh_pending);
-        self.menu_open.set(flags.menu_open);
-        self.awaiting_exit.set(flags.awaiting_exit);
+        self.flags.set(flags);
+    }
+
+    fn update_flags(&self, change: impl FnOnce(&mut HoverFlags)) {
+        let mut flags = self.flags.get();
+        change(&mut flags);
+        self.flags.set(flags);
+    }
+
+    fn stop_all_timers(&self) {
+        self.lifecycle_timer.stop();
+        self.refresh_timer.stop();
     }
 
     pub fn new(
@@ -166,79 +153,72 @@ impl MacosHover {
             preview,
             main: main.as_weak(),
             refresh_preview: Rc::new(refresh_preview),
-            icon_hovered: Cell::new(false),
-            preview_hovered: Cell::new(false),
-            preview_interacted_during_refresh: Cell::new(false),
-            refresh_pending: Cell::new(false),
-            menu_open: Cell::new(false),
-            awaiting_exit: Cell::new(false),
-            show_timer: Timer::default(),
-            hide_timer: Timer::default(),
+            flags: Cell::new(HoverFlags::default()),
+            lifecycle_timer: Timer::default(),
             refresh_timer: Timer::default(),
-            hold_timer: Timer::default(),
         })
     }
 
     pub fn icon_entered(self: &Rc<Self>) {
-        self.icon_hovered.set(true);
-        self.hide_timer.stop();
-        self.hold_timer.stop();
+        self.update_flags(|flags| flags.icon_hovered = true);
+        self.lifecycle_timer.stop();
         self.schedule_show();
     }
 
     fn schedule_show(self: &Rc<Self>) {
-        if self.menu_open.get() {
+        if self.flags().menu_open {
             return;
         }
         trace_hover("scheduled 400 ms hover timer");
         let weak = Rc::downgrade(self);
-        self.show_timer
-            .start(TimerMode::SingleShot, timer_delay(HoverTimer::Enter), move || {
+        self.lifecycle_timer.start(
+            TimerMode::SingleShot,
+            timer_delay(HoverTimer::Enter),
+            move || {
                 let Some(this) = weak.upgrade() else { return };
-                let icon_hovered = this.icon_hovered.get();
-                let menu_open = this.menu_open.get();
-                if this.flags().should_show() {
+                let flags = this.flags();
+                if flags.should_show() {
                     trace_hover("hover delay elapsed; showing preview");
                     (this.refresh_preview)();
                     this.preview.hover();
                 } else {
                     trace_hover(&format!(
-                        "hover delay elapsed; suppressed icon_hovered={icon_hovered} menu_open={menu_open}"
+                        "hover delay elapsed; suppressed icon_hovered={} menu_open={}",
+                        flags.icon_hovered, flags.menu_open
                     ));
                 }
-            });
+            },
+        );
     }
 
     pub fn icon_exited(self: &Rc<Self>) {
         trace_hover("status item pointer exited");
         self.set_flags(self.flags().exited_icon());
-        self.show_timer.stop();
+        self.lifecycle_timer.stop();
         self.schedule_leave();
     }
 
     pub fn preview_entered(&self) {
         trace_hover("preview pointer entered");
-        self.preview_hovered.set(true);
-        if self.refresh_pending.get() {
-            self.preview_interacted_during_refresh.set(true);
-        }
-        self.hide_timer.stop();
-        self.hold_timer.stop();
+        self.update_flags(|flags| {
+            flags.preview_hovered = true;
+            if flags.refresh_pending {
+                flags.preview_interacted_during_refresh = true;
+            }
+        });
+        self.lifecycle_timer.stop();
     }
 
     pub fn preview_exited(self: &Rc<Self>) {
         trace_hover("preview pointer exited");
-        self.preview_hovered.set(false);
+        self.update_flags(|flags| flags.preview_hovered = false);
         self.schedule_leave();
     }
 
     pub fn menu_opened(&self) {
         trace_hover("menu opened; preview dismissed");
         self.set_flags(self.flags().opened_menu());
-        self.show_timer.stop();
-        self.hide_timer.stop();
-        self.refresh_timer.stop();
-        self.hold_timer.stop();
+        self.stop_all_timers();
         self.preview.dismiss_preview();
     }
 
@@ -248,9 +228,7 @@ impl MacosHover {
         ));
         let (flags, action) = self.flags().closed_menu(pointer_over_icon);
         self.set_flags(flags);
-        self.show_timer.stop();
-        self.hide_timer.stop();
-        self.hold_timer.stop();
+        self.lifecycle_timer.stop();
         match action {
             MenuCloseAction::ResumeHover => self.icon_entered(),
             MenuCloseAction::WaitForLeave => self.schedule_leave(),
@@ -260,10 +238,7 @@ impl MacosHover {
     pub fn open_full(&self) {
         trace_hover("main opened; preview dismissed until the pointer leaves the status item");
         self.set_flags(self.flags().opened_main());
-        self.show_timer.stop();
-        self.hide_timer.stop();
-        self.refresh_timer.stop();
-        self.hold_timer.stop();
+        self.stop_all_timers();
         self.preview.dismiss_preview();
     }
 
@@ -276,9 +251,11 @@ impl MacosHover {
         if main_visible {
             return;
         }
-        self.refresh_pending.set(will_complete);
-        self.preview_interacted_during_refresh.set(false);
-        self.hide_timer.stop();
+        self.update_flags(|flags| {
+            flags.refresh_pending = will_complete;
+            flags.preview_interacted_during_refresh = false;
+        });
+        self.lifecycle_timer.stop();
         let weak = Rc::downgrade(self);
         if will_complete {
             self.refresh_timer.start(
@@ -286,9 +263,8 @@ impl MacosHover {
                 timer_delay(HoverTimer::RefreshTimeout),
                 move || {
                     if let Some(this) = weak.upgrade() {
-                        if this.flags().refresh_pending {
-                            let mut flags = this.flags();
-                            flags.finish_refresh_timeout();
+                        let mut flags = this.flags();
+                        if flags.finish_refresh_timeout() {
                             this.set_flags(flags);
                             this.preview.refresh_finished();
                             this.after_refresh();
@@ -302,28 +278,32 @@ impl MacosHover {
     }
 
     pub fn refresh_finished(self: &Rc<Self>) {
-        if !self.refresh_pending.replace(false) {
+        let mut flags = self.flags();
+        if !flags.finish_refresh_timeout() {
             return;
         }
+        self.set_flags(flags);
         self.refresh_timer.stop();
         self.preview.refresh_finished();
         self.after_refresh();
     }
 
     pub fn close_preview(&self) {
-        self.icon_hovered.set(false);
-        self.preview_hovered.set(false);
-        self.show_timer.stop();
-        self.hide_timer.stop();
-        self.refresh_timer.stop();
-        self.hold_timer.stop();
-        self.refresh_pending.set(false);
-        self.preview_interacted_during_refresh.set(false);
+        self.update_flags(|flags| {
+            flags.icon_hovered = false;
+            flags.preview_hovered = false;
+            flags.refresh_pending = false;
+            flags.preview_interacted_during_refresh = false;
+        });
+        self.stop_all_timers();
         self.preview.close();
     }
 
     fn after_refresh(self: &Rc<Self>) {
-        if self.preview_interacted_during_refresh.replace(false) {
+        let mut flags = self.flags();
+        let interacted = std::mem::replace(&mut flags.preview_interacted_during_refresh, false);
+        self.set_flags(flags);
+        if interacted {
             self.schedule_leave();
         } else {
             self.start_refresh_hold();
@@ -331,11 +311,12 @@ impl MacosHover {
     }
 
     fn start_refresh_hold(self: &Rc<Self>) {
-        if self.preview_hovered.get() || self.icon_hovered.get() {
+        let flags = self.flags();
+        if flags.preview_hovered || flags.icon_hovered {
             return;
         }
         let weak = Rc::downgrade(self);
-        self.hold_timer.start(
+        self.lifecycle_timer.start(
             TimerMode::SingleShot,
             timer_delay(HoverTimer::RefreshHold),
             move || {
@@ -352,11 +333,10 @@ impl MacosHover {
         if !self.flags().should_schedule_leave() {
             return;
         }
-        self.show_timer.stop();
-        self.hold_timer.stop();
+        self.lifecycle_timer.stop();
         let weak = Rc::downgrade(self);
         trace_hover("scheduled 2 s leave timer");
-        self.hide_timer.start(
+        self.lifecycle_timer.start(
             TimerMode::SingleShot,
             timer_delay(HoverTimer::Leave),
             move || {

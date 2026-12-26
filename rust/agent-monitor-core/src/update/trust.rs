@@ -205,6 +205,20 @@ impl From<ManifestError> for TrustError {
     }
 }
 
+#[cfg(any(feature = "macos-qa", test))]
+fn decode_hex_key(hex: &str) -> Option<[u8; 32]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    for (index, pair) in bytes.chunks_exact(2).enumerate() {
+        let digit = |byte: u8| (byte as char).to_digit(16);
+        key[index] = u8::try_from(digit(pair[0])? * 16 + digit(pair[1])?).ok()?;
+    }
+    Some(key)
+}
+
 /// Root keys the application trusts, bound to one channel.
 #[derive(Debug, Clone)]
 pub struct TrustAnchors {
@@ -238,9 +252,34 @@ impl TrustAnchors {
     }
 
     /// Test-only updater root, available only to a feature-specific QA build.
+    /// A QA session may replace the fixed key at **build time** with a
+    /// disposable public key (`AUM_MACOS_QA_ROOT_PUBLIC_HEX`, 64 hex digits).
+    /// There is no run-time override, and the variable is not read at all
+    /// without the `macos-qa` feature.
     #[cfg(feature = "macos-qa")]
     pub fn macos_qa() -> Self {
-        Self::from_keys(TrustChannel::Test, MACOS_QA_ROOT_KEYS)
+        match option_env!("AUM_MACOS_QA_ROOT_PUBLIC_HEX") {
+            None => Self::from_keys(TrustChannel::Test, MACOS_QA_ROOT_KEYS),
+            Some(hex) => Self::from_qa_override(hex),
+        }
+    }
+
+    /// One disposable QA root from its hex form. Anything that is not exactly
+    /// one valid, non-weak key, or that equals a production root, yields an
+    /// anchor set that fails closed (never an empty or shrunk one).
+    #[cfg(any(feature = "macos-qa", test))]
+    pub(crate) fn from_qa_override(hex: &str) -> Self {
+        match decode_hex_key(hex) {
+            Some(key) if !PRODUCTION_ROOT_KEYS.contains(&key) => {
+                Self::from_keys(TrustChannel::Test, &[key])
+            }
+            _ => TrustAnchors {
+                channel: TrustChannel::Test,
+                root_keys: Vec::new(),
+                configured_key_count: 1,
+                invalid: true,
+            },
+        }
     }
 
     fn from_keys(channel: TrustChannel, keys: &[[u8; 32]]) -> Self {
@@ -284,6 +323,14 @@ impl TrustAnchors {
     #[cfg(test)]
     pub(crate) fn for_tests(keys: &[[u8; 32]]) -> Self {
         Self::from_keys(TrustChannel::Test, keys)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn production_root_hex() -> String {
+        PRODUCTION_ROOT_KEYS[0]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
     }
 
     pub fn channel(&self) -> TrustChannel {

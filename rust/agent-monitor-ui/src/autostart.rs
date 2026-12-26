@@ -35,7 +35,7 @@ pub(crate) fn trace_macos_timing(stage: &str, elapsed: std::time::Duration) {
 
 #[cfg(windows)]
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const VALUE_NAME: &str = "AgentUsageMonitor";
 
 /// Configure the AUM-owned HKCU `Run` value (unpackaged builds only). The
@@ -52,17 +52,22 @@ pub fn set_enabled(enabled: bool, executable: &std::path::Path) -> Result<(), St
             return Err("package identity is unknown; startup registration was not changed".into());
         }
     }
-    use std::os::windows::ffi::OsStrExt;
+    if enabled {
+        return crate::notifications::set_registry_string(
+            RUN_KEY,
+            VALUE_NAME,
+            &startup_command(executable),
+        );
+    }
     use windows_sys::Win32::System::Registry::{
-        HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteValueW,
-        RegSetValueExW,
+        HKEY_CURRENT_USER, KEY_SET_VALUE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW,
     };
 
     let mut key = std::ptr::null_mut();
     let result = unsafe {
         RegCreateKeyExW(
             HKEY_CURRENT_USER,
-            wide(RUN_KEY).as_ptr(),
+            crate::notifications::wide(RUN_KEY).as_ptr(),
             0,
             std::ptr::null(),
             0,
@@ -76,25 +81,9 @@ pub fn set_enabled(enabled: bool, executable: &std::path::Path) -> Result<(), St
         return Err(format!("could not open per-user startup key ({result})"));
     }
 
-    let outcome = if enabled {
-        let command = startup_command(executable);
-        let mut data: Vec<u16> = std::ffi::OsStr::new(&command).encode_wide().collect();
-        data.push(0);
-        unsafe {
-            RegSetValueExW(
-                key,
-                wide(VALUE_NAME).as_ptr(),
-                0,
-                REG_SZ,
-                data.as_ptr().cast(),
-                (data.len() * std::mem::size_of::<u16>()) as u32,
-            )
-        }
-    } else {
-        let result = unsafe { RegDeleteValueW(key, wide(VALUE_NAME).as_ptr()) };
-        // Deleting an absent AUM-owned entry is already the requested state.
-        if result == 2 { 0 } else { result }
-    };
+    let outcome = unsafe { RegDeleteValueW(key, crate::notifications::wide(VALUE_NAME).as_ptr()) };
+    // Deleting an absent AUM-owned entry is already the requested state.
+    let outcome = if outcome == 2 { 0 } else { outcome };
     unsafe { RegCloseKey(key) };
     if outcome == 0 {
         Ok(())
@@ -153,13 +142,13 @@ pub fn remove_legacy_bridge_flag(_executable: &std::path::Path) -> Result<(), St
 #[cfg(windows)]
 fn read_run_command() -> Result<Option<String>, String> {
     use windows_sys::Win32::System::Registry::{
-        HKEY_CURRENT_USER, KEY_QUERY_VALUE, REG_SZ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+        HKEY_CURRENT_USER, KEY_QUERY_VALUE, RegCloseKey, RegOpenKeyExW,
     };
     let mut key = std::ptr::null_mut();
     let result = unsafe {
         RegOpenKeyExW(
             HKEY_CURRENT_USER,
-            wide(RUN_KEY).as_ptr(),
+            crate::notifications::wide(RUN_KEY).as_ptr(),
             0,
             KEY_QUERY_VALUE,
             &mut key,
@@ -171,50 +160,9 @@ fn read_run_command() -> Result<Option<String>, String> {
     if result != 0 {
         return Err(format!("could not read per-user startup key ({result})"));
     }
-    let mut kind = 0;
-    let mut bytes = 0u32;
-    let mut query = unsafe {
-        RegQueryValueExW(
-            key,
-            wide(VALUE_NAME).as_ptr(),
-            std::ptr::null(),
-            &mut kind,
-            std::ptr::null_mut(),
-            &mut bytes,
-        )
-    };
-    if query == 2 {
-        unsafe { RegCloseKey(key) };
-        return Ok(None);
-    }
-    if query != 0 || kind != REG_SZ || bytes < 2 || bytes % 2 != 0 {
-        unsafe { RegCloseKey(key) };
-        return if query == 0 {
-            Ok(None)
-        } else {
-            Err(format!("could not read per-user startup entry ({query})"))
-        };
-    }
-    let mut data = vec![0u16; (bytes / 2) as usize];
-    query = unsafe {
-        RegQueryValueExW(
-            key,
-            wide(VALUE_NAME).as_ptr(),
-            std::ptr::null(),
-            &mut kind,
-            data.as_mut_ptr().cast(),
-            &mut bytes,
-        )
-    };
+    let value = crate::notifications::query_registry_string(key, VALUE_NAME, true);
     unsafe { RegCloseKey(key) };
-    if query != 0 || kind != REG_SZ {
-        return Err(format!("could not read per-user startup entry ({query})"));
-    }
-    let length = data
-        .iter()
-        .position(|unit| *unit == 0)
-        .unwrap_or(data.len());
-    Ok(Some(String::from_utf16_lossy(&data[..length])))
+    value
 }
 
 /// Who decides whether AUM launches at sign-in.
@@ -450,49 +398,20 @@ impl StartupBackend for PackagedBackend {
 /// apartment guard. The Slint UI thread (STA) is never blocked or touched.
 #[cfg(windows)]
 mod startup_task {
-    use super::{ChangePlan, StartupResult, plan_change};
+    use super::{ChangePlan, StartupControl, StartupResult, StartupStatus, plan_change};
     use windows::ApplicationModel::{StartupTask, StartupTaskState};
     use windows::core::HSTRING;
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum State {
-        Disabled,
-        DisabledByUser,
-        Enabled,
-        DisabledByPolicy,
-        EnabledByPolicy,
-    }
-
-    impl State {
-        pub fn from_winrt(state: StartupTaskState) -> Result<Self, String> {
-            Ok(match state {
-                StartupTaskState::Disabled => State::Disabled,
-                StartupTaskState::DisabledByUser => State::DisabledByUser,
-                StartupTaskState::Enabled => State::Enabled,
-                StartupTaskState::DisabledByPolicy => State::DisabledByPolicy,
-                StartupTaskState::EnabledByPolicy => State::EnabledByPolicy,
-                other => return Err(format!("unknown startup task state {}", other.0)),
-            })
-        }
-
-        pub fn is_enabled(self) -> bool {
-            matches!(self, State::Enabled | State::EnabledByPolicy)
-        }
-
-        pub fn control(self) -> super::StartupControl {
-            match self {
-                State::Disabled | State::Enabled => super::StartupControl::App,
-                State::DisabledByUser => super::StartupControl::DisabledInWindows,
-                State::DisabledByPolicy | State::EnabledByPolicy => super::StartupControl::Policy,
-            }
-        }
-
-        pub fn status(self) -> super::StartupStatus {
-            super::StartupStatus {
-                enabled: self.is_enabled(),
-                control: self.control(),
-            }
-        }
+    pub fn status_from_winrt(state: StartupTaskState) -> StartupResult {
+        let (enabled, control) = match state {
+            StartupTaskState::Disabled => (false, StartupControl::App),
+            StartupTaskState::DisabledByUser => (false, StartupControl::DisabledInWindows),
+            StartupTaskState::Enabled => (true, StartupControl::App),
+            StartupTaskState::DisabledByPolicy => (false, StartupControl::Policy),
+            StartupTaskState::EnabledByPolicy => (true, StartupControl::Policy),
+            other => return Err(format!("unknown startup task state {}", other.0)),
+        };
+        Ok(StartupStatus { enabled, control })
     }
 
     fn task() -> Result<StartupTask, String> {
@@ -501,8 +420,8 @@ mod startup_task {
             .map_err(|error| format!("StartupTask.GetAsync: {error}"))
     }
 
-    fn state_of(task: &StartupTask) -> Result<State, String> {
-        State::from_winrt(
+    fn state_of(task: &StartupTask) -> StartupResult {
+        status_from_winrt(
             task.State()
                 .map_err(|error| format!("StartupTask.State: {error}"))?,
         )
@@ -511,15 +430,15 @@ mod startup_task {
     pub fn query() -> StartupResult {
         // Declared first, dropped last: after every WinRT object below.
         let _apartment = crate::winrt::Apartment::require_multithreaded()?;
-        state_of(&task()?).map(State::status)
+        state_of(&task()?)
     }
 
     pub fn set(enabled: bool) -> StartupResult {
         let _apartment = crate::winrt::Apartment::require_multithreaded()?;
         let task = task()?;
         let current = state_of(&task)?;
-        match plan_change(current.status(), enabled) {
-            ChangePlan::Keep | ChangePlan::Locked => Ok(current.status()),
+        match plan_change(current, enabled) {
+            ChangePlan::Keep | ChangePlan::Locked => Ok(current),
             ChangePlan::Enable => {
                 // Returns the resulting state; DisabledByUser / policy states
                 // are reported, never overridden.
@@ -527,54 +446,36 @@ mod startup_task {
                     .RequestEnableAsync()
                     .and_then(|operation| operation.join())
                     .map_err(|error| format!("StartupTask.RequestEnableAsync: {error}"))?;
-                State::from_winrt(result).map(State::status)
+                status_from_winrt(result)
             }
             ChangePlan::Disable => {
                 task.Disable()
                     .map_err(|error| format!("StartupTask.Disable: {error}"))?;
-                state_of(&task).map(State::status)
+                state_of(&task)
             }
         }
     }
 
     #[cfg(test)]
     mod tests {
-        use super::super::{StartupControl, StartupStatus};
         use super::*;
 
         #[test]
         fn startup_task_states_map_to_enabled_and_windows_controlled() {
             use StartupControl::{App, DisabledInWindows, Policy};
-            let cases = [
-                (StartupTaskState::Disabled, State::Disabled, false, App),
-                (
-                    StartupTaskState::DisabledByUser,
-                    State::DisabledByUser,
-                    false,
-                    DisabledInWindows,
-                ),
-                (StartupTaskState::Enabled, State::Enabled, true, App),
-                (
-                    StartupTaskState::DisabledByPolicy,
-                    State::DisabledByPolicy,
-                    false,
-                    Policy,
-                ),
-                (
-                    StartupTaskState::EnabledByPolicy,
-                    State::EnabledByPolicy,
-                    true,
-                    Policy,
-                ),
-            ];
-            for (winrt, expected, enabled, control) in cases {
-                let state = State::from_winrt(winrt).unwrap();
-                assert_eq!(state, expected);
-                assert_eq!(state.is_enabled(), enabled, "{state:?}");
-                assert_eq!(state.control(), control, "{state:?}");
-                assert_eq!(state.status(), StartupStatus { enabled, control });
+            for (winrt, enabled, control) in [
+                (StartupTaskState::Disabled, false, App),
+                (StartupTaskState::DisabledByUser, false, DisabledInWindows),
+                (StartupTaskState::Enabled, true, App),
+                (StartupTaskState::DisabledByPolicy, false, Policy),
+                (StartupTaskState::EnabledByPolicy, true, Policy),
+            ] {
+                assert_eq!(
+                    status_from_winrt(winrt),
+                    Ok(StartupStatus { enabled, control })
+                );
             }
-            assert!(State::from_winrt(StartupTaskState(99)).is_err());
+            assert!(status_from_winrt(StartupTaskState(99)).is_err());
         }
     }
 }
@@ -986,11 +887,6 @@ pub fn is_enabled_for(_executable: &std::path::Path) -> Result<bool, String> {
     Ok(false)
 }
 
-#[cfg(windows)]
-fn wide(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 #[cfg(any(windows, test))]
 fn quote_executable(executable: &std::path::Path) -> String {
     format!("\"{}\"", executable.to_string_lossy())
@@ -1084,6 +980,52 @@ mod tests {
             r#""C:\Other\agent-usage-monitor.exe" --enable-claude-bridge"#,
             exe
         ));
+    }
+
+    #[test]
+    fn read_run_command_treats_malformed_as_missing_without_silencing_errors() {
+        use crate::notifications::{RegistryProbe, classify_registry_probe};
+
+        const REG_SZ: u32 = 1;
+        const REG_EXPAND_SZ: u32 = 2;
+        const REG_DWORD: u32 = 4;
+        const ERROR_SUCCESS: u32 = 0;
+        const ERROR_FILE_NOT_FOUND: u32 = 2;
+        const ERROR_ACCESS_DENIED: u32 = 5;
+        const ERROR_MORE_DATA: u32 = 234;
+
+        for lenient in [true, false] {
+            assert_eq!(
+                classify_registry_probe("v", ERROR_FILE_NOT_FOUND, 0, 0, REG_SZ, lenient),
+                Ok(RegistryProbe::Missing)
+            );
+            assert_eq!(
+                classify_registry_probe("v", ERROR_SUCCESS, REG_SZ, 4, REG_SZ, lenient),
+                Ok(RegistryProbe::Read)
+            );
+            for err in [ERROR_ACCESS_DENIED, ERROR_MORE_DATA] {
+                let failure = classify_registry_probe("v", err, REG_SZ, 4, REG_SZ, lenient)
+                    .expect_err("real registry errors must never be silenced");
+                assert!(failure.contains(&err.to_string()), "{failure}");
+            }
+        }
+        // Autostart ignores wrong type or invalid byte length when status is 0.
+        for (kind, bytes) in [
+            (REG_EXPAND_SZ, 8),
+            (REG_DWORD, 4),
+            (REG_SZ, 0),
+            (REG_SZ, 1),
+            (REG_SZ, 3),
+        ] {
+            assert_eq!(
+                classify_registry_probe(VALUE_NAME, ERROR_SUCCESS, kind, bytes, REG_SZ, true),
+                Ok(RegistryProbe::Missing)
+            );
+            assert!(
+                classify_registry_probe("State", ERROR_SUCCESS, kind, bytes, REG_SZ, false)
+                    .is_err()
+            );
+        }
     }
 
     #[test]

@@ -149,12 +149,9 @@ pub struct ChannelEvidence {
 /// translocated, not on a mounted volume, writable parent).
 pub const NATIVE_MACOS_SELF_UPDATE: bool = true;
 
-/// The only public entry point for channel classification. It always applies
-/// the production policy (`NATIVE_MACOS_SELF_UPDATE`); there is no public way
-/// to override that policy.
+/// The only public entry point for channel classification.
 ///
 /// ```compile_fail
-/// // The test-only override is private to this module and not re-exported.
 /// use agent_usage_monitor_core::update::classify_with;
 /// ```
 ///
@@ -162,25 +159,6 @@ pub const NATIVE_MACOS_SELF_UPDATE: bool = true;
 /// use agent_usage_monitor_core::update::channel::classify_with;
 /// ```
 pub fn classify(evidence: &ChannelEvidence) -> Channel {
-    classify_with(evidence, NATIVE_MACOS_SELF_UPDATE)
-}
-
-/// Feature-only policy for disposable physical updater QA. It preserves the
-/// normal channel evidence checks and Homebrew precedence while leaving the
-/// production activation constant unchanged.
-#[cfg(feature = "macos-qa")]
-pub fn classify_macos_qa(evidence: &ChannelEvidence) -> Channel {
-    if matches!(evidence.platform, Platform::MacOs(_)) {
-        classify_with(evidence, true)
-    } else {
-        classify(evidence)
-    }
-}
-
-/// Classification with an explicit macOS policy. **Private on purpose**: only
-/// `classify` (fixed production policy) and this module's tests can reach it,
-/// so the evidence rules stay testable for F9.6 without a public bypass.
-fn classify_with(evidence: &ChannelEvidence, native_macos_self_update: bool) -> Channel {
     match evidence.package {
         PackageIdentity::Packaged => return Channel::Msix,
         PackageIdentity::Unknown => return Channel::Unknown,
@@ -191,9 +169,15 @@ fn classify_with(evidence: &ChannelEvidence, native_macos_self_update: bool) -> 
     }
     match evidence.platform {
         Platform::Windows(facts) => classify_windows(&facts),
-        Platform::MacOs(facts) => classify_macos(&facts, native_macos_self_update),
+        Platform::MacOs(facts) => classify_macos(&facts),
         Platform::Other => Channel::Unmanaged,
     }
+}
+
+/// Feature-only alias kept for disposable macOS QA builds.
+#[cfg(feature = "macos-qa")]
+pub fn classify_macos_qa(evidence: &ChannelEvidence) -> Channel {
+    classify(evidence)
 }
 
 fn classify_windows(w: &WindowsFacts) -> Channel {
@@ -210,18 +194,13 @@ fn classify_windows(w: &WindowsFacts) -> Channel {
     }
 }
 
-fn classify_macos(m: &MacFacts, native_self_update: bool) -> Channel {
+fn classify_macos(m: &MacFacts) -> Channel {
     if m.bundle_is_app != Fact::Yes || m.bundle_id_matches != Fact::Yes {
         return Channel::Unmanaged;
     }
     // Homebrew evidence always wins, even next to a direct-install marker.
     if m.homebrew_evidence == Fact::Yes {
         return Channel::Homebrew;
-    }
-    // Positive Homebrew evidence is handled above; every other macOS state is
-    // notice-only until a separate reviewed production activation.
-    if !native_self_update {
-        return Channel::Unmanaged;
     }
     // Not Homebrew is not the same as DMG: both must be positively established.
     if m.homebrew_evidence != Fact::No || m.direct_install_evidence != Fact::Yes {
@@ -243,11 +222,6 @@ fn classify_macos(m: &MacFacts, native_self_update: bool) -> Channel {
 mod tests {
     use super::*;
     use Fact::{No, Unknown, Yes};
-
-    /// Evidence rules with the F9.6 policy on; production `classify` is below.
-    fn classify(evidence: &ChannelEvidence) -> Channel {
-        classify_with(evidence, true)
-    }
 
     fn win(
         name: Fact,

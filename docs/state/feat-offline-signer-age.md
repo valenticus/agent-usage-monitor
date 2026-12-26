@@ -5,7 +5,7 @@
 - Dependencies only through the `offline-signer` feature; hidden terminal prompt; decrypt in memory only; Unix raw-seed loader kept; raw seeds stay forbidden on Windows.
 - Unchanged: Ed25519, production anchors, signature/manifest/key-status formats, updater, the shipped app. No production key was opened. Commit/push only after acceptance.
 
-## Done (uncommitted)
+## Done
 - `rust/agent-monitor-core/src/update/seed_age.rs` (new, feature-gated): age scrypt encrypt/decrypt of a 32-byte seed, limits, tests, own test vectors (our encrypt output, official age CLI v1.4.0 output) and a committed test seed (`tests/fixtures/age/`).
 - `src/bin/release_signer.rs`: loads age or (Unix) raw seeds, `seed-encrypt` migration command (Unix only), `PassphraseSource` trait (production = `rpassword` on `/dev/tty`/`CONIN$`).
 - `Cargo.toml` (age 0.13 without default features + `armor`, rpassword 7, both optional) and `Cargo.lock`; the shipped app's dependency tree is identical.
@@ -22,11 +22,19 @@
 - The external age CLI interop was run by hand (Windows, age v1.4.0), not in CI.
 - Offline machine needs the new crates in its Cargo cache (`cargo fetch --locked` while online).
 
-## Next actions
-- Owner acceptance, then commit/push and PR. After the first release signed with encrypted seeds is accepted by the production verifier, retire the raw seeds (see docs).
-
 ## Local verification follow-up (2026-12-22)
 - Added an end-to-end command-dispatch test using two disposable age seeds: `public-key` → `key-status rotate` → `manifest` → test-root verifier. The same test checks wrong passphrase and missing key file.
 - Windows signer tests: 16 passed, 1 ignored; core library: 362 passed, 2 ignored; `cargo fmt --check` and Windows Clippy with `-D warnings` passed. Windows release EXE built at `rust/target/release/release_signer.exe` (SHA-256 `c5a1e3b60e4bdc1e04f3d5c14a80364953836f3ea75d42e44e9dc6695c70a772`). No production seed was opened.
 - The real interactive Windows Terminal prompt was not typed into. Cross-target Clippy was started and stopped after a macOS dead-code warning from the local test refactor; the 4/4 CI result is for the branch commit before these local edits. No commit or push.
 - v0.5.2 release assets and metadata were not changed during this follow-up.
+
+## Integration into main (2026-12-26)
+- The approved tools used for the v0.6.x releases are built from commit `9b0bddf` of this branch; `main` had no `.seed.age` support until this PR.
+- Committed the end-to-end command-flow test and its `run_with_args` refactor; `load_signing_key` is now `cfg(all(test, unix))` (it would have been dead code on macOS).
+- Merged `main` (v0.6.2). One conflict in `update/mod.rs`: kept the gated `seed_age`, dropped `state` (removed on `main`). No version change.
+- Windows: fmt, workspace Clippy and tests, signer-feature Clippy and core tests passed (test keys only). The app's dependency tree is identical to `main` for Windows and both macOS targets; every `main` package version is kept in `Cargo.lock`.
+- The approved EXEs were not rebuilt or replaced. A rebuild from this code is a new binary and needs separate approval and new pinned hashes.
+
+## Next actions
+- Required CI on the PR, then a short independent audit (Antigravity). Do not merge before the owner accepts.
+- After acceptance: centralise signing materials in `aum-signing`, drop the Python dependency on another project, remove the extra worktree.

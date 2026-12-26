@@ -11,7 +11,6 @@
 //! * per-operation timeouts from the core; the body is read incrementally.
 //!
 //! Used by the update service on Windows installs that may self-update.
-#![allow(dead_code)]
 
 use std::ffi::{OsStr, c_void};
 use std::io::Read;

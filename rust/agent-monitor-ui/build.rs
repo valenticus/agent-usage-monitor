@@ -50,8 +50,8 @@ fn embed_windows_manifest() {
     }
 }
 
-/// User-provided build overrides accepted by the runtime. These are bundled
-/// only when AUM_PROVIDER_ICONS_DIR is explicitly set.
+/// Optional build-time override filenames accepted by `provider_icons.rs`.
+/// Bundled only when `AUM_PROVIDER_ICONS_DIR` is explicitly set and non-empty.
 const OVERRIDE_PROVIDER_ICON_FILES: [&str; 18] = [
     "codex-on-dark.png",
     "OAI_OpenAI-Blossom_White.png",
@@ -79,23 +79,21 @@ const TRACKED_PROVIDER_ICON_FILES: [&str; 3] = [
 ];
 const MAX_PROVIDER_ICON_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Embeds tracked original SVGs automatically. An optional directory can add
-/// user-supplied build overrides without affecting clean checkout builds.
+/// Embeds optional `AUM_PROVIDER_ICONS_DIR` overrides before tracked default SVGs.
 fn bundle_provider_icons() {
     println!("cargo:rerun-if-env-changed=AUM_PROVIDER_ICONS_DIR");
     let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("manifest dir"));
-    let tracked_directory = manifest.join("assets").join("providers");
+    let tracked_dir = manifest.join("assets").join("providers");
     let mut sources: Vec<(PathBuf, &[&str])> = Vec::new();
-    if let Some(directory) = std::env::var_os("AUM_PROVIDER_ICONS_DIR") {
-        sources.push((PathBuf::from(directory), &OVERRIDE_PROVIDER_ICON_FILES));
+    if let Some(dir) = std::env::var_os("AUM_PROVIDER_ICONS_DIR").filter(|v| !v.is_empty()) {
+        sources.push((PathBuf::from(dir), &OVERRIDE_PROVIDER_ICON_FILES));
     }
-    sources.push((tracked_directory.clone(), &TRACKED_PROVIDER_ICON_FILES));
+    sources.push((tracked_dir.clone(), &TRACKED_PROVIDER_ICON_FILES));
     let mut entries = String::new();
-    let mut names = Vec::new();
-    for (directory, files) in sources {
-        println!("cargo:rerun-if-changed={}", directory.display());
+    for (dir, files) in sources {
+        println!("cargo:rerun-if-changed={}", dir.display());
         for name in files {
-            let path = directory.join(name);
+            let path = dir.join(name);
             println!("cargo:rerun-if-changed={}", path.display());
             let Ok(metadata) = std::fs::metadata(&path) else {
                 continue;
@@ -109,13 +107,12 @@ fn bundle_provider_icons() {
                 "    ({name:?}, include_bytes!({:?})),\n",
                 absolute.to_string_lossy()
             ));
-            names.push(name);
         }
     }
-    if names.is_empty() {
+    if entries.is_empty() {
         println!(
             "cargo:warning=No provider icons bundled (tracked sources missing in {})",
-            tracked_directory.display()
+            tracked_dir.display()
         );
     }
     let output = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
@@ -138,10 +135,9 @@ fn embed_windows_icon() -> Result<(), String> {
         .map(|size| (size, icon_dib(size)))
         .collect();
 
-    // Loose .ico for the runtime fallback path in tray.rs (AUM_ICON_PATH).
-    let icon = output.join("aum-app.ico");
-    std::fs::write(&icon, ico_file(&frames)).map_err(|error| error.to_string())?;
-    println!("cargo:rustc-env=AUM_ICON_PATH={}", icon.display());
+    // Loose .ico for the installer and the Portable ZIP (build-installer.ps1).
+    std::fs::write(output.join("aum-app.ico"), ico_file(&frames))
+        .map_err(|error| error.to_string())?;
 
     let resource = output.join("aum-icon.res");
     std::fs::write(&resource, res_file(&frames)).map_err(|error| error.to_string())?;

@@ -1,11 +1,11 @@
 ﻿# Scenarios of the F9.5f native Windows Portable QA (dot-sourced by Run-NativeQa.ps1).
 #
 # Everything runs on the ISOLATED lab identity (AUMLab, throw-away keys, a lab build with
-# PORTABLE_ADAPTER_READY on), in portable folders below C:\aumlab\portable (or the folder a scenario
+# the Portable adapter of v0.6.0), in portable folders below <lab root>\portable (or the folder a scenario
 # names). The real AUM is never touched. The scenarios need `-Scenarios p1,p2,...` and Windows
 # PowerShell 5.1 on an interactive desktop; run them one scenario per process.
 
-$script:PBase = 'C:\aumlab\portable'
+$script:PBase = Join-Path $Lab.Root 'portable'
 $script:PDir = Join-Path $PBase 'AUM Portable'
 $script:BridgeName = 'agent-usage-monitor-claude-bridge.exe'
 
@@ -20,7 +20,7 @@ function Tx-Folders([string]$dir) { @(Get-ChildItem -LiteralPath (Hidden-Dir $di
 function Sidecars { @(Get-ChildItem -LiteralPath (Update-Dir) -Filter 'target-*.json' -ErrorAction SilentlyContinue) }
 function Auth-Trace-Path { if ($Lab.Evidence) { Join-Path $Lab.Evidence 'helper-authorization.log' } else { Join-Path (Update-Dir) 'qa-auth-recheck.log' } }
 function Test-HelperAuthorizationTrace([string]$Path, [string]$Channel, [ValidateSet('authorized', 'KeyRevoked')][string]$Outcome) {
-    $resultPattern = if ($Outcome -eq 'authorized') { 'authorized' } else { 'refused: trust verification failed: KeyRevoked' }
+    $resultPattern = if ($Outcome -eq 'authorized') { 'authorized' } else { 'refused: staged package re-authorization failed: Check(Trust(KeyRevoked))' }
     $pattern = '^pid=\d+ channel=' + [regex]::Escape($Channel) + ' ' + [regex]::Escape($resultPattern) + '$'
     foreach ($line in (Get-Content -LiteralPath $Path -ErrorAction SilentlyContinue)) {
         if ($line -cmatch $pattern) { return $true }
@@ -63,10 +63,10 @@ function Test-PortableConsistent([string]$dir, [string]$version, $f, [string]$la
     }
 }
 function Portable-Old-Restored($o, $f, [string]$label = 'rolled back') {
-    Check ((Installed-Version) -eq '0.5.0') "$label : the marker is back at 0.5.0 (got $(Installed-Version))" $f
+    Check ((Installed-Version) -eq '0.6.0') "$label : the marker is back at 0.6.0 (got $(Installed-Version))" $f
     Check ((Exe-Hash) -eq $o.OldHash) "$label : the application is byte-identical to the old one" $f
     Check ((Tree-Hash $Lab.AppDir) -eq $o.OldTree) "$label : every file of the folder is byte-identical to before" $f
-    Test-PortableConsistent $Lab.AppDir '0.5.0' $f $label
+    Test-PortableConsistent $Lab.AppDir '0.6.0' $f $label
 }
 function Settings-Kept($f) {
     $settings = Get-Content (Join-Path $Lab.Data 'settings.json') -Raw -ErrorAction SilentlyContinue
@@ -104,7 +104,7 @@ function Scenario-p1 {
     Show-Timeline $o
     $f = New-Object System.Collections.Generic.List[string]
     Write-Host "   available: $($o.AvailableText)"
-    Check ($o.AvailableText -match '0\.5\.1') 'the new version is detected from the signed documents' $f
+    Check ($o.AvailableText -match '0\.6\.1') 'the new version is detected from the signed documents' $f
     Check ($o.AvailableText -match 'Portable') "the Updates tab names the Portable distribution ($($o.AvailableText))" $f
     Check ([bool]($o.States | Where-Object { $_ -match 'Downloading \d+%' })) 'real download progress was shown' $f
     Check ($o.Wizards -eq 0) 'no Setup window (nothing is installed by an installer)' $f
@@ -112,8 +112,8 @@ function Scenario-p1 {
     # waitingforexit / installing last well under a second on a fast disk, so the poller may miss
     # them; the phases that must be seen are the long ones and the end.
     Check ($o.Phases -contains 'downloading' -and $o.Phases -contains 'installed' -and $o.Phases[-1] -eq 'healthy') "the journal went through the phases ($($o.Phases -join '>'))" $f
-    Check ($o.Final.Version -eq '0.5.1') "the marker says 0.5.1 (got $($o.Final.Version))" $f
-    Test-PortableConsistent $PDir '0.5.1' $f 'after the update'
+    Check ($o.Final.Version -eq '0.6.1') "the marker says 0.6.1 (got $($o.Final.Version))" $f
+    Test-PortableConsistent $PDir '0.6.1' $f 'after the update'
     Check ($o.Final.AppPids.Count -eq 1 -and $o.Final.AppPids -notcontains $o.OldPid) 'the new version was started automatically (old process gone, one process)' $f
     $cmd = (Lab-App | Select-Object -First 1).CommandLine
     Write-Host "   command line of the restarted application: $cmd"
@@ -146,6 +146,27 @@ function Scenario-p1 {
         Check ((Ui-Child 'button' $newPid 'Update') -ne 'YES') 'no Update action is offered after reaching the latest signed version' $f
         [void](Shot 'p1-up-to-date' $newWindow.Handle)
     }
+    # A later start of the updated application, whether or not cleanup had needed one.
+    Stop-Lab; Start-Sleep 2
+    [void](Start-Lab)
+    Check ([bool](Wait-Until { Lab-App } 20 200)) 'the updated application starts again' $f
+    Start-Sleep 5
+    $apps = @(Lab-App); $helpers = @(Lab-Helper).Count
+    Write-Host "   second start: apps=$($apps.Count) helpers=$helpers version=$(Installed-Version) phase=$(Phase-Now) hidden=$(Test-Path -LiteralPath (Hidden-Dir $PDir)) sidecars=$((Sidecars).Count)"
+    Check ($apps.Count -eq 1 -and $helpers -eq 0) 'after the second start: one application, no helper' $f
+    Check ((Installed-Version) -eq '0.6.1' -and (Exe-Hash) -eq $o.NewHash) 'after the second start: still the new version' $f
+    Test-PortableConsistent $PDir '0.6.1' $f 'after the second start'
+    Check ((Phase-Now) -in @($null, 'healthy')) "after the second start: the transaction is closed as healthy ($(Phase-Now))" $f
+    Check (-not (Test-Path -LiteralPath (Hidden-Dir $PDir)) -and (Sidecars).Count -eq 0) 'after the second start: no transaction artifacts' $f
+    Check (Extras-Intact $PDir) 'after the second start: the files of the user are still there' $f
+    $againWindow = if ($apps.Count) { Open-Settings-Updates $apps[0].ProcessId }
+    Check ([bool]$againWindow) 'after the second start: the Updates page opens' $f
+    if ($againWindow) {
+        $text = Updates-Text $apps[0].ProcessId
+        Write-Host "   Updates page after the second start: $text"
+        Check ($text -match 'Portable' -and $text -notmatch 'could not|not installed|did not finish|corrupted') 'after the second start: no failure is reported' $f
+        [void](Shot 'p1-second-start' $againWindow.Handle)
+    }
     Record 'P1' 'Portable: full cycle, cleanup, and subsequent up-to-date check' $(if ($f.Count) { 'FAIL' } else { 'PASS' }) (($f -join '; ') + " | phases: $($o.Phases -join '>') | $($o.Elapsed)s")
 }
 
@@ -160,8 +181,8 @@ function Scenario-p1b {
     }
     Show-Timeline $o
     $f = New-Object System.Collections.Generic.List[string]
-    Check ($o.Final.Version -eq '0.5.1') "the update completed while the bridge ran (marker $($o.Final.Version))" $f
-    Test-PortableConsistent $PDir '0.5.1' $f 'running bridge replaced'
+    Check ($o.Final.Version -eq '0.6.1') "the update completed while the bridge ran (marker $($o.Final.Version))" $f
+    Test-PortableConsistent $PDir '0.6.1' $f 'running bridge replaced'
     Check ([bool](Get-Process -Id $script:bridge.Id -ErrorAction SilentlyContinue)) 'the old bridge process is still running (from the renamed old image)' $f
     $leftover = Test-Path -LiteralPath (Hidden-Dir $PDir)
     Write-Host "   hidden folder still present while the old bridge runs: $leftover"
@@ -175,7 +196,7 @@ function Scenario-p1b {
     $gone = Wait-Until { -not (Test-Path -LiteralPath (Hidden-Dir $PDir)) } 30 500
     Check ([bool]$gone) 'after the bridge ended, the next start removed the transaction folder' $f
     Check ((Sidecars).Count -eq 0) 'and the sidecar' $f
-    Test-PortableConsistent $PDir '0.5.1' $f 'after the repeated cleanup'
+    Test-PortableConsistent $PDir '0.6.1' $f 'after the repeated cleanup'
     Record 'P1b' 'Portable: a running Claude Bridge is replaced; the pending cleanup is retried at the next start' $(if ($f.Count) { 'FAIL' } else { 'PASS' }) (($f -join '; ') + " | phases: $($o.Phases -join '>')")
 }
 
@@ -216,8 +237,8 @@ function Scenario-p2 {
     $done = Restart-And-Settle 150
     Write-Host "   after the restart: phase=$(Phase-Now) marker=$(Installed-Version)"
     $v = Installed-Version
-    Check ($v -in @('0.5.0', '0.5.1')) "the marker is of one definite version ($v)" $f
-    if ($v -eq '0.5.0') { Portable-Old-Restored $o $f "recovered ($where)" } else { Test-PortableConsistent $PDir '0.5.1' $f "recovered ($where)" }
+    Check ($v -in @('0.6.0', '0.6.1')) "the marker is of one definite version ($v)" $f
+    if ($v -eq '0.6.0') { Portable-Old-Restored $o $f "recovered ($where)" } else { Test-PortableConsistent $PDir '0.6.1' $f "recovered ($where)" }
     Check ((Phase-Now) -in @('healthy', 'rolledback')) "the transaction is closed (phase $(Phase-Now))" $f
     Check ([bool](Wait-Until { Lab-App } 40)) 'an application is running at the end' $f
     Check (@(Lab-Helper).Count -eq 0) 'no helper is left running' $f
@@ -294,7 +315,7 @@ function Scenario-p5 {
     $f = New-Object System.Collections.Generic.List[string]
     Check ([bool]$o.EvilHash) 'a staged file was substituted' $f
     Start-Sleep 3
-    Check ((Installed-Version) -eq '0.5.0') "the marker is still 0.5.0 (got $(Installed-Version))" $f
+    Check ((Installed-Version) -eq '0.6.0') "the marker is still 0.6.0 (got $(Installed-Version))" $f
     Check ((Exe-Hash) -eq $o.OldHash) 'the old application is untouched' $f
     Check ((Sha (Join-Path $Lab.AppDir $BridgeName)) -ne $o.EvilHash -and (Exe-Hash) -ne $o.EvilHash) 'the substituted bytes were never installed' $f
     Check ((Tree-Hash $Lab.AppDir) -eq $o.OldTree) 'every file of the folder is byte-identical to before' $f
@@ -317,7 +338,7 @@ function Scenario-p6 {
     Show-Timeline $o
     $f = New-Object System.Collections.Generic.List[string]
     Check ((Get-ChildItem -LiteralPath $decoy -Force).Count -eq 1 -and ([IO.File]::ReadAllText((Join-Path $decoy 'keep.txt')) -eq 'keep')) 'nothing was written through the junction' $f
-    Check ((Installed-Version) -eq '0.5.0' -and (Exe-Hash) -eq $o.OldHash) 'the old version is untouched' $f
+    Check ((Installed-Version) -eq '0.6.0' -and (Exe-Hash) -eq $o.OldHash) 'the old version is untouched' $f
     Check ((Phase-Now) -in @('failed', 'rolledback')) "the update failed safely ($(Phase-Now))" $f
     Check ([bool](Wait-Until { Lab-App } 20)) 'the application still runs' $f
     # remove the junction itself (not its target)
@@ -346,8 +367,8 @@ function Scenario-p7 {
     $f = New-Object System.Collections.Generic.List[string]
     Check ((Phase-Now) -in @('failed', 'rolledback')) "the update was refused ($(Phase-Now))" $f
     $text = Updates-Text $o.OldPid
-    Check ($text -match 'could not be confirmed|cannot be confirmed|Unconfirmed') "the update is reported as Unconfirmed ($text)" $f
-    Check ((Installed-Version) -eq '0.5.0' -and (Exe-Hash) -eq $o.OldHash) 'the old version is untouched' $f
+    Check ($text -match 'was not installed: the _aum-update folder') "the refusal names the foreign files in _aum-update ($text)" $f
+    Check ((Installed-Version) -eq '0.6.0' -and (Exe-Hash) -eq $o.OldHash) 'the old version is untouched' $f
     $foreignExe = Join-Path $PDir "_aum-update\$foreign\old\agent-usage-monitor.exe"
     $stray = Join-Path $PDir '_aum-update\stray.bin'
     $kept = (Test-Path -LiteralPath $foreignExe) -and (Test-Path -LiteralPath $stray) -and
@@ -359,7 +380,7 @@ function Scenario-p7 {
     $kept2 = (Test-Path -LiteralPath $foreignExe) -and (Test-Path -LiteralPath $stray) -and
         (Sha $foreignExe) -eq $script:p7ForeignBefore.exe -and (Sha $stray) -eq $script:p7ForeignBefore.stray
     Check $kept2 'foreign leftovers retain the same SHA-256 after restart' $f
-    Check ((Installed-Version) -eq '0.5.0' -and (Exe-Hash) -eq $o.OldHash) 'and the live files are still the old ones' $f
+    Check ((Installed-Version) -eq '0.6.0' -and (Exe-Hash) -eq $o.OldHash) 'and the live files are still the old ones' $f
     Record 'P7' 'Portable DP-6: foreign leftovers without a journal are not deleted, restored or overwritten' $(if ($f.Count) { 'FAIL' } else { 'PASS' }) (($f -join '; ') + " | phases: $($o.Phases -join '>')")
 }
 
@@ -397,8 +418,8 @@ function Scenario-p8 {
     Check $script:p8.Alive 'the helper was alive and holding the transaction' $f
     Check $script:p8.Refused "a second start is refused while the transaction is active: no second instance, no second update (phase $($script:p8.Phase))" $f
     [void](Wait-Until { (Phase-Now) -in @('healthy', 'rolledback', 'failed') } 150 500); Start-Sleep 6
-    Check ((Installed-Version) -in @('0.5.0', '0.5.1')) "ends in a definite version ($(Installed-Version))" $f
-    if ((Installed-Version) -eq '0.5.1') { Test-PortableConsistent $PDir '0.5.1' $f 'after the transaction' }
+    Check ((Installed-Version) -in @('0.6.0', '0.6.1')) "ends in a definite version ($(Installed-Version))" $f
+    if ((Installed-Version) -eq '0.6.1') { Test-PortableConsistent $PDir '0.6.1' $f 'after the transaction' }
     Check ([bool](Wait-Until { Lab-App } 40)) 'an application runs afterwards' $f
     Record 'P8' 'Portable: second start refused while the helper holds the transaction; it completes' $(if ($f.Count) { 'FAIL' } else { 'PASS' }) (($f -join '; ') + " | final $(Installed-Version) / $(Phase-Now) | phases: $($o.Phases -join '>')")
 }
@@ -417,7 +438,7 @@ function Scenario-p9 {
     $f = New-Object System.Collections.Generic.List[string]
     Check ([string]::IsNullOrEmpty((Phase-Now)) -or (Phase-Now) -in @('failed', 'rolledback')) "writing was refused: no transaction started (or it failed safely); phase '$(Phase-Now)'" $f
     Check (-not ($o.Phases -contains 'waitingforexit' -or $o.Phases -contains 'installing')) 'the swap never started' $f
-    Check ((Installed-Version) -eq '0.5.0' -and (Exe-Hash) -eq $o.OldHash) 'the old version is untouched' $f
+    Check ((Installed-Version) -eq '0.6.0' -and (Exe-Hash) -eq $o.OldHash) 'the old version is untouched' $f
     Check (-not (Test-Path -LiteralPath (Hidden-Dir $PDir))) 'no partial folder was left' $f
     Check ([bool](Wait-Until { Lab-App } 20)) 'the application still runs' $f
     Record 'P9' 'Portable: write permission refused in the folder: not offered or failed safely, nothing changed' $(if ($f.Count) { 'FAIL' } else { 'PASS' }) (($f -join '; ') + " | phases: $($o.Phases -join '>')")
@@ -428,7 +449,7 @@ function Scenario-p10 {
     Show-Timeline $o
     $f = New-Object System.Collections.Generic.List[string]
     Check ((Phase-Now) -in @('failed', 'rolledback')) "the update was refused for lack of space ($(Phase-Now))" $f
-    Check ((Installed-Version) -eq '0.5.0' -and (Exe-Hash) -eq $o.OldHash) 'the old version is untouched' $f
+    Check ((Installed-Version) -eq '0.6.0' -and (Exe-Hash) -eq $o.OldHash) 'the old version is untouched' $f
     Check (-not (Test-Path -LiteralPath (Hidden-Dir $PDir))) 'nothing was written' $f
     Record 'P10' 'Portable: insufficient free space (measurement injected in the lab build; a real full disk is NOT TESTED)' $(if ($f.Count) { 'FAIL' } else { 'PASS' }) (($f -join '; ') + " | phases: $($o.Phases -join '>')")
 }
@@ -495,7 +516,7 @@ function Scenario-p12 {
     $f = New-Object System.Collections.Generic.List[string]
     Start-Sleep 3
     Check ($o.CancelClicked -and $o.CancelClicked -ne 'NOBUTTON') 'the Cancel button was found and clicked during the download' $f
-    Check ((Installed-Version) -eq '0.5.0' -and (Exe-Hash) -eq $o.OldHash -and (Tree-Hash $Lab.AppDir) -eq $o.OldTree) 'the folder is byte-identical to before' $f
+    Check ((Installed-Version) -eq '0.6.0' -and (Exe-Hash) -eq $o.OldHash -and (Tree-Hash $Lab.AppDir) -eq $o.OldTree) 'the folder is byte-identical to before' $f
     Check (-not (Test-Path -LiteralPath (Hidden-Dir $PDir))) 'nothing was extracted' $f
     $staging = @(Get-ChildItem (Join-Path (Update-Dir) 'staging') -File -ErrorAction SilentlyContinue).Count
     Check ($staging -eq 0) "no partial download is left ($staging files)" $f
@@ -546,9 +567,9 @@ function Scenario-pathcase {
     if ($id -eq 'long') {
         Check ($o.ExecutablePathLength -lt 260 -and $o.DeepTransactionPathLength -ge 260) "the executable path stays below MAX_PATH while transaction files exceed it (exe=$($o.ExecutablePathLength), transaction=$($o.DeepTransactionPathLength))" $f
     }
-    Check ($o.AvailableText -match '0\.5\.1') "the update is offered ($($o.AvailableText))" $f
-    Check ($o.Final.Version -eq '0.5.1') "completed: the marker says 0.5.1 (got $($o.Final.Version))" $f
-    if ($o.Final.Version -eq '0.5.1') { Test-PortableConsistent $dir '0.5.1' $f $label }
+    Check ($o.AvailableText -match '0\.6\.1') "the update is offered ($($o.AvailableText))" $f
+    Check ($o.Final.Version -eq '0.6.1') "completed: the marker says 0.6.1 (got $($o.Final.Version))" $f
+    if ($o.Final.Version -eq '0.6.1') { Test-PortableConsistent $dir '0.6.1' $f $label }
     $o.PayloadEvidence = @('aum-portable.json', 'agent-usage-monitor.exe', $BridgeName, 'LICENSE', 'README.md') | ForEach-Object {
         $path = Join-Path $dir $_
         if (Test-Path -LiteralPath $path -PathType Leaf) {
@@ -615,11 +636,11 @@ function Scenario-p14 {
     $cases = [ordered]@{}
     $cases['read-only application'] = { & attrib +r (Join-Path $PDir 'agent-usage-monitor.exe') | Out-Null }
     $cases['no marker'] = { Remove-Item -LiteralPath (Join-Path $PDir 'aum-portable.json') -Force }
-    $cases['marker of another version'] = { $m = Join-Path $PDir 'aum-portable.json'; [IO.File]::WriteAllText($m, ([IO.File]::ReadAllText($m).Replace('"version":"0.5.0"', '"version":"0.9.9"'))) }
+    $cases['marker of another version'] = { $m = Join-Path $PDir 'aum-portable.json'; [IO.File]::WriteAllText($m, ([IO.File]::ReadAllText($m).Replace('"version":"0.6.0"', '"version":"0.9.9"'))) }
     $cases['application modified after packaging'] = { $e = Join-Path $PDir 'agent-usage-monitor.exe'; $fs = [IO.File]::Open($e, 'Append'); $fs.WriteByte(0); $fs.Close() }
     $cases['started through a junction'] = { $script:via = Join-Path $PBase 'jlink'; & cmd.exe /c "rmdir `"$via`" 2>nul"; & cmd.exe /c "mklink /J `"$via`" `"$PDir`"" | Out-Null }
     foreach ($name in $cases.Keys) {
-        Reset-Lab; Plant-Settings; Feed-Reset; Remove-Portable $PDir; Install-Portable '0.5.0' $PDir; Publish-Feed '0.5.1'
+        Reset-Lab; Plant-Settings; Feed-Reset; Remove-Portable $PDir; Install-Portable '0.6.0' $PDir; Publish-Feed '0.6.1'
         $script:via = $null
         & $cases[$name]
         $exeDir = if ($script:via) { $script:via } else { $PDir }
@@ -722,12 +743,12 @@ function Scenario-n1trustwaiting {
     $authTrace = Auth-Trace-Path
     Check (Test-HelperAuthorizationTrace $authTrace 'WindowsPortable' 'KeyRevoked') 'the helper process actually refused authorization for the revoked release key' $f
     Check ((Phase-Now) -eq 'failed') "authorization refusal closed the transaction as Failed ($(Phase-Now))" $f
-    Check ((Installed-Version) -eq '0.5.0' -and (Exe-Hash) -eq $o.OldHash -and (Tree-Hash $PDir) -eq $o.OldTree) 'no installation file changed before the authorization refusal' $f
+    Check ((Installed-Version) -eq '0.6.0' -and (Exe-Hash) -eq $o.OldHash -and (Tree-Hash $PDir) -eq $o.OldTree) 'no installation file changed before the authorization refusal' $f
     [void](Start-Lab)
     $restartedApp = Wait-Until { Lab-App | Select-Object -First 1 } 30
     Check ([bool]$restartedApp) 'AUM starts on the first restart after the early refusal' $f
     Check (@(Lab-Helper).Count -eq 0) 'the failed transaction has no helper left' $f
-    Check ((Installed-Version) -eq '0.5.0' -and (Exe-Hash) -eq $o.OldHash) 'the original application remains installed and launches after rejection' $f
+    Check ((Installed-Version) -eq '0.6.0' -and (Exe-Hash) -eq $o.OldHash) 'the original application remains installed and launches after rejection' $f
     Settings-Kept $f
     if ($restartedApp) {
         $updatesWin = Open-Settings-Updates $restartedApp.ProcessId

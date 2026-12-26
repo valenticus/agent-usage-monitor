@@ -3,9 +3,10 @@
 //! Each controller owns one `MainWindow` instance. The main and compact
 //! preview windows have separate lifecycle state and share data in `main.rs`.
 //!
-//! Hide timing uses deadlines that are checked by a single poll (`tick`, driven
-//! by the existing 50 ms UI timer), so there are no free-running per-event
-//! timers. Animations carry a generation token: a newer show/hide/transition
+//! Hide timing uses deadlines driven by an on-demand 50 ms poll timer that
+//! runs only while the cursor is hovering the tray icon or the temporary
+//! preview is visible (0 Hz in idle and while only the pinned main window is
+//! open). Animations carry a generation token: a newer show/hide/transition
 //! invalidates an older one, so an obsolete fade can never hide a window that
 //! was re-shown or pinned in the meantime.
 
@@ -16,19 +17,19 @@ use std::time::{Duration, Instant};
 use slint::ComponentHandle;
 
 use crate::MainWindow;
+use crate::settings_geometry::activate_window;
 use crate::tray::IconRect;
+#[cfg(windows)]
+use crate::tray::cursor_position;
 
 const SHOW_DURATION: Duration = Duration::from_millis(180);
 const HIDE_DURATION: Duration = Duration::from_millis(150);
-#[cfg(not(target_os = "macos"))]
-const LEAVE_DELAY: Duration = Duration::from_secs(2);
-const REFRESH_HOLD: Duration = Duration::from_secs(5);
+pub(crate) const LEAVE_DELAY: Duration = Duration::from_secs(2);
+pub(crate) const REFRESH_HOLD: Duration = Duration::from_secs(5);
 /// How long the cursor must rest on the tray icon (Windows default hover time).
-#[cfg(any(not(target_os = "macos"), test))]
-const HOVER_DELAY: Duration = Duration::from_millis(400);
+pub(crate) const HOVER_DELAY: Duration = Duration::from_millis(400);
 /// Safety net: a temporary preview never waits longer than this for a refresh.
-#[cfg(not(target_os = "macos"))]
-const REFRESH_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const REFRESH_TIMEOUT: Duration = Duration::from_secs(60);
 const FRAME: Duration = Duration::from_millis(15);
 /// Vertical slide distance of the show/hide animation, logical pixels.
 const SLIDE: f32 = 6.0;
@@ -97,16 +98,28 @@ pub struct Flyout {
     icon_rect: Box<dyn Fn() -> Option<IconRect>>,
     mode: Cell<Mode>,
     /// When the temporary preview should start hiding (cursor left it).
+    #[cfg(not(target_os = "macos"))]
     hide_deadline: Cell<Option<Instant>>,
     /// After a context-menu refresh: visible until this instant unless the
     /// user interacts (then the normal 2-second leave rule applies). Hover
     /// events never shorten it.
+    #[cfg(not(target_os = "macos"))]
     hold_until: Cell<Option<Instant>>,
     /// First pointer movement over the tray icon while a preview is eligible.
     #[cfg(not(target_os = "macos"))]
     hover_since: Cell<Option<Instant>>,
     /// Set while a context-menu refresh is running; the preview stays visible.
+    #[cfg(not(target_os = "macos"))]
     refresh_started: Cell<Option<Instant>>,
+    /// On-demand 50 ms timer: active only during tray hover delay or while
+    /// `CompactTemporary` is visible (0 Hz when idle or `FullPinned`).
+    #[cfg(not(target_os = "macos"))]
+    poll_timer: slint::Timer,
+    #[cfg(not(target_os = "macos"))]
+    poll_running: Cell<bool>,
+    /// One-shot post-show style verification (stops immediately after firing).
+    #[cfg(windows)]
+    style_verify: slint::Timer,
     /// Last position of the pinned flyout (kept across close/open).
     #[cfg(not(target_os = "macos"))]
     pinned_position: Cell<Option<slint::PhysicalPosition>>,
@@ -245,6 +258,44 @@ fn hover_timer_action(
     }
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
+fn poll_timer_needed(hover_pending: bool, mode: Mode, hiding: bool) -> bool {
+    hover_pending || (mode == Mode::CompactTemporary && !hiding)
+}
+
+#[cfg(any(windows, test))]
+const STYLE_GUARD_TOOLWINDOW: usize = 0x1;
+#[cfg(any(windows, test))]
+const STYLE_GUARD_NOACTIVATE: usize = 0x2;
+
+#[cfg(any(windows, test))]
+const CAPTION_STYLE_MASK: u32 = 0x00C0_0000 // WS_CAPTION
+    | 0x0008_0000 // WS_SYSMENU
+    | 0x0004_0000 // WS_THICKFRAME
+    | 0x0002_0000 // WS_MINIMIZEBOX
+    | 0x0001_0000; // WS_MAXIMIZEBOX
+#[cfg(any(windows, test))]
+const EX_TOOLWINDOW_BIT: u32 = 0x0000_0080; // WS_EX_TOOLWINDOW
+#[cfg(any(windows, test))]
+const EX_APPWINDOW_BIT: u32 = 0x0004_0000; // WS_EX_APPWINDOW
+#[cfg(any(windows, test))]
+const EX_NOACTIVATE_BIT: u32 = 0x0800_0000; // WS_EX_NOACTIVATE
+
+#[cfg(any(windows, test))]
+fn enforce_style_bits(is_exstyle: bool, style_new: u32, guard_flags: usize) -> u32 {
+    if !is_exstyle {
+        return style_new & !CAPTION_STYLE_MASK;
+    }
+    let mut updated = style_new;
+    if guard_flags & STYLE_GUARD_TOOLWINDOW != 0 {
+        updated = (updated | EX_TOOLWINDOW_BIT) & !EX_APPWINDOW_BIT;
+    }
+    if guard_flags & STYLE_GUARD_NOACTIVATE != 0 {
+        updated |= EX_NOACTIVATE_BIT;
+    }
+    updated
+}
+
 fn hover_action(mode: Mode, full_window_is_foreground: bool) -> HoverAction {
     match mode {
         Mode::FullPinned if full_window_is_foreground => HoverAction::KeepFull,
@@ -277,11 +328,20 @@ impl Flyout {
             main_window: main_window.map(MainWindow::as_weak),
             icon_rect: Box::new(icon_rect),
             mode: Cell::new(Mode::Hidden),
+            #[cfg(not(target_os = "macos"))]
             hide_deadline: Cell::new(None),
+            #[cfg(not(target_os = "macos"))]
             hold_until: Cell::new(None),
             #[cfg(not(target_os = "macos"))]
             hover_since: Cell::new(None),
+            #[cfg(not(target_os = "macos"))]
             refresh_started: Cell::new(None),
+            #[cfg(not(target_os = "macos"))]
+            poll_timer: slint::Timer::default(),
+            #[cfg(not(target_os = "macos"))]
+            poll_running: Cell::new(false),
+            #[cfg(windows)]
+            style_verify: slint::Timer::default(),
             #[cfg(not(target_os = "macos"))]
             pinned_position: Cell::new(None),
             target: Cell::new(None),
@@ -352,20 +412,7 @@ impl Flyout {
     /// Creates the native window once, off-screen and fully transparent, so
     /// the first real show can start its fade at zero opacity (no flash).
     pub fn warm_up(&self) {
-        let Some(window) = self.window.upgrade() else {
-            return;
-        };
-        if self.mode.get() != Mode::Hidden || window.window().is_visible() {
-            return;
-        }
-        window
-            .window()
-            .set_position(slint::PhysicalPosition::new(-32000, -32000));
-        self.sync_native_style(&window);
-        let _ = window.show();
-        install_caption_guard(&window);
-        set_alpha(&window, 0);
-        let _ = window.hide();
+        self.warm_up_inner(true);
     }
 
     /// Realizes the macOS hover preview as an off-screen transparent window.
@@ -373,6 +420,23 @@ impl Flyout {
     /// Menu Bar mode; the window is moved on-screen only when the flyout opens.
     #[cfg(target_os = "macos")]
     pub fn warm_up_for_background(&self) {
+        self.warm_up_inner(false);
+    }
+
+    /// Installs/updates the caption+style guard, keeps `WS_EX_TOOLWINDOW`
+    /// without `WS_EX_APPWINDOW`, and synchronizes native activation/topmost.
+    fn reinforce_window_style(&self, window: &MainWindow) {
+        install_caption_guard(window, self.role);
+        #[cfg(windows)]
+        if window.window().is_visible()
+            && let Some(hwnd) = crate::win32_hwnd(window.window())
+        {
+            crate::apply_tool_window_exstyle(hwnd);
+        }
+        self.sync_native_style(window);
+    }
+
+    fn warm_up_inner(&self, hide_after: bool) {
         let Some(window) = self.window.upgrade() else {
             return;
         };
@@ -384,8 +448,11 @@ impl Flyout {
             .set_position(slint::PhysicalPosition::new(-32000, -32000));
         self.sync_native_style(&window);
         let _ = window.show();
-        install_caption_guard(&window);
+        self.reinforce_window_style(&window);
         set_alpha(&window, 0);
+        if hide_after {
+            let _ = window.hide();
+        }
     }
 
     /// Tray hover is accepted only by the preview controller.
@@ -400,15 +467,25 @@ impl Flyout {
         match decision {
             HoverAction::KeepFull => {}
             HoverAction::ShowCompact => {
+                #[cfg(not(target_os = "macos"))]
+                self.hover_since.set(None);
                 self.mode.set(Mode::CompactTemporary);
                 self.clear_timers();
                 self.present(false);
+                #[cfg(not(target_os = "macos"))]
+                self.ensure_poll_timer();
             }
             HoverAction::KeepCompact => {
-                self.hide_deadline.set(None);
+                #[cfg(not(target_os = "macos"))]
+                {
+                    self.hover_since.set(None);
+                    self.hide_deadline.set(None);
+                }
                 if self.hiding.get() {
                     self.present(false);
                 }
+                #[cfg(not(target_os = "macos"))]
+                self.ensure_poll_timer();
             }
         }
     }
@@ -424,16 +501,9 @@ impl Flyout {
         }
         #[cfg(windows)]
         {
-            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
             use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-            let native_window = window.window().window_handle();
-            let Ok(handle) = native_window.window_handle() else {
-                return false;
-            };
-            let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-                return false;
-            };
-            unsafe { GetForegroundWindow() == handle.hwnd.get() as _ }
+            crate::win32_hwnd(window.window())
+                .is_some_and(|hwnd| unsafe { GetForegroundWindow() == hwnd })
         }
         #[cfg(not(windows))]
         {
@@ -446,20 +516,80 @@ impl Flyout {
     }
 
     /// Pointer movement over the tray icon. The preview opens once the cursor
-    /// has rested there for `HOVER_DELAY` (checked in `tick`).
+    /// has rested there for `HOVER_DELAY`. The poll timer runs only while this
+    /// hover check or a temporary preview is active.
     #[cfg(not(target_os = "macos"))]
-    pub fn pointer_over_icon(&self) {
+    pub fn pointer_over_icon(self: &Rc<Self>) {
         if self.role != WindowRole::Preview {
             return;
         }
         let mode = self.mode.get();
         let full_is_foreground = self.main_window_is_foreground();
         let candidate = pointer_hover_candidate(mode, full_is_foreground);
-        self.hover_since.set(next_hover_since(
-            self.hover_since.get(),
-            candidate,
-            Instant::now(),
-        ));
+        let next = next_hover_since(self.hover_since.get(), candidate, Instant::now());
+        self.hover_since.set(next);
+        if next.is_some() {
+            self.ensure_poll_timer();
+        } else {
+            self.stop_poll_timer_if_idle();
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn ensure_poll_timer(self: &Rc<Self>) {
+        if self.poll_running.replace(true) {
+            return;
+        }
+        let this = Rc::downgrade(self);
+        self.poll_timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(50),
+            move || {
+                if let Some(this) = this.upgrade() {
+                    this.tick();
+                }
+            },
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn stop_poll_timer(&self) {
+        if self.poll_running.replace(false) {
+            self.poll_timer.stop();
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn stop_poll_timer_if_idle(&self) {
+        if !poll_timer_needed(
+            self.hover_since.get().is_some(),
+            self.mode.get(),
+            self.hiding.get(),
+        ) {
+            self.stop_poll_timer();
+        }
+    }
+
+    /// Defense-in-depth single-shot verification after `ShowWindow` in case
+    /// winit rewrites styles outside `WM_STYLECHANGING`.
+    #[cfg(windows)]
+    fn schedule_style_verify(self: &Rc<Self>) {
+        let this = Rc::downgrade(self);
+        self.style_verify.start(
+            slint::TimerMode::SingleShot,
+            Duration::from_millis(50),
+            move || {
+                let Some(this) = this.upgrade() else {
+                    return;
+                };
+                if let Some(window) = this.window.upgrade() {
+                    this.reinforce_window_style(&window);
+                    if window.window().is_visible() {
+                        this.apply_native_corners(&window);
+                    }
+                }
+            },
+        );
     }
 
     /// Double-click or menu "Open": the full flyout, pinned until closed.
@@ -489,7 +619,7 @@ impl Flyout {
         ));
         if action == OpenAction::Focus {
             if let Some(window) = window {
-                activate_window(&window);
+                crate::settings_geometry::activate_window(window.window());
             }
             self.clear_timers();
             return;
@@ -515,6 +645,8 @@ impl Flyout {
         self.remember_pinned_position();
         self.mode.set(Mode::Hidden);
         self.clear_timers();
+        #[cfg(not(target_os = "macos"))]
+        self.stop_poll_timer_if_idle();
         self.animate(false, false);
     }
 
@@ -524,6 +656,8 @@ impl Flyout {
         self.remember_pinned_position();
         self.mode.set(Mode::Hidden);
         self.clear_timers();
+        #[cfg(not(target_os = "macos"))]
+        self.stop_poll_timer_if_idle();
         self.generation.set(self.generation.get() + 1);
         self.animation.stop();
         self.hiding.set(false);
@@ -550,28 +684,37 @@ impl Flyout {
             self.mode.set(Mode::CompactTemporary);
             self.present(false);
         }
-        self.hide_deadline.set(None);
-        if will_complete {
-            self.refresh_started.set(Some(Instant::now()));
-            self.hold_until.set(None);
-        } else {
-            self.refresh_started.set(None);
-            self.hold_until.set(Some(Instant::now() + REFRESH_HOLD));
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.hover_since.set(None);
+            self.hide_deadline.set(None);
+            if will_complete {
+                self.refresh_started.set(Some(Instant::now()));
+                self.hold_until.set(None);
+            } else {
+                self.refresh_started.set(None);
+                self.hold_until.set(Some(Instant::now() + REFRESH_HOLD));
+            }
+            self.ensure_poll_timer();
         }
         will_complete
     }
 
     /// A requested refresh completed: keep the temporary preview 5 more seconds.
     pub fn refresh_finished(&self) {
+        #[cfg(not(target_os = "macos"))]
         if self.refresh_started.take().is_some() && self.mode.get() == Mode::CompactTemporary {
             self.hold_until.set(Some(Instant::now() + REFRESH_HOLD));
         }
     }
 
     fn clear_timers(&self) {
-        self.hide_deadline.set(None);
-        self.hold_until.set(None);
-        self.refresh_started.set(None);
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.hide_deadline.set(None);
+            self.hold_until.set(None);
+            self.refresh_started.set(None);
+        }
     }
 
     /// Lets the user move the pinned flyout by its header.
@@ -587,19 +730,19 @@ impl Flyout {
         }
     }
 
-    /// Called every 50 ms on the UI thread: keeps the native rounded shape in
-    /// sync and drives the temporary preview's hide deadlines.
+    /// Called every 50 ms on the UI thread **only** while hovering the tray
+    /// icon or while the temporary preview is visible. Stops itself as soon as
+    /// neither condition holds (0 Hz idle).
     #[cfg(not(target_os = "macos"))]
     pub fn tick(self: &Rc<Self>) {
         let Some(window) = self.window.upgrade() else {
+            self.stop_poll_timer();
             return;
         };
+        self.reinforce_window_style(&window);
         if window.window().is_visible() {
-            install_caption_guard(&window);
             self.apply_native_corners(&window);
         }
-        // Safety net for any show/hide path (including system-initiated ones).
-        self.sync_native_style(&window);
         let now = Instant::now();
         if let Some(since) = self.hover_since.get() {
             match hover_timer_action(
@@ -615,6 +758,14 @@ impl Flyout {
                     self.hover();
                 }
             }
+        }
+        if !poll_timer_needed(
+            self.hover_since.get().is_some(),
+            self.mode.get(),
+            self.hiding.get(),
+        ) {
+            self.stop_poll_timer();
+            return;
         }
         if self.mode.get() != Mode::CompactTemporary || self.hiding.get() {
             return;
@@ -662,6 +813,8 @@ impl Flyout {
         }
         self.mode.set(Mode::Hidden);
         self.clear_timers();
+        #[cfg(not(target_os = "macos"))]
+        self.stop_poll_timer_if_idle();
         self.animate(false, false);
     }
 
@@ -672,7 +825,11 @@ impl Flyout {
             return;
         }
         self.hover();
-        self.refresh_started.set(Some(Instant::now()));
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.refresh_started.set(Some(Instant::now()));
+            self.ensure_poll_timer();
+        }
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -732,13 +889,15 @@ impl Flyout {
         });
         self.sync_native_style(&window);
         if activate {
-            activate_window(&window);
+            activate_window(window.window());
         }
-        crate::macos_flyout::trace(&format!(
-            "flyout presentation role={:?} activate={activate} status_anchor={icon:?} position_logical={position:?} size_logical={width}x{height} native_frame={:?}",
-            self.role,
-            crate::macos_flyout::native_frame(window.window())
-        ));
+        if crate::macos_flyout::trace_enabled() {
+            crate::macos_flyout::trace(&format!(
+                "flyout presentation role={:?} activate={activate} status_anchor={icon:?} position_logical={position:?} size_logical={width}x{height} native_frame={:?}",
+                self.role,
+                crate::macos_flyout::native_frame(window.window())
+            ));
+        }
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -780,7 +939,7 @@ impl Flyout {
             // The HWND keeps the same role and presentation for its lifetime.
             self.sync_native_style(&window);
             if activate {
-                activate_window(&window);
+                activate_window(window.window());
             }
         } else {
             // Install WS_EX_NOACTIVATE before the first ShowWindow call.
@@ -826,11 +985,13 @@ impl Flyout {
             if showing {
                 window.window().set_position(target);
                 let _ = window.show();
-                self.sync_native_style(&window);
+                self.reinforce_window_style(&window);
                 if activate {
-                    activate_window(&window);
+                    activate_window(window.window());
                 }
                 set_alpha(&window, 255);
+                #[cfg(windows)]
+                self.schedule_style_verify();
             } else {
                 let _ = window.hide();
                 self.sync_native_style(&window);
@@ -850,12 +1011,14 @@ impl Flyout {
                 .window()
                 .set_position(slint::PhysicalPosition::new(target.x, target.y + offset));
             let _ = window.show();
-            self.sync_native_style(&window);
+            self.reinforce_window_style(&window);
             if activate {
-                activate_window(&window);
+                activate_window(window.window());
             }
             set_alpha(&window, 0);
             self.apply_native_corners(&window);
+            #[cfg(windows)]
+            self.schedule_style_verify();
         }
         let started = Instant::now();
         let this = Rc::downgrade(self);
@@ -886,21 +1049,8 @@ impl Flyout {
                     this.animation.stop();
                     if !showing {
                         this.hiding.set(false);
-                        #[cfg(target_os = "macos")]
-                        if this.role == WindowRole::Preview {
-                            window
-                                .window()
-                                .set_position(slint::PhysicalPosition::new(-32000, -32000));
-                            set_alpha(&window, 0);
-                        } else {
-                            let _ = window.hide();
-                            window.window().set_position(target);
-                        }
-                        #[cfg(not(target_os = "macos"))]
-                        {
-                            let _ = window.hide();
-                            window.window().set_position(target);
-                        }
+                        let _ = window.hide();
+                        window.window().set_position(target);
                         this.sync_native_style(&window);
                     }
                 }
@@ -992,24 +1142,18 @@ impl Flyout {
         }
         #[cfg(windows)]
         {
-            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
             use windows_sys::Win32::Graphics::Dwm::{
                 DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
                 DwmSetWindowAttribute,
             };
-            let handle = window.window().window_handle();
-            let Ok(handle) = handle.window_handle() else {
-                return;
-            };
-            let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+            let Some(hwnd) = crate::win32_hwnd(window.window()) else {
                 return;
             };
             let (width, height) = Self::physical_size(window);
-            let key = (handle.hwnd.get(), width, height);
+            let key = (hwnd as isize, width, height);
             if width <= 0 || height <= 0 || self.corner_key.get() == Some(key) {
                 return;
             }
-            let hwnd = handle.hwnd.get() as windows_sys::Win32::Foundation::HWND;
             unsafe {
                 let preference = DWMWCP_ROUND;
                 let result = DwmSetWindowAttribute(
@@ -1047,19 +1191,13 @@ impl Flyout {
 /// moving or resizing it, and without touching the keyboard focus.
 #[cfg(windows)]
 fn set_topmost(window: &MainWindow, topmost: bool) -> Result<(), String> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
         SetWindowPos,
     };
-    let slint_handle = window.window().window_handle();
-    let handle = slint_handle
-        .window_handle()
-        .map_err(|error| format!("no native window handle: {error}"))?;
-    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-        return Err("not a Win32 window".into());
-    };
+    let hwnd = crate::win32_hwnd(window.window())
+        .ok_or_else(|| "no native Win32 window handle".to_string())?;
     let insert_after = if topmost {
         HWND_TOPMOST
     } else {
@@ -1067,7 +1205,7 @@ fn set_topmost(window: &MainWindow, topmost: bool) -> Result<(), String> {
     };
     let ok = unsafe {
         SetWindowPos(
-            handle.hwnd.get() as _,
+            hwnd,
             insert_after,
             0,
             0,
@@ -1088,26 +1226,9 @@ fn set_topmost(window: &MainWindow, topmost: bool) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 fn set_topmost(window: &MainWindow, topmost: bool) -> Result<(), String> {
-    use objc2::rc::Retained;
-    use objc2_app_kit::{
-        NSNormalWindowLevel, NSStatusWindowLevel, NSView, NSWindowCollectionBehavior,
-    };
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use objc2_app_kit::{NSNormalWindowLevel, NSStatusWindowLevel, NSWindowCollectionBehavior};
 
-    let slint_window = window.window();
-    let native_handle = slint_window.window_handle();
-    let handle = native_handle
-        .window_handle()
-        .map_err(|error| format!("no native window handle: {error}"))?;
-    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-        return Err("not an AppKit window".into());
-    };
-    // SAFETY: the retained view and its window are owned by the live Slint
-    // component and this function runs synchronously on the AppKit thread.
-    let view = unsafe { Retained::retain(handle.ns_view.as_ptr().cast::<NSView>()) }
-        .ok_or_else(|| "could not retain the AppKit preview view".to_string())?;
-    let native = view
-        .window()
+    let native = crate::macos_flyout::ns_window(window.window())
         .ok_or_else(|| "the AppKit preview view has no NSWindow".to_string())?;
     let wanted_level = if topmost {
         NSStatusWindowLevel
@@ -1139,19 +1260,8 @@ fn set_topmost(window: &MainWindow, topmost: bool) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 fn read_topmost(window: &MainWindow) -> Option<bool> {
-    use objc2::rc::Retained;
-    use objc2_app_kit::NSView;
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-
-    let slint_window = window.window();
-    let native_handle = slint_window.window_handle();
-    let handle = native_handle.window_handle().ok()?;
-    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-        return None;
-    };
-    // SAFETY: borrowed only for this main-thread read while the Slint window lives.
-    let view = unsafe { Retained::retain(handle.ns_view.as_ptr().cast::<NSView>()) }?;
-    Some(view.window()?.level() == objc2_app_kit::NSStatusWindowLevel)
+    let native = crate::macos_flyout::ns_window(window.window())?;
+    Some(native.level() == objc2_app_kit::NSStatusWindowLevel)
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -1163,18 +1273,11 @@ fn set_topmost(_window: &MainWindow, _topmost: bool) -> Result<(), String> {
 /// style, so `WS_EX_LAYERED` set by `set_alpha` is preserved) and verifies it.
 #[cfg(windows)]
 fn set_no_activate(window: &MainWindow, no_activate: bool) -> Result<(), String> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_NOACTIVATE,
     };
-    let slint_handle = window.window().window_handle();
-    let handle = slint_handle
-        .window_handle()
-        .map_err(|error| format!("no native window handle: {error}"))?;
-    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-        return Err("not a Win32 window".into());
-    };
-    let hwnd = handle.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+    let hwnd = crate::win32_hwnd(window.window())
+        .ok_or_else(|| "no native Win32 window handle".to_string())?;
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         let wanted = if no_activate {
@@ -1202,16 +1305,10 @@ fn set_no_activate(_window: &MainWindow, _no_activate: bool) -> Result<(), Strin
 /// Live `WS_EX_NOACTIVATE` state of the native window, if it exists.
 #[cfg(windows)]
 fn read_no_activate(window: &MainWindow) -> Option<bool> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GetWindowLongPtrW, WS_EX_NOACTIVATE,
     };
-    let slint_handle = window.window().window_handle();
-    let handle = slint_handle.window_handle().ok()?;
-    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-        return None;
-    };
-    let hwnd = handle.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+    let hwnd = crate::win32_hwnd(window.window())?;
     let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
     Some(style & WS_EX_NOACTIVATE != 0)
 }
@@ -1219,33 +1316,6 @@ fn read_no_activate(window: &MainWindow) -> Option<bool> {
 #[cfg(not(windows))]
 fn read_no_activate(_window: &MainWindow) -> Option<bool> {
     None
-}
-
-/// Explicit tray activation brings the flyout forward using ordinary Windows
-/// foreground rules; it does not establish a topmost Z-order band.
-#[cfg(windows)]
-fn activate_window(window: &MainWindow) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
-    let handle = window.window().window_handle();
-    let Ok(handle) = handle.window_handle() else {
-        return;
-    };
-    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-        return;
-    };
-    unsafe {
-        let _ = SetForegroundWindow(handle.hwnd.get() as _);
-    }
-}
-
-#[cfg(not(windows))]
-fn activate_window(window: &MainWindow) {
-    use slint::winit_030::{WinitWindowAccessor, winit::window::WindowLevel};
-    window.window().with_winit_window(|native| {
-        native.set_window_level(WindowLevel::Normal);
-        native.focus_window();
-    });
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1328,14 +1398,6 @@ fn restore_pinned_position(
     center_on_monitor.then_some(position)
 }
 
-#[cfg(windows)]
-fn cursor_position() -> Option<(i32, i32)> {
-    use windows_sys::Win32::Foundation::POINT;
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
-    let mut point = POINT { x: 0, y: 0 };
-    (unsafe { GetCursorPos(&mut point) } != 0).then_some((point.x, point.y))
-}
-
 /// Windows "Animation effects" (reduced motion when off).
 #[cfg(windows)]
 fn animations_enabled() -> bool {
@@ -1369,53 +1431,51 @@ fn animations_enabled() -> bool {
 ///    which does not need a caption). winit may restore them on show/hide, so
 ///    this runs after the first show and on every tick.
 /// 2. Subclass the window: `WM_NCACTIVATE` goes on with `lParam = -1` (activation
-///    state still changes, winit still sees it, no non-client repaint) and
-///    `WM_NCPAINT` is swallowed (the flyout has no non-client area).
-///    Installing the same proc/id again only updates it, so repeats are safe.
-fn install_caption_guard(window: &MainWindow) {
+///    state still changes, winit still sees it, no non-client repaint),
+///    `WM_NCPAINT` is swallowed, and `WM_STYLECHANGING` keeps `WS_EX_TOOLWINDOW`
+///    (plus `WS_EX_NOACTIVATE` for the preview) and clears `WS_EX_APPWINDOW` and
+///    caption bits synchronously before winit's rewrite takes effect.
+fn install_caption_guard(window: &MainWindow, role: WindowRole) {
     #[cfg(windows)]
-    {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let handle = window.window().window_handle();
-        let Ok(handle) = handle.window_handle() else {
-            return;
-        };
-        let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-            return;
-        };
-        let hwnd = handle.hwnd.get() as windows_sys::Win32::Foundation::HWND;
-        guard_caption_hwnd(hwnd);
+    if let Some(hwnd) = crate::win32_hwnd(window.window()) {
+        guard_popup_hwnd(hwnd, role == WindowRole::Preview);
     }
     #[cfg(not(windows))]
-    let _ = window;
+    let _ = (window, role);
 }
 
-/// Same guard for any frameless AUM window (flyout, tray menu), by handle.
+/// Same guard for any frameless AUM window (tray menu), by handle.
 #[cfg(windows)]
 pub(crate) fn guard_caption_hwnd(hwnd: windows_sys::Win32::Foundation::HWND) {
-    {
-        use windows_sys::Win32::UI::Shell::SetWindowSubclass;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GWL_STYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-            SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_CAPTION, WS_MAXIMIZEBOX,
-            WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
-        };
-        let caption = WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
-        unsafe {
-            SetWindowSubclass(hwnd, Some(caption_guard_proc), CAPTION_GUARD_ID, 0);
-            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-            if style & caption != 0 {
-                SetWindowLongPtrW(hwnd, GWL_STYLE, (style & !caption) as isize);
-                let _ = SetWindowPos(
-                    hwnd,
-                    std::ptr::null_mut(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
-                );
-            }
+    guard_popup_hwnd(hwnd, false);
+}
+
+#[cfg(windows)]
+fn guard_popup_hwnd(hwnd: windows_sys::Win32::Foundation::HWND, no_activate: bool) {
+    use windows_sys::Win32::UI::Shell::SetWindowSubclass;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
+    };
+    let flags = if no_activate {
+        STYLE_GUARD_TOOLWINDOW | STYLE_GUARD_NOACTIVATE
+    } else {
+        STYLE_GUARD_TOOLWINDOW
+    };
+    unsafe {
+        SetWindowSubclass(hwnd, Some(caption_guard_proc), CAPTION_GUARD_ID, flags);
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        if style & CAPTION_STYLE_MASK != 0 {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, (style & !CAPTION_STYLE_MASK) as isize);
+            let _ = SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+            );
         }
     }
 }
@@ -1430,13 +1490,31 @@ unsafe extern "system" fn caption_guard_proc(
     wparam: windows_sys::Win32::Foundation::WPARAM,
     lparam: windows_sys::Win32::Foundation::LPARAM,
     _id: usize,
-    _data: usize,
+    data: usize,
 ) -> windows_sys::Win32::Foundation::LRESULT {
-    use windows_sys::Win32::UI::Shell::DefSubclassProc;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_NCACTIVATE, WM_NCPAINT};
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GWL_STYLE, STYLESTRUCT, WM_NCACTIVATE, WM_NCDESTROY, WM_NCPAINT,
+        WM_STYLECHANGING,
+    };
     match message {
         WM_NCPAINT => 0,
         WM_NCACTIVATE => unsafe { DefSubclassProc(hwnd, message, wparam, -1) },
+        WM_STYLECHANGING if lparam != 0 => {
+            let selector = wparam as i32;
+            if selector == GWL_STYLE || selector == GWL_EXSTYLE {
+                let style = unsafe { &mut *(lparam as *mut STYLESTRUCT) };
+                style.styleNew = enforce_style_bits(selector == GWL_EXSTYLE, style.styleNew, data);
+                return 0;
+            }
+            unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+        }
+        WM_NCDESTROY => {
+            unsafe {
+                RemoveWindowSubclass(hwnd, Some(caption_guard_proc), CAPTION_GUARD_ID);
+            }
+            unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+        }
         _ => unsafe { DefSubclassProc(hwnd, message, wparam, lparam) },
     }
 }
@@ -1445,19 +1523,13 @@ unsafe extern "system" fn caption_guard_proc(
 fn set_alpha(window: &MainWindow, alpha: u8) {
     #[cfg(windows)]
     {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             GWL_EXSTYLE, GetWindowLongPtrW, LWA_ALPHA, SetLayeredWindowAttributes,
             SetWindowLongPtrW, WS_EX_LAYERED,
         };
-        let handle = window.window().window_handle();
-        let Ok(handle) = handle.window_handle() else {
+        let Some(hwnd) = crate::win32_hwnd(window.window()) else {
             return;
         };
-        let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-            return;
-        };
-        let hwnd = handle.hwnd.get() as windows_sys::Win32::Foundation::HWND;
         unsafe {
             let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
             if style & WS_EX_LAYERED == 0 {
@@ -1494,6 +1566,63 @@ mod tests {
         assert_eq!(
             super::macos_hover_decision(WindowRole::Main, Mode::FullPinned),
             None
+        );
+    }
+
+    #[test]
+    fn poll_timer_runs_only_during_hover_or_visible_compact_preview() {
+        use super::poll_timer_needed;
+
+        assert!(!poll_timer_needed(false, Mode::Hidden, false));
+        assert!(!poll_timer_needed(false, Mode::FullPinned, false));
+        assert!(!poll_timer_needed(false, Mode::CompactTemporary, true));
+        assert!(poll_timer_needed(true, Mode::Hidden, false));
+        assert!(poll_timer_needed(true, Mode::FullPinned, false));
+        assert!(poll_timer_needed(false, Mode::CompactTemporary, false));
+    }
+
+    #[test]
+    fn style_guard_enforces_toolwindow_and_preview_no_activate_synchronously() {
+        use super::{
+            CAPTION_STYLE_MASK, EX_APPWINDOW_BIT, EX_NOACTIVATE_BIT, EX_TOOLWINDOW_BIT,
+            STYLE_GUARD_NOACTIVATE, STYLE_GUARD_TOOLWINDOW, enforce_style_bits,
+        };
+        const EX_LAYERED: u32 = 0x0008_0000;
+
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+                WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
+            };
+            assert_eq!(
+                CAPTION_STYLE_MASK,
+                WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
+            );
+            assert_eq!(EX_TOOLWINDOW_BIT, WS_EX_TOOLWINDOW);
+            assert_eq!(EX_APPWINDOW_BIT, WS_EX_APPWINDOW);
+            assert_eq!(EX_NOACTIVATE_BIT, WS_EX_NOACTIVATE);
+            assert_eq!(EX_LAYERED, WS_EX_LAYERED);
+        }
+        // Standard style strips caption/frame bits only.
+        assert_eq!(
+            enforce_style_bits(false, 0x8000_0000 | CAPTION_STYLE_MASK, 0),
+            0x8000_0000
+        );
+        // Main / TrayMenu: keeps WS_EX_TOOLWINDOW & WS_EX_LAYERED, clears
+        // WS_EX_APPWINDOW, never forces WS_EX_NOACTIVATE.
+        let main_ex =
+            enforce_style_bits(true, EX_LAYERED | EX_APPWINDOW_BIT, STYLE_GUARD_TOOLWINDOW);
+        assert_eq!(main_ex, EX_LAYERED | EX_TOOLWINDOW_BIT);
+        // Preview: also forces WS_EX_NOACTIVATE.
+        let preview_ex = enforce_style_bits(
+            true,
+            EX_LAYERED | EX_APPWINDOW_BIT,
+            STYLE_GUARD_TOOLWINDOW | STYLE_GUARD_NOACTIVATE,
+        );
+        assert_eq!(
+            preview_ex,
+            EX_LAYERED | EX_TOOLWINDOW_BIT | EX_NOACTIVATE_BIT
         );
     }
 

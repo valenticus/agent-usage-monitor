@@ -1,0 +1,1 @@
+{"schema":1,"channel":"production","statement_id":1,"issued_at":1797553305,"valid_until":1829002905,"release_keys":[{"key_id":"ec4f35f41ed14031","public_key":"41dd9787e8d1f0a72bf90e06a22cda80227f06b34500268607127e1f40d7abbd","not_before":1797553305}],"revoked_key_ids":[],"version_ceiling":"0.5.0","sequence_floor":0,"sequence_ceiling":1000}

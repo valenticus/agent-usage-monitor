@@ -42,6 +42,108 @@ struct NativePalette {
     level-chip: [color],
 }
 
+export struct QuotaView {
+    remaining: string,
+    reset: string,
+    value: float,
+    available: bool,
+}
+
+export struct ProviderCardData {
+    icon: image,
+    has-icon: bool,
+    plan: string,
+    status: string,
+    status-level: int,
+    five: QuotaView,
+    weekly: QuotaView,
+}
+
+export struct PopupLabels {
+    five-hour: string,
+    weekly: string,
+    settings: string,
+    disabled: string,
+    usage-title: string,
+    refresh: string,
+    close: string,
+}
+
+export struct ProviderSettingsView {
+    icon: image,
+    has-icon: bool,
+    state: string,
+    state-level: int,
+    detail: string,
+    source: string,
+}
+
+export struct StatuslineView {
+    label: string,
+    text: string,
+    error: bool,
+    can-copy: bool,
+    copy-label: string,
+}
+
+export struct StartupView {
+    enabled: bool,
+    state-known: bool,
+    busy: bool,
+    description: string,
+}
+
+export struct MacosUpdateManagementView {
+    visible: bool,
+    title: string,
+    description: string,
+    checked: bool,
+}
+
+export struct SettingsLabels {
+    title: string,
+    general: string,
+    agents: string,
+    notifications: string,
+    updates: string,
+    about: string,
+    appearance: string,
+    thresholds: string,
+    display: string,
+    theme-name: string,
+    language-name: string,
+    alerts-title: string,
+    claude-refresh: string,
+    claude-refresh-description: string,
+    claude-bridge: string,
+    claude-bridge-description: string,
+    startup: string,
+    import-title: string,
+    import-description: string,
+    import-button: string,
+    warning-name: string,
+    warning-description: string,
+    critical-name: string,
+    critical-description: string,
+    exhausted-name: string,
+    exhausted-description: string,
+    weekly-name: string,
+    weekly-description: string,
+    duration-name: string,
+    duration-description: string,
+    legend-normal: string,
+    legend-warning: string,
+    legend-critical: string,
+    show-test: string,
+    about-tagline: string,
+    about-repository: string,
+    about-report-issue: string,
+    about-feature-local: string,
+    about-feature-agents: string,
+    copyright-line: string,
+    source-note: string,
+}
+
 export global Theme {
     in-out property <int> kind: 0;
     // macOS only: semantic colours resolved from AppKit NSColor by the Rust
@@ -205,14 +307,10 @@ global NavIcons {
 // Line icons on a 24×24 grid (own drawings, not third-party artwork), drawn
 // with one thin stroke (Icon.stroke) at a 16 px optical size.
 global Icons {
-    // Two slider tracks with round knobs (8 grid units apart so the tracks do
-    // not merge into a solid glyph at 16 px).
-    out property <string> sliders: "M4 8h2.5 M11.5 8H20 M11.5 8a2.5 2.5 0 1 0 -5 0a2.5 2.5 0 1 0 5 0 M4 16h8.5 M17.5 16H20 M17.5 16a2.5 2.5 0 1 0 -5 0a2.5 2.5 0 1 0 5 0";
     // Window with an outward arrow (context menu "Open").
     out property <string> open: "M13.5 4H20v6.5 M20 4l-8 8 M18 14.5V19a1 1 0 0 1 -1 1H5a1 1 0 0 1 -1 -1V7a1 1 0 0 1 1 -1h4.5";
     // Power symbol (context menu "Exit").
     out property <string> power: "M12 3.5v8 M7.4 6.6a7 7 0 1 0 9.2 0";
-    out property <string> bell: "M6 17V11a6 6 0 0 1 12 0v6l1.5 1.5h-15z M10 21h4";
     out property <string> info: "M21 12a9 9 0 1 1 -18 0a9 9 0 1 1 18 0 M12 11v5.5 M12 7.6v0.2";
     out property <string> refresh: "M20 12a8 8 0 1 1 -2.34 -5.66 M20 4v4.5h-4.5";
     // Eight-tooth settings gear with a hub (own drawing).
@@ -362,7 +460,7 @@ component ToggleSwitch inherits Rectangle {
         property <length> base: root.checked ? 16px : 12px;
         width: touch.pressed ? self.base + 3px : self.base;
         height: self.base;
-        x: root.checked ? (root.width - 3px - self.width) : (touch.pressed ? 5px : 5px);
+        x: root.checked ? (root.width - 3px - self.width) : 5px;
         y: (root.height - self.height) / 2;
         border-radius: self.height / 2;
         background: Theme.toggle-knob;
@@ -752,16 +850,90 @@ component SettingsRow inherits Rectangle {
     }
 }
 
+// Shared page container for every Settings tab (heading + body).
+component SettingsPage inherits VerticalLayout {
+    in property <string> title;
+    out property <length> top-padding: self.padding-top;
+    out property <length> bottom-padding: self.padding-bottom;
+    x: 0px;
+    y: 0px;
+    height: self.preferred-height;
+    padding-top: Theme.page-pad-top;
+    padding-left: Theme.page-pad-side;
+    padding-right: Theme.page-pad-side;
+    padding-bottom: Theme.page-pad-bottom;
+    spacing: 0px;
+    alignment: start;
+
+    Text {
+        height: 28px;
+        text: root.title;
+        font-size: Typography.title;
+        font-weight: 600;
+        color: Theme.text-primary;
+        vertical-alignment: center;
+    }
+
+    @children
+}
+
+// SettingsRow composed with a trailing ToggleSwitch.
+component ToggleRow inherits VerticalLayout {
+    in property <string> title;
+    in property <string> description;
+    in property <bool> strong: false;
+    in property <bool> error: false;
+    in property <length> vertical-padding: 7px;
+    in property <length> row-min-height: Theme.row-min-height;
+    in property <bool> checked;
+    in property <bool> toggle-enabled: true;
+    callback toggled();
+    spacing: 0px;
+    SettingsRow {
+        min-height: root.row-min-height;
+        title: root.title;
+        description: root.description;
+        strong: root.strong;
+        error: root.error;
+        vertical-padding: root.vertical-padding;
+        ToggleSwitch {
+            checked: root.checked;
+            enabled: root.toggle-enabled;
+            toggled => { root.toggled(); }
+        }
+    }
+}
+
+// SettingsRow composed with a trailing Dropdown.
+component DropdownRow inherits VerticalLayout {
+    in property <string> title;
+    in property <string> description;
+    in property <length> row-min-height: Theme.row-min-height;
+    in property <length> dropdown-width: 160px;
+    in property <bool> open-up: false;
+    in property <[string]> model;
+    in-out property <int> current-index;
+    callback selected(string);
+    spacing: 0px;
+    SettingsRow {
+        min-height: root.row-min-height;
+        title: root.title;
+        description: root.description;
+        Dropdown {
+            width: root.dropdown-width;
+            open-up: root.open-up;
+            model: root.model;
+            current-index <=> root.current-index;
+            selected(value) => { root.selected(value); }
+        }
+    }
+}
+
 // Settings provider header: mark, name, connection chip, update age, switch.
 component ProviderSettingsHeader inherits Rectangle {
     in property <string> name;
-    in property <string> state;
-    in property <int> state-level;
-    in property <string> detail;
-    in property <string> source;
+    in property <ProviderSettingsView> view;
     in property <bool> enabled;
-    in property <image> icon;
-    in property <bool> has-icon;
     callback toggled();
     min-height: 73px;
     // [official mark] | name + chip / wrapping detail | switch. The detail text
@@ -772,10 +944,10 @@ component ProviderSettingsHeader inherits Rectangle {
         padding-top: 15px;
         padding-bottom: 11px;
         spacing: 11px;
-        if root.has-icon: VerticalLayout {
+        if root.view.has-icon: VerticalLayout {
             padding-top: 5px;
             alignment: start;
-            ProviderMark { source: root.icon; }
+            ProviderMark { source: root.view.icon; }
         }
         VerticalLayout {
             horizontal-stretch: 1;
@@ -795,19 +967,19 @@ component ProviderSettingsHeader inherits Rectangle {
                 VerticalLayout {
                     alignment: center;
                     StatusChip {
-                        text: root.state;
-                        level: root.state-level;
+                        text: root.view.state;
+                        level: root.view.state-level;
                     }
                 }
             }
             Text {
-                text: root.detail;
+                text: root.view.detail;
                 font-size: Typography.caption;
                 color: Theme.text-muted;
                 wrap: word-wrap;
             }
-            if root.source != "": Text {
-                text: root.source;
+            if root.view.source != "": Text {
+                text: root.view.source;
                 font-size: Typography.caption;
                 color: Theme.text-muted;
                 wrap: word-wrap;
@@ -1013,14 +1185,11 @@ component AxisSlot inherits VerticalLayout {
 
 component QuotaRow inherits Rectangle {
     in property <string> label;
-    in property <string> remaining;
-    in property <string> reset;
-    in property <float> value;
-    in property <bool> available;
+    in property <QuotaView> quota;
     in property <int> warning-threshold;
     in property <int> critical-threshold;
     in property <bool> compact: false;
-    property <int> level: Theme.level-for(root.value, root.available, root.warning-threshold, root.critical-threshold);
+    property <int> level: Theme.level-for(root.quota.value, root.quota.available, root.warning-threshold, root.critical-threshold);
     height: root.compact ? 24px : 28px;
     // One row layout: label | gap | bar | gap | percent | gap | countdown.
     HorizontalLayout {
@@ -1041,10 +1210,10 @@ component QuotaRow inherits Rectangle {
                 height: FlyoutGrid.bar-height;
                 border-radius: FlyoutGrid.bar-height / 2;
                 background: Theme.track;
-                if root.available && root.value > 0: Rectangle {
+                if root.quota.available && root.quota.value > 0: Rectangle {
                     x: 0px;
                     y: 0px;
-                    width: max(FlyoutGrid.bar-height, parent.width * min(100, root.value) / 100);
+                    width: max(FlyoutGrid.bar-height, parent.width * min(100, root.quota.value) / 100);
                     height: parent.height;
                     border-radius: parent.border-radius;
                     background: Theme.level-bar(root.level);
@@ -1056,12 +1225,12 @@ component QuotaRow inherits Rectangle {
             width: FlyoutGrid.percent-width;
             offset: FlyoutGrid.digit-offset;
             Text {
-                text: root.remaining;
+                text: root.quota.remaining;
                 font-size: FlyoutGrid.percent-font-size;
                 // macOS: warning and critical are also semibold, since their
                 // text colour is the plain label colour.
                 font-weight: Theme.native-active && root.level >= 1 && root.level <= 2 ? Typography.weight-strong : 500;
-                color: root.available ? Theme.level-text(root.level) : Theme.text-disabled;
+                color: root.quota.available ? Theme.level-text(root.level) : Theme.text-disabled;
                 horizontal-alignment: right;
                 vertical-alignment: center;
             }
@@ -1069,7 +1238,7 @@ component QuotaRow inherits Rectangle {
         Rectangle { width: FlyoutGrid.reset-gap; }
         Text {
             width: FlyoutGrid.reset-width;
-            text: root.reset;
+            text: root.quota.reset;
             font-size: Typography.caption;
             color: Theme.text-muted;
             horizontal-alignment: right;
@@ -1084,21 +1253,9 @@ component QuotaRow inherits Rectangle {
 component ProviderSection inherits Rectangle {
     in property <bool> compact: false;
     in property <string> provider-name;
-    in property <image> icon;
-    in property <bool> has-icon;
-    in property <string> plan-label;
-    in property <string> status-label;
-    in property <int> status-level;
+    in property <ProviderCardData> data;
     in property <string> five-label;
     in property <string> weekly-label;
-    in property <string> five-remaining;
-    in property <string> five-reset;
-    in property <float> five-value;
-    in property <bool> five-available;
-    in property <string> weekly-remaining;
-    in property <string> weekly-reset;
-    in property <float> weekly-value;
-    in property <bool> weekly-available;
     in property <int> warning-threshold;
     in property <int> critical-threshold;
     // Name row + two quota rows; must match MainWindow.section-height.
@@ -1114,16 +1271,16 @@ component ProviderSection inherits Rectangle {
         width: root.width;
         height: root.header-height;
         spacing: 0px;
-        if root.has-icon: AxisSlot {
+        if root.data.has-icon: AxisSlot {
             offset: FlyoutGrid.header-shape-offset;
             // Marks arrive trimmed to their visible artwork (provider_icons.rs),
             // so one size fits every provider and names stay aligned.
             ProviderMark {
                 size: 14px;
-                source: root.icon;
+                source: root.data.icon;
             }
         }
-        if root.has-icon: Rectangle { width: 8px; }
+        if root.data.has-icon: Rectangle { width: 8px; }
         Text {
             text: root.provider-name;
             font-size: FlyoutGrid.header-font-size;
@@ -1131,10 +1288,10 @@ component ProviderSection inherits Rectangle {
             color: Theme.text-primary;
             vertical-alignment: center;
         }
-        if root.plan-label != "": Rectangle { width: 8px; }
-        if root.plan-label != "": AxisSlot {
+        if root.data.plan != "": Rectangle { width: 8px; }
+        if root.data.plan != "": AxisSlot {
             offset: FlyoutGrid.header-shape-offset;
-            PlanChip { text: root.plan-label; }
+            PlanChip { text: root.data.plan; }
         }
         // Flexible gap: pushes the freshness group to the content edge.
         Rectangle { horizontal-stretch: 1; }
@@ -1144,13 +1301,13 @@ component ProviderSection inherits Rectangle {
                 width: 6px;
                 height: 6px;
                 border-radius: 3px;
-                background: Theme.level-bar(root.status-level);
+                background: Theme.level-bar(root.data.status-level);
             }
         }
         Rectangle { width: 6px; }
         Text {
             max-width: 150px;
-            text: root.status-label;
+            text: root.data.status;
             font-size: Typography.caption;
             color: Theme.text-muted;
             vertical-alignment: center;
@@ -1163,10 +1320,7 @@ component ProviderSection inherits Rectangle {
         width: root.width;
         compact: root.compact;
         label: root.five-label;
-        remaining: root.five-remaining;
-        reset: root.five-reset;
-        value: root.five-value;
-        available: root.five-available;
+        quota: root.data.five;
         warning-threshold: root.warning-threshold;
         critical-threshold: root.critical-threshold;
     }
@@ -1176,10 +1330,7 @@ component ProviderSection inherits Rectangle {
         width: root.width;
         compact: root.compact;
         label: root.weekly-label;
-        remaining: root.weekly-remaining;
-        reset: root.weekly-reset;
-        value: root.weekly-value;
-        available: root.weekly-available;
+        quota: root.data.weekly;
         warning-threshold: root.warning-threshold;
         critical-threshold: root.critical-threshold;
     }
@@ -1197,55 +1348,16 @@ export component MainWindow inherits Window {
     in property <length> controls-pitch: 20px;
     in property <length> controls-center-y: 14px;
     in property <bool> compact: false;
-    in property <bool> demo-mode: false;
     in property <int> theme-kind: 0;
     in property <bool> native-appearance: false;
     in property <NativePalette> native-palette;
     in property <int> warning-threshold: 25;
     in property <int> critical-threshold: 10;
-    in property <color> accent-color: #6f87a8;
-    in property <image> codex-icon;
-    in property <bool> codex-icon-available: false;
-    in property <image> claude-icon;
-    in property <bool> claude-icon-available: false;
     in property <bool> codex-enabled: true;
     in property <bool> claude-enabled: true;
-    in property <string> codex-plan: "";
-    in property <string> codex-status: "";
-    in property <int> codex-status-level: 3;
-    in property <color> codex-status-color: #98a3af;
-    in property <string> codex-five-remaining: "—";
-    in property <string> codex-five-reset: "";
-    in property <float> codex-five-value: 0;
-    in property <bool> codex-five-available: false;
-    in property <string> codex-weekly-remaining: "—";
-    in property <string> codex-weekly-reset: "";
-    in property <float> codex-weekly-value: 0;
-    in property <bool> codex-weekly-available: false;
-    in property <string> claude-plan: "";
-    in property <string> claude-status: "";
-    in property <int> claude-status-level: 3;
-    in property <color> claude-status-color: #98a3af;
-    in property <string> claude-five-remaining: "—";
-    in property <string> claude-five-reset: "";
-    in property <float> claude-five-value: 0;
-    in property <bool> claude-five-available: false;
-    in property <string> claude-weekly-remaining: "—";
-    in property <string> claude-weekly-reset: "";
-    in property <float> claude-weekly-value: 0;
-    in property <bool> claude-weekly-available: false;
-    in property <string> five-label: "";
-    in property <string> weekly-label: "";
-    in property <string> demo-label: "";
-    in property <string> settings-label: "";
-    in property <string> disabled-label: "";
-    // Kept for the window's accessible name; no longer drawn as a heading.
-    in property <string> usage-title-label: "";
-    in property <string> refresh-label: "";
-    // No longer shown (column headings were removed); kept for API stability.
-    in property <string> remaining-heading: "";
-    in property <string> reset-heading: "";
-    in property <string> close-label: "";
+    in property <ProviderCardData> codex;
+    in property <ProviderCardData> claude;
+    in property <PopupLabels> labels;
     in property <bool> refresh-enabled: false;
     callback open-settings();
     callback refresh-requested();
@@ -1288,7 +1400,7 @@ export component MainWindow inherits Window {
     default-font-family: Typography.family;
     default-font-size: Typography.body;
     accessible-role: groupbox;
-    accessible-label: root.usage-title-label;
+    accessible-label: root.labels.usage-title;
 
     init => {
         Theme.kind = root.theme-kind;
@@ -1335,7 +1447,7 @@ export component MainWindow inherits Window {
         width: root.action-width;
         y: root.top-pad;
         icon: Icons.refresh;
-        tooltip: root.refresh-label;
+        tooltip: root.labels.refresh;
         enabled: root.refresh-enabled;
         clicked => { root.refresh-requested(); }
     }
@@ -1344,14 +1456,14 @@ export component MainWindow inherits Window {
         width: root.action-width;
         y: root.top-pad;
         icon: Icons.gear;
-        tooltip: root.settings-label;
+        tooltip: root.labels.settings;
         clicked => { root.open-settings(); }
     }
     if !root.compact && !root.standalone && !root.native-controls: HeaderButton {
         x: root.actions-left + 60px;
         y: root.top-pad;
         icon: Icons.close;
-        tooltip: root.close-label;
+        tooltip: root.labels.close;
         clicked => { root.close-flyout(); }
     }
 
@@ -1362,21 +1474,9 @@ export component MainWindow inherits Window {
         width: root.content-width;
         compact: root.compact;
         provider-name: "Codex";
-        icon: root.codex-icon;
-        has-icon: root.codex-icon-available;
-        plan-label: root.codex-plan;
-        status-label: root.codex-status;
-        status-level: root.codex-status-level;
-        five-label: root.five-label;
-        weekly-label: root.weekly-label;
-        five-remaining: root.codex-five-remaining;
-        five-reset: root.codex-five-reset;
-        five-value: root.codex-five-value;
-        five-available: root.codex-five-available;
-        weekly-remaining: root.codex-weekly-remaining;
-        weekly-reset: root.codex-weekly-reset;
-        weekly-value: root.codex-weekly-value;
-        weekly-available: root.codex-weekly-available;
+        data: root.codex;
+        five-label: root.labels.five-hour;
+        weekly-label: root.labels.weekly;
         warning-threshold: root.warning-threshold;
         critical-threshold: root.critical-threshold;
     }
@@ -1394,21 +1494,9 @@ export component MainWindow inherits Window {
         width: root.content-width;
         compact: root.compact;
         provider-name: "Claude";
-        icon: root.claude-icon;
-        has-icon: root.claude-icon-available;
-        plan-label: root.claude-plan;
-        status-label: root.claude-status;
-        status-level: root.claude-status-level;
-        five-label: root.five-label;
-        weekly-label: root.weekly-label;
-        five-remaining: root.claude-five-remaining;
-        five-reset: root.claude-five-reset;
-        five-value: root.claude-five-value;
-        five-available: root.claude-five-available;
-        weekly-remaining: root.claude-weekly-remaining;
-        weekly-reset: root.claude-weekly-reset;
-        weekly-value: root.claude-weekly-value;
-        weekly-available: root.claude-weekly-available;
+        data: root.claude;
+        five-label: root.labels.five-hour;
+        weekly-label: root.labels.weekly;
         warning-threshold: root.warning-threshold;
         critical-threshold: root.critical-threshold;
     }
@@ -1418,7 +1506,7 @@ export component MainWindow inherits Window {
         width: root.content-width;
         height: 48px;
         Text {
-            text: root.disabled-label;
+            text: root.labels.disabled;
             color: Theme.text-secondary;
             font-size: Typography.body;
             horizontal-alignment: center;
@@ -1616,12 +1704,7 @@ export component SettingsWindow inherits Window {
     in property <int> theme-kind: 0;
     in property <bool> native-appearance: false;
     in property <NativePalette> native-palette;
-    in property <color> accent-color: #6f87a8;
     in property <image> window-icon;
-    in property <image> codex-icon;
-    in property <bool> codex-icon-available: false;
-    in property <image> claude-icon;
-    in property <bool> claude-icon-available: false;
     in-out property <int> selected-tab: 0;
     in property <bool> codex-enabled: true;
     in property <bool> claude-enabled: true;
@@ -1634,11 +1717,9 @@ export component SettingsWindow inherits Window {
     in property <bool> store-import-available: false;
     // Non-empty when settings cannot be saved (no persistent storage).
     in property <string> storage-warning: "";
-    in property <bool> startup-enabled: false;
-    in property <bool> startup-state-known: true;
-    // MSIX: a startup task request or read is in flight; the toggle waits.
-    in property <bool> startup-busy: false;
+    in property <StartupView> startup: { state-known: true };
     in property <bool> alerts-enabled: true;
+    in property <string> alerts-description: "";
     in property <bool> alerts-error: false;
     in property <bool> notification-settings-visible: false;
     in property <string> open-notification-settings-label: "";
@@ -1657,64 +1738,14 @@ export component SettingsWindow inherits Window {
     in property <[string]> warning-options: ["25%", "30%", "40%", "50%", "75%", "100%"];
     in property <[string]> critical-options: ["5%", "10%", "15%", "20%"];
     in property <[string]> duration-options: [];
-    in property <string> title-label: "";
-    in property <string> general-label: "";
-    in property <string> notifications-label: "";
-    in property <string> about-label: "";
-    in property <string> appearance-label: "";
-    in property <string> thresholds-label: "";
-    in property <string> display-label: "";
-    in property <string> theme-name-label: "";
-    in property <string> language-name-label: "";
-    in property <string> codex-description: "";
-    in property <string> claude-description: "";
-    in property <string> codex-state: "";
-    in property <string> claude-state: "";
-    in property <int> codex-state-level: 3;
-    in property <int> claude-state-level: 3;
-    in property <string> alerts-title: "";
-    in property <string> alerts-description: "";
-    in property <string> claude-refresh-label: "";
-    in property <string> claude-refresh-description: "";
-    in property <string> claude-bridge-label: "";
-    in property <string> claude-bridge-description: "";
-    // Claude Code status line (read-only detection; AUM never writes it).
-    in property <string> statusline-label: "";
-    in property <string> statusline-text: "";
-    in property <bool> statusline-error: false;
-    in property <bool> statusline-can-copy: false;
-    in property <string> statusline-copy-label: "";
-    in property <string> startup-label: "";
-    in property <string> startup-description: "";
-    in property <string> import-label: "";
-    in property <string> import-description: "";
-    in property <string> import-button-label: "";
-    in property <string> warning-name-label: "";
-    in property <string> warning-description: "";
-    in property <string> critical-name-label: "";
-    in property <string> critical-description: "";
-    in property <string> exhausted-name-label: "";
-    in property <string> exhausted-description: "";
-    in property <string> weekly-name-label: "";
-    in property <string> weekly-description: "";
-    in property <string> duration-name-label: "";
-    in property <string> duration-description: "";
-    in property <string> legend-normal: "";
-    in property <string> legend-warning: "";
-    in property <string> legend-critical: "";
-    in property <string> show-test-label: "";
+    in property <ProviderSettingsView> codex-view;
+    in property <ProviderSettingsView> claude-view;
+    in property <StatuslineView> statusline;
+    in property <SettingsLabels> labels;
     in property <string> app-version: "";
     in property <string> about-product: "AgentUsageMonitor";
-    in property <string> about-tagline: "";
-    in property <string> about-version: "";
-    in property <string> about-author: "";
-    in property <string> about-repository: "";
-    in property <string> about-report-issue: "";
-    in property <string> about-license: "";
-    in property <string> about-technologies: "";
     in property <string> about-feature-tray: "";
-    in property <string> about-feature-local: "";
-    in property <string> about-feature-agents: "";
+    in property <string> legal-note: "";
     in property <string> update-status: "";
     in property <string> update-check-label: "";
     in property <string> update-release-label: "";
@@ -1751,10 +1782,7 @@ export component SettingsWindow inherits Window {
     in property <bool> updates-ui-visible: false;
     in property <string> update-auto-label: "";
     in property <string> update-auto-description: "";
-    in property <bool> macos-update-management-visible: false;
-    in property <string> macos-update-management-title: "";
-    in property <string> macos-update-management-description: "";
-    in property <string> macos-update-management-button: "";
+    in property <MacosUpdateManagementView> macos-update-management;
     in property <length> settings-window-height: 480px;
     in property <length> minimum-settings-window-height: 0px;
     out property <length> general-page-required-height: general-page.preferred-height;
@@ -1768,8 +1796,6 @@ export component SettingsWindow inherits Window {
     out property <length> about-update-button-gap: update-actions.absolute-position.y
         - update-distribution-row.absolute-position.y
         - update-distribution-row.height;
-    in property <string> agents-label: "Agents";
-    in property <string> updates-label: "Updates";
     out property <length> update-status-slot-height: update-status-container.height;
     out property <length> update-status-text-height: update-status-label.preferred-height;
     out property <length> settings-content-width: content.width;
@@ -1802,8 +1828,8 @@ export component SettingsWindow inherits Window {
     out property <length> settings-about-copyright-height: copyright-label.preferred-height;
     out property <length> settings-about-legal-note-y: legal-note-label.absolute-position.y;
     out property <length> settings-about-features-y: about-features.absolute-position.y;
-    out property <length> settings-about-top-padding: about-page.padding-top;
-    out property <length> settings-about-bottom-padding: about-page.padding-bottom;
+    out property <length> settings-about-top-padding: about-page.top-padding;
+    out property <length> settings-about-bottom-padding: about-page.bottom-padding;
     out property <length> settings-about-status-layout-expansion: update-status-container.height
         + (!root.updates-ui-visible || root.update-status == "" ? 0px : 8px);
     // The gaps no longer give way to a growing status: the window grows
@@ -1814,11 +1840,6 @@ export component SettingsWindow inherits Window {
     out property <length> settings-about-gap-after-divider: 10px;
     out property <length> settings-about-status-space-reclaimed: 0px;
     out property <length> update-progress-slot-height: root.updates-ui-visible && root.update-progress-visible ? 6px : 0px;
-    in property <string> codex-source: "";
-    in property <string> claude-source: "";
-    in property <string> legal-note: "";
-    in property <string> copyright-line: "";
-    in property <string> source-note: "";
     callback select-tab(int);
     callback theme-selected(string);
     callback language-selected(string);
@@ -1847,13 +1868,12 @@ export component SettingsWindow inherits Window {
     callback decline-update-invitation();
     callback toggle-automatic-update-checks();
     callback toggle-macos-update-management();
-    callback close-settings();
     // The measured content height changed (tab, language, wrapped text or
     // conditional rows); Rust refits the native window on macOS.
     callback required-height-changed();
     changed required-settings-height => { root.required-height-changed(); }
 
-    title: Theme.native-active ? root.title-label : "AgentUsageMonitor — " + root.title-label;
+    title: Theme.native-active ? root.labels.title : "AgentUsageMonitor — " + root.labels.title;
     icon: root.window-icon;
     // Rust measures every page while hidden and sets one shared window height
     // before showing it. This value is only the initial hidden-window fallback.
@@ -1924,7 +1944,7 @@ export component SettingsWindow inherits Window {
         y: 39px;
         width: 125px;
         height: 18px;
-        text: root.title-label;
+        text: root.labels.title;
         font-size: Typography.body;
         color: Theme.text-muted;
         vertical-alignment: center;
@@ -1934,7 +1954,7 @@ export component SettingsWindow inherits Window {
         x: 12px;
         y: Theme.nav-top + 0 * Theme.nav-pitch;
         width: Theme.settings-sidebar-width - 24px;
-        text: root.general-label;
+        text: root.labels.general;
         icon: NavIcons.sliders;
         active: root.selected-tab == 0;
         clicked => { root.select-tab(0); }
@@ -1943,7 +1963,7 @@ export component SettingsWindow inherits Window {
         x: 12px;
         y: Theme.nav-top + 1 * Theme.nav-pitch;
         width: Theme.settings-sidebar-width - 24px;
-        text: root.agents-label;
+        text: root.labels.agents;
         icon: NavIcons.agents;
         active: root.selected-tab == 1;
         clicked => { root.select-tab(1); }
@@ -1952,7 +1972,7 @@ export component SettingsWindow inherits Window {
         x: 12px;
         y: Theme.nav-top + 2 * Theme.nav-pitch;
         width: Theme.settings-sidebar-width - 24px;
-        text: root.notifications-label;
+        text: root.labels.notifications;
         icon: NavIcons.bell;
         active: root.selected-tab == 2;
         clicked => { root.select-tab(2); }
@@ -1963,7 +1983,7 @@ export component SettingsWindow inherits Window {
         x: 12px;
         y: Theme.nav-top + 3 * Theme.nav-pitch;
         width: Theme.settings-sidebar-width - 24px;
-        text: root.updates-label;
+        text: root.labels.updates;
         icon: NavIcons.updates;
         active: root.selected-tab == 3;
         clicked => { root.select-tab(3); }
@@ -1972,7 +1992,7 @@ export component SettingsWindow inherits Window {
         x: 12px;
         y: Theme.nav-top + (root.updates-ui-visible ? 4 : 3) * Theme.nav-pitch;
         width: Theme.settings-sidebar-width - 24px;
-        text: root.about-label;
+        text: root.labels.about;
         icon: NavIcons.info;
         active: root.selected-tab == 4;
         clicked => { root.select-tab(4); }
@@ -1999,27 +2019,10 @@ export component SettingsWindow inherits Window {
         // Keep all pages instantiated at the same origin. Visibility changes
         // only paint/input state; each page keeps an independently measured
         // preferred height for the common window size.
-        general-page := VerticalLayout {
-            x: 0px;
-            y: 0px;
+        general-page := SettingsPage {
             width: content.width;
-            height: self.preferred-height;
             visible: root.selected-tab == 0;
-            padding-top: Theme.page-pad-top;
-            padding-left: Theme.page-pad-side;
-            padding-right: Theme.page-pad-side;
-            padding-bottom: Theme.page-pad-bottom;
-            spacing: 0px;
-            alignment: start;
-
-            Text {
-                height: 28px;
-                text: root.general-label;
-                font-size: Typography.title;
-                font-weight: 600;
-                color: Theme.text-primary;
-                vertical-alignment: center;
-            }
+            title: root.labels.general;
 
             // ── General ──
             VerticalLayout {
@@ -2033,44 +2036,36 @@ export component SettingsWindow inherits Window {
                     }
                 }
                 Rectangle { height: Theme.section-gap; }
-                SectionLabel { text: root.appearance-label; }
+                SectionLabel { text: root.labels.appearance; }
                 Rectangle { height: 4px; }
                 Card {
                     VerticalLayout {
-                        SettingsRow {
-                            min-height: Theme.row-tall-height;
-                            title: root.theme-name-label;
-                            Dropdown {
-                                width: 160px;
-                                model: root.theme-options;
-                                current-index <=> root.theme-index;
-                                selected(value) => { root.theme-selected(value); }
-                            }
+                        DropdownRow {
+                            row-min-height: Theme.row-tall-height;
+                            title: root.labels.theme-name;
+                            model: root.theme-options;
+                            current-index <=> root.theme-index;
+                            selected(value) => { root.theme-selected(value); }
                         }
                         Divider { }
-                        SettingsRow {
-                            min-height: Theme.row-tall-height;
-                            title: root.language-name-label;
-                            Dropdown {
-                                width: 160px;
-                                model: root.language-options;
-                                current-index <=> root.language-index;
-                                selected(value) => { root.language-selected(value); }
-                            }
+                        DropdownRow {
+                            row-min-height: Theme.row-tall-height;
+                            title: root.labels.language-name;
+                            model: root.language-options;
+                            current-index <=> root.language-index;
+                            selected(value) => { root.language-selected(value); }
                         }
                     }
                 }
                 if root.startup-supported: Rectangle { height: 8px; }
                 if root.startup-supported: Card {
-                    SettingsRow {
-                        title: root.startup-label;
-                        description: root.startup-description;
-                        error: !root.startup-state-known && !root.startup-busy;
-                        ToggleSwitch {
-                            checked: root.startup-enabled;
-                            enabled: root.startup-state-known && !root.startup-busy;
-                            toggled => { root.toggle-startup(); }
-                        }
+                    ToggleRow {
+                        title: root.labels.startup;
+                        description: root.startup.description;
+                        error: !root.startup.state-known && !root.startup.busy;
+                        checked: root.startup.enabled;
+                        toggle-enabled: root.startup.state-known && !root.startup.busy;
+                        toggled => { root.toggle-startup(); }
                     }
                 }
                 // Store (MSIX) build only: explicit one-time import from the
@@ -2078,11 +2073,11 @@ export component SettingsWindow inherits Window {
                 if root.store-build && root.store-import-available: Rectangle { height: 8px; }
                 if root.store-build && root.store-import-available: Card {
                     SettingsRow {
-                        title: root.import-label;
-                        description: root.import-description;
+                        title: root.labels.import-title;
+                        description: root.labels.import-description;
                         SettingsButton {
                             small: true;
-                            text: root.import-button-label;
+                            text: root.labels.import-button;
                             clicked => { root.import-exe-settings(); }
                         }
                     }
@@ -2090,27 +2085,10 @@ export component SettingsWindow inherits Window {
             }
         }
 
-        agents-page := VerticalLayout {
-            x: 0px;
-            y: 0px;
+        agents-page := SettingsPage {
             width: content.width;
-            height: self.preferred-height;
             visible: root.selected-tab == 1;
-            padding-top: Theme.page-pad-top;
-            padding-left: Theme.page-pad-side;
-            padding-right: Theme.page-pad-side;
-            padding-bottom: Theme.page-pad-bottom;
-            spacing: 0px;
-            alignment: start;
-
-            Text {
-                height: 28px;
-                text: root.agents-label;
-                font-size: Typography.title;
-                font-weight: 600;
-                color: Theme.text-primary;
-                vertical-alignment: center;
-            }
+            title: root.labels.agents;
 
             VerticalLayout {
                 spacing: 0px;
@@ -2118,12 +2096,7 @@ export component SettingsWindow inherits Window {
                 Card {
                     ProviderSettingsHeader {
                         name: "Codex";
-                        icon: root.codex-icon;
-                        has-icon: root.codex-icon-available;
-                        state: root.codex-state;
-                        state-level: root.codex-state-level;
-                        detail: root.codex-description;
-                        source: root.codex-source;
+                        view: root.codex-view;
                         enabled: root.codex-enabled;
                         toggled => { root.toggle-codex(); }
                     }
@@ -2133,47 +2106,38 @@ export component SettingsWindow inherits Window {
                     VerticalLayout {
                         ProviderSettingsHeader {
                             name: "Claude";
-                            icon: root.claude-icon;
-                            has-icon: root.claude-icon-available;
-                            state: root.claude-state;
-                            state-level: root.claude-state-level;
-                            detail: root.claude-description;
-                            source: root.claude-source;
+                            view: root.claude-view;
                             enabled: root.claude-enabled;
                             toggled => { root.toggle-claude(); }
                         }
                         Divider { }
-                        SettingsRow {
-                            title: root.claude-refresh-label;
-                            description: root.claude-refresh-description;
-                            ToggleSwitch {
-                                checked: root.claude-cli-refresh-enabled;
-                                enabled: root.claude-enabled;
-                                toggled => { root.toggle-claude-cli-refresh(); }
-                            }
+                        ToggleRow {
+                            title: root.labels.claude-refresh;
+                            description: root.labels.claude-refresh-description;
+                            checked: root.claude-cli-refresh-enabled;
+                            toggle-enabled: root.claude-enabled;
+                            toggled => { root.toggle-claude-cli-refresh(); }
                         }
                         if root.claude-bridge-supported: Divider { }
-                        if root.claude-bridge-supported: SettingsRow {
-                            title: root.claude-bridge-label;
-                            description: root.claude-bridge-description;
-                            ToggleSwitch {
-                                checked: root.claude-bridge-listener-enabled;
-                                enabled: !root.claude-bridge-cli-override;
-                                toggled => { root.toggle-claude-bridge-listener(); }
-                            }
+                        if root.claude-bridge-supported: ToggleRow {
+                            title: root.labels.claude-bridge;
+                            description: root.labels.claude-bridge-description;
+                            checked: root.claude-bridge-listener-enabled;
+                            toggle-enabled: !root.claude-bridge-cli-override;
+                            toggled => { root.toggle-claude-bridge-listener(); }
                         }
                         // Claude Code statusLine state (read when Settings opens).
                         // "Copy" is offered only when the status line is free;
                         // a status line owned by another tool is never replaced.
                         if root.claude-bridge-supported: Divider { }
                         if root.claude-bridge-supported: SettingsRow {
-                            title: root.statusline-label;
-                            description: root.statusline-text;
-                            error: root.statusline-error;
-                            if root.statusline-can-copy: SettingsButton {
+                            title: root.statusline.label;
+                            description: root.statusline.text;
+                            error: root.statusline.error;
+                            if root.statusline.can-copy: SettingsButton {
                                 small: true;
                                 label-optical-padding-bottom: 2px;
-                                text: root.statusline-copy-label;
+                                text: root.statusline.copy-label;
                                 clicked => { root.copy-statusline-setting(); }
                             }
                         }
@@ -2197,7 +2161,7 @@ export component SettingsWindow inherits Window {
                             }
                             Text {
                                 horizontal-stretch: 1;
-                                text: root.source-note;
+                                text: root.labels.source-note;
                                 font-size: Typography.caption;
                                 color: Theme.text-muted;
                                 wrap: word-wrap;
@@ -2208,79 +2172,56 @@ export component SettingsWindow inherits Window {
             }
         }
 
-        notifications-page := VerticalLayout {
-            x: 0px;
-            y: 0px;
+        notifications-page := SettingsPage {
             width: content.width;
-            height: self.preferred-height;
             visible: root.selected-tab == 2;
-            padding-top: Theme.page-pad-top;
-            padding-left: Theme.page-pad-side;
-            padding-right: Theme.page-pad-side;
-            padding-bottom: Theme.page-pad-bottom;
-            spacing: 0px;
-            alignment: start;
-
-            Text {
-                height: 28px;
-                text: root.notifications-label;
-                font-size: Typography.title;
-                font-weight: 600;
-                color: Theme.text-primary;
-                vertical-alignment: center;
-            }
+            title: root.labels.notifications;
 
             // ── Notifications ──
             VerticalLayout {
                 spacing: 0px;
                 Rectangle { height: Theme.section-gap; }
                 Card {
-                    SettingsRow {
-                        min-height: 78px;
+                    ToggleRow {
+                        row-min-height: 78px;
                         strong: true;
                         vertical-padding: 12px;
-                        title: root.alerts-title;
+                        title: root.labels.alerts-title;
                         description: root.alerts-description;
                         error: root.alerts-error;
-                        ToggleSwitch {
-                            checked: root.alerts-enabled;
-                            toggled => { root.toggle-alerts(); }
-                        }
+                        checked: root.alerts-enabled;
+                        toggled => { root.toggle-alerts(); }
                     }
                 }
                 Rectangle { height: Theme.section-gap; }
-                SectionLabel { text: root.thresholds-label; }
+                SectionLabel { text: root.labels.thresholds; }
                 Rectangle { height: 4px; }
                 Card {
                     VerticalLayout {
                         ThresholdBar {
                             warning-threshold: root.warning-threshold;
                             critical-threshold: root.critical-threshold;
-                            normal-label: root.legend-normal;
-                            warning-label: root.legend-warning;
-                            critical-label: root.legend-critical;
+                            normal-label: root.labels.legend-normal;
+                            warning-label: root.labels.legend-warning;
+                            critical-label: root.labels.legend-critical;
                         }
                         Divider { }
-                        SettingsRow {
-                            title: root.warning-name-label;
-                            description: root.warning-description;
-                            Dropdown {
-                                width: 100px;
-                                model: root.warning-options;
-                                current-index <=> root.warning-index;
-                                selected(value) => { root.warning-selected(value); }
-                            }
+                        DropdownRow {
+                            title: root.labels.warning-name;
+                            description: root.labels.warning-description;
+                            dropdown-width: 100px;
+                            model: root.warning-options;
+                            current-index <=> root.warning-index;
+                            selected(value) => { root.warning-selected(value); }
                         }
                         Divider { }
-                        SettingsRow {
-                            title: root.critical-name-label;
-                            description: root.critical-description;
-                            Dropdown {
-                                width: 100px;
-                                model: root.critical-options;
-                                current-index <=> root.critical-index;
-                                selected(value) => { root.critical-selected(value); }
-                            }
+                        DropdownRow {
+                            title: root.labels.critical-name;
+                            description: root.labels.critical-description;
+                            dropdown-width: 100px;
+                            model: root.critical-options;
+                            current-index <=> root.critical-index;
+                            selected(value) => { root.critical-selected(value); }
                         }
                     }
                 }
@@ -2289,7 +2230,7 @@ export component SettingsWindow inherits Window {
                     height: 24px;
                     SectionLabel {
                         horizontal-stretch: 1;
-                        text: root.display-label;
+                        text: root.labels.display;
                     }
                     if root.notification-settings-visible: SettingsButton {
                         small: true;
@@ -2299,68 +2240,46 @@ export component SettingsWindow inherits Window {
                     if root.notification-settings-visible: Rectangle { width: 8px; }
                     SettingsButton {
                         small: true;
-                        text: root.show-test-label;
+                        text: root.labels.show-test;
                         clicked => { root.show-test-notification(); }
                     }
                 }
                 Rectangle { height: 4px; }
                 Card {
                     VerticalLayout {
-                        SettingsRow {
-                            title: root.exhausted-name-label;
-                            description: root.exhausted-description;
-                            ToggleSwitch {
-                                checked: root.exhausted-alerts-enabled;
-                                toggled => { root.toggle-exhausted-alerts(); }
-                            }
+                        ToggleRow {
+                            title: root.labels.exhausted-name;
+                            description: root.labels.exhausted-description;
+                            checked: root.exhausted-alerts-enabled;
+                            toggled => { root.toggle-exhausted-alerts(); }
                         }
                         Divider { }
-                        SettingsRow {
-                            title: root.weekly-name-label;
-                            description: root.weekly-description;
-                            ToggleSwitch {
-                                checked: root.include-weekly;
-                                toggled => { root.toggle-weekly(); }
-                            }
+                        ToggleRow {
+                            title: root.labels.weekly-name;
+                            description: root.labels.weekly-description;
+                            checked: root.include-weekly;
+                            toggled => { root.toggle-weekly(); }
                         }
                         Divider { }
-                        if root.duration-setting-visible: SettingsRow {
-                            title: root.duration-name-label;
-                            description: root.duration-description;
-                            Dropdown {
-                                width: 100px;
-                                open-up: true;
-                                model: root.duration-options;
-                                current-index <=> root.duration-index;
-                                selected(value) => { root.duration-selected(value); }
-                            }
+                        if root.duration-setting-visible: DropdownRow {
+                            title: root.labels.duration-name;
+                            description: root.labels.duration-description;
+                            dropdown-width: 100px;
+                            open-up: true;
+                            model: root.duration-options;
+                            current-index <=> root.duration-index;
+                            selected(value) => { root.duration-selected(value); }
                         }
                     }
                 }
             }
         }
 
-        updates-page := VerticalLayout {
-            x: 0px;
-            y: 0px;
+        updates-page := SettingsPage {
             width: content.width;
             height: root.updates-ui-visible ? self.preferred-height : 0px;
             visible: root.updates-ui-visible && root.selected-tab == 3;
-            padding-top: Theme.page-pad-top;
-            padding-left: Theme.page-pad-side;
-            padding-right: Theme.page-pad-side;
-            padding-bottom: Theme.page-pad-bottom;
-            spacing: 0px;
-            alignment: start;
-
-            Text {
-                height: 28px;
-                text: root.updates-label;
-                font-size: Typography.title;
-                font-weight: 600;
-                color: Theme.text-primary;
-                vertical-alignment: center;
-            }
+            title: root.labels.updates;
 
             VerticalLayout {
                 spacing: 0px;
@@ -2501,60 +2420,33 @@ export component SettingsWindow inherits Window {
                     update-auto-card := Card {
                         visible: root.updates-ui-visible && !root.store-build && root.update-auto-visible;
                         height: self.visible ? self.preferred-height : 0px;
-                        SettingsRow {
+                        ToggleRow {
                             title: root.update-auto-label;
                             description: root.update-auto-description;
-                            ToggleSwitch {
-                                checked: root.automatic-update-checks-enabled;
-                                toggled => { root.toggle-automatic-update-checks(); }
-                            }
+                            checked: root.automatic-update-checks-enabled;
+                            toggled => { root.toggle-automatic-update-checks(); }
                         }
                     }
+                    // The same gap as between the Codex and Claude cards.
+                    Rectangle { height: root.updates-ui-visible && !root.store-build && root.update-auto-visible && root.macos-update-management.visible ? 8px : 0px; }
                     update-management-card := Card {
-                        visible: root.updates-ui-visible && root.macos-update-management-visible;
+                        visible: root.updates-ui-visible && root.macos-update-management.visible;
                         height: self.visible ? self.preferred-height : 0px;
-                        VerticalLayout {
-                            SettingsRow {
-                                title: root.macos-update-management-title;
-                                description: root.macos-update-management-description;
-                            }
-                            HorizontalLayout {
-                                height: Theme.button-height + 12px;
-                                padding-left: 16px;
-                                padding-right: 16px;
-                                padding-bottom: 12px;
-                                SettingsButton {
-                                    text: root.macos-update-management-button;
-                                    clicked => { root.toggle-macos-update-management(); }
-                                }
-                            }
+                        ToggleRow {
+                            title: root.macos-update-management.title;
+                            description: root.macos-update-management.description;
+                            checked: root.macos-update-management.checked;
+                            toggled => { root.toggle-macos-update-management(); }
                         }
                     }
                 }
             }
         }
 
-        about-page := VerticalLayout {
-            x: 0px;
-            y: 0px;
+        about-page := SettingsPage {
             width: content.width;
-            height: self.preferred-height;
             visible: root.selected-tab == 4;
-            padding-top: Theme.page-pad-top;
-            padding-left: Theme.page-pad-side;
-            padding-right: Theme.page-pad-side;
-            padding-bottom: Theme.page-pad-bottom;
-            spacing: 0px;
-            alignment: start;
-
-            Text {
-                height: 28px;
-                text: root.about-label;
-                font-size: Typography.title;
-                font-weight: 600;
-                color: Theme.text-primary;
-                vertical-alignment: center;
-            }
+            title: root.labels.about;
 
             // ── About ──
             VerticalLayout {
@@ -2586,7 +2478,7 @@ export component SettingsWindow inherits Window {
                             }
                         }
                         Text {
-                            text: root.about-tagline;
+                            text: root.labels.about-tagline;
                             font-size: Typography.body;
                             color: Theme.text-secondary;
                             overflow: elide;
@@ -2603,12 +2495,12 @@ export component SettingsWindow inherits Window {
                         Divider { }
                         about-feature-local := FeatureRow {
                             icon: Icons.lock;
-                            text: root.about-feature-local;
+                            text: root.labels.about-feature-local;
                         }
                         Divider { }
                         about-feature-agents := FeatureRow {
                             icon: Icons.shield;
-                            text: root.about-feature-agents;
+                            text: root.labels.about-feature-agents;
                         }
                     }
                 }
@@ -2632,26 +2524,26 @@ export component SettingsWindow inherits Window {
                     if !Theme.native-active: SettingsButton {
                         x: 0px;
                         width: (parent.width - 12px) / 2;
-                        text: root.about-repository;
+                        text: root.labels.about-repository;
                         external: true;
                         clicked => { root.open-repository(); }
                     }
                     if !Theme.native-active: SettingsButton {
                         x: (parent.width + 12px) / 2;
                         width: (parent.width - 12px) / 2;
-                        text: root.about-report-issue;
+                        text: root.labels.about-report-issue;
                         external: true;
                         clicked => { root.open-issues(); }
                     }
                     if Theme.native-active: VerticalLayout {
                         spacing: 8px;
                         SettingsButton {
-                            text: root.about-repository;
+                            text: root.labels.about-repository;
                             external: true;
                             clicked => { root.open-repository(); }
                         }
                         SettingsButton {
-                            text: root.about-report-issue;
+                            text: root.labels.about-report-issue;
                             external: true;
                             clicked => { root.open-issues(); }
                         }
@@ -2681,7 +2573,7 @@ export component SettingsWindow inherits Window {
                     height: root.settings-about-gap-after-divider;
                 }
                 copyright-label := Text {
-                    text: root.copyright-line;
+                    text: root.labels.copyright-line;
                     font-size: Typography.caption;
                     color: Theme.text-muted;
                     horizontal-alignment: center;

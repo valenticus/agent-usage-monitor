@@ -11,6 +11,10 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+/// `CREATE_NO_WINDOW` process creation flag (`winbase.h`).
+#[cfg(windows)]
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 /// Observe an owned child exiting without reaping its process-group leader.
 #[cfg(target_os = "macos")]
 pub async fn observe_macos_child_exit(child: &mut tokio::process::Child) -> std::io::Result<()> {
@@ -24,7 +28,7 @@ pub async fn observe_macos_child_exit(child: &mut tokio::process::Child) -> std:
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn macos_child_has_exited(id: u32) -> std::io::Result<bool> {
+pub fn macos_child_has_exited(id: u32) -> std::io::Result<bool> {
     loop {
         // SAFETY: the kernel writes a siginfo_t into the provided buffer.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -68,6 +72,51 @@ pub async fn finish_macos_process_group(
         }
     }
     child.wait().await
+}
+
+/// Terminates `child` and its spawned process tree without falling back to a
+/// bare `taskkill.exe` lookup on Windows.
+pub async fn terminate_child_tree(
+    pid: Option<u32>,
+    child: &mut tokio::process::Child,
+) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = pid;
+        finish_macos_process_group(child).await?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        #[cfg(windows)]
+        if let Some(pid) = pid {
+            use std::os::windows::process::CommandExt;
+            use std::process::Stdio;
+            if let Ok(taskkill) = system_tool_path("taskkill.exe") {
+                let mut command = tokio::process::Command::new(taskkill);
+                command
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .as_std_mut()
+                    .creation_flags(CREATE_NO_WINDOW);
+                let _ = command.status().await;
+            }
+        }
+        #[cfg(unix)]
+        if let Some(pid) = pid {
+            // SAFETY: signals the process group for an owned unreaped child.
+            unsafe {
+                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+        let _ = child.kill().await;
+        child.wait().await?;
+        Ok(())
+    }
 }
 
 /// Absolute path of a Windows utility below the system directory (for example
@@ -188,19 +237,79 @@ pub fn resolve_cli_executable(name: &str) -> Option<PathBuf> {
 /// skipped, so the current directory is never searched. Returns the absolute
 /// path of the first regular file found.
 pub fn resolve_cli_in(path_variable: &OsStr, name: &str) -> Option<PathBuf> {
-    if name.is_empty() || Path::new(name).components().count() != 1 {
+    resolve_executable_in(Some(path_variable), name, false, false)
+}
+
+/// Resolves an explicit absolute executable path or searches absolute entries
+/// of `path_variable` only (never CWD or relative entries).
+pub(crate) fn resolve_executable_in(
+    path_variable: Option<&OsStr>,
+    name: &str,
+    allow_ps1: bool,
+    npm_codex_fallback: bool,
+) -> Option<PathBuf> {
+    if name.is_empty() {
         return None;
     }
-    std::env::split_paths(path_variable)
-        .filter(|directory| directory.is_absolute())
-        .find_map(|directory| {
-            ["exe", "cmd"].iter().find_map(|extension| {
-                let candidate = directory.join(format!("{name}.{extension}"));
-                std::fs::metadata(&candidate)
-                    .is_ok_and(|metadata| metadata.is_file())
-                    .then_some(candidate)
-            })
-        })
+    let candidate = Path::new(name);
+    if candidate.components().count() > 1 {
+        return (candidate.is_absolute() && candidate.is_file()).then(|| candidate.to_path_buf());
+    }
+    std::env::split_paths(path_variable?).find_map(|directory| {
+        if !directory.is_absolute() {
+            return None;
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (allow_ps1, npm_codex_fallback);
+            let path = directory.join(name);
+            path.is_file().then_some(path)
+        }
+        #[cfg(windows)]
+        {
+            let exe = directory.join(format!("{name}.exe"));
+            if exe.is_file() {
+                return Some(exe);
+            }
+            let cmd = directory.join(format!("{name}.cmd"));
+            if cmd.is_file() {
+                if npm_codex_fallback && name == "codex" {
+                    if let Some(native) = resolve_npm_codex_binary(&directory) {
+                        return Some(native);
+                    }
+                }
+                return Some(cmd);
+            }
+            if allow_ps1 {
+                let ps1 = directory.join(format!("{name}.ps1"));
+                if ps1.is_file() {
+                    return Some(ps1);
+                }
+            }
+            None
+        }
+    })
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn resolve_npm_codex_binary(npm_dir: &Path) -> Option<PathBuf> {
+    let path = npm_dir.join(
+        "node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe",
+    );
+    path.is_file().then_some(path)
+}
+
+#[cfg(all(windows, target_arch = "aarch64"))]
+fn resolve_npm_codex_binary(npm_dir: &Path) -> Option<PathBuf> {
+    let path = npm_dir.join(
+        "node_modules/@openai/codex/node_modules/@openai/codex-win32-arm64/vendor/aarch64-pc-windows-msvc/bin/codex.exe",
+    );
+    path.is_file().then_some(path)
+}
+
+#[cfg(all(windows, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+fn resolve_npm_codex_binary(_npm_dir: &Path) -> Option<PathBuf> {
+    None
 }
 
 #[cfg(test)]
@@ -335,6 +444,33 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_cli_resolution_uses_the_plain_name_in_absolute_path_entries_only() {
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("first bin ünï");
+        let second = root.path().join("second (x86) & co");
+        std::fs::create_dir_all(first.join("claude")).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(second.join("claude"), b"").unwrap();
+        std::fs::write(second.join("claude.exe"), b"").unwrap();
+        let path = |dirs: &[&Path]| std::env::join_paths(dirs).unwrap();
+
+        // A directory of that name is skipped; Windows extensions mean nothing.
+        assert_eq!(
+            resolve_cli_in(&path(&[&first, &second]), "claude"),
+            Some(second.join("claude"))
+        );
+        assert_eq!(resolve_cli_in(&path(&[&first]), "claude"), None);
+        // Relative entries are never searched.
+        assert_eq!(
+            resolve_cli_in(&path(&[Path::new("."), Path::new("bin")]), "claude"),
+            None
+        );
+        assert_eq!(resolve_cli_in(&path(&[&second]), ""), None);
+    }
+
+    #[cfg(windows)]
     #[test]
     fn cli_resolution_uses_absolute_path_entries_only() {
         let root = tempfile::tempdir().unwrap();

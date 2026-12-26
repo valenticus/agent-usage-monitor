@@ -23,11 +23,11 @@
       key-status, rollback and SHA-256 checks run unchanged;
     * transport: requests are answered from the folder named by AUM_LAB_DIR
       (the signed documents and installers), instead of github.com;
-    * the update switches (APP_UPDATES_ENABLED, WINDOWS_ADAPTER_READY,
-      PORTABLE_ADAPTER_READY) are already on in the committed v0.5.0 source;
-      the lab only asserts that, and keeps the real adapters under test.
+    * the update switches (APP_UPDATES_ENABLED and
+      the two Windows adapters) are already on in the v0.6.0 source; the lab
+      only asserts that, and keeps the real adapters under test.
 
-  The committed source carries the production root B and version 0.5.0; the
+  The source carries the production root B and version 0.6.2; the
   lab swaps B for its throw-away root (test channel) in the copy only.
 #>
 [CmdletBinding()]
@@ -56,10 +56,10 @@ if ($RootPublicKeyHex -notmatch '^[0-9a-f]{64}$') { throw 'The root public key i
 if (Test-Path $src) { throw "Refusing to reuse a lab source folder: $src" }
 New-Item -ItemType Directory -Force -Path $src, $out | Out-Null
 
-# 1. Copy the tracked tree as it is on disk now.
+# 1. Copy the source tree as it is on disk now (tracked and new, not ignored files).
 Push-Location $repo
 try {
-    $files = git ls-files -- rust packaging LICENSE README.md Cargo.toml THIRD-PARTY-NOTICES.md
+    $files = git ls-files --cached --others --exclude-standard -- .cargo rust packaging LICENSE README.md Cargo.toml THIRD-PARTY-NOTICES.md
     foreach ($file in $files) {
         $from = Join-Path $repo $file
         if (-not (Test-Path -LiteralPath $from)) { continue }
@@ -83,56 +83,74 @@ $ui = 'rust\agent-monitor-ui\src'
 $core = 'rust\agent-monitor-core'
 # identity
 Patch "$ui\main.rs" 'AgentUsageMonitor.Singleton' 'AUMLab.Singleton' 2
-Patch "$ui\update_helper\host.rs" 'AgentUsageMonitor.Singleton' 'AUMLab.Singleton' 1
-Patch "$ui\update_channel.rs" '{11666F0A-E4E2-413E-B875-2472A4EFDB84}' "{$labGuid}" 0
-Patch "$ui\update_helper\apply.rs" '{11666F0A-E4E2-413E-B875-2472A4EFDB84}' "{$labGuid}" 0
-Patch "$ui\update_helper\apply.rs" 'Software\Valenticus\AgentUsageMonitor\InstallerMigration' 'Software\Valenticus\AUMLab\InstallerMigration' 1
-Patch "$ui\update_helper\apply.rs" 'pub const RUN_VALUE: &str = "AgentUsageMonitor";' 'pub const RUN_VALUE: &str = "AUMLab";' 1
-Patch "$ui\update_helper\apply.rs" 'pub const SHORTCUT_NAME: &str = "AgentUsageMonitor.lnk";' 'pub const SHORTCUT_NAME: &str = "AUMLab.lnk";' 1
+Patch "$ui\update_helper\windows_handoff.rs" 'AgentUsageMonitor.Singleton' 'AUMLab.Singleton' 1
+Patch "$ui\update_channel.rs" '{11666F0A-E4E2-413E-B875-2472A4EFDB84}' "{$labGuid}" 1
+Patch "$ui\update_helper\windows_installer.rs" '{11666F0A-E4E2-413E-B875-2472A4EFDB84}' "{$labGuid}" 1
+Patch "$ui\update_helper\windows_installer.rs" 'Software\Valenticus\AgentUsageMonitor\InstallerMigration' 'Software\Valenticus\AUMLab\InstallerMigration' 1
+Patch "$ui\update_helper\windows_installer.rs" 'pub const RUN_VALUE: &str = "AgentUsageMonitor";' 'pub const RUN_VALUE: &str = "AUMLab";' 1
+Patch "$ui\update_helper\windows_installer.rs" 'pub const SHORTCUT_NAME: &str = "AgentUsageMonitor.lnk";' 'pub const SHORTCUT_NAME: &str = "AUMLab.lnk";' 1
 Patch "$ui\installer_migration.rs" 'Software\Valenticus\AgentUsageMonitor\InstallerMigration' 'Software\Valenticus\AUMLab\InstallerMigration' 1
 Patch "$ui\autostart.rs" 'const VALUE_NAME: &str = "AgentUsageMonitor";' 'const VALUE_NAME: &str = "AUMLab";' 1
 Patch "$ui\notifications.rs" 'pub const APP_USER_MODEL_ID: &str = "Valenticus.AgentUsageMonitor";' 'pub const APP_USER_MODEL_ID: &str = "Valenticus.AUMLab";' 1
 Patch "$ui\settings.rs" 'const UNPACKAGED_FOLDER: &str = "Agent Usage Monitor";' 'const UNPACKAGED_FOLDER: &str = "AUM-Lab";' 1
+# own pipe: never the name the production bridge uses
+Patch "$core\src\claude_pipe.rs" 'AgentMonitor.ClaudeStatusLine.v1' 'AUMLab.ClaudeStatusLine.v1' 1
 # version
-Patch "rust\agent-monitor-ui\Cargo.toml" 'version = "0.5.0"' "version = `"$Version`"" 1
-Patch "$core\Cargo.toml" 'version = "0.5.0"' "version = `"$Version`"" 1
-# the two production switches
-# the switches are on in the committed source: assert it (no patch)
+Patch "rust\agent-monitor-ui\Cargo.toml" 'version = "0.6.2"' "version = `"$Version`"" 1
+Patch "$core\Cargo.toml" 'version = "0.6.2"' "version = `"$Version`"" 1
+# the update switches are on in the source: assert it (no patch)
 foreach ($flag in @(@("$ui\update_checker.rs", 'pub const APP_UPDATES_ENABLED: bool = true;'),
-                    @("$ui\update_helper\adapter.rs", 'pub const WINDOWS_ADAPTER_READY: bool = true;'),
-                    @("$ui\update_helper\portable_adapter.rs", 'pub const PORTABLE_ADAPTER_READY: bool = true;'))) {
+                    @("$ui\update_helper\windows_handoff.rs", 'pub fn windows_installer_adapter('),
+                    @("$ui\update_helper\windows_handoff.rs", 'pub fn windows_portable_adapter('))) {
     if (-not ([IO.File]::ReadAllText((Join-Path $src $flag[0])).Contains($flag[1]))) { throw "Update switch drifted: $($flag[1]) in $($flag[0])" }
 }
-# F9.5f lab-only fault hooks (never in the committed source): a pause at every numbered point of the
-# transaction steps, so that the QA harness can interrupt a phase from outside; and a measured
+# F9.5f lab-only fault hooks (never in the committed source): a pause before every step of the
+# transaction, so that the QA harness can interrupt a phase from outside; and a measured
 # free-space override, so that the free-space refusal is exercised on the real application.
-Patch "$ui\update_helper\engine.rs" '        self.counter += 1;
-        if self.crash_at == Some(self.counter) {' '        self.counter += 1;
-        if let Some(ms) = std::env::var("AUM_LAB_POINT_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
-            std::thread::sleep(std::time::Duration::from_millis(ms));
-        }
-        if self.crash_at == Some(self.counter) {' 1
-Patch "$ui\portable_channel.rs" '        (ok != 0).then_some(available)' '        if let Some(v) = std::env::var("AUM_LAB_FREE_BYTES").ok().and_then(|v| v.parse::<u64>().ok()) {
-            return Some(v);
-        }
-        (ok != 0).then_some(available)' 1
-# Optional lab-only authorization trace proves the helper's actual trust result.
+$tx = "$ui\update_helper\tx.rs"
+$portable = "$ui\update_helper\windows_portable.rs"
+$handoff = "$ui\update_helper\windows_handoff.rs"
+foreach ($step in 'journal.advance(next, unix_now())?;',
+                  'journal.fail(kind, unix_now())?;',
+                  'journal.advance(JournalPhase::Installing, unix_now())?;',
+                  'return execute_install(',
+                  'if health_confirmed(update_dir, journal, ops) {') {
+    Patch $tx $step "lab_point(); $step" 1
+}
+foreach ($step in 'rename_no_replace(&live, &old_dir.join(name))',
+                  'rename_held(&file, &live)',
+                  'rename_no_replace(&live, &new_dir.join(name))',
+                  'rename_no_replace(&bak, &live)') {
+    Patch $portable $step "super::tx::lab_point(); $step" 1
+}
+Patch $handoff 'let code = windows_installer::run_inno_setup(' 'super::tx::lab_point(); let code = windows_installer::run_inno_setup(' 1
+Add-Content (Join-Path $src $tx) @'
+
+pub fn lab_point() {
+    if let Some(ms) = std::env::var("AUM_LAB_POINT_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+}
+'@
+Patch $portable '(ok != 0).then_some(avail)' 'std::env::var("AUM_LAB_FREE_BYTES").ok().and_then(|v| v.parse::<u64>().ok()).or_else(|| (ok != 0).then_some(avail))' 1
+# Optional lab-only authorization trace proves the helper's actual trust result. Patched into the
+# helper only: the application's own check before the hand-over never writes to it.
 $authTracePatch = @'
-        let trust_result = self.trust.check(&mut installer, channel);
+        let trust_result = reauthorize_through_handle(&self.update_dir, &journal, &self.installed_exe, held);
         if let Some(trace) = std::env::var_os("AUM_LAB_AUTH_TRACE") {
             let result = match &trust_result {
                 Ok(()) => "authorized".to_string(),
                 Err(error) => format!("refused: {error}"),
             };
-            let line = format!("pid={} channel={channel:?} {result}\n", std::process::id());
+            let line = format!("pid={} channel={:?} {result}\n", std::process::id(), journal.channel);
             if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(trace) {
                 use std::io::Write as _;
                 let _ = file.write_all(line.as_bytes());
             }
         }
-        trust_result?;
+        trust_result
 '@
-Patch "$ui\update_helper\authorizer.rs" '        self.trust.check(&mut installer, channel)?;' $authTracePatch 1
+Patch $handoff '        reauthorize_through_handle(&self.update_dir, &journal, &self.installed_exe, held)' $authTracePatch 1
 # trust: one throw-away root, `test` channel
 $bytes = (0..31 | ForEach-Object { '0x' + $RootPublicKeyHex.Substring($_ * 2, 2) }) -join ', '
 $trustPath = Join-Path $src "$core\src\update\trust.rs"

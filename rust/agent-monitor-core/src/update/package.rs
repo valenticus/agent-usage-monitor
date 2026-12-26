@@ -13,30 +13,24 @@ use std::io::Read;
 
 use sha2::{Digest, Sha256};
 
-use super::authorization::{
-    AuthorizationError, AuthorizedArtifact, Current, PackageBinding, VerifiedPackage,
-};
+use super::authorization::{AuthorizationError, AuthorizedArtifact, Current, VerifiedPackage};
 use super::manifest::{Arch, Artifact, ArtifactKey, Distribution, Platform};
 use super::trust::VerifiedManifest;
 
 const CHUNK: usize = 64 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("package verification failed: {self:?}")]
 pub enum PackageError {
-    /// More bytes than the manifest declares.
     TooLong,
-    /// Fewer bytes than the manifest declares.
     TooShort,
     HashMismatch,
     Io(std::io::ErrorKind),
-    /// The authorization was no longer current when it was used.
     Authorization(AuthorizationError),
 }
 
-/// Failure while checking a packaged macOS DMG against an authenticated
-/// release manifest. This validates package bytes only; it does not authorize
-/// installation or bypass the normal update authorization chain.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("macOS DMG verification failed: {self:?}")]
 pub enum DmgArtifactError {
     NoArtifactForArchitecture,
     NameMismatch,
@@ -47,25 +41,46 @@ pub enum DmgArtifactError {
     Io(std::io::ErrorKind),
 }
 
-impl std::fmt::Display for DmgArtifactError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "macOS DMG verification failed: {self:?}")
+/// Internal streaming exact-size + SHA-256 verification helper shared by both
+/// `PackageVerifier` and `verify_macos_dmg_asset`.
+pub(super) fn verify_stream<R: Read>(
+    mut reader: R,
+    expected_size: u64,
+    expected_sha256: &[u8; 32],
+) -> Result<(), PackageError> {
+    let limit = expected_size.checked_add(1).ok_or(PackageError::TooLong)?;
+    let mut reader = reader.by_ref().take(limit);
+    let mut digest = Sha256::new();
+    let mut seen = 0u64;
+    let mut buffer = [0u8; CHUNK];
+    loop {
+        let read = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(PackageError::Io(error.kind())),
+        };
+        seen += read as u64;
+        if seen > expected_size {
+            return Err(PackageError::TooLong);
+        }
+        digest.update(&buffer[..read]);
     }
+    if seen < expected_size {
+        return Err(PackageError::TooShort);
+    }
+    if digest.finalize().as_slice() != expected_sha256 {
+        return Err(PackageError::HashMismatch);
+    }
+    Ok(())
 }
 
-impl std::error::Error for DmgArtifactError {}
-
 /// Verifies a DMG against an already authenticated status/manifest chain.
-///
-/// `VerifiedManifest` can only be constructed by the shared F9.2 verifier,
-/// which binds the manifest to its exact signed key-status statement. The
-/// returned artifact is a descriptor only, never an installation capability.
-/// The reader is limited to the declared size plus one byte.
 pub fn verify_macos_dmg_asset<'a, R: Read>(
     manifest: &'a VerifiedManifest,
     arch: Arch,
     file_name: &str,
-    mut reader: R,
+    reader: R,
 ) -> Result<&'a Artifact, DmgArtifactError> {
     let key = ArtifactKey {
         platform: Platform::Macos,
@@ -81,43 +96,15 @@ pub fn verify_macos_dmg_asset<'a, R: Read>(
     if artifact.name.as_str() != file_name {
         return Err(DmgArtifactError::NameMismatch);
     }
-    let limit = artifact
-        .size
-        .checked_add(1)
-        .ok_or(DmgArtifactError::SizeOverflow)?;
-    let mut reader = reader.by_ref().take(limit);
-    let mut digest = Sha256::new();
-    let mut seen = 0u64;
-    let mut buffer = [0u8; CHUNK];
-    loop {
-        let read = match reader.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(read) => read,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(DmgArtifactError::Io(error.kind())),
-        };
-        seen += read as u64;
-        if seen > artifact.size {
-            return Err(DmgArtifactError::TooLong);
-        }
-        digest.update(&buffer[..read]);
-    }
-    if seen < artifact.size {
-        return Err(DmgArtifactError::TooShort);
-    }
-    if digest.finalize().as_slice() != artifact.sha256 {
-        return Err(DmgArtifactError::HashMismatch);
-    }
+    verify_stream(reader, artifact.size, &artifact.sha256).map_err(|e| match e {
+        PackageError::TooLong => DmgArtifactError::TooLong,
+        PackageError::TooShort => DmgArtifactError::TooShort,
+        PackageError::HashMismatch => DmgArtifactError::HashMismatch,
+        PackageError::Io(kind) => DmgArtifactError::Io(kind),
+        PackageError::Authorization(_) => DmgArtifactError::SizeOverflow,
+    })?;
     Ok(artifact)
 }
-
-impl std::fmt::Display for PackageError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "package verification failed: {self:?}")
-    }
-}
-
-impl std::error::Error for PackageError {}
 
 /// Incremental verifier for transports that deliver chunks.
 ///
@@ -127,7 +114,7 @@ impl std::error::Error for PackageError {}
 /// the hash, and `finish` can never return success. A new attempt needs a new
 /// verifier.
 pub struct PackageVerifier {
-    binding: PackageBinding,
+    authorized: AuthorizedArtifact,
     expected_size: u64,
     expected_sha256: [u8; 32],
     seen: u64,
@@ -136,22 +123,16 @@ pub struct PackageVerifier {
 }
 
 impl PackageVerifier {
-    /// Starts a verification. The authorization is re-checked against
-    /// `current` first, so a stale `AuthorizedArtifact` cannot start one.
     pub fn new(
         authorized: &AuthorizedArtifact,
         current: &Current,
     ) -> Result<Self, AuthorizationError> {
         authorized.ensure_current(current)?;
-        let binding = authorized.binding_snapshot();
-        let (expected_size, expected_sha256) = {
-            let artifact = binding.artifact();
-            (artifact.size, artifact.sha256)
-        };
+        let artifact = authorized.artifact();
         Ok(PackageVerifier {
-            binding,
-            expected_size,
-            expected_sha256,
+            authorized: authorized.clone(),
+            expected_size: artifact.size,
+            expected_sha256: artifact.sha256,
             seen: 0,
             hasher: Sha256::new(),
             failed: None,
@@ -198,10 +179,10 @@ impl PackageVerifier {
         if self.hasher.finalize().as_slice() != self.expected_sha256 {
             return Err(PackageError::HashMismatch);
         }
-        self.binding
+        self.authorized
             .ensure_current(current)
             .map_err(PackageError::Authorization)?;
-        Ok(self.binding.into_verified())
+        Ok(self.authorized.into_verified())
     }
 }
 

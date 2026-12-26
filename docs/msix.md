@@ -17,11 +17,13 @@ Confirmed in Partner Center → Product identity. Do not change these values.
 | Version | `x.y.z.0`, taken from `rust/agent-monitor-ui/Cargo.toml` (0.2.0 → `0.2.0.0`) |
 | Architecture / minimum OS | x64, Windows 10 1809 (`10.0.17763.0`) |
 | Capabilities | `runFullTrust` only |
-| Framework dependency | `Microsoft.VCLibs.140.00.UWPDesktop` ≥ `14.0.33728.0` (kept in 0.5.1 although the EXEs now link the CRT statically) |
+| Framework dependency | `Microsoft.VCLibs.140.00.UWPDesktop` ≥ `14.0.33728.0` (retained since v0.5.1 although the EXEs link the CRT statically) |
 
 Windows derives the PFN suffix from the Publisher (Crockford base32 of the first 8 bytes of SHA-256 over the UTF-16LE Publisher string). `build-msix.ps1` derives it on every build and **fails** if it differs from the confirmed `ValentynFetisov.AgentUsageMonitor_sfbqfhxtgjc58`, so an accidental edit of the Identity Name or Publisher is caught locally and in CI.
 
 ## Package identity detection
+
+The v0.5.2 Store submission uses package version `0.5.2.0`; its Identity Name, Publisher and Package Family Name remain the Partner Center values in the identity table above.
 
 `packaged::state()` has three outcomes:
 

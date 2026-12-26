@@ -27,6 +27,8 @@ use std::path::PathBuf;
 #[cfg(any(not(target_os = "macos"), test))]
 use serde_json::Value;
 
+/// The bridge executable basename (without `.exe` extension).
+pub const BRIDGE_BASENAME: &str = "agent-usage-monitor-claude-bridge";
 /// The bridge executable (App Execution Alias in the Store build).
 pub const BRIDGE_EXE: &str = "agent-usage-monitor-claude-bridge.exe";
 #[cfg(any(not(target_os = "macos"), test))]
@@ -168,8 +170,7 @@ fn shell_words(command: &str) -> impl Iterator<Item = String> + '_ {
 
 #[cfg(any(not(target_os = "macos"), test))]
 fn is_bridge(program: &str) -> bool {
-    program.eq_ignore_ascii_case(BRIDGE_EXE)
-        || program.eq_ignore_ascii_case(BRIDGE_EXE.trim_end_matches(".exe"))
+    program.eq_ignore_ascii_case(BRIDGE_EXE) || program.eq_ignore_ascii_case(BRIDGE_BASENAME)
 }
 
 /// Why no `statusLine` command can be suggested.
@@ -217,6 +218,15 @@ const ALLOWED_PATH_PUNCTUATION: &str = " /:._-()+,@~";
 ///
 /// A path that is not on a drive letter, or that has any character outside
 /// the allow-list, is refused instead of being escaped.
+fn validate_path_chars(text: &str) -> Result<(), CommandError> {
+    if let Some(bad) = text.chars().find(|character| {
+        !(character.is_alphanumeric() || ALLOWED_PATH_PUNCTUATION.contains(*character))
+    }) {
+        return Err(CommandError::UnsupportedPathCharacter(bad));
+    }
+    Ok(())
+}
+
 #[cfg(any(not(target_os = "macos"), test))]
 pub fn suggested_command(
     packaged: bool,
@@ -236,11 +246,7 @@ pub fn suggested_command(
         (Some(drive), Some(':'), Some('/')) if drive.is_ascii_alphabetic() => {}
         _ => return Err(CommandError::UnsupportedLocation),
     }
-    if let Some(bad) = text.chars().find(|character| {
-        !(character.is_alphanumeric() || ALLOWED_PATH_PUNCTUATION.contains(*character))
-    }) {
-        return Err(CommandError::UnsupportedPathCharacter(bad));
-    }
+    validate_path_chars(&text)?;
     // The first character is an ASCII drive letter, so byte index 1 is a
     // character boundary.
     Ok(format!("{}'{}'", &text[..1], &text[1..]))
@@ -260,13 +266,9 @@ pub fn suggested_macos_command(directory: Option<&Path>) -> Result<String, Comma
     let directory = directory
         .filter(|path| path.is_absolute())
         .ok_or(CommandError::NoExecutableDirectory)?;
-    let path = directory.join(BRIDGE_EXE.trim_end_matches(".exe"));
+    let path = directory.join(BRIDGE_BASENAME);
     let text = path.to_str().ok_or(CommandError::UnsupportedLocation)?;
-    if let Some(bad) = text.chars().find(|character| {
-        !(character.is_alphanumeric() || ALLOWED_PATH_PUNCTUATION.contains(*character))
-    }) {
-        return Err(CommandError::UnsupportedPathCharacter(bad));
-    }
+    validate_path_chars(text)?;
     if !path
         .metadata()
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)

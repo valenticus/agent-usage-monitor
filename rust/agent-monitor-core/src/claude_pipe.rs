@@ -1,12 +1,17 @@
 use std::io;
-#[cfg(windows)]
-use std::time::Duration;
 
 use tokio::sync::mpsc;
 #[cfg(windows)]
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(any(windows, test))]
+use crate::claude_ipc::MAX_IPC_MESSAGE_BYTES;
+#[cfg(windows)]
+use crate::claude_ipc::{
+    CONNECT_TIME, Refusal, encode_snapshot, exchange_framed_snapshot, now_unix_seconds,
+    serve_framed_snapshot,
+};
 use crate::claude_status_line::ClaudeStatusLineSnapshot;
 
 pub const CLAUDE_PIPE_NAME: &str = r"\\.\pipe\AgentMonitor.ClaudeStatusLine.v1";
@@ -16,8 +21,8 @@ pub const CLAUDE_PIPE_OVERRIDE_ENV: &str = "AUM_CLAUDE_PIPE_NAME";
 /// Every accepted override must start with this prefix, so the override can
 /// never point the bridge at the production pipe or an unrelated pipe.
 pub const CLAUDE_TEST_PIPE_PREFIX: &str = r"\\.\pipe\AgentMonitor.ClaudeStatusLine.test-";
-#[cfg(any(windows, target_os = "macos", test))]
-pub const MAX_PIPE_MESSAGE_BYTES: usize = 2_048;
+#[cfg(test)]
+pub const MAX_PIPE_MESSAGE_BYTES: usize = MAX_IPC_MESSAGE_BYTES;
 
 /// Pipe the bridge client connects to. No override → the production pipe.
 /// An override must be a test pipe name (prefix plus 1–64 of `[A-Za-z0-9-]`);
@@ -40,25 +45,12 @@ pub fn resolve_client_pipe_name(override_name: Option<&str>) -> Result<String, &
     }
     Ok(name.to_string())
 }
-#[cfg(windows)]
-const MAX_CLIENT_IO_TIME: Duration = Duration::from_secs(2);
-#[cfg(windows)]
-const CLIENT_CONNECT_TIME: Duration = Duration::from_millis(750);
-
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(test)]
 pub fn parse_pipe_message(
     bytes: &[u8],
     now: i64,
 ) -> Result<ClaudeStatusLineSnapshot, &'static str> {
-    if bytes.is_empty() || bytes.len() > MAX_PIPE_MESSAGE_BYTES {
-        return Err("message size is invalid");
-    }
-    let snapshot: ClaudeStatusLineSnapshot =
-        serde_json::from_slice(bytes).map_err(|_| "message data is invalid")?;
-    snapshot
-        .validate(now)
-        .map_err(|_| "snapshot is outside allowed bounds")?;
-    Ok(snapshot)
+    crate::claude_ipc::parse_ipc_message(bytes, now).map_err(|_| "invalid message")
 }
 
 /// The AUM listener on the production pipe.
@@ -77,8 +69,6 @@ pub async fn run_claude_status_pipe_named(
     updates: mpsc::Sender<ClaudeStatusLineSnapshot>,
     cancellation: CancellationToken,
 ) -> io::Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
     let mut first_instance = true;
     loop {
         if cancellation.is_cancelled() {
@@ -90,7 +80,7 @@ pub async fn run_claude_status_pipe_named(
                 Err(error) if !first_instance && error.raw_os_error() == Some(231) => {
                     tokio::select! {
                         _ = cancellation.cancelled() => return Ok(()),
-                        _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
                     }
                 }
                 Err(error) => return Err(error),
@@ -107,34 +97,7 @@ pub async fn run_claude_status_pipe_named(
             continue;
         }
 
-        let result = timeout(MAX_CLIENT_IO_TIME, async {
-            let mut length = [0u8; 4];
-            server.read_exact(&mut length).await?;
-            let length = u32::from_le_bytes(length) as usize;
-            if length == 0 || length > MAX_PIPE_MESSAGE_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid frame size",
-                ));
-            }
-            let mut bytes = vec![0u8; length];
-            server.read_exact(&mut bytes).await?;
-            let snapshot = parse_pipe_message(&bytes, now_unix_seconds())
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid snapshot"))?;
-            updates
-                .send(snapshot.clone())
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "receiver closed"))?;
-            server.write_all(&[1]).await?;
-            server.flush().await?;
-            Ok::<(), io::Error>(())
-        })
-        .await;
-
-        if result.is_err() {
-            let _ = server.write_all(&[0]).await;
-            let _ = server.flush().await;
-        }
+        serve_framed_snapshot(&mut server, &updates, Refusal::AnswerStalled).await;
         let _ = server.disconnect();
         drop(server);
     }
@@ -155,7 +118,7 @@ fn create_pipe_server(
         .reject_remote_clients(true)
         .access_inbound(true)
         .access_outbound(true)
-        .in_buffer_size(MAX_PIPE_MESSAGE_BYTES as u32 + 4)
+        .in_buffer_size(MAX_IPC_MESSAGE_BYTES as u32 + 4)
         .out_buffer_size(1);
     // SAFETY: the security descriptor and SECURITY_ATTRIBUTES remain alive
     // through CreateNamedPipeW; Windows copies the descriptor at creation.
@@ -194,24 +157,13 @@ pub async fn run_claude_status_pipe_named(
 
 #[cfg(windows)]
 pub async fn send_claude_status_snapshot(snapshot: &ClaudeStatusLineSnapshot) -> io::Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::windows::named_pipe::ClientOptions;
 
-    snapshot
-        .validate(now_unix_seconds())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid status-line data"))?;
-    let bytes = serde_json::to_vec(snapshot)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "status-line encoding failed"))?;
-    if bytes.is_empty() || bytes.len() > MAX_PIPE_MESSAGE_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "message too large",
-        ));
-    }
+    let bytes = encode_snapshot(snapshot, now_unix_seconds())?;
     let pipe_name =
         resolve_client_pipe_name(std::env::var(CLAUDE_PIPE_OVERRIDE_ENV).ok().as_deref())
             .map_err(|reason| io::Error::new(io::ErrorKind::InvalidInput, reason))?;
-    let mut pipe = timeout(CLIENT_CONNECT_TIME, async {
+    let mut pipe = timeout(CONNECT_TIME, async {
         ClientOptions::new().open(&pipe_name)
     })
     .await
@@ -223,20 +175,7 @@ pub async fn send_claude_status_snapshot(snapshot: &ClaudeStatusLineSnapshot) ->
             error
         }
     })?;
-    pipe.write_all(&(bytes.len() as u32).to_le_bytes()).await?;
-    pipe.write_all(&bytes).await?;
-    pipe.flush().await?;
-    let mut acknowledgement = [0u8; 1];
-    timeout(MAX_CLIENT_IO_TIME, pipe.read_exact(&mut acknowledgement))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "pipe response timed out"))??;
-    if acknowledgement[0] != 1 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "pipe rejected snapshot",
-        ));
-    }
-    Ok(())
+    exchange_framed_snapshot(&mut pipe, &bytes).await
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -350,15 +289,6 @@ impl Drop for LocalSecurityDescriptor {
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
-pub(crate) fn now_unix_seconds() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -419,5 +349,122 @@ mod tests {
         ] {
             assert!(parse_pipe_message(message, 1_700_000_001).is_err());
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn replies_are_ack_nothing_for_a_bad_frame_and_zero_for_a_stall() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::windows::named_pipe::ClientOptions;
+        use tokio_util::sync::CancellationToken;
+
+        let pipe_name = format!("{CLAUDE_TEST_PIPE_PREFIX}{}-invalid", std::process::id());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let cancel = CancellationToken::new();
+        let server_name = pipe_name.clone();
+        let server_cancel = cancel.clone();
+        let server = tokio::spawn(async move {
+            super::run_claude_status_pipe_named(&server_name, tx, server_cancel).await
+        });
+
+        let now = crate::claude_ipc::now_unix_seconds();
+        let snapshot = crate::claude_status_line::ClaudeStatusLineSnapshot {
+            five_hour_remaining_percent: Some(50.0),
+            five_hour_reset_at: Some(now + 300),
+            weekly_remaining_percent: None,
+            weekly_reset_at: None,
+            snapshot_at: now,
+        };
+        let payload = crate::claude_ipc::encode_snapshot(&snapshot, now).unwrap();
+        let mut valid = (payload.len() as u32).to_le_bytes().to_vec();
+        valid.extend_from_slice(&payload);
+
+        // `None`: the server closes the connection without sending a byte.
+        for (case, frame, reply) in [
+            ("empty size", 0u32.to_le_bytes().to_vec(), None),
+            (
+                "oversized",
+                (MAX_PIPE_MESSAGE_BYTES as u32 + 1).to_le_bytes().to_vec(),
+                None,
+            ),
+            ("bad JSON", b"\x08\0\0\0not-json".to_vec(), None),
+            ("stalled", vec![1], Some(0)),
+            ("valid", valid, Some(1)),
+        ] {
+            let got = tokio::time::timeout(crate::claude_ipc::IO_TIME * 3, async {
+                let mut client = loop {
+                    match ClientOptions::new().open(&pipe_name) {
+                        Ok(client) => break client,
+                        Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+                    }
+                };
+                client.write_all(&frame).await.unwrap();
+                let mut byte = [2u8; 1];
+                match client.read(&mut byte).await {
+                    Ok(0) | Err(_) => None,
+                    Ok(_) => Some(byte[0]),
+                }
+            })
+            .await
+            .expect(case);
+            assert_eq!(got, reply, "{case}");
+        }
+        assert_eq!(rx.recv().await.unwrap(), snapshot);
+        assert!(rx.try_recv().is_err());
+
+        cancel.cancel();
+        let _ = server.await;
+    }
+
+    /// A client that connects, sends part of a frame and never reads must not
+    /// keep the single pipe instance: the next client is served.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_stalled_client_that_never_reads_does_not_hold_the_pipe() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::windows::named_pipe::ClientOptions;
+        use tokio_util::sync::CancellationToken;
+
+        let pipe_name = format!("{CLAUDE_TEST_PIPE_PREFIX}{}-stalled", std::process::id());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let cancel = CancellationToken::new();
+        let server_name = pipe_name.clone();
+        let server_cancel = cancel.clone();
+        let server = tokio::spawn(async move {
+            super::run_claude_status_pipe_named(&server_name, tx, server_cancel).await
+        });
+        let open = || async {
+            loop {
+                match ClientOptions::new().open(&pipe_name) {
+                    Ok(client) => break client,
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+                }
+            }
+        };
+        let limit = crate::claude_ipc::IO_TIME * 3;
+
+        let mut stalled = tokio::time::timeout(limit, open()).await.unwrap();
+        stalled.write_all(&[1]).await.unwrap();
+
+        let mut next = tokio::time::timeout(limit, open())
+            .await
+            .expect("the stalled client still holds the pipe");
+        let now = crate::claude_ipc::now_unix_seconds();
+        let snapshot = crate::claude_status_line::ClaudeStatusLineSnapshot {
+            five_hour_remaining_percent: Some(50.0),
+            five_hour_reset_at: Some(now + 300),
+            weekly_remaining_percent: None,
+            weekly_reset_at: None,
+            snapshot_at: now,
+        };
+        let bytes = crate::claude_ipc::encode_snapshot(&snapshot, now).unwrap();
+        crate::claude_ipc::exchange_framed_snapshot(&mut next, &bytes)
+            .await
+            .unwrap();
+        assert_eq!(rx.recv().await.unwrap(), snapshot);
+
+        cancel.cancel();
+        let _ = server.await;
+        drop(stalled);
     }
 }
