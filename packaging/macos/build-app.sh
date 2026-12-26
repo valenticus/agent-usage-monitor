@@ -192,6 +192,25 @@ chmod 755 "$STAGING/App.app/Contents/MacOS/agent-usage-monitor" \
     > "$STAGING/App.app/Contents/Info.plist"
 /usr/bin/plutil -lint "$STAGING/App.app/Contents/Info.plist"
 
+# Release builds ship stripped executables. The unstripped binaries and their
+# dSYMs are kept beside the bundle, never inside it; only the bundle copies are
+# stripped, so Cargo's own output stays untouched. Strip before codesign: it
+# changes the signed bytes.
+SYMBOLS="$STAGING/symbols"
+BUNDLED_BINARIES=(
+    "$STAGING/App.app/Contents/MacOS/agent-usage-monitor"
+    "$STAGING/App.app/Contents/Helpers/agent-usage-monitor-claude-bridge"
+)
+if ((!QA_NOTIFICATIONS)); then
+    mkdir -p "$SYMBOLS"
+    for binary in "${BUNDLED_BINARIES[@]}"; do
+        name="$(basename "$binary")"
+        cp "$BUILD_DIR/$name" "$SYMBOLS/$name"
+        /usr/bin/dsymutil "$SYMBOLS/$name" -o "$SYMBOLS/$name.dSYM"
+        /usr/bin/strip "$binary"
+    done
+fi
+
 if [[ "$SIGNING_IDENTITY" == "-" ]]; then
     codesign --force --sign - --timestamp=none \
         --identifier com.valenticus.agent-usage-monitor.claude-bridge \
@@ -204,6 +223,23 @@ else
         "$STAGING/App.app/Contents/Helpers/agent-usage-monitor-claude-bridge"
     codesign --force --sign "$SIGNING_IDENTITY" --timestamp=none \
         "$STAGING/App.app"
+fi
+
+# A crash report is matched to its symbols by Mach-O UUID: the shipped binary,
+# the unstripped copy and the dSYM must agree.
+macho_uuids() {
+    /usr/bin/dwarfdump --uuid "$1" | /usr/bin/awk '/^UUID:/ {print $2, $3}'
+}
+if ((!QA_NOTIFICATIONS)); then
+    for binary in "${BUNDLED_BINARIES[@]}"; do
+        name="$(basename "$binary")"
+        shipped="$(macho_uuids "$binary")"
+        [[ -n "$shipped" && "$shipped" == "$(macho_uuids "$SYMBOLS/$name")" \
+            && "$shipped" == "$(macho_uuids "$SYMBOLS/$name.dSYM")" ]] || {
+            echo "Diagnostic symbol UUIDs do not match the bundled $name." >&2
+            exit 1
+        }
+    done
 fi
 
 if [[ "$SIGNING_IDENTITY" == "-" ]]; then
@@ -213,6 +249,9 @@ else
 fi
 "$SCRIPT_DIR/validate-app.sh" "$STAGING/App.app" "$EXPECTED_ARCHS" "$VALIDATION_TEAM"
 
+SYMBOLS_OUT="$OUTPUT_DIR/symbols"
+BACKUP=""
+SYMBOLS_BACKUP=""
 if [[ -e "$APP" ]]; then
     [[ ! -L "$APP" && -d "$APP/Contents" && -f "$APP/Contents/Info.plist" ]] || {
         echo "Refusing to replace non-bundle output: $APP" >&2
@@ -220,17 +259,39 @@ if [[ -e "$APP" ]]; then
     }
     BACKUP="$OUTPUT_DIR/.Agent Usage Monitor.previous.$$"
     [[ ! -e "$BACKUP" ]] || { echo "Refusing to overwrite existing backup: $BACKUP" >&2; exit 1; }
-    mv "$APP" "$BACKUP"
 fi
-if ! mv "$STAGING/App.app" "$APP"; then
-    if [[ -n "${BACKUP:-}" && -d "$BACKUP" ]]; then
-        mv "$BACKUP" "$APP"
+if [[ -e "$SYMBOLS_OUT" || -L "$SYMBOLS_OUT" ]]; then
+    [[ ! -L "$SYMBOLS_OUT" && -d "$SYMBOLS_OUT" ]] || {
+        echo "Refusing to replace non-directory symbol output: $SYMBOLS_OUT" >&2
+        exit 1
+    }
+    SYMBOLS_BACKUP="$OUTPUT_DIR/.symbols.previous.$$"
+    [[ ! -e "$SYMBOLS_BACKUP" ]] || { echo "Refusing to overwrite existing backup: $SYMBOLS_BACKUP" >&2; exit 1; }
+fi
+
+# The bundle and its symbols are replaced together. The bundle goes in last, so
+# a new app is never left beside old or missing symbols. Symbols of a replaced
+# build are removed even when this build (notification QA) produces none.
+install_output() {
+    if [[ -n "$BACKUP" ]]; then mv "$APP" "$BACKUP" || return 1; fi
+    if [[ -n "$SYMBOLS_BACKUP" ]]; then mv "$SYMBOLS_OUT" "$SYMBOLS_BACKUP" || return 1; fi
+    if ((!QA_NOTIFICATIONS)); then mv "$SYMBOLS" "$SYMBOLS_OUT" || return 1; fi
+    mv "$STAGING/App.app" "$APP"
+}
+if ! install_output; then
+    # Take the new symbols back into staging before restoring the previous ones.
+    if ((!QA_NOTIFICATIONS)) && [[ ! -e "$SYMBOLS" && -d "$SYMBOLS_OUT" ]]; then
+        mv "$SYMBOLS_OUT" "$SYMBOLS"
     fi
-    echo "Could not install validated app bundle; previous output was restored." >&2
+    if [[ -n "$SYMBOLS_BACKUP" && -d "$SYMBOLS_BACKUP" ]]; then mv "$SYMBOLS_BACKUP" "$SYMBOLS_OUT"; fi
+    if [[ -n "$BACKUP" && -d "$BACKUP" ]]; then mv "$BACKUP" "$APP"; fi
+    echo "Could not install validated app bundle and symbols; previous output was restored." >&2
     exit 1
 fi
-if [[ -n "${BACKUP:-}" && -d "$BACKUP" ]]; then
-    rm -rf "$BACKUP"
+if [[ -n "$BACKUP" ]]; then rm -rf "$BACKUP"; fi
+if [[ -n "$SYMBOLS_BACKUP" ]]; then rm -rf "$SYMBOLS_BACKUP"; fi
+if ((!QA_NOTIFICATIONS)); then
+    echo "Diagnostic symbols (not for distribution): $SYMBOLS_OUT"
 fi
 
 echo "Built $APP ($ARCH, version $VERSION, signing identity: $SIGNING_IDENTITY)"

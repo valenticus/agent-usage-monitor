@@ -28,7 +28,13 @@ sha2 = { version = "0.10", default-features = false, features = ["std"] }
 # Already used on macOS; reused on Unix to open offline private-key files without following symlinks.
 libc = "0.2"
 
-# Optimize release binaries for size. Other release settings keep Cargo's
-# defaults; LTO is intentionally not enabled.
+# Optimize release binaries for size: fat LTO with a single codegen unit, at the
+# price of a slower, more memory-hungry release build. Panics keep unwinding
+# (the default). Cargo's `strip` is left unset: on Windows it barely changes the
+# EXE size but may affect whether the PDB is kept, and on macOS
+# packaging/macos/build-app.sh strips the bundled copies itself after saving the
+# diagnostic symbols.
 [profile.release]
 opt-level = "s"
+lto = "fat"
+codegen-units = 1
