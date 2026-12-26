@@ -33,8 +33,9 @@ pub const APP_USER_MODEL_ID: &str = "Valenticus.AgentUsageMonitor";
 pub const DISPLAY_NAME: &str = "AgentUsageMonitor";
 #[cfg(windows)]
 const ICON_FILE: &str = "notification-icon.png";
+/// The static AUM mark at 256 px, encoded by `build.rs`.
 #[cfg(windows)]
-const ICON_SIZE: u32 = 256;
+const ICON_PNG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/notification-icon.png"));
 
 #[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1182,21 +1183,8 @@ fn write_icon_png() -> Result<std::path::PathBuf, String> {
         .ok_or_else(|| "no persistent data folder".to_string())?;
     std::fs::create_dir_all(&directory).map_err(|error| format!("data folder: {error}"))?;
     let path = directory.join(ICON_FILE);
-    let rgba = crate::aum_icon::render_rgba(ICON_SIZE);
-    let mut bytes = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut bytes, ICON_SIZE, ICON_SIZE);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder
-            .write_header()
-            .map_err(|error| format!("PNG header: {error}"))?;
-        writer
-            .write_image_data(&rgba)
-            .map_err(|error| format!("PNG data: {error}"))?;
-    }
-    if std::fs::read(&path).ok().as_deref() != Some(bytes.as_slice()) {
-        std::fs::write(&path, &bytes).map_err(|error| format!("PNG write: {error}"))?;
+    if std::fs::read(&path).ok().as_deref() != Some(ICON_PNG) {
+        std::fs::write(&path, ICON_PNG).map_err(|error| format!("PNG write: {error}"))?;
     }
     Ok(path)
 }
@@ -1336,6 +1324,19 @@ pub(crate) fn wide(value: &str) -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
+
+    #[cfg(windows)]
+    #[test]
+    fn embedded_notification_icon_is_the_256_px_mark() {
+        let mut reader = png::Decoder::new(std::io::Cursor::new(super::ICON_PNG))
+            .read_info()
+            .unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut pixels).unwrap();
+        assert_eq!((info.width, info.height), (256, 256));
+        assert_eq!(info.color_type, png::ColorType::Rgba);
+        assert_eq!(pixels, crate::aum_icon::render_rgba(256));
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

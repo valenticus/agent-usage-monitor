@@ -4,8 +4,10 @@ One branch for the whole v0.6.3 cycle. Base: `main` at `f41421f`. Updated 2026-1
 **Block A (release profile E3 and symbols) is complete and accepted**: commit `b2dad22`, audit PASS,
 Rust CI 4/4, macOS DMGs 3/3. **Block B (audit defects B1-B5) is accepted by the owner (2026-12-26)**: independent audits PASS,
 Rust CI 4/4 on `e0ceb23`, physical QA on macOS Intel (below), with the deferred checks listed there.
-**Block C, items C1-C3: audit (Antigravity) PASS for all three, visual QA of the C1 icon done
-(below). CI of the C1-C3 push is the remaining check.**
+**Block C, items C1-C3 are accepted**: commit `493b322`, audit (Antigravity) PASS, visual QA of the
+C1 icon done (below), Rust CI 52007363787 4/4 PASS. **C4: independent audit PASS, live toast QA
+PASS; CI of its push is the remaining check. C5-C8: finally rejected as not worthwhile (audit
+PASS).** Block C is otherwise complete.
 
 ## Done (stage A, profile E3)
 
@@ -149,6 +151,39 @@ On the already built old and new artifacts, copied to a temporary folder; nothin
   mode beside the production instance. Its window icon is drawn at run time (`aum_icon_image`), not
   read from the ICO resource.
 
+## Block C, items C4-C8 (2026-12-26, base `493b322`)
+
+- C4 notification PNG, **kept**. Every unpackaged Windows start rendered and encoded the 256 px
+  mark: 9.0 ms median (31 runs, release profile, render 6.3 of it). `build.rs` now encodes it and
+  `notifications.rs` embeds it; the file is still written only when it differs, so it is rewritten
+  once after the upgrade (same pixels). Release EXE 14 192 128 -> 14 148 096 bytes (-44 032; the
+  PNG is 3 578 bytes; the "before" build predates the C2 audit refactor). LOC +12/-16, test +13.
+  macOS takes its notification icon from the bundle and is unchanged.
+- C4 live toast QA (2026-12-26, Windows 11): **PASS**. The PNG produced by the release build (also
+  found byte for byte in the EXE) was shown under a disposable AUMID with the app's toast layout:
+  sender icon and large logo render correctly. The test identity and its notification entry were
+  removed; production AUM's registry keys, notification settings and icon file were unchanged. The
+  app's own registration and send code was not run (it would use the production identity): a real
+  AUM notification after upgrade stays in the final release QA. App start time was not measured
+  end to end.
+- C5 updater timer, **rejected**. A tick that is not due reads a clock, a flag and a mutex, once a
+  minute, next to the 60 s countdown timer that stays. A single-shot timer would need re-arming
+  when consent changes and after a check: more code around updater and sleep/wake for no
+  measurable gain.
+- C6 repeated system checks, **rejected**: nothing redundant found on the periodic paths. Theme and
+  locale are plain matches (macOS: an atomic), package identity is cached, idle flyout timers
+  already stop. Channel detection per update check and CLI discovery are safety checks, not cached.
+- C7 hidden window updates, **rejected**: 13 us per update in a dev build (temporary probe, hidden
+  main window), once a minute and per snapshot. Skipping it would add risk to flyout and macOS
+  hover freshness.
+- C8 unused features and platform modules, **rejected**. `chrono` without default features removes
+  no crate on the three targets (271/293/292 before and after; Slint enables `clock` anyway).
+  macOS transport code is already absent from the Windows EXE (`/usr/bin/curl` not found): LTO
+  drops unused platform code, and gating modules would only move cross-platform tests.
+  `objc2-quartz-core` is needed for the flyout's layer calls.
+- Checked on Windows, rustc 1.101.0: `cargo test --workspace` (core 330, UI 389 + 3 ignored, rest
+  22), fmt, Clippy `-D warnings`; Clippy for both Apple targets (compile only).
+
 ## For block E: UI tests in release
 
 `rust/agent-monitor-ui/build.rs` enables Slint `with_debug_info` only for `PROFILE=debug` (set
@@ -209,7 +244,8 @@ v0.6.2 for this path.
 
 ## Next actions
 
-- Check the Rust CI run of the C1-C3 push.
+- Check the Rust CI run of the C4 push.
+- Final release QA also: one real AUM notification after the upgrade (new PNG file).
 - Final release QA, deferred from block B: click "Open release" and install an update on macOS.
 - The block A Mac checks listed above that are still open.
-- C4-C8 and blocks D-E are not started. No merge or release without the owner.
+- Blocks D-E are not started. No merge or release without the owner.

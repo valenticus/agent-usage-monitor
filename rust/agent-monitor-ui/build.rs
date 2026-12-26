@@ -19,6 +19,14 @@ fn main() {
     bundle_provider_icons();
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        // The toast sender icon, encoded here instead of at every start.
+        let output = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+        icon_png(256)
+            .and_then(|png| {
+                std::fs::write(output.join("notification-icon.png"), png)
+                    .map_err(|error| error.to_string())
+            })
+            .expect("write notification-icon.png");
         if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
             if let Err(error) = embed_windows_icon() {
                 println!("cargo:warning=Windows icon resource was not embedded: {error}");
