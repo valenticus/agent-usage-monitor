@@ -3345,6 +3345,21 @@ fn update_release_url() -> String {
     }
 }
 
+/// Stores whether an installer is ready and only then repaints, so the update
+/// block never shows the previous readiness.
+#[cfg(any(target_os = "macos", test))]
+fn store_installer_ready(
+    state: &std::sync::Mutex<UpdateUiState>,
+    ready: bool,
+    repaint: impl FnOnce(),
+) {
+    if let Ok(mut ui) = state.lock() {
+        ui.installer_ready = ready;
+    }
+    // The lock is released: the repaint reads the state again.
+    repaint();
+}
+
 fn update_ui_inputs(settings: &AppSettings) -> UpdateUiInputs {
     let (phase, channel, ready) = UPDATE_UI
         .lock()
@@ -4067,9 +4082,36 @@ fn open_issues() {
     open_url("https://github.com/valenticus/agent-usage-monitor/issues");
 }
 
+/// `open` gets the address as one argument after `--`, without a shell, and
+/// only an HTTPS address: anything else could name a file or an application.
+#[cfg(target_os = "macos")]
+fn macos_open_command(address: &str) -> Option<std::process::Command> {
+    use std::process::{Command, Stdio};
+    if !address.starts_with("https://") {
+        return None;
+    }
+    let mut command = Command::new("/usr/bin/open");
+    command
+        .arg("--")
+        .arg(address)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    Some(command)
+}
+
 fn open_url(address: &str) {
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = address;
+    // Waited for on its own thread, so the UI never blocks and no zombie is left.
+    #[cfg(target_os = "macos")]
+    if let Some(mut command) = macos_open_command(address) {
+        std::thread::spawn(move || {
+            if !matches!(command.status(), Ok(status) if status.success()) {
+                eprintln!("LINK: could not open the address in the browser");
+            }
+        });
+    }
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
@@ -6317,6 +6359,61 @@ mod tests {
             .count();
     }
 
+    /// The duration row is hidden on macOS; its divider must go with it, or the
+    /// Display card ends in a stray line.
+    /// Debug builds only: release builds embed no element type names.
+    #[cfg(all(debug_assertions, any(windows, target_os = "macos")))]
+    #[test]
+    fn hidden_duration_setting_takes_its_divider_with_it() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = SettingsWindow::new().unwrap();
+        window.invoke_select_settings_tab(2);
+        let dividers = |visible: bool| {
+            window.set_duration_setting_visible(visible);
+            settle_layout(&window);
+            i_slint_backend_testing::ElementHandle::find_by_element_type_name(&window, "Divider")
+                .count()
+        };
+        let shown = dividers(true);
+        assert_eq!(dividers(false) + 1, shown);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn update_button_follows_installer_readiness_on_the_next_repaint() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = SettingsWindow::new().unwrap();
+        let (surface, phase, _) = super::preview_inputs(AboutPreview {
+            distribution: Distribution::GitHubInstaller,
+            status: AboutPreviewStatus::Available,
+        });
+        let state = std::sync::Mutex::new(super::UpdateUiState {
+            phase,
+            channel: agent_usage_monitor_core::update::Channel::WindowsInstaller,
+            installer_ready: false,
+            pending: None,
+        });
+        for ready in [true, false] {
+            super::store_installer_ready(&state, ready, || {
+                let ui = state.lock().unwrap();
+                let inputs = (surface, ui.phase.clone(), ui.installer_ready);
+                super::render_update_block(&window, Locale::En, &inputs);
+            });
+            assert_eq!(window.get_update_primary_visible(), ready);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn links_are_opened_for_https_only_and_after_an_option_terminator() {
+        let address = "https://github.com/valenticus/agent-usage-monitor";
+        let command = super::macos_open_command(address).unwrap();
+        assert_eq!(command.get_program(), "/usr/bin/open");
+        assert_eq!(command.get_args().collect::<Vec<_>>(), ["--", address]);
+        for refused in ["http://example.com", "file:///etc/hosts", "-a", ""] {
+            assert!(super::macos_open_command(refused).is_none(), "{refused}");
+        }
+    }
     /// The actions of the Updates tab share one geometry: the visible buttons have
     /// the same width and together fill the row (one button takes the whole row),
     /// keep the approved height, and "Update" stays the accent button. Every state,

@@ -2260,7 +2260,7 @@ export component SettingsWindow inherits Window {
                             checked: root.include-weekly;
                             toggled => { root.toggle-weekly(); }
                         }
-                        Divider { }
+                        if root.duration-setting-visible: Divider { }
                         if root.duration-setting-visible: DropdownRow {
                             title: root.labels.duration-name;
                             description: root.labels.duration-description;

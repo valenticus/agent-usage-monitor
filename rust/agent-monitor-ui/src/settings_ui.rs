@@ -599,9 +599,10 @@ pub(crate) fn wire_settings_callbacks(
                 .is_some_and(|consent| {
                     macos_update_runtime::MacOps::fresh_consented_identity(&consent).is_ok()
                 });
-            if let Ok(mut update_ui) = crate::UPDATE_UI.lock() {
-                update_ui.installer_ready = persisted_consent;
-            }
+            // `save_setting` has already repainted with the previous readiness.
+            crate::store_installer_ready(&crate::UPDATE_UI, persisted_consent, || {
+                ctx.refresh_settings_panel();
+            });
         }
     });
     settings_window.on_toggle_automatic_update_checks({

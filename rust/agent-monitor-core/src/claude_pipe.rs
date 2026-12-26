@@ -21,6 +21,8 @@ pub const CLAUDE_PIPE_OVERRIDE_ENV: &str = "AUM_CLAUDE_PIPE_NAME";
 /// Every accepted override must start with this prefix, so the override can
 /// never point the bridge at the production pipe or an unrelated pipe.
 pub const CLAUDE_TEST_PIPE_PREFIX: &str = r"\\.\pipe\AgentMonitor.ClaudeStatusLine.test-";
+#[cfg(windows)]
+const BUSY_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(20);
 #[cfg(test)]
 pub const MAX_PIPE_MESSAGE_BYTES: usize = MAX_IPC_MESSAGE_BYTES;
 
@@ -157,14 +159,34 @@ pub async fn run_claude_status_pipe_named(
 
 #[cfg(windows)]
 pub async fn send_claude_status_snapshot(snapshot: &ClaudeStatusLineSnapshot) -> io::Result<()> {
-    use tokio::net::windows::named_pipe::ClientOptions;
-
     let bytes = encode_snapshot(snapshot, now_unix_seconds())?;
     let pipe_name =
         resolve_client_pipe_name(std::env::var(CLAUDE_PIPE_OVERRIDE_ENV).ok().as_deref())
             .map_err(|reason| io::Error::new(io::ErrorKind::InvalidInput, reason))?;
+    send_framed_to_pipe(&pipe_name, &bytes).await
+}
+
+#[cfg(windows)]
+async fn send_framed_to_pipe(pipe_name: &str, bytes: &[u8]) -> io::Result<()> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+    use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
+
     let mut pipe = timeout(CONNECT_TIME, async {
-        ClientOptions::new().open(&pipe_name)
+        // The listener has one instance: while it serves another bridge the
+        // open fails with ERROR_PIPE_BUSY, and between two clients the name is
+        // briefly absent. Both pass, so retry within the connect budget. A name
+        // that was never busy stays "no monitor" without any waiting.
+        let mut seen_busy = false;
+        loop {
+            match ClientOptions::new().open(pipe_name) {
+                Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                    seen_busy = true;
+                }
+                Err(error) if seen_busy && error.kind() == io::ErrorKind::NotFound => {}
+                result => return result,
+            }
+            tokio::time::sleep(BUSY_RETRY_DELAY).await;
+        }
     })
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "monitor unavailable"))?
@@ -175,7 +197,7 @@ pub async fn send_claude_status_snapshot(snapshot: &ClaudeStatusLineSnapshot) ->
             error
         }
     })?;
-    exchange_framed_snapshot(&mut pipe, &bytes).await
+    exchange_framed_snapshot(&mut pipe, bytes).await
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -466,5 +488,97 @@ mod tests {
         cancel.cancel();
         let _ = server.await;
         drop(stalled);
+    }
+}
+
+/// The listener has a single pipe instance, so a second bridge finds it busy.
+#[cfg(all(test, windows))]
+mod busy_pipe_tests {
+    use std::time::{Duration, Instant};
+
+    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    use super::{
+        CLAUDE_TEST_PIPE_PREFIX, create_pipe_server, run_claude_status_pipe_named,
+        send_framed_to_pipe,
+    };
+    use crate::claude_ipc::{CONNECT_TIME, encode_snapshot, now_unix_seconds};
+    use crate::claude_status_line::ClaudeStatusLineSnapshot;
+
+    fn test_pipe(label: &str) -> String {
+        format!("{CLAUDE_TEST_PIPE_PREFIX}{label}-{}", std::process::id())
+    }
+
+    fn snapshot() -> ClaudeStatusLineSnapshot {
+        ClaudeStatusLineSnapshot {
+            five_hour_remaining_percent: Some(73.5),
+            five_hour_reset_at: Some(now_unix_seconds() + 300),
+            weekly_remaining_percent: None,
+            weekly_reset_at: None,
+            snapshot_at: now_unix_seconds(),
+        }
+    }
+
+    async fn occupy(name: &str) -> NamedPipeClient {
+        for _ in 0..200 {
+            if let Ok(client) = ClientOptions::new().open(name) {
+                return client;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the test listener never appeared");
+    }
+
+    #[tokio::test]
+    async fn a_busy_listener_is_waited_for_and_then_gets_the_snapshot() {
+        let name = test_pipe("busy-then-free");
+        let (updates, mut received) = mpsc::channel(2);
+        let cancellation = CancellationToken::new();
+        let listener = tokio::spawn({
+            let (name, cancellation) = (name.clone(), cancellation.clone());
+            async move { run_claude_status_pipe_named(&name, updates, cancellation).await }
+        });
+        let blocker = occupy(&name).await;
+
+        let expected = snapshot();
+        let bytes = encode_snapshot(&expected, now_unix_seconds()).unwrap();
+        let mut send = std::pin::pin!(send_framed_to_pipe(&name, &bytes));
+        // Polled while the pipe is held: still pending means it met the busy
+        // pipe and is waiting. Only then is the pipe released.
+        tokio::select! {
+            biased;
+            result = &mut send => panic!("finished while the pipe was busy: {result:?}"),
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+        drop(blocker);
+        send.await.unwrap();
+        assert_eq!(received.recv().await.unwrap(), expected);
+
+        cancellation.cancel();
+        listener.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_missing_listener_is_reported_without_waiting() {
+        let name = test_pipe("no-listener");
+        let started = Instant::now();
+        let error = send_framed_to_pipe(&name, b"{}").await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(started.elapsed() < CONNECT_TIME / 3);
+    }
+
+    #[tokio::test]
+    async fn a_listener_that_stays_busy_ends_within_the_connect_budget() {
+        let name = test_pipe("stays-busy");
+        let _server = create_pipe_server(&name, true).unwrap();
+        let _blocker = occupy(&name).await;
+
+        let started = Instant::now();
+        let error = send_framed_to_pipe(&name, b"{}").await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() >= CONNECT_TIME - Duration::from_millis(50));
+        assert!(started.elapsed() < CONNECT_TIME * 3);
     }
 }

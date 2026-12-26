@@ -1,7 +1,10 @@
 # State: feat/v0.6.3-optimization
 
 One branch for the whole v0.6.3 cycle. Base: `main` at `f41421f`. Updated 2026-12-26.
-Block A passed the Antigravity audit with non-blocking notes; its fixes are included.
+**Block A (release profile E3 and symbols) is complete and accepted**: commit `b2dad22`, audit PASS,
+Rust CI 4/4, macOS DMGs 3/3. **Block B (audit defects) is implemented and passed the repeat
+independent audit (Antigravity): B1-B4 PASS, all remarks closed. It is not finally accepted:
+CI and macOS QA are still ahead.**
 
 ## Done (stage A, profile E3)
 
@@ -29,6 +32,48 @@ Block A passed the Antigravity audit with non-blocking notes; its fixes are incl
   `mv` failing in turn: the previous bundle and symbols are restored, and a new bundle is never left
   without its symbols. Not run: Clippy and fmt (no Rust source changed).
 - Production AUM data (18 files), toast `IconUri` and `Run` entries unchanged after tests and QA.
+
+## Verified in CI for b2dad22
+
+- Rust CI 51970703084: 4/4 jobs pass. Both Windows PDBs match (GUID and age) the app and bridge
+  EXE in the portable ZIP and the MSIX. The installer's payload was not unpacked.
+- macOS DMGs 51975493941: 3/3 jobs pass. DMG checksums match; DMG executables equal the bundle
+  ones; no symbols inside. UUIDs of shipped binary, unstripped copy and dSYM match on both
+  architectures; the symbol ZIPs keep modes and the dSYM layout. `dsymutil` warned "no debug
+  symbols": the dSYMs carry symbol names only.
+- DMG bytes: Intel 6 957 332 (v0.6.2: 9 265 136), Apple Silicon 6 597 205 (v0.6.2: 8 983 690).
+  These builds are still numbered 0.6.2 and must not be published.
+- All artifacts of this branch expire 2027-01-09 (14 days).
+- Still open: run both apps on a Mac, `atos` on one address, update from the v0.6.2 DMG.
+
+## Block B: audit defects (2026-12-26)
+
+All four were confirmed on `b2dad22` and fixed; the audit follow-ups are included.
+
+- B1 macOS links: `open_url` did nothing outside Windows. It now runs `/usr/bin/open -- <address>`
+  for HTTPS addresses only, standard streams to null, on its own thread (GitHub Repository, Report
+  an issue, Open release). The command is tested on macOS only (CI).
+- B2 macOS update-management toggle: `save_setting` repainted before `installer_ready` changed, and
+  nothing repainted afterwards. `store_installer_ready` stores, then repaints. A behaviour test
+  checks that the Update button follows readiness true and false; it fails with the old order. It
+  covers the helper: the handler itself needs a signed bundle.
+- B3 Display card: the divider before the hidden duration row is now conditional with it. UI test
+  for debug builds only (release has no element lookups); it fails without the fix (5 against 4).
+- B4 Windows Claude pipe: a second bridge got `ERROR_PIPE_BUSY` (231) at once. The client now
+  retries every 20 ms within the existing 750 ms `CONNECT_TIME`, including the moment between two
+  clients when the name is absent (only after busy was seen). With no listener it still fails at
+  once with `NotFound`. A listener busy for the whole budget ends as `TimedOut`: bridge exit 3
+  (`MonitorUnavailable`), where it was exit 5 before. Server and pipe security are unchanged.
+  Tests: missing, busy then free (the pipe is released only after the send is seen waiting), busy
+  for the whole budget; 25 repeated runs pass.
+
+Checked on Windows with rustc 1.101.0: fmt, Clippy `-D warnings`, the B1-B4 tests, the UI suite in
+dev (386 passed, 3 ignored) and in release (only the old block E failure). The last full workspace
+run, before these audit follow-ups, passed. Clippy `--all-targets -D warnings` passes for
+`x86_64-apple-darwin` and `aarch64-apple-darwin`: macOS code and tests compile, nothing was run.
+The targets and Clippy were added to the isolated toolchain in `C:\project\aum-profile-exp\rustup`.
+To check on a Mac: all three links open the browser; the toggle shows and hides "Update" at once
+while an update is offered; Notifications → Display has no trailing line.
 
 ## For block E: UI tests in release
 
@@ -89,6 +134,6 @@ No regression seen. A first start is not a cold boot, and "visible" is not "firs
 
 ## Next actions
 
-- Check the Rust CI run of the push (it builds `build-app.sh` on both Macs). `macos-dmg.yml` and
-  its symbol steps run only on a pull request to `main` or by hand.
-- Mac checks listed above. No merge or release without the owner.
+- Check the Rust CI run of the block B push, then macOS QA (lists above and in block A). Block B is
+  accepted only after both, by the owner.
+- Blocks C-E are not started. No merge or release without the owner.
