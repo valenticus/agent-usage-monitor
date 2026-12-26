@@ -68,9 +68,16 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
+    run_with_args(&args, &mut Terminal)
+}
+
+/// Shared command path so end-to-end tests exercise the same argument handling,
+/// file writes and signing code while supplying disposable passphrases without
+/// weakening the production terminal-only passphrase source.
+fn run_with_args(args: &[String], passphrases: &mut dyn PassphraseSource) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("public-key") if args.len() == 2 || args.len() == 3 => {
-            let key = load_signing_key(&args[1])?;
+            let key = load_signing_key_with(&args[1], passphrases)?;
             let public = key.verifying_key().to_bytes();
             if let Some(output_path) = args.get(2) {
                 write_new(output_path, &public)?;
@@ -87,7 +94,7 @@ fn run() -> Result<(), String> {
             if args.get(1).map(String::as_str) == Some("bootstrap") && args.len() == 7 =>
         {
             let channel = parse_channel(&args[2])?;
-            let key = load_signing_key(&args[3])?;
+            let key = load_signing_key_with(&args[3], passphrases)?;
             let document = read_limited(&args[4], 16 * 1024)?;
             let expected_root_public = read_exact_key(&args[6])?;
             let signature = sign_initial_key_status(
@@ -105,7 +112,7 @@ fn run() -> Result<(), String> {
             if args.get(1).map(String::as_str) == Some("rotate") && args.len() == 10 =>
         {
             let channel = parse_channel(&args[2])?;
-            let key = load_signing_key(&args[3])?;
+            let key = load_signing_key_with(&args[3], passphrases)?;
             let document = read_limited(&args[4], 16 * 1024)?;
             let previous_document = read_limited(&args[6], 16 * 1024)?;
             let previous_signature = read_limited(&args[7], 256)?;
@@ -127,7 +134,7 @@ fn run() -> Result<(), String> {
         }
         Some("manifest") if args.len() == 10 => {
             let channel = parse_channel(&args[1])?;
-            let key = load_signing_key(&args[2])?;
+            let key = load_signing_key_with(&args[2], passphrases)?;
             let document = read_limited(&args[3], 64 * 1024)?;
             let status_document = read_limited(&args[5], 16 * 1024)?;
             let status_signature = read_limited(&args[6], 256)?;
@@ -153,7 +160,7 @@ fn run() -> Result<(), String> {
             &args[1],
             &args[2],
             &args[3],
-            &mut Terminal,
+            passphrases,
             ENCRYPT_WORK_FACTOR,
         ),
         _ => Err(concat!(
@@ -200,6 +207,7 @@ fn now_unix() -> Result<i64, String> {
     i64::try_from(seconds).map_err(|_| "system time is out of range".to_owned())
 }
 
+#[cfg(all(test, unix))]
 fn load_signing_key(path: &str) -> Result<SigningKey, String> {
     load_signing_key_with(path, &mut Terminal)
 }
@@ -686,6 +694,206 @@ mod age_tests {
 
     fn encrypted() -> Vec<u8> {
         encrypt_seed(&SEED, SecretString::from(PASS.to_owned()), FAST).unwrap()
+    }
+
+    #[test]
+    fn command_flow_public_key_rotate_manifest_and_verify_uses_only_disposable_age_keys() {
+        use agent_usage_monitor_core::update::{
+            TrustAnchors, TrustChannel, TrustState, verify_key_status, verify_manifest,
+        };
+        use serde_json::json;
+
+        const RELEASE_SEED: [u8; 32] = [0x6b; 32];
+        let directory = temp_dir();
+        let root_seed_file = directory.path().join("test-root.seed.age");
+        let release_seed_file = directory.path().join("test-release.seed.age");
+        fs::write(&root_seed_file, encrypted()).unwrap();
+        fs::write(
+            &release_seed_file,
+            encrypt_seed(&RELEASE_SEED, SecretString::from(PASS.to_owned()), FAST).unwrap(),
+        )
+        .unwrap();
+
+        let root_public_file = directory.path().join("test-root.pub");
+        let release_public_file = directory.path().join("test-release.pub");
+        run_with_args(
+            &[
+                "public-key".to_owned(),
+                root_seed_file.to_string_lossy().into_owned(),
+                root_public_file.to_string_lossy().into_owned(),
+            ],
+            &mut Scripted::new(&[PASS]),
+        )
+        .unwrap();
+        run_with_args(
+            &[
+                "public-key".to_owned(),
+                release_seed_file.to_string_lossy().into_owned(),
+                release_public_file.to_string_lossy().into_owned(),
+            ],
+            &mut Scripted::new(&[PASS]),
+        )
+        .unwrap();
+        let root_public: [u8; 32] = fs::read(&root_public_file).unwrap().try_into().unwrap();
+        let release_public: [u8; 32] = fs::read(&release_public_file).unwrap().try_into().unwrap();
+        let root_id = KeyId::of_public_key(&root_public);
+        let release_id = KeyId::of_public_key(&release_public);
+        assert_ne!(root_id.as_str(), release_id.as_str());
+
+        let now = now_unix().unwrap();
+        let previous_status = serde_json::to_vec(&json!({
+            "schema": 1,
+            "channel": "test",
+            "statement_id": 1,
+            "issued_at": now - 120,
+            "valid_until": now + 86_400,
+            "release_keys": [{
+                "key_id": release_id.as_str(),
+                "public_key": release_public.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                "not_before": now - 120
+            }],
+            "revoked_key_ids": [],
+            "version_ceiling": "0.5.2",
+            "sequence_floor": 0,
+            "sequence_ceiling": 3
+        }))
+        .unwrap();
+        let previous_signature = sign_initial_key_status(
+            &previous_status,
+            &SigningKey::from_bytes(&SEED),
+            &root_public,
+            TrustChannel::Test,
+            now,
+        )
+        .unwrap();
+        let previous_status_file = directory.path().join("previous-key-status.json");
+        let previous_signature_file = directory.path().join("previous-key-status.json.sig");
+        fs::write(&previous_status_file, previous_status).unwrap();
+        fs::write(&previous_signature_file, previous_signature).unwrap();
+
+        let current_status = serde_json::to_vec(&json!({
+            "schema": 1,
+            "channel": "test",
+            "statement_id": 2,
+            "issued_at": now - 60,
+            "valid_until": now + 86_400,
+            "release_keys": [{
+                "key_id": release_id.as_str(),
+                "public_key": release_public.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                "not_before": now - 60
+            }],
+            "revoked_key_ids": [],
+            "version_ceiling": "0.5.2",
+            "sequence_floor": 0,
+            "sequence_ceiling": 3
+        }))
+        .unwrap();
+        let current_status_file = directory.path().join("key-status.json");
+        let current_signature_file = directory.path().join("key-status.json.sig");
+        fs::write(&current_status_file, current_status).unwrap();
+        run_with_args(
+            &[
+                "key-status".to_owned(),
+                "rotate".to_owned(),
+                "test".to_owned(),
+                root_seed_file.to_string_lossy().into_owned(),
+                current_status_file.to_string_lossy().into_owned(),
+                current_signature_file.to_string_lossy().into_owned(),
+                previous_status_file.to_string_lossy().into_owned(),
+                previous_signature_file.to_string_lossy().into_owned(),
+                "1".to_owned(),
+                root_public_file.to_string_lossy().into_owned(),
+            ],
+            &mut Scripted::new(&[PASS]),
+        )
+        .unwrap();
+
+        let manifest_file = directory.path().join("release-manifest.json");
+        let manifest_signature_file = directory.path().join("release-manifest.json.sig");
+        fs::write(
+            &manifest_file,
+            serde_json::to_vec(&json!({
+                "schema": 1,
+                "channel": "test",
+                "key_id": release_id.as_str(),
+                "key_status_id": 2,
+                "version": "0.5.2",
+                "sequence": 2,
+                "published_at": now,
+                "artifacts": [{
+                    "platform": "windows",
+                    "arch": "x86_64",
+                    "distribution": "portable",
+                    "name": "AUM-test-0.5.2.zip",
+                    "url": "https://github.com/valenticus/agent-usage-monitor/releases/download/v0.5.2/AUM-test-0.5.2.zip",
+                    "size": 1,
+                    "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+                }],
+                "revoked_versions": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        run_with_args(
+            &[
+                "manifest".to_owned(),
+                "test".to_owned(),
+                release_seed_file.to_string_lossy().into_owned(),
+                manifest_file.to_string_lossy().into_owned(),
+                manifest_signature_file.to_string_lossy().into_owned(),
+                current_status_file.to_string_lossy().into_owned(),
+                current_signature_file.to_string_lossy().into_owned(),
+                root_public_file.to_string_lossy().into_owned(),
+                "2".to_owned(),
+                "2".to_owned(),
+            ],
+            &mut Scripted::new(&[PASS]),
+        )
+        .unwrap();
+
+        let anchors = TrustAnchors::offline_signing(TrustChannel::Test, &[root_public]);
+        let verified_status = verify_key_status(
+            &fs::read(&current_status_file).unwrap(),
+            &fs::read(&current_signature_file).unwrap(),
+            &anchors,
+            now,
+            &TrustState::default(),
+        )
+        .unwrap();
+        assert_eq!(verified_status.status().statement_id, 2);
+        let verified_manifest = verify_manifest(
+            &fs::read(&manifest_file).unwrap(),
+            &fs::read(&manifest_signature_file).unwrap(),
+            &verified_status,
+            &anchors,
+            now,
+        )
+        .unwrap();
+        assert_eq!(verified_manifest.manifest().version.to_string(), "0.5.2");
+        assert_eq!(verified_manifest.manifest().sequence, 2);
+
+        let wrong_password = run_with_args(
+            &[
+                "public-key".to_owned(),
+                release_seed_file.to_string_lossy().into_owned(),
+            ],
+            &mut Scripted::new(&["incorrect disposable test passphrase"]),
+        )
+        .unwrap_err();
+        assert!(
+            wrong_password.contains("wrong passphrase"),
+            "{wrong_password}"
+        );
+        let missing_file = directory.path().join("missing.seed.age");
+        let missing_result = run_with_args(
+            &[
+                "public-key".to_owned(),
+                missing_file.to_string_lossy().into_owned(),
+            ],
+            &mut Scripted::new(&[]),
+        )
+        .unwrap_err();
+        assert!(missing_result.contains("cannot open private-key file"));
     }
 
     #[test]

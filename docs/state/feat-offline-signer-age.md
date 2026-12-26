@@ -24,3 +24,9 @@
 
 ## Next actions
 - Owner acceptance, then commit/push and PR. After the first release signed with encrypted seeds is accepted by the production verifier, retire the raw seeds (see docs).
+
+## Local verification follow-up (2026-12-22)
+- Added an end-to-end command-dispatch test using two disposable age seeds: `public-key` → `key-status rotate` → `manifest` → test-root verifier. The same test checks wrong passphrase and missing key file.
+- Windows signer tests: 16 passed, 1 ignored; core library: 362 passed, 2 ignored; `cargo fmt --check` and Windows Clippy with `-D warnings` passed. Windows release EXE built at `rust/target/release/release_signer.exe` (SHA-256 `c5a1e3b60e4bdc1e04f3d5c14a80364953836f3ea75d42e44e9dc6695c70a772`). No production seed was opened.
+- The real interactive Windows Terminal prompt was not typed into. Cross-target Clippy was started and stopped after a macOS dead-code warning from the local test refactor; the 4/4 CI result is for the branch commit before these local edits. No commit or push.
+- v0.5.2 release assets and metadata were not changed during this follow-up.

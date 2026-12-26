@@ -275,7 +275,7 @@ impl TrustAnchors {
     /// Ephemeral roots for signer-side validation only. Not present in normal
     /// builds; the chosen public root must still be authenticated out of band.
     #[cfg(feature = "offline-signer")]
-    pub(super) fn offline_signing(channel: TrustChannel, keys: &[[u8; 32]]) -> Self {
+    pub fn offline_signing(channel: TrustChannel, keys: &[[u8; 32]]) -> Self {
         Self::from_keys(channel, keys)
     }
 
