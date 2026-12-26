@@ -1723,12 +1723,7 @@ pub(crate) fn update_settings_window(
             visible: direct_channel && current_identity_available,
             title: labels.macos_update_management_title.into(),
             description: labels.macos_update_management_description.into(),
-            button: if management_granted {
-                labels.macos_update_management_disable
-            } else {
-                labels.macos_update_management_enable
-            }
-            .into(),
+            checked: management_granted,
         });
     }
     #[cfg(target_os = "macos")]

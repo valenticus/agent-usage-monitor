@@ -27,7 +27,7 @@
       the two Windows adapters) are already on in the v0.6.0 source; the lab
       only asserts that, and keeps the real adapters under test.
 
-  The source carries the production root B and version 0.6.1; the
+  The source carries the production root B and version 0.6.2; the
   lab swaps B for its throw-away root (test channel) in the copy only.
 #>
 [CmdletBinding()]
@@ -96,8 +96,8 @@ Patch "$ui\settings.rs" 'const UNPACKAGED_FOLDER: &str = "Agent Usage Monitor";'
 # own pipe: never the name the production bridge uses
 Patch "$core\src\claude_pipe.rs" 'AgentMonitor.ClaudeStatusLine.v1' 'AUMLab.ClaudeStatusLine.v1' 1
 # version
-Patch "rust\agent-monitor-ui\Cargo.toml" 'version = "0.6.1"' "version = `"$Version`"" 1
-Patch "$core\Cargo.toml" 'version = "0.6.1"' "version = `"$Version`"" 1
+Patch "rust\agent-monitor-ui\Cargo.toml" 'version = "0.6.2"' "version = `"$Version`"" 1
+Patch "$core\Cargo.toml" 'version = "0.6.2"' "version = `"$Version`"" 1
 # the update switches are on in the source: assert it (no patch)
 foreach ($flag in @(@("$ui\update_checker.rs", 'pub const APP_UPDATES_ENABLED: bool = true;'),
                     @("$ui\update_helper\windows_handoff.rs", 'pub fn windows_installer_adapter('),

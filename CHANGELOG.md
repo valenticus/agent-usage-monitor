@@ -2,7 +2,14 @@
 
 ## English
 
-### v0.6.1 — unreleased
+### v0.6.2 — unreleased
+
+- Fixed (macOS): an update abandoned before the app was replaced no longer blocks all later updates. AUM closes it at the next start.
+- Fixed (macOS): the missing gap between the two cards in **Settings → Updates**.
+- Changed (macOS): update management is now a switch instead of a button.
+- Windows: no functional changes.
+
+### v0.6.1 — 2026-12-25
 
 - Fixed: the Claude reset countdown no longer disappears when the reset falls in another year (Claude Code then prints the year).
 - The first GitHub release that carries the v0.6.0 changes listed below.
@@ -24,7 +31,14 @@
 
 ## Українська
 
-### v0.6.1 — ще не випущено
+### v0.6.2 — ще не випущено
+
+- Виправлено (macOS): оновлення, покинуте до заміни програми, більше не блокує всі наступні. AUM закриває його під час наступного запуску.
+- Виправлено (macOS): відсутній проміжок між двома картками в **Налаштування → Оновлення**.
+- Змінено (macOS): керування оновленнями тепер тумблер замість кнопки.
+- Windows: функціональних змін немає.
+
+### v0.6.1 — 2026-12-25
 
 - Виправлено: час до скидання ліміту Claude більше не зникає, коли скидання припадає на інший рік (тоді Claude Code пише рік).
 - Перший реліз на GitHub зі змінами v0.6.0, переліченими нижче.
@@ -46,7 +60,14 @@
 
 ## Polski
 
-### v0.6.1 — jeszcze niewydane
+### v0.6.2 — jeszcze niewydane
+
+- Naprawiono (macOS): aktualizacja porzucona przed zastąpieniem aplikacji nie blokuje już wszystkich kolejnych. AUM zamyka ją przy następnym uruchomieniu.
+- Naprawiono (macOS): brakujący odstęp między dwiema kartami w **Ustawienia → Aktualizacje**.
+- Zmieniono (macOS): zarządzanie aktualizacjami to teraz przełącznik zamiast przycisku.
+- Windows: bez zmian w działaniu.
+
+### v0.6.1 — 2026-12-25
 
 - Naprawiono: czas do resetu limitu Claude nie znika już, gdy reset przypada w innym roku (Claude Code podaje wtedy rok).
 - Pierwsze wydanie na GitHubie ze zmianami v0.6.0 wymienionymi poniżej.
@@ -68,7 +89,14 @@
 
 ## Русский
 
-### v0.6.1 — ещё не выпущено
+### v0.6.2 — ещё не выпущено
+
+- Исправлено (macOS): обновление, брошенное до замены приложения, больше не блокирует все следующие. AUM закрывает его при следующем запуске.
+- Исправлено (macOS): отсутствующий промежуток между двумя карточками в **Настройки → Обновления**.
+- Изменено (macOS): управление обновлениями теперь переключатель вместо кнопки.
+- Windows: функциональных изменений нет.
+
+### v0.6.1 — 2026-12-25
 
 - Исправлено: время до сброса лимита Claude больше не пропадает, когда сброс приходится на другой год (тогда Claude Code пишет год).
 - Первый релиз на GitHub с изменениями v0.6.0, перечисленными ниже.
