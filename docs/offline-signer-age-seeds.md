@@ -142,7 +142,8 @@ immediately after checking `key_id`.
 | Truncated or malformed file | `encrypted seed file is malformed or truncated` |
 | Not an age file and not a 32-byte raw seed (Unix) | `private-key file must contain exactly 32 bytes` |
 | Raw seed on Windows | refused before any prompt |
-| Seed readable by group or other (Unix, raw or encrypted) | refused; fix with `chmod 600` |
+| Raw seed readable by group or other (Unix) | refused; fix with `chmod 600` |
+| Encrypted seed with any Unix mode or owner | accepted: an age file is protected by its passphrase, so no `0600` or owner check applies |
 | No terminal available (pipe, no console) | the prompt cannot read a passphrase and nothing is accepted from stdin |
 | `seed-encrypt` public key differs from the expected file | nothing is written |
 | `seed-encrypt` passphrases differ, shorter than 12 characters, or the output exists | nothing is written or replaced |

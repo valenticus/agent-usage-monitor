@@ -1,5 +1,7 @@
 # v0.6.1 release order and offline signing (Windows, two USB sticks)
 
+> Historical record of the v0.6.1 signing. The current layout and procedure are in [release-signing.md](release-signing.md).
+
 Status: **draft for the owner's approval.** Nothing here authorises a merge, tag, signature or
 publication; each is a separate owner decision. Nothing for v0.6.1 has been signed.
 Keys: [update-key-management.md](update-key-management.md).
