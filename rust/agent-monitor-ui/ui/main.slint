@@ -97,7 +97,7 @@ export struct MacosUpdateManagementView {
     visible: bool,
     title: string,
     description: string,
-    button: string,
+    checked: bool,
 }
 
 export struct SettingsLabels {
@@ -2427,24 +2427,16 @@ export component SettingsWindow inherits Window {
                             toggled => { root.toggle-automatic-update-checks(); }
                         }
                     }
+                    // The same gap as between the Codex and Claude cards.
+                    Rectangle { height: root.updates-ui-visible && !root.store-build && root.update-auto-visible && root.macos-update-management.visible ? 8px : 0px; }
                     update-management-card := Card {
                         visible: root.updates-ui-visible && root.macos-update-management.visible;
                         height: self.visible ? self.preferred-height : 0px;
-                        VerticalLayout {
-                            SettingsRow {
-                                title: root.macos-update-management.title;
-                                description: root.macos-update-management.description;
-                            }
-                            HorizontalLayout {
-                                height: Theme.button-height + 12px;
-                                padding-left: 16px;
-                                padding-right: 16px;
-                                padding-bottom: 12px;
-                                SettingsButton {
-                                    text: root.macos-update-management.button;
-                                    clicked => { root.toggle-macos-update-management(); }
-                                }
-                            }
+                        ToggleRow {
+                            title: root.macos-update-management.title;
+                            description: root.macos-update-management.description;
+                            checked: root.macos-update-management.checked;
+                            toggled => { root.toggle-macos-update-management(); }
                         }
                     }
                 }

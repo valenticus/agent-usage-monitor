@@ -414,12 +414,15 @@ pub fn abandon(
     let Ok(Some(mut journal)) = Journal::read(&jpath) else {
         return false;
     };
+    let kind = match journal.phase {
+        JournalPhase::Downloading => FailureKind::Download,
+        JournalPhase::Verified | JournalPhase::Prepared | JournalPhase::WaitingForExit => {
+            FailureKind::Prepare
+        }
+        _ => return false,
+    };
     if journal.tx_id != *tx_id
-        || !matches!(
-            journal.phase,
-            JournalPhase::Verified | JournalPhase::Prepared | JournalPhase::WaitingForExit
-        )
-        || journal.fail(FailureKind::Prepare, unix_now()).is_err()
+        || journal.fail(kind, unix_now()).is_err()
         || journal.write_atomic(&jpath).is_err()
     {
         return false;
@@ -995,7 +998,11 @@ mod recovery_tests {
 
     #[test]
     fn proof_h7_abandon_closes_a_staged_update_so_the_next_one_can_start() {
-        for upto in [JournalPhase::Verified, JournalPhase::WaitingForExit] {
+        for upto in [
+            JournalPhase::Verified,
+            JournalPhase::Prepared,
+            JournalPhase::WaitingForExit,
+        ] {
             let d = tempfile::tempdir().unwrap();
             let tx = journal(d.path(), upto);
             assert!(abandon(d.path(), J, &tx, |_, _| {}));
@@ -1007,9 +1014,19 @@ mod recovery_tests {
             assert!(Journal::begin(Some(&closed), channel, "0.5.0", "0.6.0", next, later).is_ok());
         }
         // Past the point of replacement it must not be abandoned.
+        for upto in [JournalPhase::Installing, JournalPhase::Installed] {
+            let d = tempfile::tempdir().unwrap();
+            let tx = journal(d.path(), upto);
+            assert!(!abandon(d.path(), J, &tx, |_, _| panic!("cleanup")));
+            assert_eq!(phase(d.path()), upto);
+        }
         let d = tempfile::tempdir().unwrap();
         let tx = journal(d.path(), JournalPhase::Installing);
+        let mut j = Journal::read(&d.path().join(J)).unwrap().unwrap();
+        j.fail(FailureKind::Install, unix_now()).unwrap();
+        j.write_atomic(&d.path().join(J)).unwrap();
         assert!(!abandon(d.path(), J, &tx, |_, _| panic!("cleanup")));
+        assert_eq!(phase(d.path()), JournalPhase::RollingBack);
     }
 
     #[test]

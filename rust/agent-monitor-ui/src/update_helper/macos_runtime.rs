@@ -34,10 +34,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_usage_monitor_core::update::{
-    AUM_MACOS_BUNDLE_ID, Channel, FailureKind, FileLock, Journal, JournalPhase, LockError,
-    MacInstallIdentity, MacUpdateManagementConsent, TrustAnchors, TxId, expected_staged_name,
-    is_link_or_reparse, management_requirement, parse_release_version, read_bounded_nofollow,
-    write_atomic_nofollow,
+    AUM_MACOS_BUNDLE_ID, Channel, FileLock, Journal, JournalPhase, LockError, MacInstallIdentity,
+    MacUpdateManagementConsent, TrustAnchors, TxId, expected_staged_name, is_link_or_reparse,
+    management_requirement, parse_release_version, read_bounded_nofollow, write_atomic_nofollow,
 };
 use libc::{c_char, c_int, c_uint, c_void};
 use serde::{Deserialize, Serialize};
@@ -737,8 +736,11 @@ struct SwapState {
 }
 
 fn read_management_consent() -> Option<MacUpdateManagementConsent> {
-    let path = crate::settings::settings_path()?;
-    let bytes = read_bounded_nofollow(&path, 256 * 1024).ok()?;
+    read_consent_from(&crate::settings::settings_path()?)
+}
+
+fn read_consent_from(path: &Path) -> Option<MacUpdateManagementConsent> {
+    let bytes = read_bounded_nofollow(path, 256 * 1024).ok()?;
     let settings: crate::settings::AppSettings = serde_json::from_slice(&bytes).ok()?;
     settings.macos_update_management_consent
 }
@@ -831,7 +833,10 @@ fn cleanup_macos_tx(update_dir: &Path, journal: &Journal) {
             let _ = std::fs::remove_file(p);
         }
     }
-    if let Some(consent) = read_management_consent()
+    // `update_dir` sits next to `settings.json` in the data folder.
+    if let Some(consent) = update_dir
+        .parent()
+        .and_then(|data| read_consent_from(&data.join("settings.json")))
         && let Ok(tx_dir) = tx_dir_for(
             Path::new(consent.identity().canonical_bundle_path()),
             &journal.tx_id,
@@ -864,7 +869,7 @@ pub fn macos_startup_recovery_gate(update_dir: &Path, running_version: &str) -> 
         }
         Err(_) => return false,
     };
-    let Ok(Some(mut journal)) = Journal::read(&jpath) else {
+    let Ok(Some(journal)) = Journal::read(&jpath) else {
         return true;
     };
     if journal.phase.is_terminal() {
@@ -873,12 +878,12 @@ pub fn macos_startup_recovery_gate(update_dir: &Path, running_version: &str) -> 
         return true;
     }
     match journal.phase {
-        JournalPhase::Downloading | JournalPhase::Verified => true,
-        JournalPhase::Prepared => {
-            let _ = journal.fail(FailureKind::Prepare, unix_now());
-            let _ = journal.write_atomic(&jpath);
+        // Nothing was replaced and no helper runs yet. Only a running app owns
+        // these phases, and this start holds the single-instance guard, so the
+        // transaction is abandoned; left open it blocks every later update.
+        JournalPhase::Downloading | JournalPhase::Verified | JournalPhase::Prepared => {
             drop(gate);
-            cleanup_macos_tx(update_dir, &journal);
+            tx::abandon(update_dir, JOURNAL_FILE, &journal.tx_id, cleanup_macos_tx);
             true
         }
         JournalPhase::Installed if journal.to_version == running_version => true,
@@ -1334,6 +1339,7 @@ pub fn run_macos_helper(args: &[String]) -> i32 {
 #[cfg(test)]
 mod integration_tests {
     use super::*;
+    use agent_usage_monitor_core::update::FailureKind;
 
     /// Preserves the CI-gated test name referenced in `.github/workflows/rust.yml`.
     #[test]
@@ -1359,6 +1365,171 @@ mod integration_tests {
         // start and report health instead of deadlocking on Busy!
         assert!(macos_startup_recovery_gate(&update_dir, "0.6.0"));
         assert!(!macos_startup_recovery_gate(&update_dir, "0.5.0"));
+    }
+
+    /// Byte for byte what v0.5.2 left on a real Mac after it failed to install
+    /// into the root-owned `/Applications` (2026-12-26): every later attempt
+    /// answered "busy".
+    const V052_VERIFIED_JOURNAL: &str = r#"{"schema_version":1,"channel":"mac_dmg_intel","tx_id":"1c974f23f26af0dc19891d210fdbbc78","from_version":"0.5.2","to_version":"0.6.1","phase":"verified","attempt":1,"started_unix":1798240739,"updated_unix":1798240740,"staged":"staged-mac_dmg_intel-0.6.1-1c974f23f26af0dc19891d210fdbbc78","backup":null,"failure":null}"#;
+
+    /// An update folder holding `journal`, its staged download and trust state,
+    /// with a partial transaction folder beside a disposable installation.
+    struct Abandoned {
+        _dir: tempfile::TempDir,
+        update_dir: PathBuf,
+        staged: Vec<PathBuf>,
+        trust: PathBuf,
+        tx_dir: PathBuf,
+    }
+
+    fn abandoned(journal: &str) -> Abandoned {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let update_dir = root.join("update");
+        std::fs::create_dir_all(update_dir.join("staging")).unwrap();
+        std::fs::create_dir_all(update_dir.join("trust")).unwrap();
+        std::fs::write(update_dir.join(JOURNAL_FILE), journal).unwrap();
+        let parsed = Journal::read(&update_dir.join(JOURNAL_FILE))
+            .unwrap()
+            .unwrap();
+        let name = expected_staged_name(parsed.channel, &parsed.to_version, &parsed.tx_id).unwrap();
+        let mut staged = vec![update_dir.join("staging").join(name.as_str())];
+        staged.extend(tx::sidecar_paths(&update_dir, &name));
+        for path in &staged {
+            std::fs::write(path, "staged").unwrap();
+        }
+        let trust = update_dir.join("trust").join("trust-state.json");
+        std::fs::write(&trust, "replay protection").unwrap();
+
+        // The consent beside the update folder names the installation.
+        let bundle = root.join(APP_BUNDLE_NAME);
+        let consent = MacUpdateManagementConsent::record(
+            MacInstallIdentity::new(
+                "00000000-0000-4000-8000-000000000001".into(),
+                AUM_MACOS_BUNDLE_ID.into(),
+                bundle.to_str().unwrap().into(),
+                format!("identifier \"{AUM_MACOS_BUNDLE_ID}\""),
+                String::new(),
+            )
+            .unwrap(),
+            true,
+        );
+        let settings = crate::settings::AppSettings {
+            macos_update_management_consent: Some(consent),
+            ..Default::default()
+        };
+        std::fs::write(
+            root.join("settings.json"),
+            serde_json::to_vec(&settings).unwrap(),
+        )
+        .unwrap();
+        let tx_dir = tx_dir_for(&bundle, &parsed.tx_id).unwrap();
+        std::fs::create_dir(&tx_dir).unwrap();
+        std::fs::set_permissions(&tx_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(tx_dir.join("verified.dmg"), "partial").unwrap();
+
+        Abandoned {
+            _dir: dir,
+            update_dir,
+            staged,
+            trust,
+            tx_dir,
+        }
+    }
+
+    /// The v0.5.2 journal moved to another early phase.
+    fn v052_journal_in(phase: &str) -> String {
+        if phase != "prepared" {
+            return V052_VERIFIED_JOURNAL.replace(r#""verified""#, &format!(r#""{phase}""#));
+        }
+        // A prepared journal is valid only with a complete backup.
+        let mut journal = Journal::parse(V052_VERIFIED_JOURNAL.as_bytes()).unwrap();
+        journal.record_backup(true).unwrap();
+        journal
+            .advance(JournalPhase::Prepared, journal.updated_unix)
+            .unwrap();
+        serde_json::to_string(&journal).unwrap()
+    }
+
+    impl Abandoned {
+        fn journal(&self) -> Journal {
+            Journal::read(&self.update_dir.join(JOURNAL_FILE))
+                .unwrap()
+                .unwrap()
+        }
+
+        /// Closed as `failure`, its files gone, the trust state untouched.
+        fn assert_closed(&self, failure: FailureKind) {
+            let journal = self.journal();
+            assert_eq!(journal.phase, JournalPhase::Failed);
+            assert_eq!(journal.failure, Some(failure));
+            for path in &self.staged {
+                assert!(!path.exists(), "{}", path.display());
+            }
+            assert!(!self.tx_dir.exists());
+            assert_eq!(
+                std::fs::read_to_string(&self.trust).unwrap(),
+                "replay protection"
+            );
+        }
+
+        fn next(&self, version: &str, now_unix: i64) -> Result<Journal, impl std::fmt::Debug> {
+            let previous = self.journal();
+            Journal::begin(
+                Some(&previous),
+                previous.channel,
+                "0.6.2",
+                version,
+                TxId::from_bytes([0x22; 16]).unwrap(),
+                now_unix,
+            )
+        }
+    }
+
+    #[test]
+    fn startup_closes_the_verified_journal_abandoned_by_v052() {
+        let fx = abandoned(V052_VERIFIED_JOURNAL);
+        assert!(macos_startup_recovery_gate(&fx.update_dir, "0.6.2"));
+        fx.assert_closed(FailureKind::Prepare);
+        // A newer release is offered at once; the abandoned one keeps the
+        // ordinary backoff of a failed preparation.
+        let closed_at = fx.journal().updated_unix;
+        assert!(fx.next("0.6.3", closed_at).is_ok());
+        assert!(fx.next("0.6.1", closed_at).is_err());
+        assert!(fx.next("0.6.1", closed_at + 25 * 3600).is_ok());
+
+        let fx = abandoned(&v052_journal_in("prepared"));
+        assert!(macos_startup_recovery_gate(&fx.update_dir, "0.6.2"));
+        fx.assert_closed(FailureKind::Prepare);
+    }
+
+    #[test]
+    fn startup_closes_an_abandoned_download_without_backoff() {
+        let journal = v052_journal_in("downloading");
+        let fx = abandoned(&journal);
+        assert!(macos_startup_recovery_gate(&fx.update_dir, "0.5.2"));
+        fx.assert_closed(FailureKind::Download);
+        assert!(fx.next("0.6.1", fx.journal().updated_unix).is_ok());
+    }
+
+    #[test]
+    fn startup_leaves_an_early_transaction_whose_lock_is_held() {
+        for phase in ["downloading", "verified", "prepared"] {
+            let journal = v052_journal_in(phase);
+            let fx = abandoned(&journal);
+            let _held = FileLock::acquire(
+                &fx.update_dir.join(UPDATE_LOCK_FILE),
+                Duration::from_secs(1),
+            )
+            .unwrap();
+            assert!(!macos_startup_recovery_gate(&fx.update_dir, "0.6.2"));
+            assert_eq!(
+                std::fs::read_to_string(fx.update_dir.join(JOURNAL_FILE)).unwrap(),
+                journal
+            );
+            assert!(fx.staged.iter().all(|path| path.exists()));
+            assert!(fx.tx_dir.exists());
+        }
     }
 
     /// Guards the word positions read from the reply: 0.6.0 took the reply

@@ -5733,6 +5733,68 @@ mod tests {
         );
     }
 
+    /// The two update cards are separated like the Codex and Claude cards.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_update_cards_keep_the_card_gap() {
+        use i_slint_backend_testing::ElementHandle;
+        i_slint_backend_testing::init_no_event_loop();
+        let panel = SettingsWindow::new().unwrap();
+        panel.set_updates_ui_visible(true);
+        panel.set_update_auto_visible(true);
+        panel.set_macos_update_management(MacosUpdateManagementView {
+            visible: true,
+            title: "Management".into(),
+            description: "Description".into(),
+            checked: false,
+        });
+        panel.set_selected_tab(3);
+        panel.show().unwrap();
+        let card = |id: &str| {
+            let card = ElementHandle::find_by_element_id(&panel, id)
+                .next()
+                .unwrap_or_else(|| panic!("{id} is missing"));
+            (card.absolute_position().y, card.size().height)
+        };
+        let (top, height) = card("SettingsWindow::update-auto-card");
+        let (next, next_height) = card("SettingsWindow::update-management-card");
+        assert!(height > 0.0 && next_height > 0.0);
+        assert!(
+            (next - top - height - 8.0).abs() < 0.5,
+            "gap {}",
+            next - top - height
+        );
+
+        // Both cards end in the same switch. It only shows the stored consent:
+        // a click asks the app, and nothing moves until the app renders it.
+        let switches = || {
+            let mut found: Vec<ElementHandle> =
+                ElementHandle::find_by_element_type_name(&panel, "ToggleSwitch")
+                    .filter(|element| {
+                        let y = element.absolute_position().y;
+                        y >= top && y < next + next_height
+                    })
+                    .collect();
+            found.sort_by(|a, b| a.absolute_position().y.total_cmp(&b.absolute_position().y));
+            found
+        };
+        let requested = std::rc::Rc::new(std::cell::Cell::new(0));
+        panel.on_toggle_macos_update_management({
+            let requested = requested.clone();
+            move || requested.set(requested.get() + 1)
+        });
+        let pair = switches();
+        assert_eq!(pair.len(), 2);
+        assert_eq!(pair[0].absolute_position().x, pair[1].absolute_position().x);
+        pair[1].invoke_accessible_default_action();
+        assert_eq!(requested.get(), 1);
+        assert_eq!(switches()[1].accessible_checked(), Some(false));
+        let mut view = panel.get_macos_update_management();
+        view.checked = true;
+        panel.set_macos_update_management(view);
+        assert_eq!(switches()[1].accessible_checked(), Some(true));
+    }
+
     /// M6.7 owner QA: General scrolled by 13 pt because the window height was
     /// measured on the hidden window (598 pt) while the shown page needs
     /// 611 pt. The fit derived from the measured content leaves no scroll on
