@@ -17,6 +17,19 @@ Base: `09ee032f43064b1b1256460dec4a0a136b20c7bb` (merge of v0.6.0). Updated 2026
 - CHANGELOG, `docs/release-notes/v0.6.1.md`, `docs/store-listing-v0.6.1.md`,
   `docs/release-v0.6.1.md` (Windows two-USB signing: statement 5, sequence 5, previous 4).
 
+## Signing scripts (2026-12-25, outside the repository)
+
+- `C:\project\aum-release-v0.6.1\signing\` is prepared (from the v0.6.0 scripts, which are unchanged):
+  one run of `sign-release.ps1`, both key sticks on one USB hub connected after going offline, both
+  keys checked before the first signature.
+- Fill `release-inputs.ps1` (merge SHA, tree, four hashes) once the final CI artifacts exist; then put
+  the packages and `SHA256SUMS.txt` into `..\assets\`.
+- 19 scenarios passed with the approved signer, throw-away test keys, the `test` channel, and stand-ins
+  for the network, volumes, `gh` and the verifier. The real verifier, history and hashes were checked
+  read-only. Not run: the full ceremony with the real sticks, hub and a hand-typed passphrase.
+- `docs/release-v0.6.1.md` still describes the old procedure (one stick at a time): update before merge
+  or after signing.
+
 ## Next actions
 
 - PR into `main`; wait for Windows x64, Windows packaging, macOS Intel, macOS ARM64 and macOS DMGs.

@@ -50,9 +50,22 @@ Reported by the owner:
 - Cask validation on the pull request passed on macOS Intel and Apple Silicon (`brew style`,
   `brew audit --strict --online`, install, upgrade from 0.4.0, uninstall). The app was not launched.
 
+## Merge and Microsoft Store (2026-12-26)
+
+- Pull request #43 merged at the owner's request: merge commit
+  `230e2a0728a656f606ce254797a3de73062de4e5` on `main`, 07:54 UTC.
+- Reported by the owner: MSIX 0.6.2.0 has been submitted to the Microsoft Store as Submission 12.
+  Certification is pending; publication is not confirmed.
+
+## Final state (2026-12-26)
+
+The owner closed the v0.6.2 release work without waiting for the two results below. This file and the
+remaining entries of `docs/state/fix-claude-reset-year.md` are committed together in the final state
+pull request, after which the branch `docs/v0.6.2-release` is deleted.
+
+- Windows automatic notification about v0.6.2: **pending**, not PASS.
+- Microsoft Store Submission 12 (MSIX 0.6.2.0): **in certification**, publication not confirmed.
+
 ## Next actions
 
-- Merge pull request #43 on the owner's request, after its checks are green. Until then `main` shows
-  the old READMEs.
-- Windows: wait for the automatic notification about v0.6.2 and record the result.
-- Submit MSIX 0.6.2.0 to the Microsoft Store (`docs/store-listing-v0.6.2.md`) and record publication.
+- Record each of the two pending items separately, after it is confirmed.
