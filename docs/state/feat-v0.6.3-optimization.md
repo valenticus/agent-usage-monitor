@@ -75,6 +75,26 @@ The targets and Clippy were added to the isolated toolchain in `C:\project\aum-p
 To check on a Mac: all three links open the browser; the toggle shows and hides "Update" at once
 while an update is offered; Notifications → Display has no trailing line.
 
+## B5: macOS CLI discovery race (2026-12-26, independent audit by Antigravity: PASS)
+
+- Seen on production v0.6.2 (Intel) after a reboot: "Claude CLI did not pass verification". VS Code
+  deleted two old Claude Code folders and rewrote `.obsolete` while AUM was verifying the current
+  one. The cause is reconstructed from timestamps; the app's own failure category was not captured.
+- Reproduced by a test on `90ec7ca` before the fix: removing an unrelated folder during the check
+  gave `UnsafeExecutable`.
+- Fix (`macos_discovery.rs`): after a successful verification, if only the catalog listing and/or
+  `.obsolete` differ, the whole discovery runs once more under the same deadline and cancellation,
+  which are checked before the retry is reported.
+  Catalog device/inode/mode/owner, extension root, manifest, registry or binary changes are not
+  retried. The final current-state check is unchanged; stderr now names what differed. It also
+  applies to Codex (shared code).
+- Checked on macOS Intel, rustc 1.99.1: core tests (339 + 21) pass, the discovery tests 20 times
+  in a row (the last one-line check was followed by the discovery tests, Clippy and fmt only); Clippy `-D warnings` for the core crate and fmt pass. Not run: CI, Apple Silicon, UI
+  tests (UI unchanged), a real reboot with a VS Code cleanup.
+- Not covered: a half-written `.obsolete` (`InvalidExtension`) or an `extensions.json` rewrite
+  during discovery still fails and waits the 10-minute cooldown. A Login Item's stderr is not
+  visible, so the new line helps only when AUM is started from a terminal.
+
 ## For block E: UI tests in release
 
 `rust/agent-monitor-ui/build.rs` enables Slint `with_debug_info` only for `PROFILE=debug` (set
@@ -136,4 +156,5 @@ No regression seen. A first start is not a cold boot, and "visible" is not "firs
 
 - Check the Rust CI run of the block B push, then macOS QA (lists above and in block A). Block B is
   accepted only after both, by the owner.
+- Check the automatic Rust CI run of the B5 push.
 - Blocks C-E are not started. No merge or release without the owner.
