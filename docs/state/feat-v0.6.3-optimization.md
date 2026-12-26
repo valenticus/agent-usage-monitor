@@ -2,9 +2,8 @@
 
 One branch for the whole v0.6.3 cycle. Base: `main` at `f41421f`. Updated 2026-12-26.
 **Block A (release profile E3 and symbols) is complete and accepted**: commit `b2dad22`, audit PASS,
-Rust CI 4/4, macOS DMGs 3/3. **Block B (audit defects) is implemented and passed the repeat
-independent audit (Antigravity): B1-B4 PASS, all remarks closed. It is not finally accepted:
-CI and macOS QA are still ahead.**
+Rust CI 4/4, macOS DMGs 3/3. **Block B (audit defects B1-B5) is accepted by the owner (2026-12-26)**: independent audits PASS,
+Rust CI 4/4 on `e0ceb23`, physical QA on macOS Intel (below), with the deferred checks listed there.
 
 ## Done (stage A, profile E3)
 
@@ -95,6 +94,16 @@ while an update is offered; Notifications → Display has no trailing line.
   during discovery still fails and waits the 10-minute cooldown. A Login Item's stderr is not
   visible, so the new line helps only when AUM is started from a terminal.
 
+## Block B physical QA on macOS Intel (2026-12-26, e0ceb23)
+
+Rust CI 51994744024: 4/4 pass. PASS: B1 repository and issues links, B2 toggle (Update button follows
+it at once), B3 divider, B5 discovery of Claude and Codex (release profile with debug assertions, not
+the CI binary). Not run: B1 "Open release" (disabled in `macos-qa` builds; no release newer than the
+CI app's 0.6.2), update install, a real reboot race, Apple Silicon GUI.
+
+Accepted with these checks **deferred**: the real click on "Open release" and the update install. Report and evidence:
+`~/Projects/aum-experiments/v0.6.3-B-qa/` on the Intel MacBook. The owner accepted block B.
+
 ## For block E: UI tests in release
 
 `rust/agent-monitor-ui/build.rs` enables Slint `with_debug_info` only for `PROFILE=debug` (set
@@ -154,7 +163,6 @@ No regression seen. A first start is not a cold boot, and "visible" is not "firs
 
 ## Next actions
 
-- Check the Rust CI run of the block B push, then macOS QA (lists above and in block A). Block B is
-  accepted only after both, by the owner.
-- Check the automatic Rust CI run of the B5 push.
+- Deferred from block B: click "Open release" and install an update on macOS.
+- The block A Mac checks listed above that are still open.
 - Blocks C-E are not started. No merge or release without the owner.
