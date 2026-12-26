@@ -2,7 +2,7 @@
 
 ## English
 
-### v0.6.2 — unreleased
+### v0.6.2 — 2026-12-26
 
 - Fixed (macOS): an update abandoned before the app was replaced no longer blocks all later updates. AUM closes it at the next start.
 - Fixed (macOS): the missing gap between the two cards in **Settings → Updates**.
@@ -31,7 +31,7 @@
 
 ## Українська
 
-### v0.6.2 — ще не випущено
+### v0.6.2 — 2026-12-26
 
 - Виправлено (macOS): оновлення, покинуте до заміни програми, більше не блокує всі наступні. AUM закриває його під час наступного запуску.
 - Виправлено (macOS): відсутній проміжок між двома картками в **Налаштування → Оновлення**.
@@ -60,7 +60,7 @@
 
 ## Polski
 
-### v0.6.2 — jeszcze niewydane
+### v0.6.2 — 2026-12-26
 
 - Naprawiono (macOS): aktualizacja porzucona przed zastąpieniem aplikacji nie blokuje już wszystkich kolejnych. AUM zamyka ją przy następnym uruchomieniu.
 - Naprawiono (macOS): brakujący odstęp między dwiema kartami w **Ustawienia → Aktualizacje**.
@@ -89,7 +89,7 @@
 
 ## Русский
 
-### v0.6.2 — ещё не выпущено
+### v0.6.2 — 2026-12-26
 
 - Исправлено (macOS): обновление, брошенное до замены приложения, больше не блокирует все следующие. AUM закрывает его при следующем запуске.
 - Исправлено (macOS): отсутствующий промежуток между двумя карточками в **Настройки → Обновления**.
