@@ -4,6 +4,8 @@ One branch for the whole v0.6.3 cycle. Base: `main` at `f41421f`. Updated 2026-1
 **Block A (release profile E3 and symbols) is complete and accepted**: commit `b2dad22`, audit PASS,
 Rust CI 4/4, macOS DMGs 3/3. **Block B (audit defects B1-B5) is accepted by the owner (2026-12-26)**: independent audits PASS,
 Rust CI 4/4 on `e0ceb23`, physical QA on macOS Intel (below), with the deferred checks listed there.
+**Block C, items C1-C3: audit (Antigravity) PASS for all three, visual QA of the C1 icon done
+(below). CI of the C1-C3 push is the remaining check.**
 
 ## Done (stage A, profile E3)
 
@@ -104,6 +106,49 @@ CI app's 0.6.2), update install, a real reboot race, Apple Silicon GUI.
 Accepted with these checks **deferred**: the real click on "Open release" and the update install. Report and evidence:
 `~/Projects/aum-experiments/v0.6.3-B-qa/` on the Intel MacBook. The owner accepted block B.
 
+## Block C, items C1-C3 (2026-12-26, base `8a8ba12`)
+
+Each problem was confirmed on `e0ceb23` first; `8a8ba12` on top of it changes only this document.
+Each new test fails with the old behaviour restored.
+
+- C1 Windows ICO (`build.rs`): the 256 px frame is PNG, the other seven stay DIB, same pixels.
+  `png` 0.18 (already a runtime dependency) is now also a build-dependency; `Cargo.lock` unchanged.
+  Release bytes, before -> after: app EXE 14 459 904 -> 14 192 128 (-267 776), `aum.ico`
+  313 398 -> 46 600, Setup 7 549 438 -> 7 284 629 (-264 809), Portable ZIP 6 758 204 -> 6 757 566
+  (-638), MSIX 6 742 553 -> 6 744 107 (+1 554). Compression already hid the DIB in ZIP and MSIX.
+  Icons extracted from EXE, Setup and `.ico` at 16-256 px (user32 and shell APIs) are pixel
+  identical to before. MSIX carries the new EXE; its tile and taskbar assets are unchanged.
+- C2 alert state (`AlertStateStore::save`): no write when the file already holds the same bytes; a
+  missing, damaged or different file is replaced atomically as before. The comparison only reads a
+  regular file (not a link) of the expected length, and at most one byte more than that length, so a
+  tail added after the length check is seen (audit remark; its test fails with `take(length)`).
+  Test: 10 unchanged saves give 0 writes; creation, a change, damaged content, same length with
+  other bytes and the expected bytes plus more give 1 each. The link case (link replaced, target
+  untouched) is `cfg(unix)`: not run yet. It also applies to macOS. `AlertStateStore::load` at
+  startup still reads without a limit (unchanged).
+- C3 Windows tray (`TrayNotifier::update_icon`): the cache key is checked before rendering. Key
+  (values, taskbar theme, both thresholds) and invalidation are unchanged.
+- LOC: C1 +29/-2 and 31 test; C2 +21/-2 and 61 test; C3 +21/-15 and 33 test.
+- After the C2 remark: core alert tests (18), fmt, Clippy `-D warnings` (Windows workspace, core
+  for both Apple targets) pass.
+- Checked on Windows, rustc 1.101.0: `cargo test --workspace` (core 329, UI 388 + 3 ignored, rest
+  22), fmt, Clippy `-D warnings`; Clippy for both Apple targets (compile only). Packages built
+  locally, nothing installed. Not checked: a visual look at Explorer, Taskbar and Setup, an
+  installed Setup or MSIX.
+
+### C1 visual QA (2026-12-26, Windows 11)
+
+On the already built old and new artifacts, copied to a temporary folder; nothing installed.
+
+- Explorer: EXE, `.ico` and Setup at 256, 48, 32 and 16 px look the same before and after. A first
+  48 px capture showed empty EXE icons for old and new alike; after a longer wait all were drawn.
+- Setup: opened with `/LANG=english` up to the license page and closed without accepting. Title
+  bar, header mark and taskbar button show the icon. The language dialog shows it too. The
+  installed app, its data files and the `Run` entries were unchanged.
+- Taskbar: the Setup button only. The running app was not started: the release EXE has no isolated
+  mode beside the production instance. Its window icon is drawn at run time (`aum_icon_image`), not
+  read from the ICO resource.
+
 ## For block E: UI tests in release
 
 `rust/agent-monitor-ui/build.rs` enables Slint `with_debug_info` only for `PROFILE=debug` (set
@@ -156,13 +201,15 @@ No regression seen. A first start is not a cold boot, and "visible" is not "firs
 - File and line information would need `debug = "line-tables-only"`; not part of the approved
   profile.
 
-## Still pending from v0.6.2
+## v0.6.2 production QA, final (2026-12-26)
 
-- The Windows automatic update notification was still awaited; do not update the installed AUM by
-  hand before it appears.
+Windows GitHub Installer v0.6.1 -> v0.6.2: **PASS**. The automatic system notification arrived and
+the built-in update succeeded. Confirmed by the owner from screenshots. Nothing is pending from
+v0.6.2 for this path.
 
 ## Next actions
 
-- Deferred from block B: click "Open release" and install an update on macOS.
+- Check the Rust CI run of the C1-C3 push.
+- Final release QA, deferred from block B: click "Open release" and install an update on macOS.
 - The block A Mac checks listed above that are still open.
-- Blocks C-E are not started. No merge or release without the owner.
+- C4-C8 and blocks D-E are not started. No merge or release without the owner.

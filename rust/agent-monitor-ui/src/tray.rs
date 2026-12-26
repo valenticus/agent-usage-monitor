@@ -88,26 +88,26 @@ impl TrayNotifier {
         {
             use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
             let key = (values, dark_taskbar, warning_threshold, critical_threshold);
-            let Some(pixels) = render_rgba_with_thresholds(
-                16,
-                values,
-                dark_taskbar,
-                warning_threshold,
-                critical_threshold,
-            ) else {
-                return;
-            };
-            let mut updated = false;
-            if let Ok(mut state) = TRAY_ICON.lock() {
+            {
+                let Ok(mut state) = TRAY_ICON.lock() else {
+                    return;
+                };
                 if state.last_key.as_ref() == Some(&key) {
                     return;
                 }
+                #[cfg(test)]
+                TRAY_RENDERS.with(|renders| renders.set(renders.get() + 1));
+                let Some(pixels) = render_rgba_with_thresholds(
+                    16,
+                    values,
+                    dark_taskbar,
+                    warning_threshold,
+                    critical_threshold,
+                ) else {
+                    return;
+                };
                 state.last_key = Some(key);
                 state.pending = Some((16, pixels));
-                updated = true;
-            }
-            if !updated {
-                return;
             }
             if unsafe { PostMessageW(self.window as _, TRAY_ICON_UPDATE, 0, 0) } == 0 {
                 eprintln!("TRAY_ICON: could not schedule the Windows icon update");
@@ -987,6 +987,12 @@ static TRAY_ICON: std::sync::Mutex<TrayIconState> = std::sync::Mutex::new(TrayIc
     last_key: None,
 });
 
+#[cfg(all(windows, test))]
+thread_local! {
+    /// Icons rendered by `TrayNotifier::update_icon` on this thread.
+    static TRAY_RENDERS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 #[cfg(windows)]
 static TRAY_CURRENT_DYNAMIC_ICON: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
@@ -1107,6 +1113,39 @@ fn create_icon_from_rgba(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn tray_icon_is_rendered_only_when_its_cache_key_changes() {
+        // A null window makes the update a message to this test thread.
+        let notifier = TrayNotifier { window: 0, icon: 0 };
+        let value = |percent| {
+            [QuotaValue {
+                remaining_percent: Some(percent),
+                freshness: DataFreshness::Fresh,
+            }; 2]
+        };
+        let renders = |values, dark, warning, critical| {
+            let before = TRAY_RENDERS.with(std::cell::Cell::get);
+            notifier.update_icon(values, dark, warning, critical);
+            let rendered = TRAY_RENDERS.with(std::cell::Cell::get) - before;
+            let pending = TRAY_ICON.lock().unwrap().pending.take().is_some();
+            assert_eq!(pending, rendered == 1, "every render is delivered");
+            rendered
+        };
+        invalidate_rendered_icon();
+
+        assert_eq!(renders(value(50), true, 20, 10), 1);
+        assert_eq!(renders(value(50), true, 20, 10), 0);
+        assert_eq!(renders(value(49), true, 20, 10), 1);
+        assert_eq!(renders(value(49), false, 20, 10), 1);
+        assert_eq!(renders(value(49), false, 60, 10), 1);
+        assert_eq!(renders(value(49), false, 60, 50), 1);
+        assert_eq!(renders(value(49), false, 60, 50), 0);
+        // Resume, shell restart or a rejected icon.
+        invalidate_rendered_icon();
+        assert_eq!(renders(value(49), false, 60, 50), 1);
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

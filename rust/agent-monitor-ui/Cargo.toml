@@ -59,6 +59,8 @@ macos-qa = ["agent-usage-monitor-core/macos-qa"]
 
 [build-dependencies]
 slint-build.workspace = true
+# Compresses the 256 px frame of the EXE icon.
+png = "0.18"
 
 [dev-dependencies]
 i-slint-backend-testing = "=1.19.0"
