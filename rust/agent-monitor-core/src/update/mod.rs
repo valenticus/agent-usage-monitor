@@ -28,6 +28,8 @@ pub mod policy;
 pub mod recovery;
 pub mod rollback;
 pub mod secure_fs;
+#[cfg(feature = "offline-signer")]
+pub mod seed_age;
 pub mod store;
 pub mod transport;
 pub mod trust;

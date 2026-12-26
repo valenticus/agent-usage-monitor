@@ -63,6 +63,17 @@ jobs:
         run: cargo test --workspace --locked
         working-directory: rust
 
+      # Offline release signer: age-encrypted seed files, compiled only with the
+      # explicit feature and never part of a shipped binary. Test keys only; the
+      # committed fixture is decrypted on every platform (Windows to macOS portability).
+      - name: Lint the offline signer (age seed files)
+        run: cargo clippy -p agent-usage-monitor-core --features offline-signer --all-targets --locked -- -D warnings
+        working-directory: rust
+
+      - name: Test the offline signer (age seed files)
+        run: cargo test -p agent-usage-monitor-core --features offline-signer --locked -- seed_age age_tests loader_tests
+        working-directory: rust
+
       - name: Build Windows release application
         run: cargo build --release --locked -p agent-usage-monitor-ui -j 2
         working-directory: rust
@@ -223,6 +234,17 @@ jobs:
         run: cargo test --workspace --locked
         working-directory: rust
 
+      # Offline release signer: age-encrypted seed files, compiled only with the
+      # explicit feature and never part of a shipped binary. Test keys only; the
+      # committed fixture is decrypted on every platform (Windows to macOS portability).
+      - name: Lint the offline signer (age seed files)
+        run: cargo clippy -p agent-usage-monitor-core --features offline-signer --all-targets --locked -- -D warnings
+        working-directory: rust
+
+      - name: Test the offline signer (age seed files)
+        run: cargo test -p agent-usage-monitor-core --features offline-signer --locked -- seed_age age_tests loader_tests
+        working-directory: rust
+
       # F9.6: isolated native end-to-end transaction using the existing
       # test-only DMG, MacChannelOps and shared Engine fixtures. This explicit
       # gate makes the macOS update path visible in both native job logs.
@@ -296,6 +318,17 @@ jobs:
 
       - name: Run tests
         run: cargo test --workspace --locked
+        working-directory: rust
+
+      # Offline release signer: age-encrypted seed files, compiled only with the
+      # explicit feature and never part of a shipped binary. Test keys only; the
+      # committed fixture is decrypted on every platform (Windows to macOS portability).
+      - name: Lint the offline signer (age seed files)
+        run: cargo clippy -p agent-usage-monitor-core --features offline-signer --all-targets --locked -- -D warnings
+        working-directory: rust
+
+      - name: Test the offline signer (age seed files)
+        run: cargo test -p agent-usage-monitor-core --features offline-signer --locked -- seed_age age_tests loader_tests
         working-directory: rust
 
       # F9.6: isolated native end-to-end transaction using the existing
