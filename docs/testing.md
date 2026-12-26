@@ -33,7 +33,8 @@ Platform code is gated with `cfg(windows)` and `cfg(target_os = "macos")` so eac
 | macOS defaults | Fresh profile: notifications off, system language, System appearance (tested and checked in an isolated profile) |
 | Windows EXE and installer | CI builds the portable ZIP and the per-user installer; checksums of the CI artifacts were recorded |
 | Windows MSIX | CI builds an unsigned package; manifest, identity and layout validated statically |
-| Windows runtime | Unchanged since v0.3.0, which was tested by the owner before release |
+| In-app update, Windows | Real update v0.5.2 → v0.6.1 through the public release channel |
+| In-app update, macOS Intel | Physical QA of v0.6.2 (update, stuck transaction, further update, rollback): 4/4; then a real update v0.6.1 → v0.6.2 on production, after the old stuck journal had been moved aside by hand |
 
 ## Deferred runtime QA
 
