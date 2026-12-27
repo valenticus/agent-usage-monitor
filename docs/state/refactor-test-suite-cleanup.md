@@ -9,7 +9,7 @@
 ## Git state
 
 - Гілка від `7b8bdb6` (`feat/v0.6.3-optimization`, запушено, CI 52122099991 4/4 PASS).
-- `HEAD before handoff commit: 7b8bdb6`. T1 закомічено й запушено одним комітом.
+- `HEAD before handoff commit: 7b8bdb6`. T1 закомічено й запушено; окремий коміт прибирає зайвий імпорт.
 - Push гілок `refactor/**` не запускає `rust.yml`, тому CI запускається вручну (`workflow_dispatch`); результат — у GitHub Actions для коміту T1.
 - `docs/state/feat-v0.6.3-optimization.md` має незакомічені результати DMG-прогону. Він належить feat-гілці: тут його не комітити. Копія: `C:\project\aum-profile-exp\test-cleanup\feat-state-uncommitted.md`.
 
@@ -74,6 +74,10 @@
 - `cargo test --workspace --locked`: core 326, UI 366 (+3 ignored), інші 22 — PASS
 - `cargo test --workspace --locked --release`: PASS
 - `git diff --check`: PASS
+- З `--features offline-signer`: clippy на трьох цілях і `cargo test -p agent-usage-monitor-core` (core 350, +2 ignored) — PASS
+- `cargo clippy -p agent-usage-monitor-ui --features macos-qa` на обох Apple-цілях — PASS
+
+Перший CI (run 52131171331, `4f571a6`) упав на clippy з `offline-signer`: після видалення тестів у `release_signer.rs` лишився імпорт `SeedFileError`. Локальні перевірки цієї feature не вмикали, тому цифри «326/366/22» вище не включають тести `release_signer` і `seed_age`. Імпорт прибрано другим комітом.
 
 Логи: `C:\project\aum-profile-exp\test-cleanup`.
 

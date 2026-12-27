@@ -560,7 +560,7 @@ fn write_new(path: &str, bytes: &[u8]) -> Result<(), String> {
 
 #[cfg(test)]
 mod age_tests {
-    use agent_usage_monitor_core::update::seed_age::{MIN_PASSPHRASE_CHARS, SeedFileError};
+    use agent_usage_monitor_core::update::seed_age::MIN_PASSPHRASE_CHARS;
     use ed25519_dalek::Signer;
 
     use super::*;
