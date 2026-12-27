@@ -4668,7 +4668,6 @@ mod tests {
             );
         }
         const UI: &str = include_str!("../ui/main.slint");
-        assert!(UI.contains("in property <bool> updates-ui-visible: false;"));
         for gated in [
             "if root.updates-ui-visible && root.update-check-visible: update-check-button",
             "if root.updates-ui-visible && root.update-primary-visible: update-primary-button",
@@ -4679,8 +4678,6 @@ mod tests {
         ] {
             assert!(UI.contains(gated), "{gated}");
         }
-        // The update buttons use the standard AUM button style: no filled accent.
-        assert!(!UI.contains("primary: true;"));
         const MAIN: &str = include_str!("main.rs");
         assert!(MAIN.contains(
             "settings_window.set_updates_ui_visible(update_checker::APP_UPDATES_ENABLED);"

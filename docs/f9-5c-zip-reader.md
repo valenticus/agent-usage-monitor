@@ -55,8 +55,8 @@ Corpus: 35 fixtures, a real-shaped package and 8,000 deterministic mutants (8,03
 | .NET 11 (pwsh 7.7) | 12 | 3,792 | 4,232 | 0 | 0 |
 
 Whatever the production reader accepts, all three oracles accept with identical content; everything else the
-oracles accept is something this reader deliberately refuses. The oracle sources are inert references in
-`packaging/windows/tests/portable-zip-oracles/`; they are not dependencies and never run in CI.
+oracles accept is something this reader deliberately refuses. The oracles were a one-off comparison; their
+sources and the corpus writer were removed afterwards and remain in git history (last present in `7dd38b3`).
 
 ## Not covered here (later sub-steps)
 

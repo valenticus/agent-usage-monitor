@@ -222,7 +222,6 @@ dependencies = [
  "agent-usage-monitor-core",
  "block2 0.6.2",
  "flate2",
- "fontique",
  "i-slint-backend-testing",
  "libc",
  "objc2 0.6.5",

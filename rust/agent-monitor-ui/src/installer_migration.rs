@@ -518,24 +518,16 @@ mod tests {
 
     #[test]
     fn installer_uses_checked_normal_wizard_transition_after_license_acceptance() {
-        const PHASE_B_DOC: &str = include_str!("../../../docs/smart-installer-phase-b.md");
         let setup = source_between(INSTALLER_SCRIPT, "[Setup]", "[Languages]");
-        assert!(setup.contains("DisableWelcomePage=yes"));
         assert!(setup.contains("DisableReadyPage=yes"));
         // A successful interactive install closes Setup without a Done click;
         // Inno still shows its native Finished page when a restart is needed.
         assert!(setup.contains("DisableFinishedPage=yes"));
-        assert!(setup.contains("ShowLanguageDialog=yes"));
-        assert!(setup.contains("WizardSizePercent=125"));
-        assert!(setup.contains("WizardSmallImageFile=\n"));
-        assert!(!setup.contains("aum.png"));
-        assert!(setup.contains("WizardStyle=modern dynamic windows11 hidebevels"));
         assert!(setup.contains("DisableDirPage=yes"));
         assert!(setup.contains("UsePreviousAppDir=yes"));
         assert!(INSTALLER_SCRIPT.contains("LicenseFile={#StageDir}\\LICENSE"));
-        let files = source_between(INSTALLER_SCRIPT, "[Files]", "[Icons]");
-        assert!(files.contains("Source: \"{#StageDir}\\aum.ico\"; Flags: dontcopy"));
 
+        // Compact mode never hides a preparation failure or the restart choice.
         let compact_page = source_between(
             INSTALLER_SCRIPT,
             "function IsCompactPage",
@@ -546,23 +538,7 @@ mod tests {
         assert!(compact_page.contains("not WizardForm.PreparingYesRadio.Visible"));
         assert!(!compact_page.contains("wpLicense"));
         assert!(!compact_page.contains("wpFinished"));
-        let layout = source_between(
-            INSTALLER_SCRIPT,
-            "procedure LayoutLicensePage",
-            "procedure StopAutoAdvanceTimer",
-        );
-        assert!(layout.contains("WizardForm.LicenseMemo.SetBounds"));
-        assert!(layout.contains("WizardForm.LicenseAcceptedRadio.Visible := False"));
-        assert!(layout.contains("WizardForm.ProgressGauge.SetBounds"));
-        assert!(layout.contains("WizardForm.StatusLabel.SetBounds"));
-        assert!(layout.contains("WizardForm.Width := WizardDefaultWidth"));
-        assert!(layout.contains("WizardForm.ClientWidth := ScaleX(CompactClientWidth)"));
-        assert!(INSTALLER_SCRIPT.contains("InitializeBitmapImageFromIcon(BrandIcon"));
         assert!(INSTALLER_SCRIPT.contains("WizardForm.CancelButton.Visible := True"));
-        assert!(!INSTALLER_SCRIPT.contains("\n[Run]\n"));
-        assert!(PHASE_B_DOC.contains("`/DIR`"));
-        assert!(PHASE_B_DOC.contains("UsePreviousAppDir=yes"));
-        assert!(PHASE_B_DOC.contains("after acceptance"));
 
         let transition = source_between(
             INSTALLER_SCRIPT,
@@ -638,25 +614,16 @@ mod tests {
             "procedure CurPageChanged(CurPageID: Integer)",
             "procedure DeinitializeSetup",
         );
-        let layout = page_change
-            .find("ApplyWizardLayout(CurPageID);\n\n  RetryButton")
-            .unwrap();
         let focus = page_change
             .find("WizardForm.ActiveControl := WizardForm.LicenseMemo;")
             .unwrap();
         let reset_call = page_change.find("ResetLicenseViewToTop;").unwrap();
-        assert!(layout < focus && focus < reset_call);
+        assert!(focus < reset_call);
         assert!(page_change[reset_call..].contains("StartAutoAdvanceTimer(CurPageID)"));
         // One call site (the other match is the procedure declaration).
         assert_eq!(
             INSTALLER_SCRIPT.matches("ResetLicenseViewToTop;").count(),
             2
-        );
-        assert_eq!(
-            INSTALLER_SCRIPT
-                .matches("procedure ResetLicenseViewToTop;")
-                .count(),
-            1
         );
 
         // The license text itself is never altered by the script.
@@ -776,14 +743,6 @@ mod tests {
         let tail = &page_change[hide_next..];
         assert!(tail.contains("AcceptButton.Visible := True"));
         assert!(tail.contains("StartAutoAdvanceTimer(CurPageID)"));
-        let welcome_layout = source_between(
-            INSTALLER_SCRIPT,
-            "procedure ApplyWizardLayout",
-            "procedure StopAutoAdvanceTimer",
-        );
-        assert!(
-            welcome_layout.contains("if (PageID = wpWelcome) or (PageID = wpFinished) then begin")
-        );
     }
 
     #[test]
@@ -828,14 +787,6 @@ mod tests {
                     .find(|line| line.starts_with(&format!("{language}.{key}=")))
                     .expect("localized destination error");
                 assert!(line.contains("/DIR"), "{language}.{key}: {line}");
-                assert!(
-                    line.to_lowercase().contains("setup")
-                        || line.contains("Setup")
-                        || line.contains("instal")
-                        || line.contains("установ")
-                        || line.contains("інстал"),
-                    "{language}.{key}: {line}"
-                );
             }
         }
     }
@@ -970,10 +921,7 @@ mod tests {
         // Silent uninstall shows no form; interactive uses the brand row and
         // Inno's own status text and real progress bar.
         assert!(form.contains("if UninstallSilent then exit;"));
-        assert!(form.contains("Form.MainPanel.Visible := False"));
         assert!(form.contains("ExpandConstant('{app}\\aum.ico')"));
-        assert!(form.contains("Form.StatusLabel.SetBounds"));
-        assert!(form.contains("Form.ProgressBar.SetBounds"));
         assert!(!form.contains("CancelButton.Visible := False"));
         // It never deletes, waits on mutexes or touches registry itself.
         for forbidden in [

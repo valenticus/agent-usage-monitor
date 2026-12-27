@@ -66,11 +66,6 @@ png = "0.18"
 i-slint-backend-testing = "=1.19.0"
 tokio = { workspace = true, features = ["test-util"] }
 
-# Same fontique Slint resolves fonts with; the macOS font-resolution test asks
-# it which face the generic system UI family maps to.
-[target.'cfg(target_os = "macos")'.dev-dependencies]
-fontique = "=0.12.0"
-
 [[bin]]
 name = "agent-usage-monitor"
 path = "src/main.rs"

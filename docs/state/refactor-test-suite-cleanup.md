@@ -4,16 +4,18 @@
 
 ## Мета
 
-Етап T1 аудиту тестів (`REMOVE`, `risk: none`). Реліз v0.6.3 відкладено. T2–T4, реліз і merge не входять.
+Етапи T1 (`REMOVE`, `risk: none`) і T2 (`REMOVE`, `risk: low`) аудиту тестів. Реліз v0.6.3 відкладено. T3–T4, реліз і merge не входять.
 
 ## Git state
 
 - Гілка від `7b8bdb6` (`feat/v0.6.3-optimization`, запушено, CI 52122099991 4/4 PASS).
 - `HEAD before handoff commit: 7b8bdb6`. T1 закомічено й запушено; окремий коміт прибирає зайвий імпорт.
+- **T1 прийнято:** `7dd38b3`, CI 52132526064 4/4 PASS, незалежний аудит PASS (повідомив власник 2026-12-27).
+- `HEAD before handoff commit: 7dd38b3` — T2 закомічено й запушено поверх нього; результат CI — у GitHub Actions для коміту T2.
 - Push гілок `refactor/**` не запускає `rust.yml`, тому CI запускається вручну (`workflow_dispatch`); результат — у GitHub Actions для коміту T1.
 - `docs/state/feat-v0.6.3-optimization.md` має незакомічені результати DMG-прогону. Він належить feat-гілці: тут його не комітити. Копія: `C:\project\aum-profile-exp\test-cleanup\feat-state-uncommitted.md`.
 
-## Зроблено
+## T1 (прийнято)
 
 Видалено 48 тестових функцій, production-код не змінено (code LOC 31 553 до і після).
 
@@ -63,11 +65,57 @@
 
 `post_show_fit_uses_the_monitor_containing_settings`, `settings_navigation_uses_exactly_five_valid_tabs`, `provider_switches_round_trip_independently_through_settings_storage`, `notification_sound_follows_the_system_sound_setting`, `selected_language_resolves_to_one_of_the_supported_locales`, `menu_is_topmost_only_while_open`.
 
-### Звуження комбінацій
+### Скорочена матриця UI-тестів (уточнення аудиту T1)
 
-Елементи в межах вікна для всіх 20 станів оновлення тепер перевіряються з темою за замовчуванням; три теми — лише для трьох станів. `apply-theme-palette` змінює тільки кольори.
+Звірено з кодом `update_states_keep_every_element_inside_the_window`; попереднє формулювання тут було надто широким.
 
-## Перевірки (Windows, Rust 1.101.0)
+| Перевірка | Покриття після T1 |
+|---|---|
+| нульовий scroll extent, viewport, footer, status slot, gap | усі 20 станів × 4 мови × 3 дистрибутиви, усі 5 вкладок, тема за замовчуванням |
+| елементи в межах вікна, вкладка Updates | усі 20 станів × 4 мови × 3 дистрибутиви, тема за замовчуванням |
+| елементи в межах вікна, інші 4 вкладки | лише `Idle`, `Invitation`, `Long` |
+| три теми, усі 5 вкладок | лише `GitHubInstaller`: `Invitation`, `Downloading`, `FailedInstall` |
+
+Видалений `five_tab_…` перевіряв елементи на всіх 5 вкладках для всіх станів і трьох тем (`GitHubInstaller`). `apply-theme-palette` змінює тільки кольори.
+
+## T2
+
+Видалено: 1 ignored-тест і 1 macOS-тест, 4 файли, які ніщо не запускало, та крихкі або дубльовані перевірки всередині тестів, що залишились. Production-код і `AgentUsageMonitor.iss` не змінені.
+
+| | До (`7dd38b3`) | Після |
+|---|---|---|
+| Rust tests, raw / code LOC | 29 342 / 26 524 | 29 180 / 26 375 |
+| Скрипти тестів і QA, raw / code LOC | 4 424 / 3 850 | 4 261 / 3 712 |
+| Увесь репозиторій у підрахунку, raw | 79 421 | 79 096 |
+| `#[test]` функцій (усі платформи) | 905 | 903 |
+| `--list` на Windows | 717 | 716 |
+
+| Видалено | Чому безпечно / що втрачено |
+|---|---|
+| `packaging/windows/tests/portable-zip-oracles/` (3 файли), ignored `write_differential_corpus` | разове порівняння F9.5c, не в CI; фікстури, мутанти та PS 5.1/pwsh 7 тест залишаються. `docs/f9-5c-zip-reader.md` оновлено |
+| `packaging/macos/qa-synthetic-notifications.sh` | ніщо його не викликає. `cleanup-notification-qa.sh` і далі прибирає його старий профіль |
+| `slint_font_fallback_reaches_the_system_font_not_helvetica`, dev-dep `fontique` (і рядок у `Cargo.lock`) | не викликав коду AUM. **Втрачено:** автоматичного сигналу, якщо оновлення Slint/fontique змінить системний шрифт macOS, більше немає; перевіряти очима |
+| `installer_migration.rs`: assert'и на розміри, стиль і геометрію wizard/uninstall-вікна, тексти `docs/smart-installer-phase-b.md`, точні пробіли; евристика слова «setup» | косметика. `DisableWelcomePage` перевіряє `Test-SilentUpdate.ps1`; `ShowLanguageDialog`, відсутність `[Run]`, прихований radio ліцензії — інші тести |
+| `main.rs`: assert'и `primary: true` і default `updates-ui-visible` | стиль; default перевіряє `hidden_update_block_takes_no_space_in_about` |
+
+### Залишено, хоча звіт пропонував видалити
+
+- 15 `.iss`-тестів не замінено на 30-рядковий інваріант. Обґрунтування звіту неточне: `Test-SilentUpdate.ps1` перевіряє лише тихий режим, `uninstall-guard` не в CI. Ліцензію, повтор після помилки, перезавантаження, згоду на видалення даних і Run-значення в CI захищають тільки ці тести.
+- `portable_migration_is_independent_of_an_installed_copies_done_marker`: єдина перевірка порядку Portable-гілки та маркера.
+- `bar_text_and_tray_colours_share_one_hue_per_state`, `every_close_path_leaves_the_topmost_band`: крихкі, але поведінкової заміни немає.
+- gate-рядки Slint і wiring `set_updates_ui_visible` у `app_updates_run_only_…`: зокрема `!root.store-build`.
+- AboutPreview-тести, `theme_kind_*`, кеш `provider_icons`, `store_cannot_offer_a_github_update`: запускаються в CI, перевіряють власний код, іншого покриття немає.
+
+### Перевірки T2 (локально, Windows, Rust 1.101.0)
+
+- fmt і `git diff --check`: PASS
+- clippy `-D warnings` (workspace та `offline-signer`) на Windows і двох Apple-цілях; `macos-qa` на Apple: PASS
+- `cargo test --workspace --locked`: core 326, UI 366 (+2 ignored), інші 22; release: PASS
+- `cargo test -p agent-usage-monitor-core --features offline-signer`: PASS
+- Тести macOS локально не запускались; їх перевіряє CI.
+- Логи: `C:\project\aum-profile-exp\test-cleanup\t2`.
+
+## Перевірки T1 (Windows, Rust 1.101.0)
 
 - `cargo fmt --all -- --check`: PASS
 - `cargo clippy --workspace --all-targets --locked -- -D warnings`: Windows, x86_64-apple-darwin, aarch64-apple-darwin — PASS
@@ -88,5 +136,5 @@
 
 ## Наступні дії
 
-- Дочекатися CI 4/4; merge і реліз — лише за рішенням власника.
-- T2–T4 не починати без окремого завдання.
+- Дочекатися CI 4/4 для T2.
+- T3–T4 не починати без окремого завдання; merge і реліз — лише за рішенням власника.

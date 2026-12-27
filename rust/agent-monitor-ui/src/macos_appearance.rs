@@ -1286,44 +1286,4 @@ mod tests {
             assert_eq!(resolve_in(&appearance).map(|r| r.light), expected, "{name}");
         }
     }
-
-    /// Slint resolves fonts through fontique. Naming the family AppKit reports
-    /// (".AppleSystemUIFont") cannot work: fontique does not know it. The
-    /// supported route is Slint's built-in fallback to the generic system UI
-    /// family, which fontique maps to the CoreText "System Font" (San Francisco).
-    #[test]
-    fn slint_font_fallback_reaches_the_system_font_not_helvetica() {
-        use fontique::{Collection, CollectionOptions, GenericFamily, SourceKind};
-        let mut collection = Collection::new(CollectionOptions::default());
-        assert!(
-            collection.family_by_name(".AppleSystemUIFont").is_none(),
-            "AppKit's private family name must not be used as a Slint family"
-        );
-        let ids: Vec<_> = collection
-            .generic_families(GenericFamily::SystemUi)
-            .collect();
-        assert!(!ids.is_empty(), "no generic system UI family");
-        let family = collection.family(ids[0]).unwrap();
-        let paths: Vec<String> = family
-            .fonts()
-            .iter()
-            .filter_map(|font| match font.source().kind {
-                SourceKind::Path(ref path) => Some(path.display().to_string()),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            paths
-                .iter()
-                .any(|path| path.starts_with("/System/Library/Fonts/SFNS")),
-            "{paths:?}"
-        );
-        // The second Slint fallback (sans-serif) is Helvetica, so a failed
-        // system-font lookup would be visible as a different face.
-        let sans: Vec<_> = collection
-            .generic_families(GenericFamily::SansSerif)
-            .collect();
-        let sans_name = collection.family(sans[0]).unwrap().name().to_string();
-        assert_eq!(sans_name, "Helvetica");
-    }
 }
