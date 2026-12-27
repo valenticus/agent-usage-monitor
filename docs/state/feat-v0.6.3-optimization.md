@@ -555,6 +555,19 @@ production running. Raw data and scripts: `C:\project\aum-profile-exp\ff5`.
 - Production code changed after `7b8bdb6`, so the packages and DMGs listed above do not contain it:
   release packages must be built again.
 
+## FF-2: macOS autostart timing trace removed (2026-12-27) - ACCEPTED
+
+- `refactor/ff2-autostart-trace` fast-forwarded into this branch (no merge commit; that branch is
+  kept). Details: [FF-2 state](refactor-ff2-autostart-trace.md). This supersedes "GO after
+  confirmation" for FF-2 in the Fastframe backlog table. FF-3 and FF-4 are not started.
+- Code commit `9f0e64a`: independent audit PASS (reported by the owner), Rust CI 52176868148 4/4
+  PASS. Later commits change only state documents.
+- Production code LOC 31 439 -> 31 355 (-84). Login item and ServiceManagement behaviour unchanged;
+  state and error messages kept. `AUM_AUTOSTART_TRACE` no longer exists (the M7.2 note in
+  feat-macos describes the earlier build).
+- Lost: only the per-stage latency measurement of the login item path.
+- Not run: the login item switch on a real Mac.
+
 ## Next actions
 
 - Owner, Windows: confirm the notification banner and its icon once; Windows 10 1809 stays
