@@ -213,27 +213,14 @@ mod dmg_asset_tests {
     use super::*;
     use crate::update::rollback::TrustState;
     use crate::update::testkit::{
-        NOW, PACKAGE, anchors, manifest_value, signed_manifest, signed_status, status_value,
+        NOW, PACKAGE, anchors, manifest_for, manifest_value, signed_manifest, signed_status,
+        statement, status_value,
     };
     use crate::update::trust::{verify_key_status, verify_manifest};
 
-    fn verified_manifest() -> VerifiedManifest {
-        let (status_document, status_signature) = signed_status(&status_value());
-        let status = verify_key_status(
-            &status_document,
-            &status_signature,
-            &anchors(),
-            NOW,
-            &TrustState::default(),
-        )
-        .unwrap();
-        let (document, signature) = signed_manifest(&manifest_value());
-        verify_manifest(&document, &signature, &status, &anchors(), NOW).unwrap()
-    }
-
     #[test]
     fn authenticated_manifest_binds_intel_and_arm64_dmg_names_sizes_and_hashes() {
-        let manifest = verified_manifest();
+        let manifest = manifest_for(&statement(5));
         for (arch, name) in [
             (Arch::X86_64, "AUM-Intel-0.5.1.dmg"),
             (Arch::Arm64, "AUM-ARM64-0.5.1.dmg"),
@@ -246,7 +233,7 @@ mod dmg_asset_tests {
 
     #[test]
     fn dmg_verification_rejects_wrong_architecture_name_and_missing_asset() {
-        let manifest = verified_manifest();
+        let manifest = manifest_for(&statement(5));
         assert_eq!(
             verify_macos_dmg_asset(&manifest, Arch::Arm64, "AUM-Intel-0.5.1.dmg", PACKAGE),
             Err(DmgArtifactError::NameMismatch)
@@ -276,7 +263,7 @@ mod dmg_asset_tests {
 
     #[test]
     fn dmg_verification_rejects_short_long_and_modified_bytes() {
-        let manifest = verified_manifest();
+        let manifest = manifest_for(&statement(5));
         let name = "AUM-Intel-0.5.1.dmg";
         assert_eq!(
             verify_macos_dmg_asset(&manifest, Arch::X86_64, name, &PACKAGE[..PACKAGE.len() - 1]),
@@ -307,7 +294,7 @@ mod dmg_asset_tests {
 
         assert_eq!(
             verify_macos_dmg_asset(
-                &verified_manifest(),
+                &manifest_for(&statement(5)),
                 Arch::X86_64,
                 "AUM-Intel-0.5.1.dmg",
                 BrokenReader

@@ -4,7 +4,7 @@
 
 ## Мета
 
-Етапи T1 (`REMOVE`, `risk: none`), T2 (`REMOVE`, `risk: low`) і T3 (`MERGE`) аудиту тестів. Реліз v0.6.3 відкладено. T4, реліз і merge не входять.
+Етапи T1 (`REMOVE`, `risk: none`), T2 (`REMOVE`, `risk: low`), T3 (`MERGE`) і T4 (`SIMPLIFY`) аудиту тестів. Реліз v0.6.3 відкладено. Реліз і merge не входять.
 
 ## Git state
 
@@ -12,7 +12,8 @@
 - `HEAD before handoff commit: 7b8bdb6`. T1 закомічено й запушено; окремий коміт прибирає зайвий імпорт.
 - **T1 прийнято:** `7dd38b3`, CI 52132526064 4/4 PASS, незалежний аудит PASS (повідомив власник 2026-12-27).
 - **T2 прийнято:** `52d28dd`, незалежний аудит PASS (повідомив власник 2026-12-27). CI 52141124069 4/4 PASS з другої спроби: у першій hosted runner не взяв job `macos-arm64` (інфраструктура).
-- `HEAD before handoff commit: 52d28dd` — T3 закомічено й запушено поверх нього; результат CI — у GitHub Actions для коміту T3.
+- **T3 прийнято:** `1c36f8b`, незалежний аудит PASS (повідомив власник 2026-12-27). CI 52149004005 4/4 PASS з другої спроби (знову не виділений runner для `macos-arm64`); об'єднані macOS-тести виконались на Intel та ARM64.
+- `HEAD before handoff commit: 1c36f8b` — T4 закомічено й запушено поверх нього; результат CI — у GitHub Actions для коміту T4.
 - Push гілок `refactor/**` не запускає `rust.yml`, тому CI запускається вручну (`workflow_dispatch`).
 - `docs/state/feat-v0.6.3-optimization.md` має незакомічені результати DMG-прогону. Він належить feat-гілці: тут його не комітити. Копія: `C:\project\aum-profile-exp\test-cleanup\feat-state-uncommitted.md`.
 
@@ -149,6 +150,70 @@
 - Об'єднані macOS-тести (menu bar, appearance, notifications, flyout, feedback) лише скомпільовані; їх має виконати CI.
 - Логи: `C:\project\aum-profile-exp\test-cleanup\t3`.
 
+## T4
+
+Повторювані фікстури замінено невеликими локальними helpers. Production-код не змінено (code LOC 31 553; усі зміни — у тестових модулях і helpers під `cfg(test)`), Slint і `.iss` не чіпали. Набір тестів той самий: 676 на Windows і 366 у core з `offline-signer`; чотири IPC-тести змінили модуль на `claude_pipe::pipe_tests`.
+
+| | До (`1c36f8b`) | Після |
+|---|---|---|
+| Rust tests, raw / code LOC | 28 691 / 25 918 | 28 339 / 25 552 |
+| Скрипти тестів і QA, raw / code LOC | 4 261 / 3 712 | 4 243 / 3 691 |
+| Увесь репозиторій у підрахунку, raw / code | 78 606 / 68 551 | 78 237 / 68 164 |
+| `#[test]` функцій | 850 | 850 |
+
+Звіт оцінював T4 у ~1 293 LOC (+160–200 з `native-qa`); фактично −369. Оцінка не враховувала розгортання `rustfmt`, а частину пропозицій не виконано.
+
+- **Updater:** `testkit::revoke_p1_for_p2` (7 копій), `Route::body` (9), `secure_fs::dir_link` замість власного в `paths.rs`, `testkit::statement`/`manifest_for` замість локальних builders.
+- **Зауваження аудиту T3:** кожен сценарій reauthorization тепер має власний `TrustStore`.
+- **Scheduler:** `Scheduler` harness у `claude_refresher.rs` для 6 тестів.
+- **Windows helpers:** `win_fs::test_support::{make_junction, set_readonly}` замість копій `mklink`.
+- **IPC, macOS discovery:** тести listener в одному модулі зі спільними `snapshot`/`occupy`; `install_extension`, `resolve_codex`, `MockVerifier::new`.
+- **`main.rs`:** один список полів палітри замість двох; прибрано QA `eprintln!` і хвіст layout-тесту, що дублював `fitting_manual_size_is_preserved_…` (точну перевірку clamp перенесено туди). Разом з хвостом прибрано перерахунок у фізичні пікселі та `set_size`/`size` roundtrip тестового backend.
+- **QA-скрипти:** `assert_synthetic_settings` у `cleanup-notification-qa.sh`; з `native-qa` прибрано 3 мертві функції та невживаний `$Notes`.
+
+### Не спрощено
+
+| Пропозиція | Причина |
+|---|---|
+| таблиці в `notifications.rs` | зроблено й відкинуто: після `rustfmt` файл став довшим на 9 рядків |
+| 2 Run-key `.iss`-тести | спрощення прибрало б перевірки порядку рядків |
+| спільний tray/settings opener у `native-qa` | без лабораторного прогону безпеку не підтвердити. Знахідку звіту про `Update-Dir` і `$hwnd` у `Lab.ps1` не виправляли |
+| видалити `cleanup-notification-qa.sh` | ручний інструмент; видалення — рішення власника |
+| злиття двох тестових модулів `tx.rs`, `write_journal` | виграш кілька рядків |
+| дрібні файли (`alerts.rs`, `tray.rs`, `update_service.rs`, `transport_macos.rs`, `update_channel.rs`, `autostart.rs`, `claude_usage.rs`, `macos_appearance.rs`, `macos_notification_qa.rs`) | не виконано: виграш малий або потрібні нові абстракції |
+
+### Перевірки T4 (локально, Windows, Rust 1.101.0)
+
+- fmt і `git diff --check`: PASS
+- clippy `-D warnings` (workspace та `offline-signer`) на Windows і двох Apple-цілях; `macos-qa` на Apple: PASS
+- `cargo test --workspace --locked`: core 306, UI 346 (+2 ignored), інші 22; release (UI 344): PASS
+- `cargo test -p agent-usage-monitor-core --features offline-signer --locked`: core 330 (+2 ignored), signer 11 (+1 ignored): PASS
+- `assert_synthetic_settings` перевірено на фікстурах з локальним Python (8/8) і `bash -n`; сам cleanup не запускали. `.ps1` лише парсились.
+- macOS-тести (discovery) лише скомпільовані; їх має виконати CI.
+- Логи: `C:\project\aum-profile-exp\test-cleanup\t4`.
+
+### Обмеження перевірки змінених QA-скриптів
+
+Повний фізичний QA не запускався: він потребує окремого погодження власника. CI ці три скрипти не виконує, тож зелений CI нічого про них не доводить.
+
+- `packaging/macos/cleanup-notification-qa.sh`: лише `bash -n` і фікстурна перевірка функції `assert_synthetic_settings` (8/8) локальним Python на Windows. Скрипт цілком, на macOS і з macOS-інструментами, не запускався.
+- `packaging/windows/tests/native-qa/Lab.ps1` і `ScenariosPortable.ps1`: лише розбір PowerShell-парсером (0 помилок) і пошук посилань на видалені `Note`, `Ui-Dump`, `Wait-Terminal`, `$Notes`. Лабораторні сценарії (інсталятор, portable update, UI) не виконувалися; динамічні виклики парсер не перевіряє.
+
+## Підсумок T1–T4
+
+Від `7b8bdb6`. Production code LOC незмінний: 31 553.
+
+| Етап | Rust tests, code LOC | Увесь репозиторій, raw | `#[test]` | `--list` Windows |
+|---|---|---|---|---|
+| до | 27 370 | 80 391 | 953 | 752 |
+| T1 | 26 524 | 79 421 | 905 | 717 |
+| T2 | 26 375 | 79 096 | 903 | 716 |
+| T3 | 25 918 | 78 606 | 850 | 676 |
+| T4 | 25 552 | 78 237 | 850 | 676 |
+| Разом | −1 818 (−6,6%) | −2 154 (−2,7%) | −103 | −76 |
+
+Звіт прогнозував ~4 500 LOC.
+
 ## Перевірки T1 (Windows, Rust 1.101.0)
 
 - `cargo fmt --all -- --check`: PASS
@@ -170,5 +235,28 @@
 
 ## Наступні дії
 
-- Дочекатися CI 4/4 для T3, зокрема об'єднаних macOS-тестів.
-- T4 не починати без окремого завдання; merge і реліз — лише за рішенням власника.
+- Дочекатися CI 4/4 для T4.
+- Повний фізичний QA змінених скриптів — лише з погодженням власника.
+- Merge і реліз — лише за рішенням власника.
+
+## Backlog поза межами гілки: аудит Fastframe (2026-12-27)
+
+До T1–T4 не належить. Read-only аудит `crmne/fastframe` (`7963b93`) проти AUM (`52d28dd`; цитовані місця звірено на `1c36f8b`). Збірок, тестів і замірів не було, оцінки LOC наближені.
+
+**Рішення власника, остаточне: NO-GO** для інтеграції Fastframe та його crates. Причини: життєвий цикл і GUI прив'язані до egui; tray не передає координат і hover; updater не відновлює заміну, перервану посередині; API нестабільний, на crates.io пакетів немає. Нижче — власні зміни AUM, без нових залежностей і без копіювання коду Fastframe. Нічого не реалізовано; кожен пункт починати лише за окремою командою власника.
+
+| ID | Зміна | Статус | Умова старту | Net production LOC |
+|---|---|---|---|---|
+| FF-1 | Один модуль для реєстру Windows | GO | команда власника | −90…−150 |
+| FF-2 | Прибрати трасування автозапуску macOS | GO після підтвердження | діагностика `AUM_AUTOSTART_TRACE` більше не потрібна | −60…−90 |
+| FF-3 | Пауза між спробами restore | CONDITIONAL GO | проблему відтворено в ізольованій теці | +10…+20 |
+| FF-4 | Враховувати `StartupApproved` | CONDITIONAL GO | перевірено реальну поведінку Windows і Task Manager | +30…+50 |
+| FF-5 | Фонове опитування | MEASURE FIRST | замір AUM разом із дочірніми процесами, від 15 хв | 0; пауза опитування +60…+120 |
+
+Технічні обмеження:
+
+- **FF-1:** схожий код є в `notifications.rs`, `autostart.rs`, `update_channel.rs` і `update_helper/windows_installer.rs`. Зберегти різницю між «немає ключа», «немає значення» і «не читається», а також різне трактування пошкоджених значень. Знімки ключів для rollback потребують точних байтів, тому читання лишити на `RegQueryValueExW`: `RegGetValueW` може додати завершальний нуль.
+- **FF-2:** `trace_macos_timing` викликається з `autostart.rs` і `settings_ui.rs`. Поведінку login item не змінювати.
+- **FF-3:** `rollback_loop` у `update_helper/tx.rs` робить до 3 спроб без паузи, після чого ставить `Broken`. Коротке блокування файлу антивірусом може витратити їх усі; знайдено читанням, не відтворено. Ліміт спроб, журнал і перевірки хешів не послаблювати. `tx.rs` спільний для Windows і macOS.
+- **FF-4:** `is_enabled_for` порівнює лише команду в ключі `Run`. `reconcile_autostart` викликає `set_enabled` під час кожного старту, тому старт не повинен стирати вибір користувача в Task Manager. Формат значення не документований. Стосується лише EXE. Простіше робити після FF-1.
+- **FF-5:** замір «0 мс CPU за 20 с» коротший за таймери 60 с і опитування кожні 5 хв. Реальні провайдери — лише з окремого дозволу. Пауза опитування може затримати сповіщення про ліміт.

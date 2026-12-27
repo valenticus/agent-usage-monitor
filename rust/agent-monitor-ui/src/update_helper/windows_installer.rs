@@ -800,6 +800,7 @@ pub fn run_inno_setup(installer: &Path, log_path: &Path, timeout: Duration) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::update_helper::win_fs::test_support::make_junction;
 
     #[test]
     fn inno_switches_never_use_verysilent_or_dir() {
@@ -1074,13 +1075,7 @@ mod tests {
         let empty = t.temp.path().join("empty");
         std::fs::create_dir(&empty).unwrap();
         let link = t.temp.path().join("link");
-        let made = std::process::Command::new("cmd")
-            .args(["/c", "mklink", "/J"])
-            .arg(&link)
-            .arg(&t.layout.app_dir)
-            .output()
-            .unwrap();
-        assert!(made.status.success());
+        make_junction(&link, &t.layout.app_dir);
         let damaged = [
             "relative\\folder".to_string(),
             "C:\\".to_string(),
@@ -1179,13 +1174,7 @@ mod tests {
 
         // A junction to a folder that does hold the application.
         let link = t.temp.path().join("link");
-        let made = std::process::Command::new("cmd")
-            .args(["/c", "mklink", "/J"])
-            .arg(&link)
-            .arg(&t.layout.app_dir)
-            .output()
-            .unwrap();
-        assert!(made.status.success());
+        make_junction(&link, &t.layout.app_dir);
         rewrite(&t, &|s| {
             set(s, "InstallLocation", sz(&link.display().to_string()))
         });

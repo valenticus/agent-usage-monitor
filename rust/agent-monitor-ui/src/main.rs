@@ -4775,9 +4775,6 @@ mod tests {
                 assert_eq!(window.get_about_feature_tray(), expected);
                 let text_width = window.get_settings_about_feature_tray_text_width();
                 let slot_width = window.get_settings_about_feature_tray_slot_width();
-                eprintln!(
-                    "ABOUT_FEATURE {locale:?} window={width} slot={slot_width} text={text_width}"
-                );
                 assert!(
                     text_width <= slot_width,
                     "{locale:?} at {width}: text {text_width} exceeds {slot_width}"
@@ -5423,8 +5420,14 @@ mod tests {
             slint::Color::from_argb_u8(255, counter, 200, 100 + counter)
         };
         let mut palette = NativePalette::default();
+        let mut sentinels: Vec<slint::Color> = Vec::new();
         macro_rules! sentinel {
-            ($($field:ident),* $(,)?) => { $(palette.$field = next();)* };
+            ($($field:ident),* $(,)?) => {
+                $(
+                    palette.$field = next();
+                    sentinels.push(palette.$field);
+                )*
+            };
         }
         sentinel!(
             window_bg,
@@ -5464,36 +5467,6 @@ mod tests {
         palette.level_bar = levels(&mut next);
         palette.level_text = levels(&mut next);
         palette.level_chip = levels(&mut next);
-        let mut sentinels: Vec<slint::Color> = vec![
-            palette.window_bg,
-            palette.sidebar_bg,
-            palette.card_bg,
-            palette.popup_bg,
-            palette.input_bg,
-            palette.button_bg,
-            palette.border,
-            palette.input_border,
-            palette.plan_border,
-            palette.track,
-            palette.flyout_divider,
-            palette.hover,
-            palette.pressed,
-            palette.nav_active,
-            palette.nav_active_text,
-            palette.popup_shadow,
-            palette.text_primary,
-            palette.text_secondary,
-            palette.text_muted,
-            palette.text_disabled,
-            palette.accent,
-            palette.focus,
-            palette.toggle_on_track,
-            palette.toggle_on_track_hover,
-            palette.toggle_off_track,
-            palette.toggle_off_track_hover,
-            palette.toggle_off_border,
-            palette.toggle_knob,
-        ];
         for model in [&palette.level_bar, &palette.level_text, &palette.level_chip] {
             sentinels.extend(model.iter());
         }
@@ -6730,48 +6703,6 @@ mod tests {
                 .max(window.get_agents_page_required_height())
                 .max(window.get_updates_page_required_height())
         );
-
-        // N2: the native size survives a DPI change when it fits the new work
-        // area; only an oversized manual width/height is clamped.
-        let fitting_size = window.window().size().to_logical(1.25);
-        let changed_dpi_screen = screen(1.25);
-        let retained =
-            settings_geometry(fitting_size.width, fitting_size.height, changed_dpi_screen);
-        assert_eq!(retained.width, fitting_size.width);
-        assert_eq!(retained.height, fitting_size.height);
-        assert_eq!(
-            (retained.width * 1.25).round() as u32,
-            manually_resized_size.width
-        );
-        assert_eq!(
-            (retained.height * 1.25).round() as u32,
-            manually_resized_size.height
-        );
-        assert_eq!(window.window().size(), manually_resized_size);
-
-        let constrained_screen = SettingsScreenSignature {
-            work_area: PhysicalWorkArea {
-                left: 0,
-                top: 0,
-                right: 1300,
-                bottom: 800,
-            },
-            ..changed_dpi_screen
-        };
-        let clamped = settings_geometry(1100.0, 700.0, constrained_screen);
-        assert_eq!(clamped.width, (1300.0 - 2.0 * 16.0 * 1.25) / 1.25);
-        assert_eq!(
-            clamped.height,
-            (800.0 - 2.0 * 16.0 * 1.25 - 32.0 * 1.25) / 1.25
-        );
-        window
-            .window()
-            .set_size(slint::LogicalSize::new(1100.0, 700.0));
-        window
-            .window()
-            .set_size(slint::LogicalSize::new(clamped.width, clamped.height));
-        assert_eq!(window.window().size().width as f32, clamped.width);
-        assert_eq!(window.window().size().height as f32, clamped.height);
     }
 
     fn screen(scale: f32) -> SettingsScreenSignature {
@@ -6846,6 +6777,23 @@ mod tests {
         let width_only = settings_geometry(1100.0, 700.0, narrow_but_tall);
         assert!(width_only.width < 1100.0);
         assert_eq!(width_only.height, 700.0);
+
+        // Both axes clamp to the work area minus margins and the title bar.
+        let small = SettingsScreenSignature {
+            work_area: PhysicalWorkArea {
+                left: 0,
+                top: 0,
+                right: 1300,
+                bottom: 800,
+            },
+            ..screen(1.25)
+        };
+        let both = settings_geometry(1100.0, 700.0, small);
+        assert_eq!(both.width, (1300.0 - 2.0 * 16.0 * 1.25) / 1.25);
+        assert_eq!(
+            both.height,
+            (800.0 - 2.0 * 16.0 * 1.25 - 32.0 * 1.25) / 1.25
+        );
     }
 
     #[test]

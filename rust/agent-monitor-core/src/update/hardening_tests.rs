@@ -287,10 +287,7 @@ fn a_revoked_key_is_never_trusted_again() {
     let revoking = verify(
         &status_json(|v| {
             v["statement_id"] = json!(6);
-            v["release_keys"] = json!([
-                { "key_id": id(P2).as_str(), "public_key": hex(&public(P2)), "not_before": 0 }
-            ]);
-            v["revoked_key_ids"] = json!([id(P1).as_str()]);
+            revoke_p1_for_p2(v, 0);
         }),
         NOW,
         &TrustState::default(),

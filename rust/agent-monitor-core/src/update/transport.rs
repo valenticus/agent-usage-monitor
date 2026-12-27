@@ -454,10 +454,15 @@ pub(super) mod mock {
 
     impl Route {
         pub fn ok(bytes: &[u8]) -> Route {
+            Route::body(bytes, Some(bytes.len() as u64))
+        }
+
+        /// A complete 200 answer with an independently declared length.
+        pub fn body(bytes: &[u8], declared: Option<u64>) -> Route {
             Route::Body {
                 status: 200,
                 bytes: bytes.to_vec(),
-                declared: Some(bytes.len() as u64),
+                declared,
                 fail_after: None,
             }
         }
@@ -769,28 +774,12 @@ mod tests {
             Err(TransportError::TooLarge)
         );
         // No (or a lying) Content-Length: stopped when the cap is crossed.
-        let transport = MockTransport::new().route(
-            DOC,
-            Route::Body {
-                status: 200,
-                bytes: big.clone(),
-                declared: None,
-                fail_after: None,
-            },
-        );
+        let transport = MockTransport::new().route(DOC, Route::body(&big, None));
         assert_eq!(
             get(&transport, &clock, &limits()),
             Err(TransportError::TooLarge)
         );
-        let transport = MockTransport::new().route(
-            DOC,
-            Route::Body {
-                status: 200,
-                bytes: big,
-                declared: Some(10),
-                fail_after: None,
-            },
-        );
+        let transport = MockTransport::new().route(DOC, Route::body(&big, Some(10)));
         assert_eq!(
             get(&transport, &clock, &limits()),
             Err(TransportError::TooLarge)
@@ -811,29 +800,13 @@ mod tests {
             Err(TransportError::LengthMismatch)
         );
         // No declared length, but fewer bytes than expected.
-        let transport = MockTransport::new().route(
-            DOC,
-            Route::Body {
-                status: 200,
-                bytes: b"123".to_vec(),
-                declared: None,
-                fail_after: None,
-            },
-        );
+        let transport = MockTransport::new().route(DOC, Route::body(b"123", None));
         assert_eq!(
             get(&transport, &clock, &with_len(5)),
             Err(TransportError::Incomplete)
         );
         // More bytes than expected without a declared length.
-        let transport = MockTransport::new().route(
-            DOC,
-            Route::Body {
-                status: 200,
-                bytes: b"1234567".to_vec(),
-                declared: None,
-                fail_after: None,
-            },
-        );
+        let transport = MockTransport::new().route(DOC, Route::body(b"1234567", None));
         assert_eq!(
             get(&transport, &clock, &with_len(5)),
             Err(TransportError::TooLarge)
@@ -870,15 +843,7 @@ mod tests {
             );
         }
         // A clean end before the declared length.
-        let transport = MockTransport::new().route(
-            DOC,
-            Route::Body {
-                status: 200,
-                bytes: vec![1u8; 40],
-                declared: Some(100),
-                fail_after: None,
-            },
-        );
+        let transport = MockTransport::new().route(DOC, Route::body(&[1u8; 40], Some(100)));
         assert_eq!(
             get(&transport, &clock, &limits()),
             Err(TransportError::Incomplete)

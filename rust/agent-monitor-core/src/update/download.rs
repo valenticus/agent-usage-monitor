@@ -1410,9 +1410,11 @@ mod tests {
 
     #[test]
     fn staged_reauthorization_issues_a_fresh_typed_package_for_its_channel() {
-        let f = fixture();
         let (status, status_signature, manifest, manifest_signature) = signed_macos_documents();
+        // Re-authorization writes to the trust store, so every scenario gets
+        // its own.
         let reauthorize = |channel, package: &[u8]| {
+            let f = fixture();
             reauthorize_staged_package(
                 &f.store,
                 f.clock.as_ref(),
@@ -1500,39 +1502,19 @@ mod tests {
                 DownloadError::Package(PackageError::HashMismatch),
             ),
             (
-                Route::Body {
-                    status: 200,
-                    bytes: PACKAGE[..10].to_vec(),
-                    declared: None,
-                    fail_after: None,
-                },
+                Route::body(&PACKAGE[..10], None),
                 DownloadError::Transport(TransportError::Incomplete),
             ),
             (
-                Route::Body {
-                    status: 200,
-                    bytes: [PACKAGE, b"extra"].concat(),
-                    declared: None,
-                    fail_after: None,
-                },
+                Route::body(&[PACKAGE, b"extra"].concat(), None),
                 DownloadError::Transport(TransportError::TooLarge),
             ),
             (
-                Route::Body {
-                    status: 200,
-                    bytes: PACKAGE.to_vec(),
-                    declared: Some(PACKAGE.len() as u64 + 1),
-                    fail_after: None,
-                },
+                Route::body(PACKAGE, Some(PACKAGE.len() as u64 + 1)),
                 DownloadError::Transport(TransportError::TooLarge),
             ),
             (
-                Route::Body {
-                    status: 200,
-                    bytes: PACKAGE.to_vec(),
-                    declared: Some(PACKAGE.len() as u64 - 1),
-                    fail_after: None,
-                },
+                Route::body(PACKAGE, Some(PACKAGE.len() as u64 - 1)),
                 DownloadError::Transport(TransportError::LengthMismatch),
             ),
             (

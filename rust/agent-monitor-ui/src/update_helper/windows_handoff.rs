@@ -963,6 +963,7 @@ pub fn run_apply_update(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::update_helper::win_fs::test_support::{make_junction, set_readonly};
 
     fn system_exe(name: &str) -> PathBuf {
         PathBuf::from(std::env::var_os("SystemRoot").unwrap())
@@ -1016,13 +1017,7 @@ mod tests {
 
         let target = app.path().join("gone");
         std::fs::create_dir(&target).unwrap();
-        let made = std::process::Command::new(system_exe("cmd.exe"))
-            .args(["/c", "mklink", "/J"])
-            .arg(&root)
-            .arg(&target)
-            .output()
-            .unwrap();
-        assert!(made.status.success());
+        make_junction(&root, &target);
         std::fs::remove_dir(&target).unwrap();
         check("a junction that leads nowhere");
         std::fs::remove_dir(&root).unwrap();
@@ -1433,13 +1428,7 @@ mod tests {
         let foreign = d.path().join("foreign");
         std::fs::create_dir(&foreign).unwrap();
         let root = pdir.join(windows_portable::UPDATE_SUBDIR);
-        let made = Command::new(system_exe("cmd.exe"))
-            .args(["/c", "mklink", "/J"])
-            .arg(&root)
-            .arg(&foreign)
-            .output()
-            .unwrap();
-        assert!(made.status.success());
+        make_junction(&root, &foreign);
 
         // Its empty target is not taken for a clean folder.
         assert_eq!(
@@ -1462,13 +1451,7 @@ mod tests {
         );
         // Nothing is read through a linked folder.
         let link = d.path().join("link");
-        let made = Command::new(system_exe("cmd.exe"))
-            .args(["/c", "mklink", "/J"])
-            .arg(&link)
-            .arg(&pdir)
-            .output()
-            .unwrap();
-        assert!(made.status.success());
+        make_junction(&link, &pdir);
         assert_eq!(
             windows_portable::refusal_detail(&link, None),
             "reparse point"
@@ -1541,9 +1524,7 @@ mod tests {
         let target = update.join(windows_portable::target_name(&tx));
         std::fs::write(&target, serde_json::to_vec(&sidecar).unwrap()).unwrap();
         for dir in [tx_dir.join("new"), tx_dir.clone(), root.clone()] {
-            let mut permissions = std::fs::metadata(&dir).unwrap().permissions();
-            permissions.set_readonly(true);
-            std::fs::set_permissions(&dir, permissions).unwrap();
+            set_readonly(&dir, true);
         }
 
         cleanup_tx_files(&update, &journal);

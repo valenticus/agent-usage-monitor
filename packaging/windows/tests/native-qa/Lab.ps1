@@ -56,9 +56,7 @@ $script:Lab.Extra = New-Object System.Collections.Generic.List[string]
 $script:Lab.Shots = if ($Lab.Evidence) { Join-Path $Lab.Evidence 'screenshots' } else { Join-Path $Lab.Root 'shots' }
 $script:Lab.UninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{$($Lab.Guid)}_is1"
 $script:Results = New-Object System.Collections.Generic.List[object]
-$script:Notes = New-Object System.Collections.Generic.List[string]
 
-function Note([string]$text) { Write-Host "  .. $text"; $script:Notes.Add($text) }
 function Record([string]$id, [string]$title, [string]$verdict, [string]$detail) {
     $script:Results.Add([pscustomobject]@{ Id = $id; Title = $title; Verdict = $verdict; Detail = $detail })
     Write-Host ("[{0}] {1} {2} - {3}" -f $verdict, $id, $title, $detail)
@@ -262,10 +260,6 @@ function Ui-Find([System.Windows.Automation.AutomationElement]$root, [string]$na
         if ($n -and $n -like $nameLike -and ($kind -eq '' -or $e.Current.ControlType.ProgrammaticName -eq $kind)) { return $e }
     }
     $null
-}
-function Ui-Dump([System.Windows.Automation.AutomationElement]$root) {
-    $all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
-    foreach ($e in $all) { "{0} | {1} | {2}" -f $e.Current.ControlType.ProgrammaticName, $e.Current.Name, $e.Current.AutomationId }
 }
 function Ui-Click([System.Windows.Automation.AutomationElement]$e, [IntPtr]$windowHandle) {
     $inv = $null

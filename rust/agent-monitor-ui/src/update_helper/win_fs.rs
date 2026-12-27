@@ -348,8 +348,32 @@ pub fn sha256_bytes(bytes: &[u8]) -> String {
     sha256_hex(bytes)
 }
 
+/// Fixtures shared by the Windows helper tests.
+#[cfg(test)]
+pub(super) mod test_support {
+    use std::path::Path;
+
+    /// A directory junction (needs no privilege) at `link` leading to `target`.
+    pub(in crate::update_helper) fn make_junction(link: &Path, target: &Path) {
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "mklink /J {link:?}");
+    }
+
+    pub(in crate::update_helper) fn set_readonly(path: &Path, on: bool) {
+        let mut permissions = std::fs::metadata(path).unwrap().permissions();
+        permissions.set_readonly(on);
+        std::fs::set_permissions(path, permissions).unwrap();
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_support::{make_junction, set_readonly};
     use super::*;
 
     #[test]
@@ -365,13 +389,7 @@ mod tests {
         std::fs::create_dir(&target).unwrap();
         std::fs::write(target.join("keep.txt"), b"ok").unwrap();
         let junction = temp.path().join("j");
-        let ok = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(&junction)
-            .arg(&target)
-            .output()
-            .is_ok_and(|o| o.status.success());
-        assert!(ok);
+        make_junction(&junction, &target);
         assert!(reject_reparse_chain(&junction, false).is_err());
         assert!(reject_reparse_chain(&junction.join("keep.txt"), false).is_err());
         // remove_tree_nofollow deletes only the link, leaving target intact.
@@ -398,9 +416,7 @@ mod tests {
         let parent = temp.path().join("parent");
         let leaf = parent.join("leaf");
         std::fs::create_dir_all(&leaf).unwrap();
-        let mut permissions = std::fs::metadata(&leaf).unwrap().permissions();
-        permissions.set_readonly(true);
-        std::fs::set_permissions(&leaf, permissions).unwrap();
+        set_readonly(&leaf, true);
 
         let held = open_for_removal(&leaf).unwrap();
         // Neither the verified folder nor its parent can be replaced now.
@@ -412,16 +428,8 @@ mod tests {
         // A junction is refused and its target keeps its attribute.
         let target = temp.path().join("target");
         std::fs::create_dir(&target).unwrap();
-        let mut permissions = std::fs::metadata(&target).unwrap().permissions();
-        permissions.set_readonly(true);
-        std::fs::set_permissions(&target, permissions).unwrap();
-        let made = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(&leaf)
-            .arg(&target)
-            .output()
-            .unwrap();
-        assert!(made.status.success());
+        set_readonly(&target, true);
+        make_junction(&leaf, &target);
         assert!(open_for_removal(&leaf).is_err());
         assert!(std::fs::metadata(&target).unwrap().permissions().readonly());
         std::fs::remove_dir(&leaf).unwrap();
@@ -495,13 +503,7 @@ mod tests {
         let target = tmp.path().join("target");
         std::fs::create_dir(&target).unwrap();
         let junction = tmp.path().join("junction");
-        let made = std::process::Command::new("cmd")
-            .args(["/c", "mklink", "/J"])
-            .arg(&junction)
-            .arg(&target)
-            .output()
-            .unwrap();
-        assert!(made.status.success());
+        make_junction(&junction, &target);
         let through = deeper(junction);
         std::fs::create_dir_all(&through).unwrap();
         assert!(rename_no_replace(&short, &through.join("b")).is_err());

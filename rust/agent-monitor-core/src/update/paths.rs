@@ -472,6 +472,7 @@ fn strip_verbatim_prefix(path: &Path) -> Result<PathBuf, PathError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::update::secure_fs::dir_link;
 
     #[test]
     fn plain_names_are_accepted() {
@@ -701,25 +702,6 @@ mod tests {
         TransactionRoot::from_canonical(dir).unwrap()
     }
 
-    /// Creates a directory link: a symlink, or on Windows a junction (needs no
-    /// privilege) first. Returns false when links cannot be created here.
-    fn make_dir_link(link: &Path, target: &Path) -> bool {
-        #[cfg(windows)]
-        {
-            let junction = std::process::Command::new("cmd")
-                .args(["/C", "mklink", "/J"])
-                .arg(link)
-                .arg(target)
-                .output()
-                .is_ok_and(|out| out.status.success());
-            junction || std::os::windows::fs::symlink_dir(target, link).is_ok()
-        }
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(target, link).is_ok()
-        }
-    }
-
     #[test]
     fn a_valid_ordinary_path_passes_and_a_missing_final_element_is_allowed() {
         let dir = tempfile::tempdir().unwrap();
@@ -738,7 +720,7 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         let root = canonical_root(dir.path());
         let name = TxName::new("staged-1").unwrap();
-        if !make_dir_link(&root.resolve(&name), outside.path()) {
+        if !dir_link(outside.path(), &root.resolve(&name)) {
             eprintln!("skipped: could not create a link");
             return;
         }
@@ -757,7 +739,7 @@ mod tests {
             std::fs::create_dir_all(real.path().join(below)).unwrap();
             let holder = tempfile::tempdir().unwrap();
             let link = holder.path().join("link");
-            if !make_dir_link(&link, real.path()) {
+            if !dir_link(real.path(), &link) {
                 eprintln!("skipped: could not create a link");
                 return;
             }
@@ -781,7 +763,7 @@ mod tests {
         std::fs::create_dir(real.path().join("tx")).unwrap();
         let holder = tempfile::tempdir().unwrap();
         let alias = holder.path().join("alias");
-        if !make_dir_link(&alias, real.path()) {
+        if !dir_link(real.path(), &alias) {
             eprintln!("skipped: could not create a link");
             return;
         }
@@ -803,7 +785,7 @@ mod tests {
         assert!(root.resolve_checked(&name).is_ok());
         // Another process swaps the folder for a link to somewhere else.
         std::fs::remove_dir(root.path()).unwrap();
-        if !make_dir_link(root.path(), outside.path()) {
+        if !dir_link(outside.path(), root.path()) {
             eprintln!("skipped: could not create a link");
             return;
         }

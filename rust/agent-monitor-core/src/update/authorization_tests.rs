@@ -2,8 +2,6 @@
 //! (`evaluate_offer -> AuthorizedOffer -> AuthorizedArtifact -> PackageVerifier
 //! -> VerifiedPackage`) and of the staleness checks. Test keys only.
 
-use serde_json::json;
-
 use super::artifact::SelectError;
 use super::authorization::{AuthorizationError, AuthorizedOffer, Current};
 use super::channel::Channel;
@@ -180,10 +178,7 @@ fn a_revoked_key_or_version_stops_the_authorization() {
 
     // Through the real route: a newer statement that revokes the key.
     let revoking = statement_with(6, |v| {
-        v["release_keys"] = json!([
-            { "key_id": id(P2).as_str(), "public_key": hex(&public(P2)), "not_before": 0 }
-        ]);
-        v["revoked_key_ids"] = json!([id(P1).as_str()]);
+        revoke_p1_for_p2(v, 0);
     });
     let state = r.state.accept_status(&revoking, NOW).unwrap();
     assert!(artifact.ensure_current(&current(&state)).is_err());

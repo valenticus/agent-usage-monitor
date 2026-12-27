@@ -140,10 +140,7 @@ fn recovery_does_not_resurrect_revoked_keys_or_versions() {
         .clone();
     assert_eq!(state.revoked_versions, vec!["0.5.0".to_string()]);
     let revoking = statement_with(6, |v| {
-        v["release_keys"] = json!([
-            { "key_id": id(P2).as_str(), "public_key": hex(&public(P2)), "not_before": 0 }
-        ]);
-        v["revoked_key_ids"] = json!([id(P1).as_str()]);
+        revoke_p1_for_p2(v, 0);
     });
     state = state.accept_status(&revoking, NOW).unwrap();
     // A later recovering statement cannot authorise P1 again ...
@@ -159,10 +156,7 @@ fn recovery_does_not_resurrect_revoked_keys_or_versions() {
     );
     // ... and the memory of revoked keys and versions survives every recovery.
     let n7 = statement_with(7, |v| {
-        v["release_keys"] = json!([
-            { "key_id": id(P2).as_str(), "public_key": hex(&public(P2)), "not_before": 0 }
-        ]);
-        v["revoked_key_ids"] = json!([id(P1).as_str()]);
+        revoke_p1_for_p2(v, 0);
     });
     let recovered = state.accept_status(&n7, NOW).unwrap();
     assert_eq!(recovered.revoked_key_ids, vec![id(P1).as_str().to_string()]);

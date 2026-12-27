@@ -1427,23 +1427,21 @@ mod tests {
 
     impl MockVerifier {
         fn ok() -> Arc<Self> {
-            Arc::new(Self {
-                sig_ok: true,
-                compat_ok: true,
-                sig_calls: AtomicUsize::new(0),
-                compat_calls: AtomicUsize::new(0),
-                during_compat: Box::new(|_| {}),
-            })
+            Self::during_compat(|_| {})
         }
 
         fn during_compat(hook: impl Fn(usize) + Send + Sync + 'static) -> Arc<Self> {
-            Arc::new(Self {
-                sig_ok: true,
+            Arc::new(Self::new(true, hook))
+        }
+
+        fn new(sig_ok: bool, hook: impl Fn(usize) + Send + Sync + 'static) -> Self {
+            Self {
+                sig_ok,
                 compat_ok: true,
                 sig_calls: AtomicUsize::new(0),
                 compat_calls: AtomicUsize::new(0),
                 during_compat: Box::new(hook),
-            })
+            }
         }
     }
 
@@ -1496,6 +1494,56 @@ mod tests {
             cancellation: CancellationToken::new(),
             deadline: Instant::now() + Duration::from_secs(30),
         }
+    }
+
+    /// Installs a registered VS Code extension for this architecture and
+    /// returns its folder name under `root`.
+    fn install_extension(
+        root: &Path,
+        publisher: &str,
+        name: &str,
+        version: &str,
+        binary: &str,
+    ) -> String {
+        let suffix = if cfg!(target_arch = "x86_64") {
+            "darwin-x64"
+        } else {
+            "darwin-arm64"
+        };
+        let id = format!("{}.{name}", publisher.to_lowercase());
+        let folder = format!("{id}-{version}-{suffix}");
+        make_macho(&root.join(&folder).join(binary));
+        fs::write(
+            root.join(&folder).join("package.json"),
+            format!(r#"{{"publisher":"{publisher}","name":"{name}","version":"{version}"}}"#),
+        )
+        .unwrap();
+        fs::write(
+            root.join("extensions.json"),
+            format!(
+                r#"[{{"identifier":{{"id":"{id}"}},"version":"{version}","relativeLocation":"{folder}"}}]"#
+            ),
+        )
+        .unwrap();
+        folder
+    }
+
+    async fn resolve_codex(
+        cache: &DiscoveryCache,
+        override_path: Option<&Path>,
+        context: &SearchContext,
+        verifier: &Arc<MockVerifier>,
+    ) -> Result<DiscoveredExecutable, DiscoveryError> {
+        cache
+            .resolve(
+                CODEX_SPEC,
+                override_path.map(|path| path.to_string_lossy().into_owned()),
+                CancellationToken::new(),
+                context.clone(),
+                verifier.clone(),
+                Instant::now(),
+            )
+            .await
     }
 
     #[test]
@@ -1554,46 +1602,27 @@ mod tests {
     fn extension_override_enforces_codesign_for_both_providers() {
         let temp = tempfile::tempdir().unwrap();
         let ext_root = temp.path().join(".vscode/extensions");
-        let suffix = if cfg!(target_arch = "x86_64") {
-            "darwin-x64"
-        } else {
-            "darwin-arm64"
-        };
-        let rel = format!("openai.chatgpt-1.0.0-{suffix}");
-        let ext_dir = ext_root.join(&rel);
-        let exe = ext_dir.join(CODEX_SPEC.inner_binary);
-        make_macho(&exe);
-        fs::write(
-            ext_dir.join("package.json"),
-            r#"{"publisher":"openai","name":"chatgpt","version":"1.0.0"}"#,
-        )
-        .unwrap();
-        fs::write(
-            ext_root.join("extensions.json"),
-            format!(
-                r#"[{{"identifier":{{"id":"openai.chatgpt"}},"version":"1.0.0","relativeLocation":"{rel}"}}]"#
-            ),
-        )
-        .unwrap();
+        let rel = install_extension(
+            &ext_root,
+            "openai",
+            "chatgpt",
+            "1.0.0",
+            CODEX_SPEC.inner_binary,
+        );
+        let exe = ext_root.join(rel).join(CODEX_SPEC.inner_binary);
         let ctx = SearchContext {
             home: Some(temp.path().to_path_buf()),
             path: None,
             extensions: Some(ext_root),
             cwd: temp.path().to_path_buf(),
         };
-        let bad_sig = Arc::new(MockVerifier {
-            sig_ok: false,
-            compat_ok: true,
-            sig_calls: AtomicUsize::new(0),
-            compat_calls: AtomicUsize::new(0),
-            during_compat: Box::new(|_| {}),
-        });
+        let bad_sig = MockVerifier::new(false, |_| {});
         assert_eq!(
             discover_with(
                 &CODEX_SPEC,
                 Some(&exe.to_string_lossy()),
                 &ctx,
-                bad_sig.as_ref(),
+                &bad_sig,
                 &control()
             )
             .unwrap_err(),
@@ -1653,28 +1682,8 @@ mod tests {
         };
         let cache = DiscoveryCache::default();
         let v = MockVerifier::ok();
-        let first = cache
-            .resolve(
-                CODEX_SPEC,
-                Some(exe.to_string_lossy().into_owned()),
-                CancellationToken::new(),
-                ctx.clone(),
-                v.clone(),
-                Instant::now(),
-            )
-            .await
-            .unwrap();
-        let second = cache
-            .resolve(
-                CODEX_SPEC,
-                Some(exe.to_string_lossy().into_owned()),
-                CancellationToken::new(),
-                ctx.clone(),
-                v.clone(),
-                Instant::now(),
-            )
-            .await
-            .unwrap();
+        let first = resolve_codex(&cache, Some(&exe), &ctx, &v).await.unwrap();
+        let second = resolve_codex(&cache, Some(&exe), &ctx, &v).await.unwrap();
         assert_eq!(first, second);
         assert_eq!(v.compat_calls.load(Ordering::Relaxed), 1);
 
@@ -1682,15 +1691,7 @@ mod tests {
         fs::write(&exe, b"changed").unwrap();
         fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
-            cache
-                .resolve(
-                    CODEX_SPEC,
-                    Some(exe.to_string_lossy().into_owned()),
-                    CancellationToken::new(),
-                    ctx,
-                    v,
-                    Instant::now(),
-                )
+            resolve_codex(&cache, Some(&exe), &ctx, &v)
                 .await
                 .unwrap_err(),
             DiscoveryError::UnsupportedExecutable
@@ -1701,29 +1702,19 @@ mod tests {
     async fn extension_pin_invalidates_cache_and_rejects_escape_or_non_executable() {
         let temp = tempfile::tempdir().unwrap();
         let ext_root = temp.path().join(".vscode/extensions");
-        let suffix = if cfg!(target_arch = "x86_64") {
-            "darwin-x64"
-        } else {
-            "darwin-arm64"
-        };
-        let rel = format!("openai.chatgpt-1.0.0-{suffix}");
+        let rel = install_extension(
+            &ext_root,
+            "openai",
+            "chatgpt",
+            "1.0.0",
+            CODEX_SPEC.inner_binary,
+        );
         let ext_dir = ext_root.join(&rel);
         let exe = ext_dir.join(CODEX_SPEC.inner_binary);
         let manifest = ext_dir.join("package.json");
         let registry = ext_root.join("extensions.json");
-        make_macho(&exe);
-        fs::write(
-            &manifest,
-            r#"{"publisher":"openai","name":"chatgpt","version":"1.0.0"}"#,
-        )
-        .unwrap();
-        fs::write(
-            &registry,
-            format!(
-                r#"[{{"identifier":{{"id":"openai.chatgpt"}},"version":"1.0.0","relativeLocation":"{rel}"}}]"#
-            ),
-        )
-        .unwrap();
+        let original_manifest = fs::read(&manifest).unwrap();
+        let original_registry = fs::read(&registry).unwrap();
         let ctx = SearchContext {
             home: Some(temp.path().to_path_buf()),
             path: None,
@@ -1732,17 +1723,7 @@ mod tests {
         };
         let cache = DiscoveryCache::default();
         let v = MockVerifier::ok();
-        let first = cache
-            .resolve(
-                CODEX_SPEC,
-                None,
-                CancellationToken::new(),
-                ctx.clone(),
-                v.clone(),
-                Instant::now(),
-            )
-            .await
-            .unwrap();
+        let first = resolve_codex(&cache, None, &ctx, &v).await.unwrap();
         assert!(first.extension.is_some());
         assert_eq!(v.sig_calls.load(Ordering::Relaxed), 1);
 
@@ -1753,62 +1734,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            cache
-                .resolve(
-                    CODEX_SPEC,
-                    None,
-                    CancellationToken::new(),
-                    ctx.clone(),
-                    v.clone(),
-                    Instant::now(),
-                )
-                .await
-                .unwrap_err(),
+            resolve_codex(&cache, None, &ctx, &v).await.unwrap_err(),
             DiscoveryError::InvalidExtension
         );
 
         // Restore manifest, mutate extensions.json to verify registry pin invalidation.
-        fs::write(
-            &manifest,
-            r#"{"publisher":"openai","name":"chatgpt","version":"1.0.0"}"#,
-        )
-        .unwrap();
+        fs::write(&manifest, &original_manifest).unwrap();
         let fresh = DiscoveryCache::default();
-        fresh
-            .resolve(
-                CODEX_SPEC,
-                None,
-                CancellationToken::new(),
-                ctx.clone(),
-                v.clone(),
-                Instant::now(),
-            )
-            .await
-            .unwrap();
+        resolve_codex(&fresh, None, &ctx, &v).await.unwrap();
         fs::write(&registry, b"[]").unwrap();
         assert_eq!(
-            fresh
-                .resolve(
-                    CODEX_SPEC,
-                    None,
-                    CancellationToken::new(),
-                    ctx.clone(),
-                    v.clone(),
-                    Instant::now(),
-                )
-                .await
-                .unwrap_err(),
+            resolve_codex(&fresh, None, &ctx, &v).await.unwrap_err(),
             DiscoveryError::Missing
         );
 
         // Restore registry, test non-executable rejection and symlink escape rejection.
-        fs::write(
-            &registry,
-            format!(
-                r#"[{{"identifier":{{"id":"openai.chatgpt"}},"version":"1.0.0","relativeLocation":"{rel}"}}]"#
-            ),
-        )
-        .unwrap();
+        fs::write(&registry, &original_registry).unwrap();
         fs::set_permissions(&exe, fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(
             discover_with(&CODEX_SPEC, None, &ctx, v.as_ref(), &control()).unwrap_err(),
@@ -1837,26 +1778,14 @@ mod tests {
     fn claude_catalog() -> ClaudeCatalog {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join(".vscode/extensions");
-        let suffix = if cfg!(target_arch = "x86_64") {
-            "darwin-x64"
-        } else {
-            "darwin-arm64"
-        };
-        let selected = format!("anthropic.claude-code-2.1.358-{suffix}");
-        make_macho(&root.join(&selected).join(CLAUDE_SPEC.inner_binary));
-        fs::write(
-            root.join(&selected).join("package.json"),
-            r#"{"publisher":"Anthropic","name":"claude-code","version":"2.1.358"}"#,
-        )
-        .unwrap();
-        fs::write(
-            root.join("extensions.json"),
-            format!(
-                r#"[{{"identifier":{{"id":"anthropic.claude-code"}},"version":"2.1.358","relativeLocation":"{selected}"}}]"#
-            ),
-        )
-        .unwrap();
-        let stale = root.join(format!("anthropic.claude-code-2.1.357-{suffix}"));
+        let selected = install_extension(
+            &root,
+            "Anthropic",
+            "claude-code",
+            "2.1.358",
+            CLAUDE_SPEC.inner_binary,
+        );
+        let stale = root.join(selected.replace("2.1.358", "2.1.357"));
         fs::create_dir(&stale).unwrap();
         let context = SearchContext {
             home: Some(temp.path().join("home")),

@@ -613,6 +613,7 @@ mod tests {
         ClaudeRefreshEvent, ClaudeRefreshFailure, ManualRefreshRequest, RefreshFuture, run_command,
         run_with_intervals_observed,
     };
+    use crate::settings::AppSettings;
     use agent_usage_monitor_core::parse_claude_cli_usage;
     use std::sync::{
         Arc,
@@ -864,77 +865,146 @@ mod tests {
         assert!(super::claude_command(resolved).is_err());
     }
 
+    /// The scheduler under test with its channels and a count of CLI calls.
+    struct Scheduler {
+        settings: watch::Sender<AppSettings>,
+        events: mpsc::Receiver<ClaudeRefreshEvent>,
+        requests: mpsc::Sender<ManualRefreshRequest>,
+        cancellation: CancellationToken,
+        calls: Arc<AtomicUsize>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Scheduler {
+        /// `refresh` receives the call number (from 1), the operation token and
+        /// the manual request id; `timer_registered` observes the timers.
+        fn start(
+            settings: AppSettings,
+            refresh_interval: Duration,
+            failure_cooldown: Duration,
+            mut refresh: impl FnMut(usize, CancellationToken, Option<u64>) -> RefreshFuture
+            + Send
+            + 'static,
+            timer_registered: impl FnMut() + Send + 'static,
+        ) -> Self {
+            let (settings, settings_rx) = watch::channel(settings);
+            let (sender, events) = mpsc::channel(4);
+            let (requests, request_receiver) = mpsc::channel(1);
+            let cancellation = CancellationToken::new();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let observed = calls.clone();
+            let task = tokio::spawn(run_with_intervals_observed(
+                settings_rx,
+                sender,
+                request_receiver,
+                cancellation.clone(),
+                refresh_interval,
+                failure_cooldown,
+                move |operation_cancel, request_id, _observed_at| {
+                    let call = observed.fetch_add(1, Ordering::SeqCst) + 1;
+                    refresh(call, operation_cancel, request_id)
+                },
+                timer_registered,
+            ));
+            Self {
+                settings,
+                events,
+                requests,
+                cancellation,
+                calls,
+                task,
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+
+        async fn request(&self, id: u64, origin: crate::RefreshOrigin) {
+            self.requests
+                .send(ManualRefreshRequest { id, origin })
+                .await
+                .unwrap();
+        }
+
+        async fn stop(self) {
+            self.cancellation.cancel();
+            self.task.await.unwrap();
+        }
+    }
+
+    fn quota(observed_at: i64) -> RefreshFuture {
+        Box::pin(async move {
+            Ok(parse_claude_cli_usage(
+                "Current session: 2% used",
+                observed_at,
+            ))
+        })
+    }
+
+    fn failed() -> RefreshFuture {
+        Box::pin(async { Err(ClaudeRefreshFailure::NonzeroExit) })
+    }
+
+    fn fails_first(call: usize) -> RefreshFuture {
+        if call == 1 { failed() } else { quota(100) }
+    }
+
+    fn enabled_settings() -> AppSettings {
+        AppSettings {
+            claude_enabled: true,
+            claude_cli_refresh_enabled: true,
+            ..Default::default()
+        }
+    }
+
+    const LONG: Duration = Duration::from_secs(30);
+
     #[tokio::test]
     async fn default_disabled_scheduler_does_not_call_the_refresher() {
-        let (settings_tx, settings_rx) = watch::channel(crate::settings::AppSettings::default());
-        let (sender, _receiver) = mpsc::channel(2);
-        let (_request_sender, request_receiver) = mpsc::channel(1);
-        let cancellation = CancellationToken::new();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let observed = calls.clone();
-        let task = tokio::spawn(run_with_intervals_observed(
-            settings_rx,
-            sender,
-            request_receiver,
-            cancellation.clone(),
-            Duration::from_millis(10),
-            Duration::from_millis(10),
-            move |_, _, _| {
-                observed.fetch_add(1, Ordering::SeqCst);
-                Box::pin(async { Ok(parse_claude_cli_usage("Current session: 2% used", 100)) })
-                    as RefreshFuture
-            },
+        let interval = Duration::from_millis(10);
+        let scheduler = Scheduler::start(
+            AppSettings::default(),
+            interval,
+            interval,
+            |_, _, _| quota(100),
             || {},
-        ));
+        );
         tokio::time::sleep(Duration::from_millis(40)).await;
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-        cancellation.cancel();
-        task.await.unwrap();
-        drop(settings_tx);
+        assert_eq!(scheduler.calls(), 0);
+        scheduler.stop().await;
     }
 
     #[tokio::test]
     async fn disabling_during_in_flight_refresh_cancels_and_discards_its_result() {
-        let initial = crate::settings::AppSettings::default();
-        let (settings_tx, settings_rx) = watch::channel(initial.clone());
-        let (sender, mut receiver) = mpsc::channel(2);
-        let (_request_sender, request_receiver) = mpsc::channel(1);
-        let cancellation = CancellationToken::new();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let observed = calls.clone();
         let (second_started_tx, second_started_rx) = tokio::sync::oneshot::channel();
-        let second_started_tx = Arc::new(std::sync::Mutex::new(Some(second_started_tx)));
-        let started = second_started_tx.clone();
-        let task = tokio::spawn(run_with_intervals_observed(
-            settings_rx,
-            sender,
-            request_receiver,
-            cancellation.clone(),
-            Duration::from_millis(20),
-            Duration::from_millis(20),
-            move |operation_cancel, _, _| {
-                let count = observed.fetch_add(1, Ordering::SeqCst) + 1;
-                let started = started.clone();
+        let mut second_started = Some(second_started_tx);
+        let interval = Duration::from_millis(20);
+        let mut scheduler = Scheduler::start(
+            AppSettings::default(),
+            interval,
+            interval,
+            move |call, operation_cancel, _| {
+                let started = (call > 1).then(|| second_started.take()).flatten();
                 Box::pin(async move {
-                    if count > 1 {
-                        if let Some(send) = started.lock().unwrap().take() {
+                    if call > 1 {
+                        if let Some(send) = started {
                             let _ = send.send(());
                         }
                         operation_cancel.cancelled().await;
                     }
-                    Ok(parse_claude_cli_usage(
-                        "Current session: 2% used",
-                        100 + count as i64,
-                    ))
-                }) as RefreshFuture
+                    quota(100 + call as i64).await
+                })
             },
             || {},
-        ));
-        let mut enabled = initial;
-        enabled.claude_cli_refresh_enabled = true;
-        settings_tx.send(enabled.clone()).unwrap();
+        );
+        let mut enabled = AppSettings {
+            claude_cli_refresh_enabled: true,
+            ..Default::default()
+        };
+        scheduler.settings.send(enabled.clone()).unwrap();
         assert!(
-            tokio::time::timeout(Duration::from_secs(1), receiver.recv())
+            tokio::time::timeout(Duration::from_secs(1), scheduler.events.recv())
                 .await
                 .unwrap()
                 .is_some()
@@ -944,46 +1014,33 @@ mod tests {
             .unwrap()
             .unwrap();
         enabled.claude_cli_refresh_enabled = false;
-        settings_tx.send(enabled).unwrap();
+        scheduler.settings.send(enabled).unwrap();
         assert!(
-            tokio::time::timeout(Duration::from_millis(80), receiver.recv())
+            tokio::time::timeout(Duration::from_millis(80), scheduler.events.recv())
                 .await
                 .is_err()
         );
-        cancellation.cancel();
-        task.await.unwrap();
+        scheduler.stop().await;
     }
 
     #[tokio::test(start_paused = true)]
     async fn failed_refresh_uses_cooldown_before_retrying() {
-        let enabled = crate::settings::AppSettings {
+        let (timer_sender, mut timer_receiver) = mpsc::unbounded_channel();
+        let enabled = AppSettings {
             claude_cli_refresh_enabled: true,
             ..Default::default()
         };
-        let (_settings_tx, settings_rx) = watch::channel(enabled);
-        let (sender, mut receiver) = mpsc::channel(2);
-        let (timer_sender, mut timer_receiver) = mpsc::unbounded_channel();
-        let (_request_sender, request_receiver) = mpsc::channel(1);
-        let cancellation = CancellationToken::new();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let observed = calls.clone();
-        let task = tokio::spawn(run_with_intervals_observed(
-            settings_rx,
-            sender,
-            request_receiver,
-            cancellation.clone(),
+        let mut scheduler = Scheduler::start(
+            enabled,
             Duration::from_secs(1),
             Duration::from_millis(80),
-            move |_, _, _| {
-                observed.fetch_add(1, Ordering::SeqCst);
-                Box::pin(async { Err(ClaudeRefreshFailure::NonzeroExit) }) as RefreshFuture
-            },
+            |_, _, _| failed(),
             move || {
                 let _ = timer_sender.send(());
             },
-        ));
+        );
         assert!(matches!(
-            receiver.recv().await,
+            scheduler.events.recv().await,
             Some(ClaudeRefreshEvent::Failed {
                 failure: ClaudeRefreshFailure::NonzeroExit,
                 ..
@@ -994,11 +1051,11 @@ mod tests {
         timer_receiver.recv().await.unwrap();
         let cooldown_started = tokio::time::Instant::now();
         tokio::time::advance(Duration::from_millis(79)).await;
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(receiver.try_recv().is_err());
+        assert_eq!(scheduler.calls(), 1);
+        assert!(scheduler.events.try_recv().is_err());
         tokio::time::advance(Duration::from_millis(1)).await;
         for _ in 0..10 {
-            if calls.load(Ordering::SeqCst) == 2 {
+            if scheduler.calls() == 2 {
                 break;
             }
             tokio::task::yield_now().await;
@@ -1009,69 +1066,45 @@ mod tests {
             "Tokio must not auto-advance past the tested cooldown boundary"
         );
         assert!(matches!(
-            receiver.try_recv(),
+            scheduler.events.try_recv(),
             Ok(ClaudeRefreshEvent::Failed {
                 failure: ClaudeRefreshFailure::NonzeroExit,
                 ..
             })
         ));
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        cancellation.cancel();
-        task.await.unwrap();
+        assert_eq!(scheduler.calls(), 2);
+        scheduler.stop().await;
     }
 
     #[tokio::test]
     async fn manual_refresh_bypasses_failure_cooldown_and_runs_once() {
-        use super::ClaudeRefreshEvent;
-
-        let enabled = crate::settings::AppSettings {
-            claude_enabled: true,
-            claude_cli_refresh_enabled: true,
-            ..Default::default()
-        };
-        let (_settings_tx, settings_rx) = watch::channel(enabled);
-        let (sender, mut receiver) = mpsc::channel(4);
-        let (request_sender, request_receiver) = mpsc::channel(1);
-        let cancellation = CancellationToken::new();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let observed = calls.clone();
-        let task = tokio::spawn(run_with_intervals_observed(
-            settings_rx,
-            sender,
-            request_receiver,
-            cancellation.clone(),
-            Duration::from_secs(30),
-            Duration::from_secs(30),
-            move |operation_cancel, request_id, _observed_at| {
-                let call = observed.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut scheduler = Scheduler::start(
+            enabled_settings(),
+            LONG,
+            LONG,
+            |call, operation_cancel, request_id| {
+                if call == 1 {
+                    return failed();
+                }
                 Box::pin(async move {
-                    if call == 1 {
-                        return Err(ClaudeRefreshFailure::NonzeroExit);
-                    }
                     assert_eq!(request_id, Some(42));
                     tokio::select! {
                         _ = operation_cancel.cancelled() => Err(ClaudeRefreshFailure::Cancelled),
-                        _ = tokio::time::sleep(Duration::from_millis(20)) => Ok(parse_claude_cli_usage("Current session: 2% used", 102)),
+                        _ = tokio::time::sleep(Duration::from_millis(20)) => quota(102).await,
                     }
-                }) as RefreshFuture
+                })
             },
             || {},
-        ));
+        );
         assert!(matches!(
-            receiver.recv().await,
+            scheduler.events.recv().await,
             Some(ClaudeRefreshEvent::Failed {
                 failure: ClaudeRefreshFailure::NonzeroExit,
                 ..
             })
         ));
-        request_sender
-            .send(ManualRefreshRequest {
-                id: 42,
-                origin: crate::RefreshOrigin::Manual,
-            })
-            .await
-            .unwrap();
-        let completed = tokio::time::timeout(Duration::from_millis(500), receiver.recv())
+        scheduler.request(42, crate::RefreshOrigin::Manual).await;
+        let completed = tokio::time::timeout(Duration::from_millis(500), scheduler.events.recv())
             .await
             .expect("manual refresh waited for the background cooldown")
             .expect("scheduler ended before the manual result");
@@ -1082,21 +1115,8 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        cancellation.cancel();
-        task.await.unwrap();
-    }
-
-    fn request(id: u64, origin: crate::RefreshOrigin) -> ManualRefreshRequest {
-        ManualRefreshRequest { id, origin }
-    }
-
-    fn enabled_settings() -> crate::settings::AppSettings {
-        crate::settings::AppSettings {
-            claude_enabled: true,
-            claude_cli_refresh_enabled: true,
-            ..Default::default()
-        }
+        assert_eq!(scheduler.calls(), 2);
+        scheduler.stop().await;
     }
 
     /// Order 1: the periodic timer refreshed successfully (e.g. on wake-up),
@@ -1104,52 +1124,27 @@ mod tests {
     /// run the CLI again, while a manual refresh still does.
     #[tokio::test]
     async fn resume_request_after_a_successful_timer_refresh_is_skipped() {
-        use super::ClaudeRefreshEvent;
-        let (_settings_tx, settings_rx) = watch::channel(enabled_settings());
-        let (sender, mut receiver) = mpsc::channel(4);
-        let (request_sender, request_receiver) = mpsc::channel(1);
-        let cancellation = CancellationToken::new();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let observed = calls.clone();
-        let task = tokio::spawn(run_with_intervals_observed(
-            settings_rx,
-            sender,
-            request_receiver,
-            cancellation.clone(),
-            Duration::from_secs(30),
-            Duration::from_secs(30),
-            move |_, _, _| {
-                observed.fetch_add(1, Ordering::SeqCst);
-                Box::pin(async { Ok(parse_claude_cli_usage("Current session: 2% used", 100)) })
-                    as RefreshFuture
-            },
-            || {},
-        ));
+        let mut scheduler =
+            Scheduler::start(enabled_settings(), LONG, LONG, |_, _, _| quota(100), || {});
         // Timer (start-up/background) refresh succeeded.
         assert!(matches!(
-            receiver.recv().await,
+            scheduler.events.recv().await,
             Some(ClaudeRefreshEvent::Completed {
                 request_id: None,
                 ..
             })
         ));
-        request_sender
-            .send(request(7, crate::RefreshOrigin::Resume))
-            .await
-            .unwrap();
+        scheduler.request(7, crate::RefreshOrigin::Resume).await;
         assert!(
-            tokio::time::timeout(Duration::from_millis(150), receiver.recv())
+            tokio::time::timeout(Duration::from_millis(150), scheduler.events.recv())
                 .await
                 .is_err(),
             "resume request repeated a fresh refresh"
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(scheduler.calls(), 1);
         // A manual refresh is never skipped.
-        request_sender
-            .send(request(8, crate::RefreshOrigin::Manual))
-            .await
-            .unwrap();
-        let manual = tokio::time::timeout(Duration::from_millis(500), receiver.recv())
+        scheduler.request(8, crate::RefreshOrigin::Manual).await;
+        let manual = tokio::time::timeout(Duration::from_millis(500), scheduler.events.recv())
             .await
             .expect("manual refresh did not run")
             .unwrap();
@@ -1160,50 +1155,27 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        cancellation.cancel();
-        task.await.unwrap();
+        assert_eq!(scheduler.calls(), 2);
+        scheduler.stop().await;
     }
 
     /// The timer refresh after wake-up failed (network not up yet): the
     /// resume request must retry instead of being skipped.
     #[tokio::test]
     async fn resume_request_after_a_failed_timer_refresh_retries() {
-        use super::ClaudeRefreshEvent;
-        let (_settings_tx, settings_rx) = watch::channel(enabled_settings());
-        let (sender, mut receiver) = mpsc::channel(4);
-        let (request_sender, request_receiver) = mpsc::channel(1);
-        let cancellation = CancellationToken::new();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let observed = calls.clone();
-        let task = tokio::spawn(run_with_intervals_observed(
-            settings_rx,
-            sender,
-            request_receiver,
-            cancellation.clone(),
-            Duration::from_secs(30),
-            Duration::from_secs(30),
-            move |_, _, _| {
-                let call = observed.fetch_add(1, Ordering::SeqCst) + 1;
-                Box::pin(async move {
-                    if call == 1 {
-                        Err(ClaudeRefreshFailure::NonzeroExit)
-                    } else {
-                        Ok(parse_claude_cli_usage("Current session: 2% used", 100))
-                    }
-                }) as RefreshFuture
-            },
+        let mut scheduler = Scheduler::start(
+            enabled_settings(),
+            LONG,
+            LONG,
+            |call, _, _| fails_first(call),
             || {},
-        ));
+        );
         assert!(matches!(
-            receiver.recv().await,
+            scheduler.events.recv().await,
             Some(ClaudeRefreshEvent::Failed { .. })
         ));
-        request_sender
-            .send(request(9, crate::RefreshOrigin::Resume))
-            .await
-            .unwrap();
-        let retried = tokio::time::timeout(Duration::from_millis(500), receiver.recv())
+        scheduler.request(9, crate::RefreshOrigin::Resume).await;
+        let retried = tokio::time::timeout(Duration::from_millis(500), scheduler.events.recv())
             .await
             .expect("resume request was not retried after a failure")
             .unwrap();
@@ -1214,55 +1186,32 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        cancellation.cancel();
-        task.await.unwrap();
+        assert_eq!(scheduler.calls(), 2);
+        scheduler.stop().await;
     }
 
     /// Order 2: the resume request runs first, and the periodic timer that
     /// was already due must not repeat the CLI call right after it.
     #[tokio::test]
     async fn timer_due_after_a_resume_refresh_does_not_run_it_again() {
-        use super::ClaudeRefreshEvent;
-        let (_settings_tx, settings_rx) = watch::channel(enabled_settings());
-        let (sender, mut receiver) = mpsc::channel(4);
-        let (request_sender, request_receiver) = mpsc::channel(1);
-        let cancellation = CancellationToken::new();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let observed = calls.clone();
-        let task = tokio::spawn(run_with_intervals_observed(
-            settings_rx,
-            sender,
-            request_receiver,
-            cancellation.clone(),
-            // Long success interval; the failure cooldown is the timer that
-            // would otherwise fire right after the resume refresh. It leaves
-            // ample margin for slow CI before the request is sent.
-            Duration::from_secs(30),
+        // Long success interval; the failure cooldown is the timer that would
+        // otherwise fire right after the resume refresh. It leaves ample margin
+        // for slow CI before the request is sent.
+        let mut scheduler = Scheduler::start(
+            enabled_settings(),
+            LONG,
             Duration::from_millis(400),
-            move |_, _, _| {
-                let call = observed.fetch_add(1, Ordering::SeqCst) + 1;
-                Box::pin(async move {
-                    if call == 1 {
-                        Err(ClaudeRefreshFailure::NonzeroExit)
-                    } else {
-                        Ok(parse_claude_cli_usage("Current session: 2% used", 100))
-                    }
-                }) as RefreshFuture
-            },
+            |call, _, _| fails_first(call),
             || {},
-        ));
+        );
         assert!(matches!(
-            receiver.recv().await,
+            scheduler.events.recv().await,
             Some(ClaudeRefreshEvent::Failed { .. })
         ));
         // Resume request arrives before the 400 ms timer is due.
-        request_sender
-            .send(request(10, crate::RefreshOrigin::Resume))
-            .await
-            .unwrap();
+        scheduler.request(10, crate::RefreshOrigin::Resume).await;
         assert!(matches!(
-            tokio::time::timeout(Duration::from_millis(500), receiver.recv())
+            tokio::time::timeout(Duration::from_millis(500), scheduler.events.recv())
                 .await
                 .unwrap(),
             Some(ClaudeRefreshEvent::Completed {
@@ -1272,14 +1221,13 @@ mod tests {
         ));
         // Well past the original 400 ms timer: no extra CLI run.
         assert!(
-            tokio::time::timeout(Duration::from_millis(700), receiver.recv())
+            tokio::time::timeout(Duration::from_millis(700), scheduler.events.recv())
                 .await
                 .is_err(),
             "the earlier timer repeated the resume refresh"
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        cancellation.cancel();
-        task.await.unwrap();
+        assert_eq!(scheduler.calls(), 2);
+        scheduler.stop().await;
     }
 
     #[cfg(windows)]
