@@ -11,8 +11,10 @@ rejected as not worthwhile (audit PASS).
 **Block D**: D1, D2, D4 not taken (below); **D3 (Job Objects) approved by the owner for v0.6.3,
 independent audit (Antigravity) PASS, Rust CI 52088806501 4/4 PASS on `f7481f5`, physical QA of
 the CI EXE with real providers PASS (below); MSIX is left to the final release package.**
-**Blocks A-D are accepted by the owner (2026-12-27). Block E is implemented and checked locally
-(below), audit remark closed; CI of its push is the remaining check.**
+**Blocks A-E are complete (owner, 2026-12-27); Block E is `cf2a233`, Rust CI 52100727772 4/4 PASS.
+Windows EXE and MSIX QA passed (owner). The deferred macOS Intel checks were run on 2026-12-27
+(below): no regression found. The owner confirmed the physical macOS QA (2026-12-27);
+VoiceOver listening and the published-release update stay BLOCKED in that report.**
 
 ## Done (stage A, profile E3)
 
@@ -339,14 +341,38 @@ WSL), so it first runs in CI; no macOS tests of any kind.
 
 No regression seen. A first start is not a cold boot, and "visible" is not "first frame painted".
 
+## Final macOS Intel QA (2026-12-27, `cf2a233`, macOS 15.8.1)
+
+| Check | Result | What was done and seen |
+|---|---|---|
+| AUM start (CI bundle of 52100727772) | PASS | copy with a disposable bundle ID, isolated HOME and TMPDIR; status item, flyout, Settings |
+| Claude Bridge | PASS | bundled bridge, synthetic status line (used 37/64): exit 0, flyout shows 63% and 36% left. No real Claude request or global setting |
+| Duplicated button captions | PASS (accessibility tree) | all five tabs: each button has its name and one child text, the visible caption; the hidden measuring text is not exposed |
+| VoiceOver by ear | BLOCKED | VoiceOver was not switched on (system setting, speech): owner check |
+| `atos` on one address | PASS | CI symbols of run 51975493941 (`b2dad22`): shipped binary stripped, address resolves to `claude_refresher::run_command` closure; names only, no file or line |
+| Installed `.app` size | PASS | files 13 057 849 bytes (`du` 12 764 KB) against 22 741 609 (22 220 KB) for the installed v0.6.2: -42.6% |
+| Open release | PASS | local build of `cf2a233` numbered 0.6.1 (production code paths) offers the real v0.6.2; the click opened its release page in Safari (second click, after activating the app) |
+| Update from v0.6.2 | PASS, with limit | v0.6.2 tag and `cf2a233` as 0.6.3, both `--macos-update-qa`, test keys, local feed: download, install, relaunch; journal `healthy` in 19 s, installed binary equals the new one, `codesign --verify` passes, settings identical |
+| Published v0.6.2 DMG to signed v0.6.3 | BLOCKED | needs a published v0.6.3 and a manifest signed with the production key: release QA |
+| `test_dmg_checksum.py` | PASS | ran in both macOS jobs of 52100727772 |
+
+No code changed. Not covered: Apple Silicon GUI, Gatekeeper on a downloaded app, a real reboot race.
+
+Observations, not regressions from this cycle (markup unchanged since v0.6.2):
+
+- Accessibility: switches and pop-up lists have no accessible name, and the selected sidebar tab
+  reports value `false`. VoiceOver would likely read a switch without its label.
+- Status menu: after "Settings" was chosen from it, a synthetic right click no longer opened the menu,
+  also with Settings closed. Same on the `b2dad22` build. Not confirmed with a real mouse: owner check.
+
+Production: process, `settings.json` (same hash) and `/Applications` untouched. The update and 0.6.1
+copies had the production bundle ID; the 0.6.1 one showed "Open at login" on (it only queried the
+status, the switch was not touched). The QA profile, keys, app copies, builds and their
+LaunchServices entries were removed. Evidence: `~/Projects/aum-experiments/v0.6.3-final-qa/`.
+
 ## To check on a Mac
 
-- `build-app.sh` for `x86_64` and `arm64`: `dsymutil` and `strip` succeed, the UUID check passes,
-  `codesign --verify` and `validate-app.sh` pass, `symbols/` holds two binaries and two dSYMs.
-- Release build has no debuginfo, so expect a `dsymutil` "no debug symbols" warning and dSYMs with
-  symbol names only (no file or line). Confirm with `atos` on one address.
-- Bundle size, app and Claude bridge start, menu bar, notifications, update from the previous DMG.
-- DMGs contain no symbols. Apple Silicon has no physical QA.
+- Done on Intel (above). Notifications were not repeated. Apple Silicon has no physical QA.
 
 ## To check in CI
 
@@ -368,13 +394,9 @@ v0.6.2 for this path.
 
 ## Next actions
 
-- D3 physical QA of the EXE is done; commit the state document when the owner asks.
-- Final release QA also: Codex and Claude refresh in the installed MSIX and EXE with real CLIs (with
-  the owner's permission), no processes left behind; if possible on Windows 10 1809.
+- Owner, on a Mac: listen to Settings with VoiceOver; after choosing Settings from the status menu,
+  right click the status item again.
+- Final release QA: update from the published v0.6.2 to the signed v0.6.3 on macOS.
+- Windows EXE and MSIX QA passed (owner, 2026-12-27); Windows 10 1809 was not mentioned.
 - Final release QA also: one real AUM notification after the upgrade (new PNG file).
-- Final release QA, deferred from block B: click "Open release" and install an update on macOS.
-- The block A Mac checks listed above that are still open.
-- Block E: check the Rust CI run of its push; `test_dmg_checksum.py` must pass in both macOS jobs.
-- Final release QA also: a look at the Settings buttons (Windows and macOS with VoiceOver: no
-  duplicated button caption); D3 refresh in the installed MSIX.
 - No merge or release without the owner.
