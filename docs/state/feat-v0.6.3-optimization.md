@@ -447,6 +447,31 @@ the gate for release packages. The physical QA above was done on builds numbered
 repeated on 0.6.3. Still for the release itself, not done: release notes, Store update text, README
 and Homebrew cask.
 
+## 0.6.3 packages from CI (2026-12-27, `7b8bdb6`)
+
+- Rust CI 52122099991: 4/4 PASS. Setup 7 263 271, Portable ZIP 6 735 310, MSIX (0.6.3.0) 6 724 654
+  bytes, all unsigned; macOS bundles 0.6.3, minimum 14.0.
+- macOS DMGs 52126050051 (hand-started on this branch): 3/3 PASS. Intel 6 960 405 (v0.6.2:
+  9 265 136, -24.9%), Apple Silicon 6 602 440 (8 983 690, -26.5%). Checksums match the `.sha256`
+  files; the app inside each DMG equals its bundle, version 0.6.3, no symbols. Symbol archives hold
+  both binaries and both dSYMs, UUIDs equal the shipped ones (names only, no line information).
+  Ad-hoc signed, not notarized; no production key used. Artifacts expire after 14 days.
+- These DMGs are pre-release checks: the release ones are built by a run on `main`.
+
+## Test-suite cleanup T1-T4 integrated (2026-12-27)
+
+- The accepted cycle from `refactor/test-suite-cleanup` (T1-T4, independent audit PASS, reported by
+  the owner) was fast-forwarded into this branch: `7b8bdb6` -> `47aab9d`, no merge commit. That branch
+  is kept. Details, statistics and limits: [refactor state](refactor-test-suite-cleanup.md).
+- Changes are tests, test helpers, QA scripts and docs; no production behaviour changed (production
+  code LOC 31 553 before and after). Rust test code LOC 27 370 -> 25 552, `#[test]` 953 -> 850.
+- Rust CI 52156006719 on `60ef9e1`: 4/4 PASS. `47aab9d` and this commit change only state documents.
+- The packages and DMGs above were built from `7b8bdb6` and were not rebuilt after the integration.
+- The changed QA scripts (`cleanup-notification-qa.sh`, `Lab.ps1`, `ScenariosPortable.ps1`) were not
+  run end to end; CI does not execute them.
+- Fastframe backlog FF-1-FF-5 (in the refactor state) is not implemented. The v0.6.3 release stays
+  deferred.
+
 ## Next actions
 
 - Owner, Windows: confirm the notification banner and its icon once; Windows 10 1809 stays
