@@ -13,7 +13,8 @@
 - **T1 прийнято:** `7dd38b3`, CI 52132526064 4/4 PASS, незалежний аудит PASS (повідомив власник 2026-12-27).
 - **T2 прийнято:** `52d28dd`, незалежний аудит PASS (повідомив власник 2026-12-27). CI 52141124069 4/4 PASS з другої спроби: у першій hosted runner не взяв job `macos-arm64` (інфраструктура).
 - **T3 прийнято:** `1c36f8b`, незалежний аудит PASS (повідомив власник 2026-12-27). CI 52149004005 4/4 PASS з другої спроби (знову не виділений runner для `macos-arm64`); об'єднані macOS-тести виконались на Intel та ARM64.
-- `HEAD before handoff commit: 1c36f8b` — T4 закомічено й запушено поверх нього; результат CI — у GitHub Actions для коміту T4.
+- **T4 і весь цикл T1–T4 прийнято:** `60ef9e1`, незалежний аудит PASS (повідомив власник 2026-12-27). CI [52156006719](https://github.com/valenticus/agent-usage-monitor/actions/runs/52156006719) 4/4 PASS з першої спроби; на обох macOS-цілях core 310, UI 353 (+1 ignored).
+- Інтеграція за вказівкою власника: fast-forward `feat/v0.6.3-optimization` (`7b8bdb6`) до коміту з цим записом. Коміт змінює лише цей документ, тож код збігається з перевіреним `60ef9e1`. Гілка `refactor/test-suite-cleanup` залишається.
 - Push гілок `refactor/**` не запускає `rust.yml`, тому CI запускається вручну (`workflow_dispatch`).
 - `docs/state/feat-v0.6.3-optimization.md` має незакомічені результати DMG-прогону. Він належить feat-гілці: тут його не комітити. Копія: `C:\project\aum-profile-exp\test-cleanup\feat-state-uncommitted.md`.
 
@@ -165,7 +166,7 @@
 
 - **Updater:** `testkit::revoke_p1_for_p2` (7 копій), `Route::body` (9), `secure_fs::dir_link` замість власного в `paths.rs`, `testkit::statement`/`manifest_for` замість локальних builders.
 - **Зауваження аудиту T3:** кожен сценарій reauthorization тепер має власний `TrustStore`.
-- **Scheduler:** `Scheduler` harness у `claude_refresher.rs` для 6 тестів.
+- **Scheduler:** `Scheduler` harness у `claude_refresher.rs` для 7 тестів.
 - **Windows helpers:** `win_fs::test_support::{make_junction, set_readonly}` замість копій `mklink`.
 - **IPC, macOS discovery:** тести listener в одному модулі зі спільними `snapshot`/`occupy`; `install_extension`, `resolve_codex`, `MockVerifier::new`.
 - **`main.rs`:** один список полів палітри замість двох; прибрано QA `eprintln!` і хвіст layout-тесту, що дублював `fitting_manual_size_is_preserved_…` (точну перевірку clamp перенесено туди). Разом з хвостом прибрано перерахунок у фізичні пікселі та `set_size`/`size` roundtrip тестового backend.
@@ -235,7 +236,7 @@
 
 ## Наступні дії
 
-- Дочекатися CI 4/4 для T4.
+- Push інтегрованої `feat/v0.6.3-optimization` — за командою власника.
 - Повний фізичний QA змінених скриптів — лише з погодженням власника.
 - Merge і реліз — лише за рішенням власника.
 
