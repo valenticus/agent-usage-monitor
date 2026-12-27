@@ -9,7 +9,11 @@ one module for the Windows registry calls. No new dependency, no behaviour chang
 LOC reduction. No FF-2-FF-4, merge or release. FF-5 is MEASURED / COMPLETED (see
 [feat state](feat-v0.6.3-optimization.md)).
 
-## Done (2026-12-27, not yet accepted)
+## Done (2026-12-27) - ACCEPTED
+
+Commit `3a2110b`. Independent audit: PASS (reported by the owner). Rust CI
+[52170493260](https://github.com/valenticus/agent-usage-monitor/actions/runs/52170493260) 4/4 PASS
+on the first attempt; both new tests ran on `windows-x64`.
 
 - New `rust/agent-monitor-ui/src/registry.rs`: `Key` (`open`, `create`, `probe`, `read`, `set`,
   `delete_value`, close on drop), `wide`, `text`, `set_string`, `query_string` and the existing
@@ -29,8 +33,9 @@ LOC reduction. No FF-2-FF-4, merge or release. FF-5 is MEASURED / COMPLETED (see
 
 ## Git state
 
-- Branch from `68ccccef1d`. `HEAD before handoff commit: 68ccccef1d`: FF-1 is committed and pushed on top of
-  it; CI is in GitHub Actions for that commit (`rust.yml`, started by hand).
+- Branch from `68ccccef1d`; code commit `3a2110b`, pushed. The branch is kept.
+- On the owner's command `feat/v0.6.3-optimization` is fast-forwarded to the commit with this record
+  (it changes only this document after `3a2110b`).
 
 ## Checks (Windows, Rust 1.101.0)
 
@@ -43,13 +48,32 @@ LOC reduction. No FF-2-FF-4, merge or release. FF-5 is MEASURED / COMPLETED (see
   after the tests. Tests use only per-process `Software\Valenticus\AUMTest-*` keys.
 - An `AUMTest-Untrusted-16580` key was already present before this work and was left alone.
 
+## Physical Windows QA (2026-12-27, Windows 11): PASS
+
+Portable EXE from CI run 52170493260, `--demo`, its own `APPDATA`, providers off, owner-approved
+closing of production AUM.
+
+| # | Check | Result |
+|---|---|---|
+| 1 | `DisplayName` and `IconUri` created (both removed beforehand) | PASS |
+| 2 | Test toast: banner with AUM name, icon, title and text | PASS |
+| 3 | Autostart on: `Run` holds the quoted test EXE, no arguments | PASS |
+| 4 | State kept after restart (value, setting, switch) | PASS |
+| 5 | Autostart off: `Run` value removed | PASS |
+| 6 | Disable with the value already absent: stays absent, no error | PASS |
+
+- Check 6 ran through the startup reconciliation; the switch cannot express it (with no value it
+  would enable).
+- Production restored: the four registry values equal the saved ones, data file hashes unchanged, no
+  provider requests. Evidence: `C:\project\aum-profile-exp\ff1-qa`.
+
 ## Limitations
 
-- Not run against real registrations: autostart toggle, toast registration, installer migration,
-  channel detection of an installed copy, installer update and rollback; MSIX not run.
-- Apple targets compiled only. Offline-signer tests not rerun (core unchanged).
+- **Deferred to the final v0.6.3 installation:** detection of the Installer channel on a real install.
+- Not run: sign-in launch after logout, installer migration, installer update and rollback, MSIX,
+  macOS GUI. Apple targets were built and tested by CI only.
 
 ## Next actions
 
-- Wait for CI 4/4, then owner review and audit.
-- No merge or release without the owner.
+- At the final v0.6.3 installation: check Installer channel detection.
+- FF-2-FF-4 only on the owner's command. No merge or release without the owner.
