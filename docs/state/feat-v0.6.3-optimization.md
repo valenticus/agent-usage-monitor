@@ -11,10 +11,11 @@ rejected as not worthwhile (audit PASS).
 **Block D**: D1, D2, D4 not taken (below); **D3 (Job Objects) approved by the owner for v0.6.3,
 independent audit (Antigravity) PASS, Rust CI 52088806501 4/4 PASS on `f7481f5`, physical QA of
 the CI EXE with real providers PASS (below); MSIX is left to the final release package.**
-**Blocks A-E are complete (owner, 2026-12-27); Block E is `cf2a233`, Rust CI 52100727772 4/4 PASS.
-Windows EXE and MSIX QA passed (owner). The deferred macOS Intel checks were run on 2026-12-27
-(below): no regression found. The owner confirmed the physical macOS QA (2026-12-27);
-VoiceOver listening and the published-release update stay BLOCKED in that report.**
+**Blocks A-E are complete (owner, 2026-12-27); Block E is `cf2a233`, Rust CI 52100727772 4/4 PASS,
+`test_dmg_checksum.py` ran and passed on both macOS runners (7/7). Final Windows QA of the EXE and
+MSIX is done and passed (owner), with the limits listed below. The deferred macOS Intel checks were
+run on 2026-12-27 (below): no regression found. The owner confirmed the physical macOS QA
+(2026-12-27); VoiceOver listening and the published-release update stay BLOCKED in that report.**
 
 ## Done (stage A, profile E3)
 
@@ -392,11 +393,65 @@ Windows GitHub Installer v0.6.1 -> v0.6.2: **PASS**. The automatic system notifi
 the built-in update succeeded. Confirmed by the owner from screenshots. Nothing is pending from
 v0.6.2 for this path.
 
+## Final Windows QA (2026-12-27, `cf2a233`): packages and sizes
+
+Packages: unsigned CI artifacts of run 52100727772, kept outside the repository in
+`C:\project\aum-profile-exp\final-qa-cf2a233`. They are still numbered **0.6.2** and must not be
+published. Baseline: v0.6.2 release assets (hashes match `SHA256SUMS.txt`); MSIX baseline from the
+v0.6.2 CI run 51910781259 (the release has no MSIX).
+
+| Bytes | v0.6.2 | `cf2a233` | Change |
+| --- | --- | --- | --- |
+| Setup | 7 763 621 | 7 264 858 | -498 763 (-6.4%) |
+| Portable ZIP | 7 306 851 | 6 734 842 | -572 009 (-7.8%) |
+| MSIX | 7 281 816 | 6 724 190 | -557 626 (-7.7%) |
+| `agent-usage-monitor.exe` | 16 328 704 | 14 148 608 | -2 180 096 (-13.4%) |
+| Claude bridge | 482 304 | 426 496 | -55 808 (-11.6%) |
+| Portable unpacked | 16 839 019 | 14 604 516 | -2 234 503 (-13.3%) |
+| MSIX unpacked | 16 870 729 | 14 632 278 | -2 238 451 (-13.3%) |
+
+Installed size, measured on this machine (install over v0.6.2): 20 074 771 bytes against
+22 778 379 (-2 703 608, -11.9%).
+
+### Physical checks (2026-12-27, Windows 11): PASS
+
+Approved by the owner: closing production, installing test packages, limited real Codex and Claude
+requests, a temporary certificate for MSIX. Installed builds ran with a private settings folder.
+
+- EXE (CI Setup, silent install over production v0.6.2): startup and manual refresh succeeded for
+  Codex and Claude; no descendant process or window left. The old notification PNG was replaced
+  (3 490 -> 3 578 bytes). "Test notification" was handed to Windows (`NOTIFY: toast delivered`,
+  present in the notification history).
+- Settings, Ukrainian, all five tabs: buttons look right, each caption appears once, nothing
+  clipped. The sidebar tabs have no UI Automation action (same markup as v0.6.2), so a screen
+  reader probably cannot activate them; not tested with Narrator.
+- MSIX (CI package, test-signed copy): startup refresh showed fresh Codex and Claude limits; tray
+  Exit during a manual refresh ended AUM in 72 ms (menu included), no process left.
+- Production restored: v0.6.2 running, application files, data and registry identical to the
+  backup. MSIX and its data removed. Temporary certificate `85BA054F35698691D0A41240C4B13C12DB27D21D`:
+  trusted only for the installation, private key deleted after signing, no store entry left.
+
+Not verified: the notification banner on screen (not observed by the script; its icon not seen),
+timeout with real providers, Windows 10 1809, a Store-signed package.
+
+An older certificate with the same subject (`AUM MSIX TEST ONLY`,
+`C63094CBBB6E4ABFB28606C679AEB0B4D03B8031`, expired 2026-12-06, from the v0.1.1 QA) is still in
+`CurrentUser\My` and both `TrustedPeople` stores; left untouched, the owner decides.
+
+## Version 0.6.3 (2026-12-27)
+
+Both crates, `Cargo.lock`, the installer default, the Portable script example, the lab build patch
+and the changelog (four languages) are at 0.6.3. No functional or test change. Checked locally on
+Windows: fmt, Clippy, dev tests (core 337, UI 390 + 3 ignored, rest 22). The CI run of this push is
+the gate for release packages. The physical QA above was done on builds numbered 0.6.2 and was not
+repeated on 0.6.3. Still for the release itself, not done: release notes, Store update text, README
+and Homebrew cask.
+
 ## Next actions
 
+- Owner, Windows: confirm the notification banner and its icon once; Windows 10 1809 stays
+  unverified unless a machine is available.
 - Owner, on a Mac: listen to Settings with VoiceOver; after choosing Settings from the status menu,
   right click the status item again.
 - Final release QA: update from the published v0.6.2 to the signed v0.6.3 on macOS.
-- Windows EXE and MSIX QA passed (owner, 2026-12-27); Windows 10 1809 was not mentioned.
-- Final release QA also: one real AUM notification after the upgrade (new PNG file).
 - No merge or release without the owner.
