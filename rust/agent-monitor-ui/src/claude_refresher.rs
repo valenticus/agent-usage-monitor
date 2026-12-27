@@ -215,17 +215,7 @@ async fn run_command(
     request_id: Option<u64>,
     observed_at: i64,
 ) -> Result<ClaudeUsageSnapshot, ClaudeRefreshFailure> {
-    command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command
-            .as_std_mut()
-            .creation_flags(agent_usage_monitor_core::CREATE_NO_WINDOW);
-    }
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(target_os = "macos")]
     command.process_group(0);
     #[cfg(target_os = "macos")]
@@ -233,11 +223,10 @@ async fn run_command(
         return Err(ClaudeRefreshFailure::Cancelled);
     }
     let cli_started = std::time::Instant::now();
-    let mut child = command
-        .spawn()
+    let (mut child, tree) = agent_usage_monitor_core::spawn_in_tree(&mut command)
         .map_err(|_| ClaudeRefreshFailure::SpawnFailure)?;
-    #[cfg(not(target_os = "macos"))]
-    let pid = child.id();
+    #[cfg(target_os = "macos")]
+    let _ = tree;
     let mut stdout = child
         .stdout
         .take()
@@ -286,17 +275,21 @@ async fn run_command(
             Err(_) => eprintln!("CLAUDE_REFRESH: process cleanup exceeded 2 seconds"),
         }
     }
+    // Every outcome, success included, leaves no descendant behind.
+    #[cfg(not(target_os = "macos"))]
+    match tokio::time::timeout(
+        Duration::from_secs(2),
+        agent_usage_monitor_core::terminate_child_tree(&tree, &mut child),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => eprintln!("CLAUDE_REFRESH: process cleanup failed: {error}"),
+        Err(_) => eprintln!("CLAUDE_REFRESH: process cleanup exceeded 2 seconds"),
+    }
     let (stdout, _stderr, status) = match result {
-        None => {
-            #[cfg(not(target_os = "macos"))]
-            terminate_tree(pid, &mut child).await;
-            return Err(ClaudeRefreshFailure::Cancelled);
-        }
-        Some(Err(_)) => {
-            #[cfg(not(target_os = "macos"))]
-            terminate_tree(pid, &mut child).await;
-            return Err(ClaudeRefreshFailure::Timeout);
-        }
+        None => return Err(ClaudeRefreshFailure::Cancelled),
+        Some(Err(_)) => return Err(ClaudeRefreshFailure::Timeout),
         Some(Ok(Err(_))) => return Err(ClaudeRefreshFailure::ProcessIoFailure),
         Some(Ok(Ok(output))) => output,
     };
@@ -346,11 +339,6 @@ async fn run_command(
         );
     }
     Ok(snapshot)
-}
-
-#[cfg(not(target_os = "macos"))]
-async fn terminate_tree(pid: Option<u32>, child: &mut tokio::process::Child) {
-    let _ = agent_usage_monitor_core::terminate_child_tree(pid, child).await;
 }
 
 pub async fn run(
@@ -1345,6 +1333,43 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(failure, expected);
+        }
+    }
+
+    /// The shim exits at once while its child keeps the pipes open.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_descendants_of_an_exited_shim_are_terminated() {
+        for cancel in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let token = CancellationToken::new();
+            let marker = directory.path().join("survived.txt");
+            let body = format!(
+                "@echo off\nstart \"\" /B powershell.exe -NoProfile -Command \"Start-Sleep -Seconds 4; Set-Content -LiteralPath '{}' -Value alive\"\nexit /b 0\n",
+                marker.display()
+            );
+            let command = stub_command(directory.path(), &body);
+            let trigger = token.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if cancel {
+                    trigger.cancel();
+                }
+            });
+            let limit = Duration::from_secs(if cancel { 30 } else { 1 });
+            let failure = run_command(command, limit, &token, None, 100)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                failure,
+                if cancel {
+                    ClaudeRefreshFailure::Cancelled
+                } else {
+                    ClaudeRefreshFailure::Timeout
+                }
+            );
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            assert!(!marker.exists(), "descendant survived, cancel={cancel}");
         }
     }
 

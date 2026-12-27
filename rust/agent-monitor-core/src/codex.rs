@@ -12,8 +12,6 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use crate::models::{ProviderError, RateLimitSnapshot, RateLimitWindow};
-#[cfg(windows)]
-use crate::process_tools::CREATE_NO_WINDOW;
 use crate::provider::RateLimitProvider;
 
 static APP_SERVER_GATE: OnceLock<Arc<AsyncMutex<()>>> = OnceLock::new();
@@ -154,26 +152,23 @@ impl CodexAppServerClient {
         let executable =
             resolve_executable(&self.config.executable).ok_or(ClientError::NotFound)?;
         let mut command = app_server_command(&executable)?;
-        // The release UI is a GUI-subsystem process without a console: keep
-        // the console helper (cmd/powershell/codex) from opening a window.
-        #[cfg(windows)]
-        command.creation_flags(CREATE_NO_WINDOW);
         #[cfg(unix)]
         command.process_group(0);
-        let mut child = command
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|error| match error.kind() {
-                std::io::ErrorKind::NotFound => ClientError::SpawnNotFound,
-                std::io::ErrorKind::PermissionDenied => ClientError::SpawnDenied,
-                std::io::ErrorKind::InvalidInput => ClientError::SpawnInvalidInput,
-                _ => error
-                    .raw_os_error()
-                    .map(ClientError::SpawnOsError)
-                    .unwrap_or(ClientError::Spawn),
+            .stderr(Stdio::null());
+        let (mut child, tree) =
+            crate::process_tools::spawn_in_tree(&mut command).map_err(|error| {
+                match error.kind() {
+                    std::io::ErrorKind::NotFound => ClientError::SpawnNotFound,
+                    std::io::ErrorKind::PermissionDenied => ClientError::SpawnDenied,
+                    std::io::ErrorKind::InvalidInput => ClientError::SpawnInvalidInput,
+                    _ => error
+                        .raw_os_error()
+                        .map(ClientError::SpawnOsError)
+                        .unwrap_or(ClientError::Spawn),
+                }
             })?;
         let operation = tokio::select! {
             _ = cancellation.cancelled() => Err(ClientError::Cancelled),
@@ -182,7 +177,11 @@ impl CodexAppServerClient {
                 Err(_) => Err(ClientError::Timeout),
             }
         };
-        let cleanup = timeout(self.config.cleanup_timeout, terminate_child(&mut child)).await;
+        let cleanup = timeout(
+            self.config.cleanup_timeout,
+            crate::process_tools::terminate_child_tree(&tree, &mut child),
+        )
+        .await;
         match cleanup {
             Ok(Ok(())) => operation,
             _ => Err(ClientError::Cleanup),
@@ -301,13 +300,6 @@ fn resolve_executable(name: &str) -> Option<String> {
 fn resolve_executable_in(path_variable: Option<&std::ffi::OsStr>, name: &str) -> Option<String> {
     crate::process_tools::resolve_executable_in(path_variable, name, true, true)
         .map(|path| path.to_string_lossy().into_owned())
-}
-
-async fn terminate_child(child: &mut Child) -> Result<(), ClientError> {
-    let pid = child.id();
-    crate::process_tools::terminate_child_tree(pid, child)
-        .await
-        .map_err(|_| ClientError::Process)
 }
 
 async fn write_message(
@@ -964,6 +956,19 @@ exit 0
         mock.wait_until_descendant_started().await;
         cancellation.cancel();
         assert_eq!(task.await.unwrap().unwrap_err().code, "codex_cancelled");
+        mock.assert_child_exited().await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn dropping_a_refresh_cleans_up_the_process_tree() {
+        let mock = MockServer::behind_cmd_shim("timeout", SHIM_FOLDERS[0]);
+        let client = CodexAppServerClient::new(mock.config(Duration::from_secs(45)));
+        let task =
+            tokio::spawn(async move { client.read_rate_limits(CancellationToken::new()).await });
+        mock.wait_until_descendant_started().await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
         mock.assert_child_exited().await;
     }
 

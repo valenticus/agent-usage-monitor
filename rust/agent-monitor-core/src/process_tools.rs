@@ -1,6 +1,6 @@
 //! Locating the programs AUM starts.
 //!
-//! * Windows utilities (`cmd.exe`, `powershell.exe`, `taskkill.exe`) are
+//! * Windows utilities (`cmd.exe`, `powershell.exe`) are
 //!   started from the system directory by absolute path. A bare name would be
 //!   searched in the application directory first, so a file planted next to a
 //!   portable copy could run instead. If the system directory cannot be read,
@@ -74,40 +74,42 @@ pub async fn finish_macos_process_group(
     child.wait().await
 }
 
-/// Terminates `child` and its spawned process tree without falling back to a
-/// bare `taskkill.exe` lookup on Windows.
+#[cfg(windows)]
+pub use crate::windows_job::{ProcessTree, spawn_in_tree};
+
+/// Outside Windows the process group set by the caller is the tree.
+#[cfg(not(windows))]
+pub struct ProcessTree;
+
+#[cfg(not(windows))]
+pub fn spawn_in_tree(
+    command: &mut tokio::process::Command,
+) -> std::io::Result<(tokio::process::Child, ProcessTree)> {
+    Ok((command.kill_on_drop(true).spawn()?, ProcessTree))
+}
+
+/// Terminates `child` and its spawned process tree.
 pub async fn terminate_child_tree(
-    pid: Option<u32>,
+    tree: &ProcessTree,
     child: &mut tokio::process::Child,
 ) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        tree.terminate(child).await
+    }
     #[cfg(target_os = "macos")]
     {
-        let _ = pid;
+        let _ = tree;
         finish_macos_process_group(child).await?;
         Ok(())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
+        let _ = tree;
         if child.try_wait()?.is_some() {
             return Ok(());
         }
-        #[cfg(windows)]
-        if let Some(pid) = pid {
-            use std::os::windows::process::CommandExt;
-            use std::process::Stdio;
-            if let Ok(taskkill) = system_tool_path("taskkill.exe") {
-                let mut command = tokio::process::Command::new(taskkill);
-                command
-                    .args(["/PID", &pid.to_string(), "/T", "/F"])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .as_std_mut()
-                    .creation_flags(CREATE_NO_WINDOW);
-                let _ = command.status().await;
-            }
-        }
-        #[cfg(unix)]
-        if let Some(pid) = pid {
+        if let Some(pid) = child.id() {
             // SAFETY: signals the process group for an owned unreaped child.
             unsafe {
                 libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
@@ -399,7 +401,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn system_tools_resolve_to_absolute_paths_in_the_system_directory() {
-        for tool in ["cmd.exe", "taskkill.exe"] {
+        for tool in ["cmd.exe", "where.exe"] {
             let path = system_tool_path(tool).unwrap();
             assert!(path.is_absolute(), "{path:?}");
             assert!(path.is_file(), "{path:?}");

@@ -1,13 +1,15 @@
 # State: feat/v0.6.3-optimization
 
-One branch for the whole v0.6.3 cycle. Base: `main` at `f41421f`. Updated 2026-12-26.
+One branch for the whole v0.6.3 cycle. Base: `main` at `f41421f`. Updated 2026-12-27.
 **Block A (release profile E3 and symbols) is complete and accepted**: commit `b2dad22`, audit PASS,
 Rust CI 4/4, macOS DMGs 3/3. **Block B (audit defects B1-B5) is accepted by the owner (2026-12-26)**: independent audits PASS,
 Rust CI 4/4 on `e0ceb23`, physical QA on macOS Intel (below), with the deferred checks listed there.
 **Block C, items C1-C3 are accepted**: commit `493b322`, audit (Antigravity) PASS, visual QA of the
-C1 icon done (below), Rust CI 52007363787 4/4 PASS. **C4: independent audit PASS, live toast QA
-PASS; CI of its push is the remaining check. C5-C8: finally rejected as not worthwhile (audit
-PASS).** Block C is otherwise complete.
+C1 icon done (below), Rust CI 52007363787 4/4 PASS. **Block C is complete and accepted**: C4
+(`ea8018b`) independent audit PASS, live toast QA PASS, Rust CI 52012900918 4/4 PASS; C5-C8 finally
+rejected as not worthwhile (audit PASS).
+**Block D**: D1, D2, D4 not taken (below); **D3 (Job Objects) approved by the owner for v0.6.3,
+independent audit (Antigravity) PASS; CI of its push is the remaining check.**
 
 ## Done (stage A, profile E3)
 
@@ -184,6 +186,50 @@ On the already built old and new artifacts, copied to a temporary folder; nothin
 - Checked on Windows, rustc 1.101.0: `cargo test --workspace` (core 330, UI 389 + 3 ignored, rest
   22), fmt, Clippy `-D warnings`; Clippy for both Apple targets (compile only).
 
+## D3: provider process trees in Job Objects (2026-12-27, base `ea8018b`)
+
+Independent audit by Antigravity: **PASS**.
+
+- New `agent-monitor-core/src/windows_job.rs`, used by Codex and Claude: the CLI is created
+  suspended, assigned to a new `KILL_ON_JOB_CLOSE` job, then resumed (`NtResumeProcess`, as the
+  updater already does). `terminate_child_tree` terminates the job and waits until it is empty;
+  dropping the `ProcessTree` (cancellation, drop, AUM exit or crash) kills the tree.
+- Failures are closed: if the job cannot be created or configured nothing is started; if assignment
+  or resume fails the process is killed and the refresh fails. There is no `taskkill` fallback and
+  `taskkill.exe` is no longer used anywhere.
+- Fixed: descendants of an exited shim survived (`try_wait` returned early). The new Claude test
+  fails on the `ea8018b` code and passes now. Claude cleanup now also runs after success and I/O
+  errors, bounded by 2 s; Codex keeps `cleanup_timeout`. A background process started by a CLI
+  during a refresh is now killed when the refresh ends.
+- Updater, macOS behaviour and the EXE/CMD/PowerShell launch lines are unchanged.
+- Tests: normal exit, exited shim, multi-level tree, drop, failed assignment (a non-job handle),
+  outer Job Object, Codex drop, Claude timeout/cancel after the shim exited. A resume failure is not
+  tested (cannot be induced without a test seam).
+- Checked on Windows 11, rustc 1.101.0: `cargo test --workspace` (core 337, UI 390 + 3 ignored, rest
+  22), fmt, Clippy `-D warnings`; Clippy for both Apple targets (compile only).
+- Termination of a `cmd` + `ping` tree, release test, 40 runs: median 381.8 ms with `taskkill`,
+  5.4 ms with the job; mean CPU 139 ms against below the 15.6 ms counter step (WMI service CPU not
+  counted). An earlier 15-run `taskkill` probe gave 309 ms / 47 ms CPU. Suspended spawn plus assign
+  and resume is not slower than a plain spawn (5.2 against 6.5 ms median).
+- Outer job with UI restrictions: nesting succeeded on this Windows 11, so the refusal was not
+  reproduced. Where Windows refuses it (possible on 1809 per the job documentation), refresh fails.
+- Limitations, not verified: Windows 10 1809, installed MSIX runtime, real Claude/Codex CLIs (no
+  requests made), whether the Claude CLI starts its own updater during a refresh (it would be cut
+  off).
+- Physical checks still required, each with the owner's permission for real requests: Codex and
+  Claude refresh from the installed EXE and MSIX (success, timeout or quit during a refresh), no
+  `cmd`/`node`/`codex`/`claude` processes left behind, no console window; the same on Windows 10
+  1809 if available.
+
+## Block D research: D1, D2, D4 (analysis only, no code changes)
+
+- D1 time zone data: `chrono-tz` tables take about 1.26 MB of the 14.1 MB EXE (about 151 KB
+  compressed). Replacing them with system ICU / CoreFoundation is medium-high risk (+150-220 LOC).
+  Not in v0.6.3.
+- D2 Claude bridge without tokio: saves about 79 KB of 426 KB, no CPU gain (a bridge run takes about
+  8 ms). Rejected.
+- D4 lazy `SettingsWindow`: saves about 219 KiB of heap and 3 ms. Rejected.
+
 ## For block E: UI tests in release
 
 `rust/agent-monitor-ui/build.rs` enables Slint `with_debug_info` only for `PROFILE=debug` (set
@@ -244,8 +290,10 @@ v0.6.2 for this path.
 
 ## Next actions
 
-- Check the Rust CI run of the C4 push.
+- Check the Rust CI run of the D3 push.
+- Final release QA also: Codex and Claude refresh in the installed MSIX and EXE with real CLIs (with
+  the owner's permission), no processes left behind; if possible on Windows 10 1809.
 - Final release QA also: one real AUM notification after the upgrade (new PNG file).
 - Final release QA, deferred from block B: click "Open release" and install an update on macOS.
 - The block A Mac checks listed above that are still open.
-- Blocks D-E are not started. No merge or release without the owner.
+- Block E is not started. No merge or release without the owner.

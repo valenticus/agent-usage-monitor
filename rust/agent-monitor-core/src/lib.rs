@@ -14,6 +14,8 @@ mod models;
 mod process_tools;
 mod provider;
 pub mod update;
+#[cfg(windows)]
+mod windows_job;
 
 pub use alerts::{
     AlertCandidate, AlertEngine, AlertEngineState, AlertEvent, AlertKey, AlertSettings,
@@ -38,12 +40,13 @@ pub use models::{
     ProviderError, ProviderSnapshot, ProviderStatus, RateLimitSnapshot, RateLimitWindow,
 };
 #[cfg(windows)]
-pub use process_tools::{CREATE_NO_WINDOW, cmd_shim_command_line};
+pub use process_tools::cmd_shim_command_line;
+pub use process_tools::{
+    ProcessTree, resolve_cli_executable, resolve_cli_in, spawn_in_tree, system_tool_path,
+    terminate_child_tree,
+};
 #[cfg(target_os = "macos")]
 pub use process_tools::{
     finish_macos_process_group, macos_child_has_exited, observe_macos_child_exit,
-};
-pub use process_tools::{
-    resolve_cli_executable, resolve_cli_in, system_tool_path, terminate_child_tree,
 };
 pub use provider::{ProviderState, RateLimitProvider};
