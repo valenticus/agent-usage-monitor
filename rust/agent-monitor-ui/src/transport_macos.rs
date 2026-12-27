@@ -639,49 +639,34 @@ mod tests {
         }
 
         #[test]
-        fn slow_headers_end_at_the_deadline() {
-            let transport = CurlTransport::with_command(|_| sleeper("", 0));
-            let (result, elapsed) = fetch(&transport, &CancelFlag::new(), Duration::from_secs(1));
-            assert_eq!(result.err(), Some(TransportError::Timeout));
-            assert!(elapsed < Duration::from_secs(20), "{elapsed:?}");
+        fn a_stalled_transfer_ends_at_the_deadline() {
+            for (case, head, seconds) in [("headers", "", 1), ("body", HEAD_AND_START, 2)] {
+                let transport = CurlTransport::with_command(move |_| sleeper(head, 0));
+                let budget = Duration::from_secs(seconds);
+                let (result, elapsed) = fetch(&transport, &CancelFlag::new(), budget);
+                assert_eq!(result.err(), Some(TransportError::Timeout), "{case}");
+                assert!(elapsed < Duration::from_secs(20), "{case}: {elapsed:?}");
+            }
         }
 
         #[test]
-        fn a_transfer_that_hangs_in_the_body_ends_at_the_deadline() {
-            let transport = CurlTransport::with_command(|_| sleeper(HEAD_AND_START, 0));
-            let (result, elapsed) = fetch(&transport, &CancelFlag::new(), Duration::from_secs(2));
-            assert_eq!(result.err(), Some(TransportError::Timeout));
-            assert!(elapsed < Duration::from_secs(20), "{elapsed:?}");
-        }
-
-        #[test]
-        fn cancelling_while_the_header_is_being_read_stops_at_once() {
-            let transport = CurlTransport::with_command(|_| sleeper("", 0));
-            let cancel = CancelFlag::new();
-            let trigger = cancel.clone();
-            let canceller = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(300));
-                trigger.cancel();
-            });
-            let (result, elapsed) = fetch(&transport, &cancel, Duration::from_secs(60));
-            canceller.join().unwrap();
-            assert_eq!(result.err(), Some(TransportError::Cancelled));
-            assert!(elapsed < Duration::from_secs(15), "{elapsed:?}");
-        }
-
-        #[test]
-        fn cancelling_in_the_middle_of_the_body_stops_at_once() {
-            let transport = CurlTransport::with_command(|_| sleeper(HEAD_AND_START, 0));
-            let cancel = CancelFlag::new();
-            let trigger = cancel.clone();
-            let canceller = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_secs(2));
-                trigger.cancel();
-            });
-            let (result, elapsed) = fetch(&transport, &cancel, Duration::from_secs(60));
-            canceller.join().unwrap();
-            assert_eq!(result.err(), Some(TransportError::Cancelled));
-            assert!(elapsed < Duration::from_secs(20), "{elapsed:?}");
+        fn cancelling_stops_a_running_transfer_at_once() {
+            for (case, head, cancel_after, limit) in [
+                ("while the header is read", "", 300, 15),
+                ("in the middle of the body", HEAD_AND_START, 2000, 20),
+            ] {
+                let transport = CurlTransport::with_command(move |_| sleeper(head, 0));
+                let cancel = CancelFlag::new();
+                let trigger = cancel.clone();
+                let canceller = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(cancel_after));
+                    trigger.cancel();
+                });
+                let (result, elapsed) = fetch(&transport, &cancel, Duration::from_secs(60));
+                canceller.join().unwrap();
+                assert_eq!(result.err(), Some(TransportError::Cancelled), "{case}");
+                assert!(elapsed < Duration::from_secs(limit), "{case}: {elapsed:?}");
+            }
         }
 
         #[test]

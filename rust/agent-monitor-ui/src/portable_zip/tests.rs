@@ -757,5 +757,3 @@ mod real_packager {
         }
     }
 }
-
-// ------------------------------------------------------------- differential corpus (manual)

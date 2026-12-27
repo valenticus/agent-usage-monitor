@@ -685,6 +685,16 @@ mod tests {
         assert!(dark.colors.window_background.luminance() < 0.2);
         assert!(light.colors.label.luminance() < 0.2);
         assert!(dark.colors.label.luminance() > 0.8);
+        let (light, dark) = (light.colors, dark.colors);
+        assert_ne!(light.label, dark.label);
+        assert_ne!(light.window_background, dark.window_background);
+        // The separator is translucent in both appearances.
+        assert!(light.separator.alpha < 1.0 && light.separator.alpha > 0.0);
+        assert!(dark.separator.alpha < 1.0 && dark.separator.alpha > 0.0);
+        assert_eq!(
+            light.separator.to_bytes()[3],
+            (light.separator.alpha * 255.0).round() as u8
+        );
     }
 
     /// The owner's requirement: the card surface is subtly lighter than the
@@ -784,59 +794,45 @@ mod tests {
     }
 
     #[test]
-    fn rgba_bitmap_keeps_channel_order_and_opaque_alpha() {
+    fn supported_layouts_keep_channel_order_and_opaque_alpha() {
         // Distinct channels expose any red/blue or alpha-position mix-up.
         let srgb = NSColorSpace::sRGBColorSpace();
-        let rep = bitmap(&Layout::rgba(), rgb_name(), Some(&srgb), |_, _| {
-            [200, 100, 50, 255]
-        })
-        .unwrap();
-        let sample = surface_from_bitmap(&rep).unwrap();
-        assert!(near(sample, unit(200, 100, 50), 1.0), "{sample:?}");
-        assert_eq!(sample.alpha, 1.0);
-    }
-
-    #[test]
-    fn alpha_first_and_nonpremultiplied_layouts_are_read_correctly() {
-        let srgb = NSColorSpace::sRGBColorSpace();
-        for format in [
-            NSBitmapFormat::AlphaFirst,
-            NSBitmapFormat::AlphaFirst | NSBitmapFormat::AlphaNonpremultiplied,
-            NSBitmapFormat::AlphaNonpremultiplied,
-        ] {
-            let layout = Layout {
-                format,
-                ..Layout::rgba()
-            };
-            let alpha_first = format.contains(NSBitmapFormat::AlphaFirst);
-            let rep = bitmap(&layout, rgb_name(), Some(&srgb), |_, _| {
-                if alpha_first {
-                    [255, 200, 100, 50]
-                } else {
-                    [200, 100, 50, 255]
-                }
-            })
-            .unwrap();
-            let sample = surface_from_bitmap(&rep).unwrap();
-            assert!(
-                near(sample, unit(200, 100, 50), 1.0),
-                "{format:?}: {sample:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn rgb_without_alpha_is_opaque() {
-        let srgb = NSColorSpace::sRGBColorSpace();
-        let layout = Layout {
-            samples: 3,
-            alpha: false,
+        let alpha_first = |format| Layout {
+            format,
             ..Layout::rgba()
         };
-        let rep = bitmap(&layout, rgb_name(), Some(&srgb), |_, _| [200, 100, 50, 0]).unwrap();
-        let sample = surface_from_bitmap(&rep).unwrap();
-        assert!(near(sample, unit(200, 100, 50), 1.0), "{sample:?}");
-        assert_eq!(sample.alpha, 1.0);
+        for (case, layout, stored) in [
+            ("RGBA", Layout::rgba(), [200, 100, 50, 255]),
+            (
+                "ARGB",
+                alpha_first(NSBitmapFormat::AlphaFirst),
+                [255, 200, 100, 50],
+            ),
+            (
+                "ARGB non-premultiplied",
+                alpha_first(NSBitmapFormat::AlphaFirst | NSBitmapFormat::AlphaNonpremultiplied),
+                [255, 200, 100, 50],
+            ),
+            (
+                "RGBA non-premultiplied",
+                alpha_first(NSBitmapFormat::AlphaNonpremultiplied),
+                [200, 100, 50, 255],
+            ),
+            (
+                "RGB without alpha",
+                Layout {
+                    samples: 3,
+                    alpha: false,
+                    ..Layout::rgba()
+                },
+                [200, 100, 50, 0],
+            ),
+        ] {
+            let rep = bitmap(&layout, rgb_name(), Some(&srgb), |_, _| stored).unwrap();
+            let sample = surface_from_bitmap(&rep).unwrap();
+            assert!(near(sample, unit(200, 100, 50), 1.0), "{case}: {sample:?}");
+            assert_eq!(sample.alpha, 1.0, "{case}");
+        }
     }
 
     #[test]
@@ -1184,21 +1180,6 @@ mod tests {
                 "the dropdown popup surface stays distinct from raised Settings cards"
             );
         }
-    }
-
-    #[test]
-    fn dynamic_colours_differ_between_appearances_and_keep_alpha() {
-        let light = resolve_in(&appearance(false)).unwrap().colors;
-        let dark = resolve_in(&appearance(true)).unwrap().colors;
-        assert_ne!(light.label, dark.label);
-        assert_ne!(light.window_background, dark.window_background);
-        // The separator is translucent in both appearances.
-        assert!(light.separator.alpha < 1.0 && light.separator.alpha > 0.0);
-        assert!(dark.separator.alpha < 1.0 && dark.separator.alpha > 0.0);
-        assert_eq!(
-            light.separator.to_bytes()[3],
-            (light.separator.alpha * 255.0).round() as u8
-        );
     }
 
     #[test]

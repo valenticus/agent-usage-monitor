@@ -13,40 +13,27 @@ use super::trust::{TrustError, verify_key_status};
 // ------------------------------------------------ manifest <-> status binding
 
 #[test]
-fn manifest_n_with_status_n_is_allowed() {
-    let n = statement(5);
+fn a_manifest_is_bound_to_exactly_one_status_statement() {
+    let (n, n1) = (statement(5), statement(6));
     let m = manifest_under(5, &n, |_| {}).unwrap();
-    assert!(offer_for(&n, &m, &TrustState::default()).is_ok());
-}
-
-#[test]
-fn manifest_n_under_status_n_plus_1_is_rejected() {
-    let n1 = statement(6);
-    // At verification time.
-    assert_eq!(
-        manifest_under(5, &n1, |_| {}).err(),
-        Some(TrustError::StatusIdMismatch)
+    assert!(
+        offer_for(&n, &m, &TrustState::default()).is_ok(),
+        "manifest N with status N"
     );
-    // And at evaluation time: a manifest verified under N cannot be paired
-    // with the newer statement N+1.
-    let n = statement(5);
-    let m = manifest_under(5, &n, |_| {}).unwrap();
+    // At verification time: an older, newer or absurd statement id.
+    for (manifest_id, status) in [(5, &n1), (6, &n), (u64::MAX, &n)] {
+        assert_eq!(
+            manifest_under(manifest_id, status, |_| {}).err(),
+            Some(TrustError::StatusIdMismatch),
+            "manifest {manifest_id}"
+        );
+    }
+    // At evaluation time: a manifest verified under N cannot be paired with
+    // the newer statement N+1.
     assert_eq!(
         offer_for(&n1, &m, &TrustState::default()).err(),
-        Some(OfferRejected::StatusMismatch)
-    );
-}
-
-#[test]
-fn manifest_n_plus_1_under_status_n_is_rejected() {
-    let n = statement(5);
-    assert_eq!(
-        manifest_under(6, &n, |_| {}).err(),
-        Some(TrustError::StatusIdMismatch)
-    );
-    assert_eq!(
-        manifest_under(u64::MAX, &n, |_| {}).err(),
-        Some(TrustError::StatusIdMismatch)
+        Some(OfferRejected::StatusMismatch),
+        "manifest verified under N, offered with N+1"
     );
 }
 
@@ -115,6 +102,9 @@ fn a_strictly_newer_statement_recovers_poisoned_marks() {
     let offer = offer_for(&n1, &m, &state).unwrap();
     assert_eq!(offer.next_state().sequence_high, 10);
     assert_eq!(offer.next_state().version_high.as_deref(), Some("0.5.1"));
+    // Persisting the result and evaluating again is stable.
+    let again = offer_for(&n1, &m, offer.next_state()).unwrap();
+    assert_eq!(again.next_state(), offer.next_state());
 }
 
 #[test]
@@ -215,16 +205,4 @@ fn after_recovery_old_or_dangerous_manifests_are_still_rejected() {
         offer_for(&n1, &beyond, &state).err(),
         Some(OfferRejected::AboveVersionCeiling)
     );
-}
-
-#[test]
-fn an_authorised_recovery_followed_by_the_current_release_is_allowed() {
-    // The sanctioned flow: poisoned state, newer statement, its own manifest.
-    let state = poisoned_state(5);
-    let n1 = statement(6);
-    let m = manifest_under(6, &n1, |_| {}).unwrap();
-    let offer = offer_for(&n1, &m, &state).unwrap();
-    // Persisting the result and evaluating again is stable.
-    let again = offer_for(&n1, &m, offer.next_state()).unwrap();
-    assert_eq!(again.next_state(), offer.next_state());
 }

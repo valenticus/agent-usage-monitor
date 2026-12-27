@@ -350,27 +350,6 @@ mod tests {
             assert_eq!(super::classify(&brew), Channel::Homebrew);
             assert!(!super::classify(&brew).self_updating());
             assert!(!super::classify(&brew).may_replace_files());
-            // Missing or contradictory evidence stays notice-only.
-            for weak in [
-                MacFacts {
-                    direct_install_evidence: Unknown,
-                    ..mac(arch)
-                },
-                MacFacts {
-                    translocated: Yes,
-                    ..mac(arch)
-                },
-                MacFacts {
-                    on_mounted_volume: Yes,
-                    ..mac(arch)
-                },
-                MacFacts {
-                    parent_writable: No,
-                    ..mac(arch)
-                },
-            ] {
-                assert_eq!(super::classify(&mac_evidence(weak)), Channel::Unmanaged);
-            }
         }
         // A packaged (MSIX/Store) process is never a macOS or Windows self-updater.
         let mut packaged = mac_evidence(mac(MacArch::Intel));
@@ -384,98 +363,60 @@ mod tests {
     fn homebrew_evidence_wins_and_unknown_homebrew_is_not_a_dmg() {
         let mut facts = mac(MacArch::Arm64);
         facts.homebrew_evidence = Yes;
+        // Contradictory direct-install evidence resolves to the safer channel.
         assert_eq!(classify(&mac_evidence(facts)), Channel::Homebrew);
         // Stale Caskroom evidence is accepted: the cost is only "notice only".
         facts.parent_writable = No;
         assert_eq!(classify(&mac_evidence(facts)), Channel::Homebrew);
         facts.homebrew_evidence = Unknown;
         assert_eq!(classify(&mac_evidence(facts)), Channel::Unmanaged);
+        // Unreadable Homebrew records with a direct-install marker.
+        facts.parent_writable = Yes;
+        assert_eq!(classify(&mac_evidence(facts)), Channel::Unmanaged);
     }
 
-    #[test]
-    fn missing_homebrew_records_never_prove_a_direct_install() {
-        // Custom prefix, custom --appdir, unreadable Caskroom: no Homebrew
-        // record exists, yet nothing proves a DMG install either.
-        for direct in [Unknown, No] {
-            let facts = MacFacts {
-                direct_install_evidence: direct,
-                ..mac(MacArch::Arm64)
-            };
-            assert_eq!(
-                classify(&mac_evidence(facts)),
-                Channel::Unmanaged,
-                "{direct:?}"
-            );
-            let facts = MacFacts {
-                direct_install_evidence: direct,
-                ..mac(MacArch::Intel)
-            };
-            assert_eq!(
-                classify(&mac_evidence(facts)),
-                Channel::Unmanaged,
-                "{direct:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn contradictory_homebrew_and_direct_evidence_resolves_to_the_safer_channel() {
-        let both = MacFacts {
-            homebrew_evidence: Yes,
-            direct_install_evidence: Yes,
-            ..mac(MacArch::Arm64)
-        };
-        assert_eq!(classify(&mac_evidence(both)), Channel::Homebrew);
-        let unreadable_with_marker = MacFacts {
-            homebrew_evidence: Unknown,
-            direct_install_evidence: Yes,
-            ..mac(MacArch::Arm64)
-        };
-        assert_eq!(
-            classify(&mac_evidence(unreadable_with_marker)),
-            Channel::Unmanaged
-        );
-    }
-
+    /// Includes missing Homebrew records (custom prefix or `--appdir`): without
+    /// direct-install evidence nothing proves a DMG install.
     #[test]
     fn macos_conditions_each_fail_closed() {
-        let base = mac(MacArch::Arm64);
-        let mut cases = Vec::new();
-        for (index, value) in [No, Unknown].into_iter().enumerate() {
-            let _ = index;
-            cases.push(MacFacts {
-                bundle_is_app: value,
-                ..base
-            });
-            cases.push(MacFacts {
-                bundle_id_matches: value,
-                ..base
-            });
-            cases.push(MacFacts {
-                parent_writable: value,
-                ..base
-            });
-            cases.push(MacFacts {
-                direct_install_evidence: value,
-                ..base
-            });
-        }
-        for value in [Yes, Unknown] {
-            cases.push(MacFacts {
-                translocated: value,
-                ..base
-            });
-            cases.push(MacFacts {
-                on_mounted_volume: value,
-                ..base
-            });
-        }
-        for facts in cases {
-            assert_eq!(
-                classify(&mac_evidence(facts)),
-                Channel::Unmanaged,
-                "{facts:?}"
-            );
+        for arch in [MacArch::Intel, MacArch::Arm64] {
+            let base = mac(arch);
+            let mut cases = Vec::new();
+            for value in [No, Unknown] {
+                cases.push(MacFacts {
+                    bundle_is_app: value,
+                    ..base
+                });
+                cases.push(MacFacts {
+                    bundle_id_matches: value,
+                    ..base
+                });
+                cases.push(MacFacts {
+                    parent_writable: value,
+                    ..base
+                });
+                cases.push(MacFacts {
+                    direct_install_evidence: value,
+                    ..base
+                });
+            }
+            for value in [Yes, Unknown] {
+                cases.push(MacFacts {
+                    translocated: value,
+                    ..base
+                });
+                cases.push(MacFacts {
+                    on_mounted_volume: value,
+                    ..base
+                });
+            }
+            for facts in cases {
+                assert_eq!(
+                    classify(&mac_evidence(facts)),
+                    Channel::Unmanaged,
+                    "{facts:?}"
+                );
+            }
         }
     }
 

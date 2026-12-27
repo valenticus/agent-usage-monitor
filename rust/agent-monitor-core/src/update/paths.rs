@@ -749,55 +749,30 @@ mod tests {
     }
 
     #[test]
-    fn a_link_in_the_root_itself_is_refused() {
-        let real = tempfile::tempdir().unwrap();
-        let holder = tempfile::tempdir().unwrap();
-        let link = holder.path().join("root");
-        if !make_dir_link(&link, real.path()) {
-            eprintln!("skipped: could not create a link");
-            return;
+    fn a_link_anywhere_above_the_root_is_refused() {
+        // Where the root sits below the link: it is the link itself, its
+        // immediate child, or three levels down.
+        for below in ["", "tx", "b/c/tx"] {
+            let real = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(real.path().join(below)).unwrap();
+            let holder = tempfile::tempdir().unwrap();
+            let link = holder.path().join("link");
+            if !make_dir_link(&link, real.path()) {
+                eprintln!("skipped: could not create a link");
+                return;
+            }
+            // `new` is lexical, so the linked root is built without resolving it.
+            let path = below
+                .split('/')
+                .filter(|part| !part.is_empty())
+                .fold(link, |path, part| path.join(part));
+            let root = TransactionRoot::new(&path).unwrap();
+            assert_eq!(
+                root.resolve_checked(&TxName::new("x").unwrap()),
+                Err(PathError::LinkOrReparsePoint),
+                "root {below:?} below the link"
+            );
         }
-        // `new` is lexical, so the linked root is built without resolving it.
-        let root = TransactionRoot::new(&link).unwrap();
-        assert_eq!(
-            root.resolve_checked(&TxName::new("x").unwrap()),
-            Err(PathError::LinkOrReparsePoint)
-        );
-    }
-
-    #[test]
-    fn a_link_in_the_immediate_ancestor_of_the_root_is_refused() {
-        let real = tempfile::tempdir().unwrap();
-        std::fs::create_dir(real.path().join("tx")).unwrap();
-        let holder = tempfile::tempdir().unwrap();
-        let link = holder.path().join("data");
-        if !make_dir_link(&link, real.path()) {
-            eprintln!("skipped: could not create a link");
-            return;
-        }
-        let root = TransactionRoot::new(&link.join("tx")).unwrap();
-        assert_eq!(
-            root.resolve_checked(&TxName::new("x").unwrap()),
-            Err(PathError::LinkOrReparsePoint)
-        );
-    }
-
-    #[test]
-    fn a_link_in_a_remote_ancestor_of_the_root_is_refused() {
-        let real = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(real.path().join("b/c/tx")).unwrap();
-        let holder = tempfile::tempdir().unwrap();
-        let link = holder.path().join("a");
-        if !make_dir_link(&link, real.path()) {
-            eprintln!("skipped: could not create a link");
-            return;
-        }
-        // link/b/c/tx: the link is three levels above the root.
-        let root = TransactionRoot::new(&link.join("b").join("c").join("tx")).unwrap();
-        assert_eq!(
-            root.resolve_checked(&TxName::new("x").unwrap()),
-            Err(PathError::LinkOrReparsePoint)
-        );
     }
 
     #[test]

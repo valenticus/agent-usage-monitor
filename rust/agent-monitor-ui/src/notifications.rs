@@ -858,34 +858,25 @@ mod macos_tests {
         });
     }
 
+    /// The permission prompt is available only from an explicit test action;
+    /// denied and unavailable states fail closed.
     #[test]
-    fn permission_prompt_is_available_only_from_an_explicit_test_action() {
-        assert_eq!(
-            mac_notification_action(MacAuthorization::NotDetermined, false),
-            MacNotificationAction::Suppress
-        );
-        assert_eq!(
-            mac_notification_action(MacAuthorization::NotDetermined, true),
-            MacNotificationAction::RequestPermission
-        );
-    }
-
-    #[test]
-    fn granted_denied_and_unavailable_permission_states_fail_closed() {
-        for state in [
-            MacAuthorization::Authorized,
-            MacAuthorization::Provisional,
-            MacAuthorization::Ephemeral,
+    fn each_permission_state_allows_only_its_notification_action() {
+        use MacAuthorization as State;
+        use MacNotificationAction as Action;
+        for (state, explicit_test, expected) in [
+            (State::NotDetermined, false, Action::Suppress),
+            (State::NotDetermined, true, Action::RequestPermission),
+            (State::Authorized, false, Action::Deliver),
+            (State::Provisional, false, Action::Deliver),
+            (State::Ephemeral, false, Action::Deliver),
+            (State::Denied, true, Action::Suppress),
+            (State::Unavailable, true, Action::Suppress),
         ] {
             assert_eq!(
-                mac_notification_action(state, false),
-                MacNotificationAction::Deliver
-            );
-        }
-        for state in [MacAuthorization::Denied, MacAuthorization::Unavailable] {
-            assert_eq!(
-                mac_notification_action(state, true),
-                MacNotificationAction::Suppress
+                mac_notification_action(state, explicit_test),
+                expected,
+                "{state:?}, explicit test: {explicit_test}"
             );
         }
     }

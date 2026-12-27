@@ -292,28 +292,6 @@ fn contradictory_or_malformed_key_statements_are_rejected() {
 }
 
 #[test]
-fn an_expired_or_future_key_status_is_rejected() {
-    let (doc, sig) = signed_status(&status_value());
-    let state = TrustState::default();
-    let expiry = NOW + 100 * 86_400;
-    assert!(verify_key_status(&doc, &sig, &anchors(), expiry - 1, &state).is_ok());
-    assert_eq!(
-        verify_key_status(&doc, &sig, &anchors(), expiry, &state),
-        Err(TrustError::StatusExpired)
-    );
-    assert_eq!(
-        verify_key_status(&doc, &sig, &anchors(), NOW - 3 * 86_400, &state),
-        Err(TrustError::StatusFromFuture)
-    );
-    let status = verified_status();
-    let (mdoc, msig) = signed_manifest(&manifest_value());
-    assert_eq!(
-        verify_manifest(&mdoc, &msig, &status, &anchors(), expiry + 1),
-        Err(TrustError::StatusExpired)
-    );
-}
-
-#[test]
 fn key_status_replay_and_clock_rollback_are_rejected() {
     let (doc, sig) = signed_status(&status_value());
     let good = verify_key_status(&doc, &sig, &anchors(), NOW, &TrustState::default()).unwrap();
@@ -733,14 +711,14 @@ fn each_confirmed_channel_gets_exactly_its_artifact() {
     let name = |channel| {
         select_in(&manifest.manifest().artifacts, channel).map(|a| a.name.as_str().to_string())
     };
-    assert_eq!(
-        name(Channel::WindowsInstaller).unwrap(),
-        "AUM-Setup-0.5.1.exe"
-    );
-    assert_eq!(
-        name(Channel::WindowsPortable).unwrap(),
-        "AUM-Portable-0.5.1.zip"
-    );
+    for (channel, expected) in [
+        (Channel::WindowsInstaller, "AUM-Setup-0.5.1.exe"),
+        (Channel::WindowsPortable, "AUM-Portable-0.5.1.zip"),
+        (Channel::MacDmgIntel, "AUM-Intel-0.5.1.dmg"),
+        (Channel::MacDmgArm64, "AUM-ARM64-0.5.1.dmg"),
+    ] {
+        assert_eq!(name(channel).as_deref(), Ok(expected), "{channel:?}");
+    }
     for channel in [
         Channel::Msix,
         Channel::Homebrew,
@@ -752,16 +730,7 @@ fn each_confirmed_channel_gets_exactly_its_artifact() {
             Err(SelectError::NotSelfUpdating),
             "{channel:?}"
         );
-        assert!(!channel.may_replace_files());
-    }
-}
-
-#[test]
-fn macos_artifacts_are_selectable_in_production_per_architecture() {
-    let (_, manifest) = verified_manifest();
-    for channel in [Channel::MacDmgIntel, Channel::MacDmgArm64] {
-        let selected = select_in(&manifest.manifest().artifacts, channel).unwrap();
-        assert!(selected.name.as_str().ends_with(".dmg"), "{channel:?}");
+        assert!(!channel.may_replace_files(), "{channel:?}");
     }
 }
 

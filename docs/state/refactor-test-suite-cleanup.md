@@ -4,15 +4,16 @@
 
 ## Мета
 
-Етапи T1 (`REMOVE`, `risk: none`) і T2 (`REMOVE`, `risk: low`) аудиту тестів. Реліз v0.6.3 відкладено. T3–T4, реліз і merge не входять.
+Етапи T1 (`REMOVE`, `risk: none`), T2 (`REMOVE`, `risk: low`) і T3 (`MERGE`) аудиту тестів. Реліз v0.6.3 відкладено. T4, реліз і merge не входять.
 
 ## Git state
 
 - Гілка від `7b8bdb6` (`feat/v0.6.3-optimization`, запушено, CI 52122099991 4/4 PASS).
 - `HEAD before handoff commit: 7b8bdb6`. T1 закомічено й запушено; окремий коміт прибирає зайвий імпорт.
 - **T1 прийнято:** `7dd38b3`, CI 52132526064 4/4 PASS, незалежний аудит PASS (повідомив власник 2026-12-27).
-- `HEAD before handoff commit: 7dd38b3` — T2 закомічено й запушено поверх нього; результат CI — у GitHub Actions для коміту T2.
-- Push гілок `refactor/**` не запускає `rust.yml`, тому CI запускається вручну (`workflow_dispatch`); результат — у GitHub Actions для коміту T1.
+- **T2 прийнято:** `52d28dd`, незалежний аудит PASS (повідомив власник 2026-12-27). CI 52141124069 4/4 PASS з другої спроби: у першій hosted runner не взяв job `macos-arm64` (інфраструктура).
+- `HEAD before handoff commit: 52d28dd` — T3 закомічено й запушено поверх нього; результат CI — у GitHub Actions для коміту T3.
+- Push гілок `refactor/**` не запускає `rust.yml`, тому CI запускається вручну (`workflow_dispatch`).
 - `docs/state/feat-v0.6.3-optimization.md` має незакомічені результати DMG-прогону. Він належить feat-гілці: тут його не комітити. Копія: `C:\project\aum-profile-exp\test-cleanup\feat-state-uncommitted.md`.
 
 ## T1 (прийнято)
@@ -115,6 +116,39 @@
 - Тести macOS локально не запускались; їх перевіряє CI.
 - Логи: `C:\project\aum-profile-exp\test-cleanup\t2`.
 
+## T3
+
+Однотипні тести об'єднано в таблиці та цикли з назвою сценарію в повідомленні; повторюваний setup прибрано. Production-код не змінено (code LOC 31 553; частини файлів до тестових модулів збігаються з `52d28dd`), Slint, `.iss` і скрипти не чіпали. Прибрано порожній роздільник differential corpus.
+
+| | До (`52d28dd`) | Після |
+|---|---|---|
+| Rust tests, raw / code LOC | 29 180 / 26 375 | 28 691 / 25 918 |
+| Увесь репозиторій у підрахунку, raw / code | 79 096 / 69 008 | 78 606 / 68 551 |
+| `#[test]` функцій (усі платформи) | 903 | 850 |
+| `--list` на Windows / core з `offline-signer` | 716 / 387 | 676 / 366 |
+
+Економія менша за оцінку звіту (~1 106 LOC): таблиці з назвами сценаріїв займають місце, а частину пропозицій не виконано.
+
+### Не об'єднано
+
+| Пропозиція | Причина |
+|---|---|
+| 7 `.iss`-тестів в один | різні інваріанти, перший збій ховав би решту. Об'єднано лише два про момент запису маркера; setup `PrepareToInstall` винесено в `prepare_to_install()` |
+| 4 macOS feedback-тести в один | перевіряють різні функції; таблицею став лише тест кнопки System Settings |
+| `compact_settings_fit_every_language` у no-scroll тест | різні сценарії: нове вікно на мову проти живої зміни мови |
+| 2 work-area тести, `build_overrides_*`, 3 macOS storage-тести | різні фікстури, виграшу немає |
+| 3 `accept_status` replay, тести `alerts.rs` | різні поведінки |
+| `ScenariosExtra.ps1`, `claude_refresher.rs`, `autostart.rs` | уже параметризовано або сценарії різні |
+
+### Перевірки T3 (локально, Windows, Rust 1.101.0)
+
+- fmt і `git diff --check`: PASS
+- clippy `-D warnings` (workspace та `offline-signer`) на Windows і двох Apple-цілях; `macos-qa` на Apple: PASS
+- `cargo test --workspace --locked`: core 306, UI 346 (+2 ignored), інші 22; release (UI 344): PASS
+- `cargo test -p agent-usage-monitor-core --features offline-signer --locked`: core 330 (+2 ignored), signer 11 (+1 ignored): PASS
+- Об'єднані macOS-тести (menu bar, appearance, notifications, flyout, feedback) лише скомпільовані; їх має виконати CI.
+- Логи: `C:\project\aum-profile-exp\test-cleanup\t3`.
+
 ## Перевірки T1 (Windows, Rust 1.101.0)
 
 - `cargo fmt --all -- --check`: PASS
@@ -136,5 +170,5 @@
 
 ## Наступні дії
 
-- Дочекатися CI 4/4 для T2.
-- T3–T4 не починати без окремого завдання; merge і реліз — лише за рішенням власника.
+- Дочекатися CI 4/4 для T3, зокрема об'єднаних macOS-тестів.
+- T4 не починати без окремого завдання; merge і реліз — лише за рішенням власника.

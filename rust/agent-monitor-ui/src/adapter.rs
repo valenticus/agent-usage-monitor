@@ -909,6 +909,8 @@ mod tests {
         let missing = provider_ui(&UiSnapshot::unavailable(), "codex", 100);
         assert_eq!(missing.five.remaining, "—");
         assert!(!missing.five.available);
+        let claude = provider_ui(&UiSnapshot::unavailable(), "claude", 100);
+        assert_eq!(claude.weekly.remaining, "—");
 
         let stale = provider_ui(
             &snapshot(ProviderStatus::Available, Some(1), None),
@@ -970,20 +972,27 @@ mod tests {
     }
 
     #[test]
-    fn fresh_values_and_reset_countdowns_are_localized() {
-        let data = snapshot(
-            ProviderStatus::Available,
-            Some(100),
-            Some(RateLimitWindow {
-                used_percent: 75.0,
-                window_duration_mins: None,
-                resets_at: Some(3700),
-            }),
-        );
-        let view = provider_ui(&data, "codex", 100);
-        assert_eq!(view.five.remaining, "25%");
-        assert_eq!(view.five.reset, "1 год 0 хв");
-        assert!(view.five.available);
+    fn reset_countdowns_are_localized_and_never_negative_or_fabricated() {
+        for (case, resets_at, expected) in [
+            ("future reset", Some(3700), "1 год 0 хв"),
+            ("elapsed reset", Some(50), "—"),
+            ("unknown reset", None, "—"),
+        ] {
+            let data = snapshot(
+                ProviderStatus::Available,
+                Some(100),
+                Some(RateLimitWindow {
+                    used_percent: 75.0,
+                    window_duration_mins: None,
+                    resets_at,
+                }),
+            );
+            let view = provider_ui(&data, "codex", 100);
+            assert_eq!(view.five.remaining, "25%", "{case}");
+            assert_eq!(view.five.reset, expected, "{case}");
+            assert!(view.five.available, "{case}");
+        }
+        assert_eq!(ukrainian_countdown(30), "< 1 хв");
     }
 
     #[test]
@@ -1002,21 +1011,6 @@ mod tests {
         assert_eq!(view.weekly.remaining, "70%");
         assert_eq!(view.status, "Дані застаріли");
         assert_ne!(view.status, "щойно");
-    }
-
-    #[test]
-    fn demo_data_is_explicit_and_unavailable_data_has_no_fake_percent() {
-        assert_eq!(
-            provider_ui(&UiSnapshot::demo(100), "codex", 100).status,
-            "Демо · приклад"
-        );
-        assert_eq!(
-            provider_ui(&UiSnapshot::unavailable(), "claude", 100)
-                .weekly
-                .remaining,
-            "—"
-        );
-        assert_eq!(ukrainian_countdown(30), "< 1 хв");
     }
 
     #[test]
@@ -1064,6 +1058,7 @@ mod tests {
         let demo = crate::initial_snapshot(true, false, false, 100);
         assert!(demo.demo);
         assert_eq!(provider_ui(&demo, "codex", 100).five.remaining, "58%");
+        assert_eq!(provider_ui(&demo, "codex", 100).status, "Демо · приклад");
 
         let live = crate::initial_snapshot(false, true, false, 100);
         assert!(!live.demo);
@@ -1349,15 +1344,6 @@ mod tests {
     }
 
     #[test]
-    fn enabled_bridge_errors_are_visible_without_fabricated_values() {
-        let snapshot = UiSnapshot::loading(true).replace_claude_bridge_error();
-        let view = provider_ui(&snapshot, "claude", 1_700_000_000);
-        assert_eq!(view.status, Locale::Uk.claude_bridge_error().0);
-        assert_eq!(view.five.remaining, "—");
-        assert!(!view.five.available);
-    }
-
-    #[test]
     fn claude_refresh_categories_survive_adapter_and_localize_separately_from_bridge_errors() {
         let failures = [
             ClaudeRefreshFailure::InvalidOverride,
@@ -1406,38 +1392,15 @@ mod tests {
         let bridge = UiSnapshot::loading(true).replace_claude_bridge_error();
         for locale in [Locale::Uk, Locale::En, Locale::Pl, Locale::Ru] {
             let (status, description) = locale.claude_bridge_error();
-            assert_eq!(
-                provider_ui_for_locale(&bridge, "claude", 100, locale, None).status,
-                status
-            );
+            let view = provider_ui_for_locale(&bridge, "claude", 100, locale, None);
+            assert_eq!(view.status, status);
+            // A bridge error never comes with fabricated values.
+            assert_eq!(view.five.remaining, "—");
+            assert!(!view.five.available);
             assert_eq!(
                 bridge.settings_status("claude", true, 100, locale),
                 (status.into(), description.into())
             );
         }
-    }
-
-    #[test]
-    fn reset_countdown_never_goes_negative_or_fabricates_missing_reset() {
-        let elapsed = snapshot(
-            ProviderStatus::Available,
-            Some(100),
-            Some(RateLimitWindow {
-                used_percent: 25.0,
-                window_duration_mins: None,
-                resets_at: Some(50),
-            }),
-        );
-        assert_eq!(provider_ui(&elapsed, "codex", 100).five.reset, "—");
-        let unknown = snapshot(
-            ProviderStatus::Available,
-            Some(100),
-            Some(RateLimitWindow {
-                used_percent: 25.0,
-                window_duration_mins: None,
-                resets_at: None,
-            }),
-        );
-        assert_eq!(provider_ui(&unknown, "codex", 100).five.reset, "—");
     }
 }

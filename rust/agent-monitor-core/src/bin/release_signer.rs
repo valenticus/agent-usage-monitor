@@ -938,40 +938,31 @@ mod age_tests {
     }
 
     #[test]
-    fn migration_refuses_a_key_that_is_not_the_expected_one_and_writes_nothing() {
-        let dir = temp_dir();
-        let output = dir.path().join("out.age");
-        let wrong = public_of_seed(&[0x11; 32]);
-        let error = encrypt_seed_to_file(
-            &SEED,
-            output.to_str().unwrap(),
-            &wrong,
-            &mut Scripted::new(&[PASS, PASS]),
-            FAST,
-        )
-        .unwrap_err();
-        assert!(error.contains("does not match"), "{error}");
-        assert!(!output.exists());
-    }
-
-    #[test]
-    fn migration_refuses_mismatched_or_weak_passphrases_and_writes_nothing() {
+    fn migration_refuses_a_wrong_key_or_bad_passphrases_and_writes_nothing() {
         let dir = temp_dir();
         let expected = public_of_seed(&SEED);
-        for answers in [
-            vec![PASS, "a different passphrase!"],
-            vec!["short", "short"],
+        let other = public_of_seed(&[0x11; 32]);
+        for (case, expected, answers, message) in [
+            ("unexpected key", other, [PASS, PASS], "does not match"),
+            (
+                "mismatched passphrases",
+                expected,
+                [PASS, "a different passphrase!"],
+                "",
+            ),
+            ("weak passphrase", expected, ["short", "short"], ""),
         ] {
-            let output = dir.path().join(format!("o{}.age", answers[1].len()));
-            let result = encrypt_seed_to_file(
+            let output = dir.path().join("out.age");
+            let error = encrypt_seed_to_file(
                 &SEED,
                 output.to_str().unwrap(),
                 &expected,
                 &mut Scripted::new(&answers),
                 FAST,
-            );
-            assert!(result.is_err(), "{answers:?}");
-            assert!(!output.exists());
+            )
+            .expect_err(case);
+            assert!(error.contains(message), "{case}: {error}");
+            assert!(!output.exists(), "{case}");
         }
         assert!("short".chars().count() < MIN_PASSPHRASE_CHARS);
     }

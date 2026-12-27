@@ -1012,7 +1012,7 @@ mod tests {
     }
 
     #[test]
-    fn every_supported_locale_has_complete_settings_copy() {
+    fn every_supported_locale_has_complete_settings_and_popup_copy() {
         for locale in [Locale::Uk, Locale::En, Locale::Pl, Locale::Ru] {
             let strings = locale.settings();
             for value in [
@@ -1093,8 +1093,11 @@ mod tests {
                 #[cfg(target_os = "macos")]
                 strings.macos_appearance_dark,
             ] {
-                assert!(!value.is_empty());
+                assert!(!value.is_empty(), "{locale:?} settings");
             }
+            let popup = locale.popup();
+            assert!(!popup.usage_title.is_empty(), "{locale:?} popup title");
+            assert!(!popup.refresh.is_empty(), "{locale:?} popup refresh");
         }
     }
 
@@ -1115,15 +1118,6 @@ mod tests {
             }
             assert!(strings.startup_description.contains("macOS"));
             assert!(strings.startup_windows_controlled.contains("→"));
-        }
-    }
-
-    #[test]
-    fn all_popup_locales_have_a_title_and_refresh_label() {
-        for locale in [Locale::Uk, Locale::En, Locale::Pl, Locale::Ru] {
-            let strings = locale.popup();
-            assert!(!strings.usage_title.is_empty());
-            assert!(!strings.refresh.is_empty());
         }
     }
 }

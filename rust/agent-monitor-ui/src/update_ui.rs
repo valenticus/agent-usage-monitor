@@ -619,23 +619,6 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_journal_failure_uses_its_localized_message() {
-        for locale in LOCALES {
-            let vm = view(
-                locale,
-                checks(),
-                &Phase::Failed {
-                    stage: Stage::Install,
-                    failure: Failure::CorruptJournal,
-                },
-                true,
-                "0.4.1",
-            );
-            assert_eq!(vm.status, texts(locale).corrupt_journal);
-        }
-    }
-
-    #[test]
     fn no_more_than_two_buttons_in_any_state_and_busy_states_offer_no_new_action() {
         for locale in LOCALES {
             for surface in [checks(), Surface::Invitation] {
@@ -831,46 +814,38 @@ mod tests {
     }
 
     #[test]
-    fn foreign_leftovers_have_their_own_message_in_every_language() {
-        let phase = Phase::Failed {
-            stage: Stage::Install,
-            failure: Failure::ForeignLeftovers,
-        };
-        for locale in LOCALES {
-            let own = texts(locale);
-            let shown = view(locale, checks(), &phase, true, "0.4.1");
-            assert_eq!(shown.status, own.foreign_leftovers);
-            assert!(shown.status.contains("_aum-update"), "{locale:?}");
-            assert_ne!(shown.status, own.install_reverted);
-            assert_ne!(shown.status, own.install_unconfirmed);
-            assert!(shown.primary_visible, "retry is offered");
-        }
-    }
-
-    #[test]
-    fn an_install_failure_claims_an_unchanged_version_only_when_that_is_confirmed() {
+    fn each_install_failure_has_its_own_localized_message() {
         let failed = |failure| Phase::Failed {
             stage: Stage::Install,
             failure,
         };
         for locale in LOCALES {
             let own = texts(locale);
-            let reverted = view(locale, checks(), &failed(Failure::Reverted), true, "0.4.1");
-            assert_eq!(reverted.status, own.install_reverted);
-            let unconfirmed = view(
-                locale,
-                checks(),
-                &failed(Failure::Unconfirmed),
-                true,
-                "0.4.1",
+            let shown = |failure| view(locale, checks(), &failed(failure), true, "0.4.1");
+            assert_eq!(
+                shown(Failure::CorruptJournal).status,
+                own.corrupt_journal,
+                "{locale:?}"
             );
-            assert_eq!(unconfirmed.status, own.install_unconfirmed);
-            assert_ne!(reverted.status, unconfirmed.status);
-            // Both offer a retry; no other failure says the version is unchanged.
-            assert!(reverted.primary_visible && unconfirmed.primary_visible);
+            for (failure, expected) in [
+                (Failure::ForeignLeftovers, own.foreign_leftovers),
+                (Failure::Reverted, own.install_reverted),
+                (Failure::Unconfirmed, own.install_unconfirmed),
+            ] {
+                let vm = shown(failure);
+                assert_eq!(vm.status, expected, "{locale:?} {expected}");
+                assert!(
+                    vm.primary_visible,
+                    "{locale:?} {expected}: retry is offered"
+                );
+            }
+            assert!(own.foreign_leftovers.contains("_aum-update"), "{locale:?}");
+            assert_ne!(own.foreign_leftovers, own.install_reverted, "{locale:?}");
+            assert_ne!(own.foreign_leftovers, own.install_unconfirmed, "{locale:?}");
+            assert_ne!(own.install_reverted, own.install_unconfirmed, "{locale:?}");
+            // No other failure says the version is unchanged.
             for failure in [Failure::Blocked, Failure::NotReady, Failure::Integrity] {
-                let status = view(locale, checks(), &failed(failure), true, "0.4.1").status;
-                assert_ne!(status, own.install_reverted);
+                assert_ne!(shown(failure).status, own.install_reverted, "{locale:?}");
             }
         }
         // The English texts say exactly what is known.

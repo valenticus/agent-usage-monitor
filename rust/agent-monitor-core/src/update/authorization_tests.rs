@@ -81,20 +81,6 @@ fn the_regular_path_goes_through_every_typed_step() {
 // --------------------------------------------------------------- staleness
 
 #[test]
-fn an_old_offer_is_refused_after_status_n_plus_1() {
-    let r = release(5);
-    let state = moved_on(&r, 6);
-    assert_eq!(
-        r.offer.ensure_current(&current(&state)),
-        Err(AuthorizationError::StatementSuperseded)
-    );
-    assert_eq!(
-        r.offer.authorize_artifact(&current(&state)).err(),
-        Some(AuthorizationError::StatementSuperseded)
-    );
-}
-
-#[test]
 fn an_old_artifact_is_refused_everywhere_after_status_n_plus_1() {
     let r = release(5);
     let artifact = r.offer.authorize_artifact(&current(&r.state)).unwrap();
@@ -105,6 +91,15 @@ fn an_old_artifact_is_refused_everywhere_after_status_n_plus_1() {
 
     let state = moved_on(&r, 6);
     let superseded = AuthorizationError::StatementSuperseded;
+    // The old offer itself neither stays current nor issues a new artifact.
+    assert_eq!(
+        r.offer.ensure_current(&current(&state)),
+        Err(superseded.clone())
+    );
+    assert_eq!(
+        r.offer.authorize_artifact(&current(&state)).err(),
+        Some(superseded.clone())
+    );
     assert_eq!(
         artifact.ensure_current(&current(&state)),
         Err(superseded.clone())

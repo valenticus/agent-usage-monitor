@@ -5170,81 +5170,71 @@ mod tests {
         assert!(AboutPreview::from_args(&["aum".to_string()]).is_none());
     }
 
+    /// Includes the regression for the native Windows QA trace on PR #14: the
+    /// first fit requested 720x738 while Winit still reported 720x480 (its
+    /// `set_size` is asynchronous), the resize landed before the post-show
+    /// check, and the app's own resize was misread as a manual one
+    /// (`fit_allowed=false`).
     #[test]
-    fn native_first_show_remeasure_respects_retained_and_user_resized_sizes() {
-        let owned = native_first_show_app_owned_sizes((720.0, 738.0), Some((720.0, 738.0)));
-        assert!(native_first_show_remeasure_allowed(
-            true,
-            &owned,
-            (720.0, 738.0),
-            false,
-        ));
-        // A retained/manual size from an earlier open stays authoritative.
-        assert!(!native_first_show_remeasure_allowed(
-            false,
-            &owned,
-            (720.0, 738.0),
-            false,
-        ));
-        // A size the app never requested is a manual resize.
-        assert!(!native_first_show_remeasure_allowed(
-            true,
-            &owned,
-            (720.0, 748.0),
-            false,
-        ));
-        assert!(!native_first_show_remeasure_allowed(
-            true,
-            &owned,
-            (880.0, 690.0),
-            false,
-        ));
-        // An active drag/resize always blocks the fit.
-        assert!(!native_first_show_remeasure_allowed(
-            true,
-            &owned,
-            (720.0, 738.0),
-            true,
-        ));
-    }
-
-    /// Regression for the native Windows QA trace on PR #14: the first fit
-    /// requested 720x738 while Winit still reported 720x480 (its `set_size` is
-    /// asynchronous), the resize landed before the post-show check, and the
-    /// app's own resize was misread as a manual one (`fit_allowed=false`).
-    #[test]
-    fn native_first_show_fit_is_allowed_after_asynchronous_app_resize() {
+    fn native_first_show_remeasure_is_allowed_only_for_app_owned_sizes() {
+        let fit = (720.0, 738.0);
         let stale_pre_fit = (720.0, 480.0);
-        let owned = native_first_show_app_owned_sizes(stale_pre_fit, Some((720.0, 738.0)));
-
-        // The app's own resize landed before the post-show check.
-        assert!(native_first_show_remeasure_allowed(
-            true,
-            &owned,
-            (720.0, 738.0),
-            false,
-        ));
-        // The native resize has not landed yet.
-        assert!(native_first_show_remeasure_allowed(
-            true,
-            &owned,
-            stale_pre_fit,
-            false,
-        ));
-        // The previous check (current vs. the stale snapshot only) rejected it.
-        assert!(!native_first_show_remeasure_allowed(
-            true,
-            &[stale_pre_fit],
-            (720.0, 738.0),
-            false,
-        ));
-        // A user resize to any other size is still respected.
-        assert!(!native_first_show_remeasure_allowed(
-            true,
-            &owned,
-            (760.0, 700.0),
-            false,
-        ));
+        let settled = native_first_show_app_owned_sizes(fit, Some(fit));
+        let resized = native_first_show_app_owned_sizes(stale_pre_fit, Some(fit));
+        // The previous check compared the current size with this snapshot only.
+        let snapshot_only = [stale_pre_fit];
+        for (case, opened_auto, owned, current, resizing, expected) in [
+            ("settled fit", true, &settled[..], fit, false, true),
+            ("retained size", false, &settled[..], fit, false, false),
+            (
+                "manual height",
+                true,
+                &settled[..],
+                (720.0, 748.0),
+                false,
+                false,
+            ),
+            (
+                "manual size",
+                true,
+                &settled[..],
+                (880.0, 690.0),
+                false,
+                false,
+            ),
+            ("active drag", true, &settled[..], fit, true, false),
+            ("app resize landed", true, &resized[..], fit, false, true),
+            (
+                "app resize pending",
+                true,
+                &resized[..],
+                stale_pre_fit,
+                false,
+                true,
+            ),
+            (
+                "stale snapshot only",
+                true,
+                &snapshot_only[..],
+                fit,
+                false,
+                false,
+            ),
+            (
+                "user resize",
+                true,
+                &resized[..],
+                (760.0, 700.0),
+                false,
+                false,
+            ),
+        ] {
+            assert_eq!(
+                native_first_show_remeasure_allowed(opened_auto, owned, current, resizing),
+                expected,
+                "{case}"
+            );
+        }
     }
 
     #[test]
@@ -6118,21 +6108,25 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_system_settings_button_is_offered_only_when_it_can_help() {
-        assert!(macos_feedback_offers_system_settings(
-            MacAuthorizationFeedback::Denied
-        ));
-        assert!(macos_feedback_offers_system_settings(
-            MacAuthorizationFeedback::BannersDisabled
-        ));
-        assert!(macos_feedback_offers_system_settings(
-            MacAuthorizationFeedback::PresentationDisabled
-        ));
-        assert!(!macos_feedback_offers_system_settings(
-            MacAuthorizationFeedback::PermissionPending
-        ));
-        assert!(!macos_feedback_offers_system_settings(
-            MacAuthorizationFeedback::PermissionRequired
-        ));
+        use MacAuthorizationFeedback as Feedback;
+        for (case, feedback, offered) in [
+            ("denied", Feedback::Denied, true),
+            ("banners disabled", Feedback::BannersDisabled, true),
+            (
+                "presentation disabled",
+                Feedback::PresentationDisabled,
+                true,
+            ),
+            ("request failed", Feedback::RequestFailed, true),
+            ("permission pending", Feedback::PermissionPending, false),
+            ("permission required", Feedback::PermissionRequired, false),
+        ] {
+            assert_eq!(
+                macos_feedback_offers_system_settings(feedback),
+                offered,
+                "{case}"
+            );
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -6158,9 +6152,6 @@ mod tests {
             macos_notification_feedback(Status::RequestFailed, labels),
             Some((labels.notification_request_failed, true))
         );
-        assert!(macos_feedback_offers_system_settings(
-            MacAuthorizationFeedback::RequestFailed
-        ));
     }
 
     #[cfg(target_os = "macos")]

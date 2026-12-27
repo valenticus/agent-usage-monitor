@@ -789,32 +789,6 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_and_conflicting_marker_files_are_unreadable_on_disk() {
-        let root = probe_dir();
-        let exe = make_bundle(root.path(), &plist(MACOS_BUNDLE_ID));
-        let bundle = macos_bundle_root(&exe).unwrap();
-        let empty = [probe_dir().path().to_path_buf()];
-        for text in [
-            format!("channel=dmg\nchannel=dmg\nbundle={}\n", bundle.display()),
-            format!(
-                "channel=dmg\nchannel=homebrew\nbundle={}\n",
-                bundle.display()
-            ),
-            format!("channel=dmg\nbundle={}\nbundle=/x.app\n", bundle.display()),
-        ] {
-            let data = probe_dir();
-            write_marker(data.path(), &text);
-            assert_eq!(
-                read_install_marker(Some(data.path())),
-                InstallMarker::Unreadable
-            );
-            let facts = mac_facts(&exe, &empty, Some(data.path()), MacArch::Arm64);
-            assert_ne!(facts.direct_install_evidence, Fact::Yes);
-            assert_eq!(classify_mac_facts(facts), Channel::Unmanaged);
-        }
-    }
-
-    #[test]
     fn macos_dmg_marker_is_not_independent_install_provenance() {
         let root = probe_dir();
         let exe = make_bundle(root.path(), &plist(MACOS_BUNDLE_ID));
@@ -868,6 +842,26 @@ mod tests {
         let bundle = macos_bundle_root(&exe).unwrap();
         let caskroom = [probe_dir().path().to_path_buf()];
         let other = root.path().join("Other.app");
+        // Duplicate or conflicting keys must also be unreadable from disk.
+        for text in [
+            format!("channel=dmg\nchannel=dmg\nbundle={}\n", bundle.display()),
+            format!(
+                "channel=dmg\nchannel=homebrew\nbundle={}\n",
+                bundle.display()
+            ),
+            format!("channel=dmg\nbundle={}\nbundle=/x.app\n", bundle.display()),
+        ] {
+            let data = probe_dir();
+            write_marker(data.path(), &text);
+            assert_eq!(
+                read_install_marker(Some(data.path())),
+                InstallMarker::Unreadable,
+                "{text:?}"
+            );
+            let facts = mac_facts(&exe, &caskroom, Some(data.path()), MacArch::Arm64);
+            assert_ne!(facts.direct_install_evidence, Fact::Yes, "{text:?}");
+            assert_eq!(classify_mac_facts(facts), Channel::Unmanaged, "{text:?}");
+        }
         let cases = [
             // The recorded bundle is another location (moved or copied app).
             (marker_text(&other), Channel::Unmanaged),

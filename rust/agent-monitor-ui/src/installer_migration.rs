@@ -215,6 +215,14 @@ mod tests {
         &tail[..end]
     }
 
+    fn prepare_to_install() -> &'static str {
+        source_between(
+            INSTALLER_SCRIPT,
+            "function PrepareToInstall",
+            "function InitializeUninstall",
+        )
+    }
+
     #[test]
     fn migration_is_off_by_default_and_applies_only_matching_pending_evidence() {
         let exe = Path::new(
@@ -249,17 +257,13 @@ mod tests {
             action_for(&marker, exe, PackageState::Unpackaged, false, None),
             Action::Ignore
         );
-    }
-
-    #[test]
-    fn done_marker_never_reapplies_old_evidence() {
-        let exe = Path::new(r"C:\AUM\agent-usage-monitor.exe");
-        let marker = Marker::Done {
+        let done = Marker::Done {
             executable: exe.to_path_buf(),
         };
         assert_eq!(
-            action_for(&marker, exe, PackageState::Unpackaged, true, None),
-            Action::Ignore
+            action_for(&done, exe, PackageState::Unpackaged, true, None),
+            Action::Ignore,
+            "a Done marker never reapplies old evidence"
         );
     }
 
@@ -391,11 +395,7 @@ mod tests {
             "function IsPre030RunOptIn",
         );
         assert!(!initialize.contains("ExpandConstant('{app}"));
-        let prepare = source_between(
-            INSTALLER_SCRIPT,
-            "function PrepareToInstall",
-            "function InitializeUninstall",
-        );
+        let prepare = prepare_to_install();
         assert!(prepare.contains("ExpandConstant('{app}\\{#AppExe}')"));
         assert!(prepare.contains("SamePath(PreviousInstallPath"));
         assert!(prepare.contains("FileExists(AppExePath)"));
@@ -464,11 +464,7 @@ mod tests {
         );
         assert!(detect.contains("CompareText(Args, '--enable-claude-bridge') <> 0"));
         assert!(detect.contains("FileExists(ExePath)"));
-        let prepare = source_between(
-            INSTALLER_SCRIPT,
-            "function PrepareToInstall",
-            "function InitializeUninstall",
-        );
+        let prepare = prepare_to_install();
         assert!(prepare.contains("SamePath(LegacyPortablePath, AppExePath)"));
         assert!(prepare.contains("LegacyRunOwned := True"));
         let run_update = source_between(
@@ -481,13 +477,11 @@ mod tests {
     }
 
     #[test]
-    fn silent_installer_fails_at_prepare_before_any_files_are_replaced() {
-        let prepare = source_between(
-            INSTALLER_SCRIPT,
-            "function PrepareToInstall",
-            "function InitializeUninstall",
-        );
+    fn installer_fails_at_prepare_and_writes_the_done_marker_only_after_success() {
+        let prepare = prepare_to_install();
         assert!(prepare.contains("WaitForAumReservation(not WizardSilent"));
+        assert!(prepare.contains("WriteMigrationMarker"));
+        assert!(!prepare.contains("State := 'Done'"));
         assert!(INSTALLER_SCRIPT.contains("CloseApplications=no"));
         assert!(INSTALLER_SCRIPT.contains("SetupMutex={#InstallerMutexName}"));
         let post_install = source_between(
@@ -496,22 +490,6 @@ mod tests {
             "procedure CurUninstallStepChanged",
         );
         assert!(!post_install.contains("WriteMigrationMarker"));
-    }
-
-    #[test]
-    fn no_evidence_done_marker_is_written_only_after_successful_setup() {
-        let prepare = source_between(
-            INSTALLER_SCRIPT,
-            "function PrepareToInstall",
-            "function InitializeUninstall",
-        );
-        assert!(!prepare.contains("State := 'Done'"));
-        assert!(prepare.contains("WriteMigrationMarker"));
-        let post_install = source_between(
-            INSTALLER_SCRIPT,
-            "procedure CurStepChanged",
-            "procedure CurUninstallStepChanged",
-        );
         assert!(post_install.contains("WriteCompletedMigrationMarker"));
         assert!(INSTALLER_SCRIPT.contains("function WriteCompletedMigrationMarker"));
     }
