@@ -416,28 +416,13 @@ pub(crate) fn wire_settings_callbacks(
     if let Some(controller) = startup_controller() {
         let listener_ctx = Mutex::new(ctx.clone());
         controller.set_listener(move |request, result| {
-            #[cfg(target_os = "macos")]
-            let result_received_at = std::time::Instant::now();
             let Ok(ctx) = listener_ctx.lock().map(|c| c.clone()) else {
                 return;
             };
             let result = result.clone();
-            #[cfg(target_os = "macos")]
-            let enqueue_started_at = std::time::Instant::now();
             let _ = slint::invoke_from_event_loop(move || {
-                #[cfg(target_os = "macos")]
-                autostart::trace_macos_timing(
-                    "event-loop-result-wait",
-                    result_received_at.elapsed(),
-                );
-                #[cfg(target_os = "macos")]
-                let ui_started_at = std::time::Instant::now();
                 apply_packaged_startup_result(&ctx, request, result);
-                #[cfg(target_os = "macos")]
-                autostart::trace_macos_timing("actual-ui-update", ui_started_at.elapsed());
             });
-            #[cfg(target_os = "macos")]
-            autostart::trace_macos_timing("event-loop-enqueue-call", enqueue_started_at.elapsed());
         });
         #[cfg(target_os = "macos")]
         let request = Some(autostart::StartupRequest::Refresh);
@@ -881,8 +866,6 @@ fn apply_packaged_startup_result(
     request: autostart::StartupRequest,
     result: autostart::StartupResult,
 ) {
-    #[cfg(target_os = "macos")]
-    let apply_started_at = std::time::Instant::now();
     let _mutation = settings_mutation_guard();
     let mut updated = lock_settings(&context.config);
     #[cfg(target_os = "macos")]
@@ -933,18 +916,10 @@ fn apply_packaged_startup_result(
             context.refresh_settings_panel();
         }
     }
-    #[cfg(target_os = "macos")]
-    autostart::trace_macos_timing("result-apply-publish-settings", apply_started_at.elapsed());
 }
 
 fn toggle_autostart(context: &AppContext) {
-    #[cfg(target_os = "macos")]
-    let callback_started_at = std::time::Instant::now();
-    #[cfg(target_os = "macos")]
-    let mutation_lock_started_at = std::time::Instant::now();
     let _mutation = settings_mutation_guard();
-    #[cfg(target_os = "macos")]
-    autostart::trace_macos_timing("ui-mutation-lock-wait", mutation_lock_started_at.elapsed());
     if let Some(controller) = startup_controller() {
         #[cfg(target_os = "macos")]
         {
@@ -963,10 +938,6 @@ fn toggle_autostart(context: &AppContext) {
                 return;
             }
             let submitted = controller.submit(autostart::StartupRequest::Set(want));
-            autostart::trace_macos_timing(
-                "click-callback-to-controller-submit",
-                callback_started_at.elapsed(),
-            );
             context.refresh_settings_panel();
             if !submitted {
                 if let Ok(mut state) = MACOS_STARTUP.lock() {
@@ -1419,8 +1390,6 @@ pub(crate) fn update_settings_window(
     snapshot: &adapter::UiSnapshot,
     now: i64,
 ) {
-    #[cfg(target_os = "macos")]
-    let update_started_at = std::time::Instant::now();
     let labels = locale.settings();
     let production_distribution = Distribution::current();
     #[cfg(debug_assertions)]
@@ -1727,8 +1696,6 @@ pub(crate) fn update_settings_window(
             checked: management_granted,
         });
     }
-    #[cfg(target_os = "macos")]
-    autostart::trace_macos_timing("settings-window-render-update", update_started_at.elapsed());
 }
 
 #[cfg(target_os = "macos")]

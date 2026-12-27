@@ -21,18 +21,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Opt-in, stage-level timing for diagnosing the macOS login-item path.
-/// Nothing is logged during normal application use.
-#[cfg(target_os = "macos")]
-pub(crate) fn trace_macos_timing(stage: &str, elapsed: std::time::Duration) {
-    if std::env::var_os("AUM_AUTOSTART_TRACE").as_deref() == Some(std::ffi::OsStr::new("1")) {
-        eprintln!(
-            "AUTOSTART_TIMING: stage={stage} elapsed_ms={:.3}",
-            elapsed.as_secs_f64() * 1000.0
-        );
-    }
-}
-
 #[cfg(windows)]
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 #[cfg(any(windows, test))]
@@ -256,8 +244,6 @@ impl StartupController {
 
     /// Starts `request` unless another one is still running.
     pub fn submit(&self, request: StartupRequest) -> bool {
-        #[cfg(target_os = "macos")]
-        let submitted_at = std::time::Instant::now();
         if self
             .state
             .busy
@@ -271,18 +257,12 @@ impl StartupController {
         let spawned = std::thread::Builder::new()
             .name("aum-startup-task".into())
             .spawn(move || {
-                #[cfg(target_os = "macos")]
-                trace_macos_timing("worker-queue-wait", submitted_at.elapsed());
-                #[cfg(target_os = "macos")]
-                let backend_started_at = std::time::Instant::now();
                 let result =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match request {
                         StartupRequest::Refresh => backend.query(),
                         StartupRequest::Set(enabled) => backend.set(enabled),
                     }))
                     .unwrap_or_else(|_| Err("startup task worker panicked".into()));
-                #[cfg(target_os = "macos")]
-                trace_macos_timing("worker-backend-total", backend_started_at.elapsed());
                 finish(&state, request, result);
             });
         if let Err(error) = spawned {
@@ -469,8 +449,6 @@ pub fn macos_login_item_available() -> bool {
 /// * any other value -> error.
 #[cfg(any(target_os = "macos", test))]
 mod login_item {
-    #[cfg(target_os = "macos")]
-    use super::trace_macos_timing;
     use super::{StartupControl, StartupResult, StartupStatus};
 
     #[cfg(target_os = "macos")]
@@ -518,31 +496,13 @@ mod login_item {
     /// fresh post-change read handles stale UI safely. A state that needs
     /// approval in System Settings is reported, never overridden.
     pub fn set(service: &dyn Service, want: bool) -> StartupResult {
-        #[cfg(target_os = "macos")]
-        let change_started_at = std::time::Instant::now();
         let outcome = if want {
-            let result = service.register();
-            #[cfg(target_os = "macos")]
-            trace_macos_timing("register-total", change_started_at.elapsed());
-            result
+            service.register()
         } else {
-            let result = service.unregister();
-            #[cfg(target_os = "macos")]
-            trace_macos_timing("unregister-total", change_started_at.elapsed());
-            result
+            service.unregister()
         };
         match outcome {
-            Ok(()) => {
-                #[cfg(target_os = "macos")]
-                let verification_started_at = std::time::Instant::now();
-                let result = query(service);
-                #[cfg(target_os = "macos")]
-                trace_macos_timing(
-                    "verification-status-total",
-                    verification_started_at.elapsed(),
-                );
-                result
-            }
+            Ok(()) => query(service),
             Err(error) => after_failed_change(service, want, &error),
         }
     }
@@ -606,7 +566,6 @@ mod login_item {
             use objc2_foundation::NSError;
             let mut failure = None;
             let unavailable = Self::with_service(|service| {
-                let native_started_at = std::time::Instant::now();
                 let result: Result<(), Retained<NSError>> = unsafe {
                     if register {
                         objc2::msg_send![service, registerAndReturnError: _]
@@ -614,14 +573,6 @@ mod login_item {
                         objc2::msg_send![service, unregisterAndReturnError: _]
                     }
                 };
-                trace_macos_timing(
-                    if register {
-                        "native-register-call"
-                    } else {
-                        "native-unregister-call"
-                    },
-                    native_started_at.elapsed(),
-                );
                 failure = result.err().map(|error| ServiceError {
                     domain: error.domain().to_string(),
                     code: error.code(),
@@ -643,12 +594,7 @@ mod login_item {
     #[cfg(target_os = "macos")]
     impl Service for MainApp {
         fn status(&self) -> Result<isize, String> {
-            Self::with_service(|service| {
-                let native_started_at = std::time::Instant::now();
-                let status = unsafe { objc2::msg_send![service, status] };
-                trace_macos_timing("native-status-call", native_started_at.elapsed());
-                Ok(status)
-            })
+            Self::with_service(|service| Ok(unsafe { objc2::msg_send![service, status] }))
         }
 
         fn register(&self) -> Result<(), ServiceError> {
