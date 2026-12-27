@@ -539,6 +539,22 @@ MSIX, macOS or Claude bridge.
 Restore verified: registry values equal the saved ones, production data file hashes unchanged,
 production running. Raw data and scripts: `C:\project\aum-profile-exp\ff5`.
 
+## FF-1: one module for the Windows registry (2026-12-27) - ACCEPTED
+
+- `refactor/ff1-windows-registry` fast-forwarded into this branch (no merge commit; that branch is
+  kept). Details: [FF-1 state](refactor-ff1-windows-registry.md). This supersedes "GO" for FF-1 in
+  the Fastframe backlog table. FF-2-FF-4 are not started.
+- Code commit `3a2110b`: independent audit PASS (reported by the owner), Rust CI 52170493260 4/4
+  PASS. Later commits change only state documents.
+- Production code LOC 31 553 -> 31 439 (-114); no new dependency, no intended behaviour change.
+- Physical Windows QA of the CI portable EXE (`--demo`, isolated `APPDATA`): PASS - toast
+  registration, test banner with name and icon (agent's screen capture), autostart on, kept after
+  restart, off, and off again with the value absent. Production restored.
+- Not run: **Installer channel detection (deferred to the final v0.6.3 installation)**, sign-in
+  launch after logout, installer migration, installer update and rollback, MSIX, macOS GUI.
+- Production code changed after `7b8bdb6`, so the packages and DMGs listed above do not contain it:
+  release packages must be built again.
+
 ## Next actions
 
 - Owner, Windows: confirm the notification banner and its icon once; Windows 10 1809 stays
@@ -546,4 +562,5 @@ production running. Raw data and scripts: `C:\project\aum-profile-exp\ff5`.
 - Owner, on a Mac: listen to Settings with VoiceOver; after choosing Settings from the status menu,
   right click the status item again.
 - Final release QA: update from the published v0.6.2 to the signed v0.6.3 on macOS.
+- Final v0.6.3 installation on Windows: check Installer channel detection (deferred from FF-1).
 - No merge or release without the owner.
