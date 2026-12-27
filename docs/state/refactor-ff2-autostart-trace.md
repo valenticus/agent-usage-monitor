@@ -8,7 +8,12 @@ FF-2 from the Fastframe audit backlog (table in [refactor state](refactor-test-s
 remove the macOS autostart timing trace. Keep state and error messages; do not change login item or
 ServiceManagement behaviour. No FF-3, FF-4, merge or release.
 
-## Done (2026-12-27, not yet accepted)
+## Done (2026-12-27) - ACCEPTED
+
+Commit `9f0e64a`. Independent audit: PASS (reported by the owner). Rust CI
+[52176868148](https://github.com/valenticus/agent-usage-monitor/actions/runs/52176868148) 4/4 PASS
+on the first attempt; on both macOS runners core 310 and UI 353 (+1 ignored), autostart tests
+included.
 
 - Removed `AUM_AUTOSTART_TRACE`, `trace_macos_timing`, all `AUTOSTART_TIMING` stages and the
   `Instant` timers and temporaries that only fed them (`autostart.rs`, `settings_ui.rs`).
@@ -30,8 +35,9 @@ timers temporarily (this commit reverted) or use external macOS tools (not verif
 
 ## Git state
 
-- Branch from `c534050`. `HEAD before handoff commit: c534050`: FF-2 is committed and pushed on top of
-  it; CI is in GitHub Actions for that commit (`rust.yml`, started by hand).
+- Branch from `c534050`; code commit `9f0e64a`, pushed. The branch is kept.
+- On the owner's command `feat/v0.6.3-optimization` is fast-forwarded to the commit with this record
+  (it changes only this document after `9f0e64a`).
 
 ## Checks (Windows, Rust 1.101.0)
 
@@ -49,5 +55,4 @@ timers temporarily (this commit reverted) or use external macOS tools (not verif
 
 ## Next actions
 
-- Wait for CI 4/4, then owner review and audit.
-- No merge or release without the owner.
+- FF-3 and FF-4 only on the owner's command. No merge or release without the owner.
