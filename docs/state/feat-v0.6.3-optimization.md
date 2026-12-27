@@ -472,6 +472,73 @@ and Homebrew cask.
 - Fastframe backlog FF-1-FF-5 (in the refactor state) is not implemented. The v0.6.3 release stays
   deferred.
 
+## FF-5: background load measurement (2026-12-27) - MEASURED / COMPLETED
+
+Accepted by the owner. This status supersedes "MEASURE FIRST" for FF-5 in the Fastframe backlog table
+of [refactor state](refactor-test-suite-cleanup.md) (another branch's file, not edited from here).
+FF-1-FF-4 are not started. No code, polling interval or dependency was changed.
+
+### Method
+
+- Windows 11, i5-1240P (16 logical CPUs), Balanced plan, on AC. Portable EXEs: v0.6.3 from CI of
+  `7b8bdb6` (production code unchanged since), v0.6.2 release archive.
+- Owner-approved: production AUM closed 21:04-21:39, real Codex and Claude requests. Two 17-minute
+  runs, one per version (v0.6.3 first), redirected `APPDATA`, identical settings and environment:
+  both providers, Claude CLI refresh on, bridge, alerts, update checks and autostart off. Each run
+  had 4 successful Codex and 4 successful Claude refreshes (5-minute interval).
+- Before that, 17 minutes of read-only sampling of the running production v0.6.2.
+- Process tree sampled every 50 ms (memory and counters at 1 Hz) through limited query handles; the
+  isolated runs were also in an accounting-only job object, which counts short-lived processes too.
+
+### Results (isolated runs)
+
+| | v0.6.3 AUM | v0.6.3 children | v0.6.2 AUM | v0.6.2 children |
+|---|---|---|---|---|
+| CPU time, s | 0.16 | 17.75 | 0.16 | 17.37 |
+| Average CPU, % of one core | 0.015 | 1.74 | 0.015 | 1.70 |
+| Working set, MiB | 34 | peak 324 | 26 | peak 305 |
+| Private bytes, MiB | 4.5 | peak 591 | 4.6 | peak 591 |
+
+- Peak CPU over 1 s: whole tree 203% of one core (v0.6.2: 225%), AUM alone 9%. Tree average about
+  0.11% of the machine. About 25-27 s of the run had refresh activity; between refreshes there are no
+  child processes and CPU is practically zero.
+- Processes started, AUM included: 133 (v0.6.3), 141 (v0.6.2).
+- Per refresh: Claude tree about 4 s CPU, 140 MiB read, 0.7 MiB written; Codex `app-server` about
+  0.45 s, 61-68 MiB read, 0.7 MiB written. Claude is about 90% of the CPU and almost all memory.
+- Extrapolated for v0.6.3 (not measured): about 21 minutes of one core's CPU per day.
+- Passive production v0.6.2: AUM 0.11 s, children 25.3 s; AUM working set 25 MiB, private 5.7 MiB;
+  child private peak 600 MiB; 4 Claude and 3 Codex refreshes, at least 37 processes. Not directly
+  comparable with the isolated runs (other settings and working directory).
+- `spark.exe` starts under Claude on each refresh (apparently a plugin of the user's CLI settings),
+  about 4% of the CPU.
+- v0.6.2 ran `taskkill.exe` to end Codex; v0.6.3 does not. The 8 MiB higher v0.6.3 working set was
+  not investigated.
+
+### Methodology error: repository working directory
+
+The driver started AUM from the repository folder and the Claude CLI inherited it (AUM sets no working
+directory for it). That caused 50-57 `git.exe` starts (about 10% of CPU), absent in production. Both
+isolated runs were affected the same way; their Claude CPU and process counts are higher than from a
+neutral folder by an amount not measured separately.
+
+### Limits
+
+One run per version; the machine was not idle. The sampler used about 15% of one core (not counted,
+may affect durations). I/O counters include all I/O (cache, pipes), not only the physical disk. CPU
+peaks are 1 s averages; summed working sets count shared pages twice. Windows Portable EXE only: no
+MSIX, macOS or Claude bridge.
+
+### Conclusions and options (none implemented)
+
+1. AUM itself needs no optimisation: the load is the Claude CLI started on each refresh.
+2. Biggest lever: run the Claude CLI less often (10-15 minutes); alerts may then be later.
+3. Give the CLI a neutral working directory, so it cannot run `git` or pick up project settings of the
+   folder AUM was started from. Effect not verified separately.
+4. Pausing polling is justified at most for a locked screen or sleep (about 4.4 s CPU per cycle).
+
+Restore verified: registry values equal the saved ones, production data file hashes unchanged,
+production running. Raw data and scripts: `C:\project\aum-profile-exp\ff5`.
+
 ## Next actions
 
 - Owner, Windows: confirm the notification banner and its icon once; Windows 10 1809 stays
