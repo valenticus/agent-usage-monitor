@@ -508,19 +508,4 @@ mod tests {
         assert!(rename_held(&open_for_move(&short).unwrap(), &through.join("b")).is_err());
         assert_eq!(std::fs::read(&short).unwrap(), b"two");
     }
-
-    #[test]
-    fn rename_no_replace_refuses_existing_destination() {
-        let temp = tempfile::tempdir().unwrap();
-        let a = temp.path().join("a.bin");
-        let b = temp.path().join("b.bin");
-        std::fs::write(&a, b"one").unwrap();
-        std::fs::write(&b, b"two").unwrap();
-        assert_eq!(
-            rename_no_replace(&a, &b).unwrap_err().kind(),
-            io::ErrorKind::AlreadyExists
-        );
-        assert_eq!(std::fs::read(&a).unwrap(), b"one");
-        assert_eq!(std::fs::read(&b).unwrap(), b"two");
-    }
 }

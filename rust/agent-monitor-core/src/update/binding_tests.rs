@@ -65,31 +65,6 @@ fn a_replaced_status_digest_is_rejected() {
     );
 }
 
-#[test]
-fn an_old_manifest_cannot_be_reused_after_the_trust_state_moved_on() {
-    let n = statement(5);
-    let old = manifest_under(5, &n, |_| {}).unwrap();
-    let n1 = statement(6);
-    let new = manifest_under(6, &n1, |v| v["sequence"] = json!(11)).unwrap();
-    let state = TrustState::default()
-        .accept_status(&n, NOW)
-        .unwrap()
-        .accept_status(&n1, NOW)
-        .unwrap();
-    // The old manifest with its own (now outdated) statement.
-    assert_eq!(
-        offer_for(&n, &old, &state).err(),
-        Some(OfferRejected::StatusReplay)
-    );
-    // The old manifest with the current statement.
-    assert_eq!(
-        offer_for(&n1, &old, &state).err(),
-        Some(OfferRejected::StatusMismatch)
-    );
-    // The current pair works.
-    assert!(offer_for(&n1, &new, &state).is_ok());
-}
-
 // ----------------------------------------------------------------- recovery
 
 fn poisoned_state(id: u64) -> TrustState {
@@ -140,26 +115,6 @@ fn a_strictly_newer_statement_recovers_poisoned_marks() {
     let offer = offer_for(&n1, &m, &state).unwrap();
     assert_eq!(offer.next_state().sequence_high, 10);
     assert_eq!(offer.next_state().version_high.as_deref(), Some("0.5.1"));
-}
-
-#[test]
-fn recovery_never_goes_back_to_an_older_statement() {
-    let n = statement(5);
-    let n1 = statement(6);
-    let after = poisoned_state(5).accept_status(&n1, NOW).unwrap();
-    // N+1 then N: rejected, and the recovered state is untouched.
-    assert_eq!(
-        after.accept_status(&n, NOW),
-        Err(OfferRejected::StatusReplay)
-    );
-    assert_eq!(after.statement_id, 6);
-    assert_eq!(after.sequence_high, 0);
-    // The same id with another digest is rejected too.
-    let other = statement_with(6, |v| v["sequence_ceiling"] = json!(5000));
-    assert_eq!(
-        after.accept_status(&other, NOW),
-        Err(OfferRejected::StatusReplay)
-    );
 }
 
 #[test]

@@ -47,14 +47,6 @@ pub fn resolve_client_pipe_name(override_name: Option<&str>) -> Result<String, &
     }
     Ok(name.to_string())
 }
-#[cfg(test)]
-pub fn parse_pipe_message(
-    bytes: &[u8],
-    now: i64,
-) -> Result<ClaudeStatusLineSnapshot, &'static str> {
-    crate::claude_ipc::parse_ipc_message(bytes, now).map_err(|_| "invalid message")
-}
-
 /// The AUM listener on the production pipe.
 #[cfg(windows)]
 pub async fn run_claude_status_pipe(
@@ -313,10 +305,7 @@ impl Drop for LocalSecurityDescriptor {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        CLAUDE_PIPE_NAME, CLAUDE_TEST_PIPE_PREFIX, MAX_PIPE_MESSAGE_BYTES, parse_pipe_message,
-        resolve_client_pipe_name,
-    };
+    use super::{CLAUDE_PIPE_NAME, CLAUDE_TEST_PIPE_PREFIX, resolve_client_pipe_name};
 
     #[test]
     fn bridge_uses_the_production_pipe_only_without_an_override() {
@@ -348,34 +337,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn accepts_only_bounded_recent_normalized_snapshots() {
-        let message = br#"{"five_hour_remaining_percent":73.5,"five_hour_reset_at":1700000100,"weekly_remaining_percent":null,"weekly_reset_at":null,"snapshot_at":1700000000}"#;
-        assert!(parse_pipe_message(message, 1_700_000_001).is_ok());
-        assert!(parse_pipe_message(&[], 1_700_000_001).is_err());
-        assert!(
-            parse_pipe_message(&vec![b' '; MAX_PIPE_MESSAGE_BYTES + 1], 1_700_000_001).is_err()
-        );
-        assert!(parse_pipe_message(
-            br#"{"five_hour_remaining_percent":73.5,"five_hour_reset_at":1700000100,"weekly_remaining_percent":null,"weekly_reset_at":null,"snapshot_at":1700000000,"session_id":"not-allowed"}"#,
-            1_700_000_001,
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn rejects_out_of_range_percentages_and_future_reset_timestamps() {
-        for message in [
-            br#"{"five_hour_remaining_percent":101,"five_hour_reset_at":null,"weekly_remaining_percent":null,"weekly_reset_at":null,"snapshot_at":1700000000}"#.as_slice(),
-            br#"{"five_hour_remaining_percent":null,"five_hour_reset_at":1703000000,"weekly_remaining_percent":null,"weekly_reset_at":null,"snapshot_at":1700000000}"#.as_slice(),
-        ] {
-            assert!(parse_pipe_message(message, 1_700_000_001).is_err());
-        }
-    }
-
     #[cfg(windows)]
     #[tokio::test]
     async fn replies_are_ack_nothing_for_a_bad_frame_and_zero_for_a_stall() {
+        use super::MAX_PIPE_MESSAGE_BYTES;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::windows::named_pipe::ClientOptions;
         use tokio_util::sync::CancellationToken;

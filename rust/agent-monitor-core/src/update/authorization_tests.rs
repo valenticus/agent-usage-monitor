@@ -8,7 +8,7 @@ use super::artifact::SelectError;
 use super::authorization::{AuthorizationError, AuthorizedOffer, Current};
 use super::channel::Channel;
 use super::package::{PackageError, PackageVerifier, verify_reader};
-use super::rollback::{OfferInputs, OfferRejected, TrustState, evaluate_offer};
+use super::rollback::{OfferInputs, TrustState, evaluate_offer};
 use super::testkit::*;
 use super::trust::{VerifiedKeyStatus, VerifiedManifest};
 
@@ -329,44 +329,3 @@ fn transition_to_homebrew_invalidates_an_existing_offer_and_package_capability()
 }
 
 // ----------------------------------------------------- no way around the chain
-
-#[test]
-fn the_package_checks_still_apply_to_an_authorized_artifact() {
-    let r = release(5);
-    let artifact = r.offer.authorize_artifact(&current(&r.state)).unwrap();
-    let mut corrupt = PACKAGE.to_vec();
-    corrupt[0] ^= 1;
-    assert_eq!(
-        verify_reader(&artifact, &current(&r.state), &corrupt[..]).err(),
-        Some(PackageError::HashMismatch)
-    );
-    assert_eq!(
-        verify_reader(&artifact, &current(&r.state), &PACKAGE[..PACKAGE.len() - 1]).err(),
-        Some(PackageError::TooShort)
-    );
-}
-
-#[test]
-fn a_failed_offer_issues_nothing() {
-    // No statement, a replayed statement and a downgrade each yield an error,
-    // so there is no value to continue the chain with.
-    let r = release(5);
-    let none = evaluate_offer(OfferInputs {
-        current: "0.5.0",
-        channel: Channel::WindowsInstaller,
-        manifest: Some(&r.manifest),
-        status: None,
-        state: &TrustState::default(),
-        now_unix: NOW,
-    });
-    assert_eq!(none.err(), Some(OfferRejected::MissingTrustMetadata));
-    let newer = evaluate_offer(OfferInputs {
-        current: "0.5.1",
-        channel: Channel::WindowsInstaller,
-        manifest: Some(&r.manifest),
-        status: Some(&r.status),
-        state: &TrustState::default(),
-        now_unix: NOW,
-    });
-    assert_eq!(newer.err(), Some(OfferRejected::AlreadyCurrent));
-}

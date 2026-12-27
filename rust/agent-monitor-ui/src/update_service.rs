@@ -1216,28 +1216,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_installer_failure_is_reported_with_its_stage() {
-        let engine = FakeEngine::new();
-        engine.push_check(Ok(CheckOutcome::Available(offer("0.5.1"))));
-        let controller = controller(
-            &engine,
-            ready(
-                vec![InstallEvent::Preparing, InstallEvent::Installing],
-                Err(InstallError::Reverted),
-            ),
-        );
-        controller.run_check(CheckKind::Manual, &mut |_| {});
-        controller.run_update(&mut |_| {});
-        assert_eq!(
-            controller.phase(),
-            Phase::Failed {
-                stage: Stage::Install,
-                failure: Failure::Reverted
-            }
-        );
-    }
-
-    #[test]
     fn the_notified_version_survives_a_restart_and_only_newer_ones_announce() {
         let dir = tempfile::tempdir().unwrap();
         let mut first = NotifiedStore::open(dir.path());

@@ -821,37 +821,16 @@ mod login_item {
         }
 
         #[test]
-        fn stale_desired_state_requests_are_idempotent_and_report_actual_state() {
-            // Stale UI asked for "on", but the user already enabled it.
-            // SMAppService may return AlreadyRegistered; the follow-up read
-            // still reports the OS state instead of claiming an error.
-            let service = Fake::new(&[ENABLED], Err(error(12)));
-            assert_eq!(set(&service, true), Ok(status(true, StartupControl::App)));
-            assert_eq!(*service.calls.borrow(), ["register"]);
-            // Stale UI asked for "off", but the user already removed it.
-            let service = Fake::new(&[NOT_REGISTERED], Err(error(6)));
-            assert_eq!(set(&service, false), Ok(status(false, StartupControl::App)));
-            assert_eq!(*service.calls.borrow(), ["unregister"]);
-            // Turned off in System Settings: registration is attempted only
-            // because the user explicitly requested it. SMAppService's
-            // approval error is followed by a read and never overridden.
-            let service = Fake::new(&[REQUIRES_APPROVAL], Err(error(11)));
-            assert_eq!(
-                set(&service, true),
-                Ok(status(false, StartupControl::DisabledInWindows))
-            );
-            assert_eq!(*service.calls.borrow(), ["register"]);
-        }
-
-        #[test]
         fn registration_errors_report_the_actual_state_or_fail() {
             use StartupControl::{App, DisabledInWindows};
             // kSMErrorLaunchDeniedByUser: registered behind user approval.
             let service = Fake::new(&[REQUIRES_APPROVAL], Err(error(11)));
             assert_eq!(set(&service, true), Ok(status(false, DisabledInWindows)));
+            assert_eq!(*service.calls.borrow(), ["register"]);
             // kSMErrorAlreadyRegistered: already enabled.
             let service = Fake::new(&[ENABLED], Err(error(12)));
             assert_eq!(set(&service, true), Ok(status(true, App)));
+            assert_eq!(*service.calls.borrow(), ["register"]);
             // kSMErrorInvalidSignature: nothing changed; reported as an error.
             let service = Fake::new(&[NOT_REGISTERED], Err(error(3)));
             let failure = set(&service, true).unwrap_err();
@@ -867,6 +846,7 @@ mod login_item {
             // Unregister reported an error but the item is gone: off.
             let service = Fake::new(&[NOT_REGISTERED], Err(error(6)));
             assert_eq!(set(&service, false), Ok(status(false, App)));
+            assert_eq!(*service.calls.borrow(), ["unregister"]);
             // A successful native mutation is not presented as verified if
             // the subsequent OS status read fails.
             let service = Fake::new(&[0], Ok(()));
@@ -1026,13 +1006,6 @@ mod tests {
                     .is_err()
             );
         }
-    }
-
-    #[test]
-    fn test_processes_never_touch_the_run_key_through_the_packaged_path() {
-        // `cargo test` is unpackaged; the packaged controller is a separate
-        // path and plain Run-key reads stay available.
-        assert!(!crate::packaged::is_packaged());
     }
 
     fn status(enabled: bool, control: StartupControl) -> StartupStatus {

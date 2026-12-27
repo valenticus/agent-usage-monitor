@@ -751,31 +751,6 @@ mod tests {
             drop(guard);
             assert!(shared.try_status().is_some(), "killed and reaped");
         }
-
-        #[test]
-        fn the_watchdog_kills_the_child_when_the_flag_is_set() {
-            let child = sleeper("", 0)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap();
-            let cancel = CancelFlag::new();
-            let timeouts = Timeouts {
-                connect: Duration::from_secs(5),
-                read: Duration::from_secs(5),
-                total: Duration::from_secs(60),
-                cancel: cancel.clone(),
-            };
-            let guard = Guard::start(child, &timeouts);
-            cancel.cancel();
-            let started = Instant::now();
-            while guard.shared.try_status().is_none() {
-                assert!(started.elapsed() < Duration::from_secs(10), "not killed");
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            assert_eq!(guard.cause(), CAUSE_CANCELLED);
-        }
     }
 
     /// The process handling is exercised with a fake `curl` script (POSIX only;

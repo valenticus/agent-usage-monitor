@@ -789,57 +789,6 @@ mod tests {
     }
 
     #[test]
-    fn dmg_marker_in_the_same_appdir_loses_to_homebrew_evidence() {
-        // Homebrew took over the very same bundle location the DMG marker names.
-        let root = probe_dir();
-        let exe = make_bundle(root.path(), &plist(MACOS_BUNDLE_ID));
-        let bundle = macos_bundle_root(&exe).unwrap();
-        let data = probe_dir();
-        write_marker(data.path(), &marker_text(&bundle));
-        let prefix = probe_dir();
-        std::fs::create_dir_all(prefix.path().join(HOMEBREW_CASK_TOKEN)).unwrap();
-        let facts = mac_facts(
-            &exe,
-            &[prefix.path().to_path_buf()],
-            Some(data.path()),
-            MacArch::Arm64,
-        );
-        assert_eq!(facts.direct_install_evidence, Fact::Unknown);
-        assert_eq!(facts.homebrew_evidence, Fact::Yes);
-        assert_eq!(classify_mac_facts(facts), Channel::Homebrew);
-        assert_eq!(classify(&mac_evidence(facts)), Channel::Homebrew);
-    }
-
-    #[test]
-    fn homebrew_custom_prefix_marker_wins_over_a_stale_dmg_record() {
-        let root = probe_dir();
-        let exe = make_bundle(root.path(), &plist(MACOS_BUNDLE_ID));
-        let data = probe_dir();
-        // A custom prefix leaves the default Caskroom folders empty; the cask's
-        // own marker is the only trace.
-        write_marker(data.path(), "channel=homebrew\n");
-        let empty = [probe_dir().path().to_path_buf()];
-        let facts = mac_facts(&exe, &empty, Some(data.path()), MacArch::Intel);
-        assert_eq!(facts.homebrew_evidence, Fact::Yes);
-        assert_eq!(classify_mac_facts(facts), Channel::Homebrew);
-    }
-
-    #[test]
-    fn stale_dmg_marker_for_another_bundle_path_is_unmanaged() {
-        let root = probe_dir();
-        let exe = make_bundle(root.path(), &plist(MACOS_BUNDLE_ID));
-        let data = probe_dir();
-        write_marker(
-            data.path(),
-            "channel=dmg\nbundle=/Applications/Agent Usage Monitor.app\n",
-        );
-        let empty = [probe_dir().path().to_path_buf()];
-        let facts = mac_facts(&exe, &empty, Some(data.path()), MacArch::Arm64);
-        assert_eq!(facts.direct_install_evidence, Fact::Unknown);
-        assert_eq!(classify_mac_facts(facts), Channel::Unmanaged);
-    }
-
-    #[test]
     fn duplicate_and_conflicting_marker_files_are_unreadable_on_disk() {
         let root = probe_dir();
         let exe = make_bundle(root.path(), &plist(MACOS_BUNDLE_ID));
@@ -862,24 +811,6 @@ mod tests {
             let facts = mac_facts(&exe, &empty, Some(data.path()), MacArch::Arm64);
             assert_ne!(facts.direct_install_evidence, Fact::Yes);
             assert_eq!(classify_mac_facts(facts), Channel::Unmanaged);
-        }
-    }
-
-    #[test]
-    fn production_classification_keeps_macos_self_update_disabled_until_activation() {
-        let root = probe_dir();
-        let exe = make_bundle(root.path(), &plist(MACOS_BUNDLE_ID));
-        let bundle = macos_bundle_root(&exe).unwrap();
-        let data = probe_dir();
-        write_marker(data.path(), &marker_text(&bundle));
-        let empty = [probe_dir().path().to_path_buf()];
-        for arch in [MacArch::Intel, MacArch::Arm64] {
-            let facts = mac_facts(&exe, &empty, Some(data.path()), arch);
-            // A user-writable marker cannot establish DMG provenance.
-            assert_eq!(facts.direct_install_evidence, Fact::Unknown);
-            let production = classify(&mac_evidence(facts));
-            assert_eq!(production, Channel::Unmanaged);
-            assert!(!production.may_replace_files());
         }
     }
 

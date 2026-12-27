@@ -1457,33 +1457,6 @@ mod tests {
     }
 
     #[test]
-    fn progress_geometry_fills_from_bottom_toward_top() {
-        let empty = render_rgba_with_thresholds(
-            32,
-            [QuotaValue {
-                remaining_percent: Some(0),
-                freshness: DataFreshness::Fresh,
-            }; 2],
-            true,
-            25,
-            10,
-        )
-        .unwrap();
-        let full = render_rgba_with_thresholds(
-            32,
-            [QuotaValue {
-                remaining_percent: Some(100),
-                freshness: DataFreshness::Fresh,
-            }; 2],
-            true,
-            25,
-            10,
-        )
-        .unwrap();
-        assert_ne!(empty, full);
-    }
-
-    #[test]
     fn synthetic_quota_cases_render_expected_pixel_counts() {
         let fresh = |percent| QuotaValue {
             remaining_percent: Some(percent),

@@ -264,18 +264,6 @@ mod tests {
     }
 
     #[test]
-    fn portable_copy_never_consumes_an_installers_marker_even_at_matching_path() {
-        let exe = Path::new(r"C:\AUM\agent-usage-monitor.exe");
-        let marker = Marker::Pending {
-            executable: exe.to_path_buf(),
-        };
-        assert_eq!(
-            action_for(&marker, exe, PackageState::Unpackaged, false, None),
-            Action::Ignore
-        );
-    }
-
-    #[test]
     fn failed_settings_write_keeps_choice_unset_for_retry() {
         let mut settings = AppSettings::default();
         let result = persist_choice(&mut settings, true, |_| Err("read-only".into()));

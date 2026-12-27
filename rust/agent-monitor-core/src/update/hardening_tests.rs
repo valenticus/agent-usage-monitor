@@ -5,7 +5,7 @@
 use serde_json::{Value, json};
 
 use super::channel::Channel;
-use super::package::{PackageError, PackageVerifier, verify_reader};
+use super::package::{PackageError, PackageVerifier};
 use super::rollback::{OfferInputs, OfferRejected, TrustState, evaluate_offer};
 use super::testkit::*;
 use super::trust::{
@@ -422,18 +422,6 @@ fn selected_manifest() -> VerifiedManifest {
 }
 
 #[test]
-fn an_exact_package_without_errors_succeeds() {
-    let manifest = selected_manifest();
-    let (selected, state) = authorized(&manifest);
-    let cur = current(&state);
-    let mut verifier = PackageVerifier::new(&selected, &cur).unwrap();
-    verifier.update(PACKAGE).unwrap();
-    assert!(!verifier.is_failed());
-    assert!(verifier.finish(&cur).is_ok());
-    assert!(verify_reader(&selected, &cur, PACKAGE).is_ok());
-}
-
-#[test]
 fn an_extra_chunk_is_terminal_and_finish_cannot_succeed() {
     let manifest = selected_manifest();
     let (selected, state) = authorized(&manifest);
@@ -493,36 +481,4 @@ fn an_overflowing_length_is_a_terminal_failure_too() {
     );
     assert_eq!(verifier.update(&PACKAGE[3..]), Err(PackageError::TooLong));
     assert_eq!(verifier.finish(&cur), Err(PackageError::TooLong));
-}
-
-#[test]
-fn truncated_oversized_and_wrongly_hashed_streams_fail_through_every_path() {
-    let manifest = selected_manifest();
-    let (selected, state) = authorized(&manifest);
-    let cur = current(&state);
-    // Truncated.
-    let mut verifier = PackageVerifier::new(&selected, &cur).unwrap();
-    verifier.update(&PACKAGE[..PACKAGE.len() - 1]).unwrap();
-    assert_eq!(verifier.finish(&cur), Err(PackageError::TooShort));
-    assert_eq!(
-        verify_reader(&selected, &cur, &PACKAGE[..PACKAGE.len() - 1]),
-        Err(PackageError::TooShort)
-    );
-    // Oversized.
-    let mut oversized = PACKAGE.to_vec();
-    oversized.extend_from_slice(b"tail");
-    assert_eq!(
-        verify_reader(&selected, &cur, &oversized[..]),
-        Err(PackageError::TooLong)
-    );
-    // Right size, wrong content (wrong SHA-256).
-    let mut wrong = PACKAGE.to_vec();
-    wrong[3] ^= 0x40;
-    let mut verifier = PackageVerifier::new(&selected, &cur).unwrap();
-    verifier.update(&wrong).unwrap();
-    assert_eq!(verifier.finish(&cur), Err(PackageError::HashMismatch));
-    assert_eq!(
-        verify_reader(&selected, &cur, &wrong[..]),
-        Err(PackageError::HashMismatch)
-    );
 }

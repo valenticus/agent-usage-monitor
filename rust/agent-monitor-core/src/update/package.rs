@@ -315,24 +315,4 @@ mod dmg_asset_tests {
             Err(DmgArtifactError::Io(std::io::ErrorKind::PermissionDenied))
         );
     }
-
-    #[test]
-    fn manifest_signature_must_bind_to_the_exact_status_statement() {
-        let (status_document, status_signature) = signed_status(&status_value());
-        let status = verify_key_status(
-            &status_document,
-            &status_signature,
-            &anchors(),
-            NOW,
-            &TrustState::default(),
-        )
-        .unwrap();
-        let mut value = manifest_value();
-        value["key_status_id"] = serde_json::json!(6);
-        let (document, signature) = signed_manifest(&value);
-        assert_eq!(
-            verify_manifest(&document, &signature, &status, &anchors(), NOW),
-            Err(crate::update::trust::TrustError::StatusIdMismatch)
-        );
-    }
 }

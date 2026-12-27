@@ -798,6 +798,7 @@ fn a_matching_package_verifies_in_chunks_and_from_a_reader() {
     for chunk in PACKAGE.chunks(3) {
         verifier.update(chunk).unwrap();
     }
+    assert!(!verifier.is_failed());
     verifier.finish(&cur).unwrap();
 }
 

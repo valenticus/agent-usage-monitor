@@ -966,6 +966,14 @@ mod tests {
             MacosAppearance::resolve(Some(System), ThemeMode::BluishDark),
             System
         );
+        assert_eq!(
+            MacosAppearance::resolve(Some(Light), ThemeMode::BluishDark),
+            Light
+        );
+        assert_eq!(
+            MacosAppearance::resolve(Some(System), ThemeMode::Light),
+            System
+        );
     }
 
     #[test]
@@ -1643,54 +1651,5 @@ mod update_choice_tests {
         );
         assert_eq!(accepted.update_checks_choice, Some(true));
         assert!(accepted.automatic_update_checks_enabled);
-    }
-
-    /// The v0.4.1 settings struct as far as updates are concerned: it knows only
-    /// the legacy bool and ignores any other key.
-    #[derive(Deserialize)]
-    #[serde(default)]
-    struct V041Reader {
-        schema_version: u32,
-        automatic_update_checks_enabled: bool,
-        last_update_check_success_unix: Option<i64>,
-    }
-
-    impl Default for V041Reader {
-        fn default() -> Self {
-            V041Reader {
-                schema_version: 1,
-                automatic_update_checks_enabled: false,
-                last_update_check_success_unix: None,
-            }
-        }
-    }
-
-    #[test]
-    fn a_v041_reader_sees_a_consistent_file_in_every_state() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.json");
-        let states = [
-            (None, false, false),
-            (Some(true), false, true),
-            (Some(false), true, false),
-            (Some(true), true, true),
-            (Some(false), false, false),
-        ];
-        for (choice, legacy, seen_by_old) in states {
-            let settings = AppSettings {
-                update_checks_choice: choice,
-                automatic_update_checks_enabled: legacy,
-                last_update_check_success_unix: Some(1_700_000_000),
-                ..AppSettings::default()
-            };
-            save(&path, &settings).unwrap();
-            let old: V041Reader = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            assert_eq!(old.schema_version, 1);
-            assert_eq!(
-                old.automatic_update_checks_enabled, seen_by_old,
-                "{choice:?}/{legacy}"
-            );
-            assert_eq!(old.last_update_check_success_unix, Some(1_700_000_000));
-        }
     }
 }

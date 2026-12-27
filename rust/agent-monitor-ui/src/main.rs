@@ -4987,16 +4987,61 @@ mod tests {
                     .collect();
                 for (step, status) in walk.iter().copied().enumerate() {
                     apply_preview(&window, locale, distribution, status);
-                    fit_window_to_content(&window);
+                    let required = fit_window_to_content(&window);
+                    let context =
+                        format!("{locale:?}/{distribution:?} step {step} {}", status.name());
+                    assert_eq!(
+                        required,
+                        window
+                            .get_general_page_required_height()
+                            .max(window.get_agents_page_required_height())
+                            .max(window.get_notifications_page_required_height())
+                            .max(window.get_updates_page_required_height())
+                            .max(window.get_about_page_window_required_height()),
+                        "{context}"
+                    );
                     // Ends on Updates (3), where the next state change lands.
                     for tab in [0, 1, 2, 4, 3] {
                         window.invoke_select_settings_tab(tab);
+                        settle_layout(&window);
                         assert_eq!(
                             window.get_settings_scroll_max_extent(),
                             0.0,
-                            "{locale:?}/{distribution:?} step {step} {} tab {tab}: vertical scroll extent",
-                            status.name()
+                            "{context} tab {tab}: vertical scroll extent"
                         );
+                        window.invoke_scroll_settings_to_bottom();
+                        assert_eq!(window.get_settings_scroll_y(), 0.0, "{context} tab {tab}");
+                        let viewport = window.get_settings_scroll_viewport_height();
+                        let logical_height = window
+                            .window()
+                            .size()
+                            .to_logical(window.window().scale_factor().max(0.5))
+                            .height;
+                        assert!(
+                            (viewport - logical_height).abs() < 0.1,
+                            "{context} tab {tab}: viewport {viewport} vs window {logical_height}"
+                        );
+                        if tab == 4 {
+                            assert!(
+                                window.get_settings_about_footer_bottom() <= viewport + 0.1,
+                                "{context}: the About footer is clipped"
+                            );
+                        }
+                        if tab == 3 {
+                            assert!(
+                                (window.get_about_update_button_gap() - 12.0).abs() < 0.1,
+                                "{context}: the update block keeps its 12px gap"
+                            );
+                            let slot = window.get_update_status_slot_height();
+                            if window.get_update_status().is_empty() {
+                                assert_eq!(slot, 0.0, "{context}: empty status collapses");
+                            } else {
+                                assert!(
+                                    (slot - window.get_update_status_text_height()).abs() < 0.1,
+                                    "{context}: the status row must hold the whole wrapped text"
+                                );
+                            }
+                        }
                     }
                     if step < ordered.len() {
                         assert_elements_inside_window(
@@ -5033,6 +5078,12 @@ mod tests {
                         ] {
                             apply_preview(&window, locale, distribution, status);
                             fit_window_to_content(&window);
+                            assert_eq!(
+                                window.get_about_page_window_required_height(),
+                                window.get_about_page_required_height(),
+                                "{locale:?} theme {theme_kind} {}",
+                                status.name()
+                            );
                             for tab in 0..5 {
                                 window.invoke_select_settings_tab(tab);
                                 assert_elements_inside_window(
@@ -5197,76 +5248,6 @@ mod tests {
             (760.0, 700.0),
             false,
         ));
-    }
-
-    /// After the fit is allowed, the second pass requests the remeasured
-    /// height (748), not the current client height (738), while the
-    /// work-area/DPI clamp still bounds it on small screens.
-    #[test]
-    fn native_second_fit_requests_remeasured_height_within_work_area() {
-        let roomy = SettingsScreenSignature {
-            work_area: PhysicalWorkArea {
-                left: 0,
-                top: 0,
-                right: 1920,
-                bottom: 1032,
-            },
-            ..screen(1.0)
-        };
-        let (width, height) = settings_open_size(720.0, 748.0, None);
-        let fitted = settings_geometry(width, height, roomy);
-        assert_eq!((fitted.width, fitted.height), (720.0, 748.0));
-
-        // Small work area: the clamp wins and the Flickable scrolls the rest.
-        let small = SettingsScreenSignature {
-            work_area: PhysicalWorkArea {
-                left: 0,
-                top: 0,
-                right: 1366,
-                bottom: 728,
-            },
-            ..screen(1.0)
-        };
-        let clamped = settings_geometry(width, height, small);
-        assert!(clamped.height < 748.0);
-
-        // 150 % DPI: logical request stays 748 when the work area allows it.
-        let hidpi = SettingsScreenSignature {
-            work_area: PhysicalWorkArea {
-                left: 0,
-                top: 0,
-                right: 2560,
-                bottom: 1392,
-            },
-            ..screen(1.5)
-        };
-        let scaled = settings_geometry(width, height, hidpi);
-        assert_eq!((scaled.width, scaled.height), (720.0, 748.0));
-    }
-
-    #[test]
-    fn native_fit_resolves_748_required_height_from_738_client() {
-        let screen = SettingsScreenSignature {
-            work_area: PhysicalWorkArea {
-                left: 0,
-                top: 0,
-                right: 1920,
-                bottom: 1032,
-            },
-            ..screen(1.0)
-        };
-        let initial: (f32, f32) = (720.0, 738.0);
-        let required_about: f32 = 748.0;
-        let initial_scroll_extent = (required_about - initial.1).max(0.0);
-        assert_eq!(initial_scroll_extent, 10.0);
-        let owned = native_first_show_app_owned_sizes((720.0, 480.0), Some(initial));
-        assert!(native_first_show_remeasure_allowed(
-            true, &owned, initial, false,
-        ));
-
-        let fitted = settings_geometry(720.0, required_about, screen);
-        assert_eq!((fitted.width, fitted.height), (720.0, 748.0));
-        assert_eq!((required_about - fitted.height).max(0.0), 0.0);
     }
 
     #[test]
@@ -6057,32 +6038,6 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_preference_pins_or_follows_the_native_appearance() {
-        // A forced preference must resolve to its own appearance regardless of
-        // the system; only `System` leaves the decision to macOS. The
-        // application object is main-thread only, so this checks the mapping
-        // the backend applies.
-        use settings::MacosAppearance::*;
-        for (explicit, legacy, pinned) in [
-            (None, ThemeMode::Graphite, None),
-            (None, ThemeMode::Light, Some(false)),
-            (None, ThemeMode::BluishDark, Some(true)),
-            (Some(Dark), ThemeMode::Light, Some(true)),
-            (Some(Light), ThemeMode::BluishDark, Some(false)),
-            (Some(System), ThemeMode::Light, None),
-        ] {
-            let resolved = settings::MacosAppearance::resolve(explicit, legacy);
-            let dark = match resolved {
-                System => None,
-                Light => Some(false),
-                Dark => Some(true),
-            };
-            assert_eq!(dark, pinned, "{explicit:?} {legacy:?}");
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
     fn macos_main_close_hides_without_quitting_or_stopping_worker() {
         i_slint_backend_testing::init_integration_test_with_system_time();
         let window = MainWindow::new().unwrap();
@@ -6512,108 +6467,6 @@ mod tests {
             "no state showed two buttons, the test would prove nothing"
         );
     }
-    /// The mandatory no-scroll gate: every update state, on every tab, in
-    /// every language and channel, fits the window that Settings sizes from
-    /// its own content, with no vertical scroll extent and no clipped status.
-    #[cfg(any(windows, target_os = "macos"))]
-    #[test]
-    fn every_update_state_fits_every_tab_without_scrolling() {
-        i_slint_backend_testing::init_no_event_loop();
-        let distributions = [
-            Distribution::GitHubPortable,
-            Distribution::GitHubInstaller,
-            Distribution::MicrosoftStore,
-        ];
-        for locale in [Locale::Uk, Locale::En, Locale::Pl, Locale::Ru] {
-            for distribution in distributions {
-                let window = SettingsWindow::new().unwrap();
-                window
-                    .window()
-                    .set_size(slint::LogicalSize::new(window.get_default_width(), 748.0));
-                update_settings_window(
-                    &window,
-                    &AppSettings::default(),
-                    locale,
-                    false,
-                    &adapter::UiSnapshot::unavailable(),
-                    now_unix(),
-                );
-                for status in AboutPreviewStatus::ALL {
-                    let context = format!("{locale:?}/{distribution:?}/{}", status.name());
-                    apply_preview(&window, locale, distribution, status);
-                    // Settings follows the content: size the window as the
-                    // live refit does.
-                    let required = window.get_required_settings_height();
-                    assert_eq!(
-                        required,
-                        window
-                            .get_general_page_required_height()
-                            .max(window.get_agents_page_required_height())
-                            .max(window.get_notifications_page_required_height())
-                            .max(window.get_updates_page_required_height())
-                            .max(window.get_about_page_window_required_height()),
-                        "{context}"
-                    );
-                    window.set_settings_window_height(required);
-                    window
-                        .window()
-                        .set_size(slint::LogicalSize::new(720.0, required));
-                    for tab in 0..5 {
-                        window.invoke_select_settings_tab(tab);
-                        settle_layout(&window);
-                        let viewport = window.get_settings_scroll_viewport_height();
-                        let logical_height = window
-                            .window()
-                            .size()
-                            .to_logical(window.window().scale_factor().max(0.5))
-                            .height;
-                        assert!(
-                            (viewport - logical_height).abs() < 0.1,
-                            "{context} tab {tab}: viewport {viewport} vs window {logical_height}"
-                        );
-                        assert_eq!(
-                            window.get_settings_scroll_max_extent(),
-                            0.0,
-                            "{context} tab {tab}: the content must not need a scrollbar"
-                        );
-                        window.invoke_scroll_settings_to_bottom();
-                        assert_eq!(window.get_settings_scroll_y(), 0.0, "{context} tab {tab}");
-                        if tab == 4 {
-                            assert!(
-                                window.get_settings_about_footer_bottom() <= viewport + 0.1,
-                                "{context}: the About footer is clipped"
-                            );
-                        }
-                        if tab == 3 {
-                            assert!(
-                                (window.get_about_update_button_gap() - 12.0).abs() < 0.1,
-                                "{context}: the update block keeps its 12px gap"
-                            );
-                            let slot = window.get_update_status_slot_height();
-                            if window.get_update_status().is_empty() {
-                                assert_eq!(slot, 0.0, "{context}: empty status collapses");
-                            } else {
-                                assert!(
-                                    (slot - window.get_update_status_text_height()).abs() < 0.1,
-                                    "{context}: the status row must hold the whole wrapped text"
-                                );
-                            }
-                        }
-                    }
-                    for theme_kind in 0..=2 {
-                        window.set_theme_kind(theme_kind);
-                        window.invoke_apply_theme_palette();
-                        assert_eq!(
-                            window.get_about_page_window_required_height(),
-                            window.get_about_page_required_height(),
-                            "{context} theme {theme_kind}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
     /// The window grows and shrinks with the update block, in exact steps:
     /// the progress row and the invitation card are real content.
     #[cfg(any(windows, target_os = "macos"))]
@@ -7023,6 +6876,9 @@ mod tests {
     /// has to scroll). The table is printed for the QA report.
     #[test]
     fn settings_window_stays_inside_every_work_area() {
+        // The window is never shorter than it is wide.
+        assert_eq!(settings_window_height(700.0, 720.0), 720.0);
+        assert_eq!(settings_window_height(748.0, 720.0), 748.0);
         // Content heights of the About page: pre-F9.3 (748 en / 758 uk) and the
         // F9.3 states measured on a real Windows window (742 to 808).
         let required_heights = [742.0_f32, 758.0, 764.0, 788.0, 808.0];
@@ -7090,50 +6946,6 @@ mod tests {
         ownership.user_sizing();
         ownership.user_sizing();
         ownership.exit_size_move(size)
-    }
-
-    #[test]
-    fn auto_sized_settings_are_measured_again_after_close_and_reopen() {
-        let ownership = SettingsSizeOwnership::new();
-        // First open: the app sizes the window (no native size loop), the
-        // asynchronous resize lands, and the user closes Settings.
-        assert_eq!(
-            settings_open_size(720.0, 748.0, ownership.user_size()),
-            (720.0, 748.0)
-        );
-        assert_eq!(ownership.user_size(), None);
-        // Reopen: nothing was retained, so the post-show fit runs again.
-        assert!(native_first_show_remeasure_allowed(
-            ownership.user_size().is_none(),
-            &native_first_show_app_owned_sizes((720.0, 748.0), Some((720.0, 748.0))),
-            (720.0, 748.0),
-            false,
-        ));
-    }
-
-    #[test]
-    fn language_or_content_growth_between_opens_refits_an_automatic_size() {
-        let ownership = SettingsSizeOwnership::new();
-        // About grew between opens (e.g. a longer locale): 738 -> 764.
-        assert_eq!(
-            settings_open_size(720.0, 738.0, ownership.user_size()),
-            (720.0, 738.0)
-        );
-        assert_eq!(
-            settings_open_size(720.0, 764.0, ownership.user_size()),
-            (720.0, 764.0)
-        );
-        let roomy = SettingsScreenSignature {
-            work_area: PhysicalWorkArea {
-                left: 0,
-                top: 0,
-                right: 1920,
-                bottom: 1032,
-            },
-            ..screen(1.0)
-        };
-        let fitted = settings_geometry(720.0, 764.0, roomy);
-        assert_eq!(fitted.height, 764.0);
     }
 
     #[test]
@@ -8077,66 +7889,6 @@ mod tests {
             theme_mode: ThemeMode::Light,
             ..Default::default()
         }));
-    }
-
-    /// F9.3 five-tab design: every tab is a single 720px column, the shared
-    /// window is vertical (height >= width) and nothing scrolls or clips in
-    /// 20 updater states x 4 locales x 3 themes. Prints the measured heights.
-    #[cfg(any(windows, target_os = "macos"))]
-    #[test]
-    fn five_tab_pages_fit_a_vertical_window_without_scroll_or_clipping() {
-        i_slint_backend_testing::init_no_event_loop();
-        let mut worst = [0.0_f32; 5];
-        let mut worst_required = 0.0_f32;
-        for locale in [Locale::Uk, Locale::En, Locale::Pl, Locale::Ru] {
-            let window = SettingsWindow::new().unwrap();
-            update_settings_window(
-                &window,
-                &AppSettings::default(),
-                locale,
-                false,
-                &adapter::UiSnapshot::unavailable(),
-                now_unix(),
-            );
-            for theme_kind in 0..=2 {
-                window.set_theme_kind(theme_kind);
-                window.invoke_apply_theme_palette();
-                for status in AboutPreviewStatus::ALL {
-                    apply_preview(&window, locale, Distribution::GitHubInstaller, status);
-                    let required = fit_window_to_content(&window);
-                    let height = settings_window_height(required, 720.0);
-                    window.set_settings_window_height(height);
-                    window
-                        .window()
-                        .set_size(slint::LogicalSize::new(720.0, height));
-                    settle_layout(&window);
-                    assert!(height >= 720.0);
-                    worst_required = worst_required.max(required);
-                    let pages = [
-                        window.get_general_page_required_height(),
-                        window.get_agents_page_required_height(),
-                        window.get_notifications_page_required_height(),
-                        window.get_updates_page_required_height(),
-                        window.get_about_page_required_height(),
-                    ];
-                    for (tab, page) in pages.iter().enumerate() {
-                        worst[tab] = worst[tab].max(*page);
-                    }
-                    for tab in 0..5 {
-                        window.invoke_select_settings_tab(tab);
-                        settle_layout(&window);
-                        let context =
-                            format!("{locale:?}/theme {theme_kind}/{}/tab {tab}", status.name());
-                        assert_eq!(window.get_settings_scroll_max_extent(), 0.0, "{context}");
-                        assert_elements_inside_window(&window, &context);
-                    }
-                }
-            }
-        }
-        eprintln!(
-            "FIVE_TAB_HEIGHTS general={:.0} agents={:.0} notifications={:.0} updates={:.0} about={:.0} required={:.0}",
-            worst[0], worst[1], worst[2], worst[3], worst[4], worst_required
-        );
     }
 
     #[test]

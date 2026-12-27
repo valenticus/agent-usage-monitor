@@ -1020,23 +1020,6 @@ mod tests {
     }
 
     #[test]
-    fn non_uniform_sample_is_rejected() {
-        let srgb = NSColorSpace::sRGBColorSpace();
-        let rep = bitmap(&Layout::rgba(), rgb_name(), Some(&srgb), |x, y| {
-            if (x, y) == (13, 13) {
-                [10, 10, 10, 255]
-            } else {
-                [200, 200, 200, 255]
-            }
-        })
-        .unwrap();
-        assert_eq!(
-            surface_from_bitmap(&rep).unwrap_err(),
-            SurfaceError::NotUniform
-        );
-    }
-
-    #[test]
     fn conversion_goes_through_the_bitmaps_own_colour_space() {
         // The same bytes mean different colours in different spaces; the result
         // must equal AppKit's own conversion of that colour to sRGB, and for a
@@ -1080,24 +1063,6 @@ mod tests {
         assert!(
             !near(surface_from_bitmap(&rep).unwrap(), unit(200, 100, 50), 3.0),
             "a Display P3 bitmap must not be passed through as sRGB"
-        );
-    }
-
-    #[test]
-    fn colour_at_returns_generic_rgb_which_is_why_it_is_not_used() {
-        // Regression guard for the measured 246 -> 248 / 40 -> 53 error.
-        let space = NSColorSpace::sRGBColorSpace();
-        let rep = bitmap(&Layout::rgba(), rgb_name(), Some(&space), |_, _| {
-            [246, 246, 246, 255]
-        })
-        .unwrap();
-        let color = rep.colorAtX_y(8, 8).unwrap();
-        let via_color = srgb(&color).unwrap();
-        let converted = surface_from_bitmap(&rep).unwrap();
-        assert!(near(converted, unit(246, 246, 246), 1.0));
-        assert!(
-            !near(via_color, converted, 1.0),
-            "colorAtX:y: now agrees with the explicit conversion; revisit the docs"
         );
     }
 

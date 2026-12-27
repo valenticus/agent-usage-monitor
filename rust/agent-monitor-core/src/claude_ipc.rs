@@ -238,8 +238,18 @@ mod tests {
     }
 
     #[test]
-    fn parse_ipc_message_rejects_empty_and_oversized() {
+    fn parse_ipc_message_accepts_only_bounded_sizes_and_values() {
+        let valid = br#"{"five_hour_remaining_percent":73.5,"five_hour_reset_at":1700000100,"weekly_remaining_percent":null,"weekly_reset_at":null,"snapshot_at":1700000000}"#;
+        assert!(parse_ipc_message(valid, 1_700_000_001).is_ok());
         assert!(parse_ipc_message(&[], 1_700_000_001).is_err());
-        assert!(parse_ipc_message(&vec![b' '; MAX_IPC_MESSAGE_BYTES + 1], 1_700_000_001).is_err());
+        let oversized = vec![b' '; crate::claude_pipe::MAX_PIPE_MESSAGE_BYTES + 1];
+        assert!(parse_ipc_message(&oversized, 1_700_000_001).is_err());
+        // An out-of-range percentage and a reset time too far in the future.
+        for message in [
+            br#"{"five_hour_remaining_percent":101,"five_hour_reset_at":null,"weekly_remaining_percent":null,"weekly_reset_at":null,"snapshot_at":1700000000}"#.as_slice(),
+            br#"{"five_hour_remaining_percent":null,"five_hour_reset_at":1703000000,"weekly_remaining_percent":null,"weekly_reset_at":null,"snapshot_at":1700000000}"#.as_slice(),
+        ] {
+            assert!(parse_ipc_message(message, 1_700_000_001).is_err());
+        }
     }
 }

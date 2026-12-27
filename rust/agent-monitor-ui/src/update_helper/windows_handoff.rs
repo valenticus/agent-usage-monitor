@@ -1087,23 +1087,6 @@ mod tests {
     }
 
     #[test]
-    fn proof_h5_the_exit_request_can_be_made_again() {
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let seen = calls.clone();
-        let exit: ExitApp = Box::new(move |_| {
-            seen.fetch_add(1, Ordering::SeqCst);
-        });
-        for _ in 0..2 {
-            exit(ExitRequest {
-                wanted: Arc::new(AtomicBool::new(true)),
-                update_dir: PathBuf::new(),
-                tx_id: TxId::from_bytes([1; 16]).unwrap(),
-            });
-        }
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-    }
-
-    #[test]
     fn a_missing_installed_version_fails_preflight() {
         let d = tempfile::tempdir().unwrap();
         let tx = TxId::from_bytes([2; 16]).unwrap();

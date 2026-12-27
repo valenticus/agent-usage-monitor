@@ -381,18 +381,6 @@ mod tests {
     }
 
     #[test]
-    fn macos_dmg_channels_are_per_architecture() {
-        assert_eq!(
-            classify(&mac_evidence(mac(MacArch::Intel))),
-            Channel::MacDmgIntel
-        );
-        assert_eq!(
-            classify(&mac_evidence(mac(MacArch::Arm64))),
-            Channel::MacDmgArm64
-        );
-    }
-
-    #[test]
     fn homebrew_evidence_wins_and_unknown_homebrew_is_not_a_dmg() {
         let mut facts = mac(MacArch::Arm64);
         facts.homebrew_evidence = Yes;

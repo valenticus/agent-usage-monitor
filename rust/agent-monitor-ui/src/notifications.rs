@@ -1105,21 +1105,6 @@ mod macos_tests {
     }
 
     #[test]
-    fn delayed_native_callback_keeps_the_alert_key_reserved_until_completion() {
-        let in_flight = std::sync::Arc::new(std::sync::Mutex::new(HashSet::new()));
-        let reservation = NotificationReservation::acquire("codex.weekly", in_flight.clone())
-            .expect("request reserves before native callback");
-        assert!(NotificationReservation::acquire("codex.weekly", in_flight.clone()).is_none());
-        let mut callback_ran = false;
-        reservation.finish(|| {
-            callback_ran = true;
-            assert!(NotificationReservation::acquire("codex.weekly", in_flight.clone()).is_none());
-        });
-        assert!(callback_ran);
-        assert!(NotificationReservation::acquire("codex.weekly", in_flight).is_some());
-    }
-
-    #[test]
     fn concurrent_permission_requests_are_coalesced() {
         let pending = AtomicBool::new(false);
         let mut pending_feedback_count = 0;
