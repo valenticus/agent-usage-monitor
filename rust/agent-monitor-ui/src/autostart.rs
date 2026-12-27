@@ -53,45 +53,13 @@ pub fn set_enabled(enabled: bool, executable: &std::path::Path) -> Result<(), St
         }
     }
     if enabled {
-        return crate::notifications::set_registry_string(
-            RUN_KEY,
-            VALUE_NAME,
-            &startup_command(executable),
-        );
+        return crate::registry::set_string(RUN_KEY, VALUE_NAME, &startup_command(executable));
     }
-    use windows_sys::Win32::System::Registry::{
-        HKEY_CURRENT_USER, KEY_SET_VALUE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW,
-    };
-
-    let mut key = std::ptr::null_mut();
-    let result = unsafe {
-        RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            crate::notifications::wide(RUN_KEY).as_ptr(),
-            0,
-            std::ptr::null(),
-            0,
-            KEY_SET_VALUE,
-            std::ptr::null(),
-            &mut key,
-            std::ptr::null_mut(),
-        )
-    };
-    if result != 0 {
-        return Err(format!("could not open per-user startup key ({result})"));
-    }
-
-    let outcome = unsafe { RegDeleteValueW(key, crate::notifications::wide(VALUE_NAME).as_ptr()) };
-    // Deleting an absent AUM-owned entry is already the requested state.
-    let outcome = if outcome == 2 { 0 } else { outcome };
-    unsafe { RegCloseKey(key) };
-    if outcome == 0 {
-        Ok(())
-    } else {
-        Err(format!(
-            "could not update per-user startup entry ({outcome})"
-        ))
-    }
+    use windows_sys::Win32::System::Registry::KEY_SET_VALUE;
+    crate::registry::Key::create(RUN_KEY, KEY_SET_VALUE)
+        .map_err(|status| format!("could not open per-user startup key ({status})"))?
+        .delete_value(VALUE_NAME)
+        .map_err(|status| format!("could not update per-user startup entry ({status})"))
 }
 
 /// Return whether the exact AUM Run value targets this executable. A stale
@@ -141,28 +109,13 @@ pub fn remove_legacy_bridge_flag(_executable: &std::path::Path) -> Result<(), St
 
 #[cfg(windows)]
 fn read_run_command() -> Result<Option<String>, String> {
-    use windows_sys::Win32::System::Registry::{
-        HKEY_CURRENT_USER, KEY_QUERY_VALUE, RegCloseKey, RegOpenKeyExW,
-    };
-    let mut key = std::ptr::null_mut();
-    let result = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            crate::notifications::wide(RUN_KEY).as_ptr(),
-            0,
-            KEY_QUERY_VALUE,
-            &mut key,
-        )
-    };
-    if result == 2 {
-        return Ok(None);
+    use windows_sys::Win32::System::Registry::KEY_QUERY_VALUE;
+    match crate::registry::Key::open(RUN_KEY, KEY_QUERY_VALUE)
+        .map_err(|status| format!("could not read per-user startup key ({status})"))?
+    {
+        Some(key) => crate::registry::query_string(&key, VALUE_NAME, true),
+        None => Ok(None),
     }
-    if result != 0 {
-        return Err(format!("could not read per-user startup key ({result})"));
-    }
-    let value = crate::notifications::query_registry_string(key, VALUE_NAME, true);
-    unsafe { RegCloseKey(key) };
-    value
 }
 
 /// Who decides whether AUM launches at sign-in.
@@ -964,7 +917,7 @@ mod tests {
 
     #[test]
     fn read_run_command_treats_malformed_as_missing_without_silencing_errors() {
-        use crate::notifications::{RegistryProbe, classify_registry_probe};
+        use crate::registry::{RegistryProbe, classify_registry_probe};
 
         const REG_SZ: u32 = 1;
         const REG_EXPAND_SZ: u32 = 2;

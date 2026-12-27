@@ -477,72 +477,29 @@ fn windows_protected_roots() -> Vec<PathBuf> {
 
 #[cfg(windows)]
 fn inno_install_location() -> InnoRegistration {
-    use windows_sys::Win32::System::Registry::{
-        HKEY_CURRENT_USER, KEY_QUERY_VALUE, REG_SZ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    inno_install_location_at(&format!("{INNO_UNINSTALL_KEY_PREFIX}\\{INNO_APP_ID}_is1"))
+}
+
+#[cfg(windows)]
+fn inno_install_location_at(subkey: &str) -> InnoRegistration {
+    use crate::registry::{Key, text};
+    use windows_sys::Win32::System::Registry::{KEY_QUERY_VALUE, REG_SZ};
+    const NAME: &str = "InstallLocation";
+    let key = match Key::open(subkey, KEY_QUERY_VALUE) {
+        Ok(Some(key)) => key,
+        Ok(None) => return InnoRegistration::Absent,
+        Err(_) => return InnoRegistration::Unreadable,
     };
-    fn wide(value: &str) -> Vec<u16> {
-        value.encode_utf16().chain(Some(0)).collect()
-    }
-    const ERROR_FILE_NOT_FOUND: u32 = 2;
-    let subkey = format!("{INNO_UNINSTALL_KEY_PREFIX}\\{INNO_APP_ID}_is1");
-    let mut key = std::ptr::null_mut();
-    let opened = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            wide(&subkey).as_ptr(),
-            0,
-            KEY_QUERY_VALUE,
-            &mut key,
-        )
-    };
-    if opened == ERROR_FILE_NOT_FOUND {
-        return InnoRegistration::Absent;
-    }
-    if opened != 0 {
-        return InnoRegistration::Unreadable;
-    }
-    let name = wide("InstallLocation");
-    let mut kind = 0;
-    let mut bytes = 0u32;
-    let size_query = unsafe {
-        RegQueryValueExW(
-            key,
-            name.as_ptr(),
-            std::ptr::null(),
-            &mut kind,
-            std::ptr::null_mut(),
-            &mut bytes,
-        )
-    };
-    let result = if size_query == ERROR_FILE_NOT_FOUND {
+    let size = match key.probe(NAME) {
         // The key exists but has no location: it is not this folder's install.
-        InnoRegistration::Present(String::new())
-    } else if size_query != 0 || kind != REG_SZ || bytes < 2 || bytes % 2 != 0 || bytes > 32_768 {
-        InnoRegistration::Unreadable
-    } else {
-        let mut data = vec![0u16; (bytes / 2) as usize];
-        let read = unsafe {
-            RegQueryValueExW(
-                key,
-                name.as_ptr(),
-                std::ptr::null(),
-                &mut kind,
-                data.as_mut_ptr().cast(),
-                &mut bytes,
-            )
-        };
-        if read != 0 || kind != REG_SZ {
-            InnoRegistration::Unreadable
-        } else {
-            let length = data
-                .iter()
-                .position(|unit| *unit == 0)
-                .unwrap_or(data.len());
-            InnoRegistration::Present(String::from_utf16_lossy(&data[..length]))
-        }
+        Ok(None) => return InnoRegistration::Present(String::new()),
+        Ok(Some((REG_SZ, bytes))) if (2..=32_768).contains(&bytes) && bytes % 2 == 0 => bytes,
+        _ => return InnoRegistration::Unreadable,
     };
-    unsafe { RegCloseKey(key) };
-    result
+    match key.read(NAME, size) {
+        Ok((REG_SZ, data)) => InnoRegistration::Present(text(&data)),
+        _ => InnoRegistration::Unreadable,
+    }
 }
 
 #[cfg(test)]
@@ -639,6 +596,32 @@ mod tests {
         let orphan = windows_facts(&exe, &[], InnoRegistration::Absent);
         assert_eq!(orphan.uninstaller_present, Fact::Yes);
         assert_eq!(classify_windows_facts(orphan), Channel::Unmanaged);
+    }
+
+    /// Uses only a per-process key under `Software\Valenticus`, removed afterwards.
+    #[cfg(windows)]
+    #[test]
+    fn inno_registration_states_are_read_from_the_registry() {
+        use crate::registry::{Key, set_string, wide};
+        use windows_sys::Win32::System::Registry::{
+            HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, RegDeleteKeyW,
+        };
+        let key = format!(r"Software\Valenticus\AUMTest-Inno-{}", std::process::id());
+        let read = || inno_install_location_at(&key);
+        assert!(matches!(read(), InnoRegistration::Absent));
+        set_string(&key, "Other", "x").unwrap();
+        assert!(matches!(read(), InnoRegistration::Present(l) if l.is_empty()));
+        set_string(&key, "InstallLocation", r"C:\AUM\").unwrap();
+        assert!(matches!(read(), InnoRegistration::Present(l) if l == r"C:\AUM\"));
+        set_string(&key, "InstallLocation", &"a".repeat(17_000)).unwrap();
+        assert!(matches!(read(), InnoRegistration::Unreadable));
+        let handle = Key::create(&key, KEY_SET_VALUE).unwrap();
+        handle
+            .set("InstallLocation", REG_DWORD, &[1, 0, 0, 0])
+            .unwrap();
+        assert!(matches!(read(), InnoRegistration::Unreadable));
+        drop(handle);
+        unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, wide(&key).as_ptr()) };
     }
 
     fn classify_windows_facts(facts: WindowsFacts) -> Channel {

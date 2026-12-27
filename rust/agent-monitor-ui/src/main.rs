@@ -34,6 +34,8 @@ pub mod packaged;
 mod portable_channel;
 mod portable_zip;
 mod provider_icons;
+#[cfg(any(windows, test))]
+mod registry;
 mod settings;
 mod settings_geometry;
 mod settings_ui;
@@ -4116,7 +4118,7 @@ fn open_url(address: &str) {
     unsafe {
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
         let operation: Vec<u16> = "open\0".encode_utf16().collect();
-        let url = notifications::wide(address);
+        let url = registry::wide(address);
         let _ = ShellExecuteW(
             std::ptr::null_mut(),
             operation.as_ptr(),

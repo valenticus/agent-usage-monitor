@@ -26,10 +26,10 @@ use windows_sys::Win32::System::JobObjects::{
     QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, RegCloseKey, RegCreateKeyExW, RegDeleteKeyW,
-    RegDeleteValueW, RegEnumValueW, RegOpenKeyExW, RegQueryInfoKeyW, RegQueryValueExW,
-    RegSetValueExW,
+    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, RegDeleteKeyW, RegEnumValueW, RegQueryInfoKeyW,
 };
+
+use crate::registry::{Key, wide};
 
 use super::win_fs::{
     Blocked, hash_file, hash_reader, hex_of, open_held_readonly, pin_dir, reject_reparse_chain,
@@ -102,69 +102,27 @@ pub struct KeySnapshot {
     pub values: BTreeMap<String, RegValue>,
 }
 
-fn wide_str(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-struct RegHandle(HKEY);
-impl Drop for RegHandle {
-    fn drop(&mut self) {
-        unsafe { RegCloseKey(self.0) };
-    }
-}
-
-fn open_hkcu(key: &str, access: u32) -> Result<Option<RegHandle>, String> {
-    let mut h: HKEY = std::ptr::null_mut();
-    let code =
-        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, wide_str(key).as_ptr(), 0, access, &mut h) };
-    match code {
-        0 => Ok(Some(RegHandle(h))),
-        2 => Ok(None),
-        other => Err(format!("registry open failed ({other})")),
-    }
+fn open_hkcu(key: &str, access: u32) -> Result<Option<Key>, String> {
+    Key::open(key, access).map_err(|code| format!("registry open failed ({code})"))
 }
 
 pub fn reg_read_value(key: &str, name: &str) -> Result<Option<RegValue>, String> {
     let Some(h) = open_hkcu(key, KEY_READ)? else {
         return Ok(None);
     };
-    let name_w = wide_str(name);
-    let mut kind = 0u32;
-    let mut len = 0u32;
-    let code = unsafe {
-        RegQueryValueExW(
-            h.0,
-            name_w.as_ptr(),
-            std::ptr::null(),
-            &mut kind,
-            std::ptr::null_mut(),
-            &mut len,
-        )
-    };
-    if code == 2 {
+    let Some((_, size)) = h
+        .probe(name)
+        .map_err(|code| format!("registry query failed ({code})"))?
+    else {
         return Ok(None);
-    }
-    if code != 0 {
-        return Err(format!("registry query failed ({code})"));
-    }
-    let mut buf = vec![0u8; len as usize];
-    let code = unsafe {
-        RegQueryValueExW(
-            h.0,
-            name_w.as_ptr(),
-            std::ptr::null(),
-            &mut kind,
-            buf.as_mut_ptr(),
-            &mut len,
-        )
     };
-    if code != 0 {
-        return Err(format!("registry read failed ({code})"));
-    }
-    buf.truncate(len as usize);
+    // Exact bytes: rollback restores what was there, terminator or not.
+    let (kind, data) = h
+        .read(name, size)
+        .map_err(|code| format!("registry read failed ({code})"))?;
     Ok(Some(RegValue {
         kind,
-        data_hex: hex_of(&buf),
+        data_hex: hex_of(&data),
     }))
 }
 
@@ -172,50 +130,18 @@ pub fn reg_set_value(key: &str, name: &str, value: &RegValue) -> Result<(), Stri
     let data = value
         .data()
         .ok_or_else(|| "invalid registry hex".to_string())?;
-    let mut h: HKEY = std::ptr::null_mut();
-    let code = unsafe {
-        RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            wide_str(key).as_ptr(),
-            0,
-            std::ptr::null(),
-            0,
-            KEY_READ | KEY_WRITE,
-            std::ptr::null(),
-            &mut h,
-            std::ptr::null_mut(),
-        )
-    };
-    if code != 0 {
-        return Err(format!("registry create failed ({code})"));
-    }
-    let h = RegHandle(h);
-    let code = unsafe {
-        RegSetValueExW(
-            h.0,
-            wide_str(name).as_ptr(),
-            0,
-            value.kind,
-            data.as_ptr(),
-            data.len() as u32,
-        )
-    };
-    if code != 0 {
-        return Err(format!("registry set failed ({code})"));
-    }
-    Ok(())
+    Key::create(key, KEY_READ | KEY_WRITE)
+        .map_err(|code| format!("registry create failed ({code})"))?
+        .set(name, value.kind, &data)
+        .map_err(|code| format!("registry set failed ({code})"))
 }
 
 pub fn reg_delete_value(key: &str, name: &str) -> Result<(), String> {
     let Some(h) = open_hkcu(key, KEY_WRITE)? else {
         return Ok(());
     };
-    let code = unsafe { RegDeleteValueW(h.0, wide_str(name).as_ptr()) };
-    if code == 0 || code == 2 {
-        Ok(())
-    } else {
-        Err(format!("registry delete value failed ({code})"))
-    }
+    h.delete_value(name)
+        .map_err(|code| format!("registry delete value failed ({code})"))
 }
 
 pub fn reg_export_key(key: &str) -> Result<Option<KeySnapshot>, String> {
@@ -284,7 +210,7 @@ pub fn reg_export_key(key: &str) -> Result<Option<KeySnapshot>, String> {
 
 pub fn reg_restore_key(key: &str, snapshot: Option<&KeySnapshot>) -> Result<(), String> {
     let Some(snap) = snapshot else {
-        let code = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, wide_str(key).as_ptr()) };
+        let code = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, wide(key).as_ptr()) };
         return if code == 0 || code == 2 {
             Ok(())
         } else {

@@ -719,6 +719,7 @@ fn schedule_macos_notification(
 /// call on every start: the registry values and PNG are rewritten in place.
 #[cfg(windows)]
 pub fn register_identity() -> Result<(), String> {
+    use crate::registry::{set_string, wide};
     use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 
     match crate::packaged::state() {
@@ -740,8 +741,8 @@ pub fn register_identity() -> Result<(), String> {
     }
     let icon = write_icon_png()?;
     let key = format!(r"Software\Classes\AppUserModelId\{APP_USER_MODEL_ID}");
-    set_registry_string(&key, "DisplayName", DISPLAY_NAME)?;
-    set_registry_string(&key, "IconUri", &icon.to_string_lossy())?;
+    set_string(&key, "DisplayName", DISPLAY_NAME)?;
+    set_string(&key, "IconUri", &icon.to_string_lossy())?;
     Ok(())
 }
 
@@ -1163,139 +1164,6 @@ fn write_icon_png() -> Result<std::path::PathBuf, String> {
         std::fs::write(&path, ICON_PNG).map_err(|error| format!("PNG write: {error}"))?;
     }
     Ok(path)
-}
-
-#[cfg(windows)]
-pub(crate) fn set_registry_string(key: &str, name: &str, value: &str) -> Result<(), String> {
-    use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
-        RegCreateKeyExW, RegSetValueExW,
-    };
-
-    let key_name = wide(key);
-    let mut handle: HKEY = std::ptr::null_mut();
-    let status = unsafe {
-        RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            key_name.as_ptr(),
-            0,
-            std::ptr::null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_SET_VALUE,
-            std::ptr::null(),
-            &mut handle,
-            std::ptr::null_mut(),
-        )
-    };
-    if status != 0 {
-        return Err(format!("RegCreateKeyExW({key}) failed: {status}"));
-    }
-    let value_name = wide(name);
-    let data = wide(value);
-    let status = unsafe {
-        RegSetValueExW(
-            handle,
-            value_name.as_ptr(),
-            0,
-            REG_SZ,
-            data.as_ptr().cast(),
-            (data.len() * 2) as u32,
-        )
-    };
-    unsafe { RegCloseKey(handle) };
-    if status != 0 {
-        return Err(format!("RegSetValueExW({name}) failed: {status}"));
-    }
-    Ok(())
-}
-
-#[cfg(any(windows, test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RegistryProbe {
-    Missing,
-    Read,
-}
-
-#[cfg(any(windows, test))]
-pub(crate) fn classify_registry_probe(
-    name: &str,
-    result: u32,
-    kind: u32,
-    bytes: u32,
-    reg_sz: u32,
-    treat_malformed_as_missing: bool,
-) -> Result<RegistryProbe, String> {
-    if result == 2 {
-        return Ok(RegistryProbe::Missing);
-    }
-    if result != 0 {
-        return Err(format!("could not read registry value {name} ({result})"));
-    }
-    if kind != reg_sz || bytes < 2 || bytes % 2 != 0 {
-        return if treat_malformed_as_missing {
-            Ok(RegistryProbe::Missing)
-        } else {
-            Err(format!("invalid registry value {name} ({result})"))
-        };
-    }
-    Ok(RegistryProbe::Read)
-}
-
-#[cfg(windows)]
-pub(crate) fn query_registry_string(
-    key: windows_sys::Win32::System::Registry::HKEY,
-    name: &str,
-    treat_malformed_as_missing: bool,
-) -> Result<Option<String>, String> {
-    use windows_sys::Win32::System::Registry::{REG_SZ, RegQueryValueExW};
-    let mut kind = 0;
-    let mut bytes = 0u32;
-    let value_name = wide(name);
-    let mut result = unsafe {
-        RegQueryValueExW(
-            key,
-            value_name.as_ptr(),
-            std::ptr::null(),
-            &mut kind,
-            std::ptr::null_mut(),
-            &mut bytes,
-        )
-    };
-    if classify_registry_probe(
-        name,
-        result,
-        kind,
-        bytes,
-        REG_SZ,
-        treat_malformed_as_missing,
-    )? == RegistryProbe::Missing
-    {
-        return Ok(None);
-    }
-    let mut value = vec![0u16; (bytes / 2) as usize];
-    result = unsafe {
-        RegQueryValueExW(
-            key,
-            value_name.as_ptr(),
-            std::ptr::null(),
-            &mut kind,
-            value.as_mut_ptr().cast(),
-            &mut bytes,
-        )
-    };
-    if result != 0 || kind != REG_SZ {
-        return Err(format!("could not read registry value {name} ({result})"));
-    }
-    let len = value
-        .iter()
-        .position(|unit| *unit == 0)
-        .unwrap_or(value.len());
-    Ok(Some(String::from_utf16_lossy(&value[..len])))
-}
-
-#[cfg(windows)]
-pub(crate) fn wide(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 #[cfg(test)]

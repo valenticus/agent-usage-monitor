@@ -153,29 +153,17 @@ const KEY: &str = r"Software\Valenticus\AgentUsageMonitor\InstallerMigration";
 
 #[cfg(windows)]
 fn read_marker() -> Result<Option<Marker>, String> {
-    use windows_sys::Win32::System::Registry::{
-        HKEY_CURRENT_USER, KEY_QUERY_VALUE, RegCloseKey, RegOpenKeyExW,
-    };
-    let mut key = std::ptr::null_mut();
-    let result = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            crate::notifications::wide(KEY).as_ptr(),
-            0,
-            KEY_QUERY_VALUE,
-            &mut key,
-        )
-    };
-    if result == 2 {
+    use crate::registry::{Key, query_string};
+    use windows_sys::Win32::System::Registry::KEY_QUERY_VALUE;
+    let Some(key) = Key::open(KEY, KEY_QUERY_VALUE)
+        .map_err(|status| format!("could not open migration marker ({status})"))?
+    else {
         return Ok(None);
-    }
-    if result != 0 {
-        return Err(format!("could not open migration marker ({result})"));
-    }
-    let state = crate::notifications::query_registry_string(key, "State", false);
-    let executable = crate::notifications::query_registry_string(key, "InstallExe", false);
-    let bridge = crate::notifications::query_registry_string(key, "BridgeOptIn", false);
-    unsafe { RegCloseKey(key) };
+    };
+    let state = query_string(&key, "State", false);
+    let executable = query_string(&key, "InstallExe", false);
+    let bridge = query_string(&key, "BridgeOptIn", false);
+    drop(key);
     let state_value = state?;
     let executable_value = executable?;
     let bridge_value = if state_value.as_deref() == Some("Pending") {
@@ -199,7 +187,7 @@ fn read_marker() -> Result<Option<Marker>, String> {
 
 #[cfg(windows)]
 fn mark_done() -> Result<(), String> {
-    crate::notifications::set_registry_string(KEY, "State", "Done")
+    crate::registry::set_string(KEY, "State", "Done")
 }
 
 #[cfg(test)]
