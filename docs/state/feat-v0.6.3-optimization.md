@@ -9,7 +9,10 @@ C1 icon done (below), Rust CI 52007363787 4/4 PASS. **Block C is complete and ac
 (`ea8018b`) independent audit PASS, live toast QA PASS, Rust CI 52012900918 4/4 PASS; C5-C8 finally
 rejected as not worthwhile (audit PASS).
 **Block D**: D1, D2, D4 not taken (below); **D3 (Job Objects) approved by the owner for v0.6.3,
-independent audit (Antigravity) PASS; CI of its push is the remaining check.**
+independent audit (Antigravity) PASS, Rust CI 52088806501 4/4 PASS on `f7481f5`, physical QA of
+the CI EXE with real providers PASS (below); MSIX is left to the final release package.**
+**Blocks A-D are accepted by the owner (2026-12-27). Block E is implemented and checked locally
+(below), audit remark closed; CI of its push is the remaining check.**
 
 ## Done (stage A, profile E3)
 
@@ -221,6 +224,38 @@ Independent audit by Antigravity: **PASS**.
   `cmd`/`node`/`codex`/`claude` processes left behind, no console window; the same on Windows 10
   1809 if available.
 
+## D3 physical QA (2026-12-27, Windows 11, CI EXE of `f7481f5`): PASS
+
+The owner allowed real Codex and Claude requests on the current account and closing production for
+the QA. The `rust.yml` run 52088806501 portable EXE (SHA-256 `D2B6ED49...85F3`) ran from its own
+folder with a private `APPDATA`; alerts, autostart and update checks off. Nothing was installed.
+Every descendant of the test AUM was tracked from a 5 ms process snapshot.
+
+| Scenario | Result |
+|---|---|
+| Startup refresh, then "Refresh limits" from the tray menu | both providers succeed both times (Codex 0.9 / 0.7 s, Claude 3.7 / 3.4 s), no descendant left |
+| Tray "Exit" while both CLIs run (2 runs) | AUM exits in about 0.1 s, refresh cancelled, no descendant left |
+| Test AUM killed while both CLIs run (2 runs) | no descendant 0.5 s later, `claude.exe` included |
+| Exit, then kill, while Claude's own child `spark.exe` runs | whole tree gone, both cases |
+
+- No visible window of any descendant. The 7 Claude/Codex processes that were already running
+  stayed; none new was left.
+- CLI side effects: no difference in size or time of the files in the `@anthropic-ai` and `@openai`
+  npm packages, `.claude` settings and credentials, `.codex` config and auth (metadata only, files
+  not opened). No `npm`/`node` or updater process appeared under AUM and no new `.claude-code-*`
+  folder: no sign of a Claude auto-update being started or cut off. The older
+  `.claude-code-OkmqZU9d` (2026-11-27, predates D3) is unchanged.
+- Observation: the Claude CLI starts the user's MCP server (`spark.exe`, from a plugin) on every
+  `/usage` refresh. This comes from the CLI and the user's configuration, not from D3; the job ends
+  it with the refresh.
+- Production: closed with its own tray "Exit". Data folder identical while closed, installed EXE
+  unchanged. The test EXE rewrote the AUMID `IconUri` and removed the `Run` value (start-up
+  reconciliation); both were restored from the backup, then production was started again through
+  Explorer. Done twice.
+- Backups and logs: `C:\project\aum-profile-exp\d3-qa-f7481f5\` (holds a copy of the production AUM
+  data folder).
+- Not covered: MSIX (owner: final release package), a timeout with real providers (not induced;
+  covered by tests), Windows 10 1809, a real auto-update in progress (not forced).
 ## Block D research: D1, D2, D4 (analysis only, no code changes)
 
 - D1 time zone data: `chrono-tz` tables take about 1.26 MB of the 14.1 MB EXE (about 151 KB
@@ -230,20 +265,63 @@ Independent audit by Antigravity: **PASS**.
   8 ms). Rejected.
 - D4 lazy `SettingsWindow`: saves about 219 KiB of heap and 3 ms. Rejected.
 
-## For block E: UI tests in release
+## Block E audit (2026-12-27, base `f7481f5`, nothing built or changed)
 
-`rust/agent-monitor-ui/build.rs` enables Slint `with_debug_info` only for `PROFILE=debug` (set
-explicitly, so `SLINT_EMIT_DEBUG_INFO` does not change it). Release builds therefore have no
-element IDs or type names for the testing backend.
+- Code lines (no blanks or comments): Rust production 30 922, Rust tests 26 502 (953 test
+  functions), QA-only Rust 1 973, build.rs 261, Slint 2 261, release signer 1 116, packaging
+  scripts 2 815, script tests and QA harnesses 3 846, CI 447. Total 70 143 (80 393 physical lines,
+  docs excluded).
+- Test defects: `every_update_state_fits_every_tab_without_scrolling` walks tabs 0-2 of five and
+  checks About values on the Notifications tab; `update_states_keep_every_element_inside_the_window`
+  checks tab 2 where it means Updates (3); Updates bounds are never checked for Portable or Store;
+  `assert_elements_inside_window` passes with no elements; `test_dmg_checksum.py` runs nowhere (CI
+  discovers only `tests/`).
+- Candidates (estimates): one layout matrix -130..-160; Claude scheduler test helper -90..-110;
+  settings window test helper -45; ZIP mutation helper -16; dead `record_management_consent` and
+  `management_consent_applies` -25; unused macOS `--qa-*-discovery` / `--qa-codex-once` -115 and
+  font/surface probes -100 (owner decision); macOS CI matrix -65..-75. Keep: native-QA and uninstall
+  harnesses, security helpers used only by tests.
 
-- `update_actions_have_equal_widths_and_fill_the_row` finds no button and fails its own guard.
-- `assert_elements_inside_window` has no such guard, so its bounds checks pass without checking
-  anything in release: `update_states_keep_every_element_inside_the_window` and
-  `five_tab_pages_fit_a_vertical_window_without_scroll_or_clipping` (their other assertions still
-  run). Found by reading the code, not by instrumenting a run.
-- CI runs tests in the dev profile, where the lookups work.
-- UI tests and production debug info are deliberately unchanged here.
+## Block E implementation (2026-12-27, base `f7481f5`)
 
+Owner priorities: shipped size, RAM and CPU, speed, production LOC, reliability. Test LOC is not a
+goal; test helpers, ZIP generators, macOS discovery QA, diagnostic probes and CI jobs stay as is.
+
+Test defects, all six from the audit closed, and a seventh found on the way:
+
+- All five tabs are walked; update states are checked on Updates (3) for all three channels; About
+  values are checked on About (4); the required height includes the Agents and Updates pages.
+- `assert_elements_inside_window` fails when a page has no visible text. Release builds skip the
+  element lookups explicitly, and `update_actions_have_equal_widths_and_fill_the_row` is debug only
+  (no Slint debug info in release). Audit remark: the macOS
+  `macos_update_cards_keep_the_card_gap` looks up elements too and is now debug only; no other test
+  needs element lookups in release.
+- `test_dmg_checksum.py` moved to `tests/`, which both macOS CI jobs discover.
+- Seventh: the squeezed-caption check never ran, the testing backend does not find a
+  `visible: false` element. `button-label-natural` is now `opacity: 0` with
+  `accessible-role: none`. A temporarily widened caption makes the test fail. No UI defect was found.
+
+Production code: removed `record_management_consent`, `management_consent_applies` (no callers;
+consent is checked in `macos_runtime.rs`) and the wrapper `plist_bundle_identifier` (its test now
+exercises `plist_value`). The module-wide `allow(dead_code)` stays: the rest it hides is
+platform-specific. Kept: helpers that only tests call (`resolve_checked`, `validate_for_channel`,
+`is_failed`, `may_replace_files`) and `parse_claude_cli_usage` (3 lines, used by about 20 test
+sites).
+
+| Metric (same counter and build commands) | `f7481f5` | block E |
+|---|---:|---:|
+| Rust production code lines | 30 922 | 30 899 |
+| Slint code lines | 2 261 | 2 262 |
+| Rust test code lines (reference) | 26 502 | 26 518 |
+| `agent-usage-monitor.exe`, bytes | 14 170 112 | 14 170 112 |
+| `agent-usage-monitor-claude-bridge.exe`, bytes | 425 984 | 425 984 (identical) |
+| `cargo test --workspace`, dev | 337 + 390 (3 ignored) + 22 | the same, all pass |
+| `cargo test --workspace --release` | 1 failure (UI 388 passed) | all pass (UI 388, 3 ignored) |
+
+The source reduction does not change the binary size; RAM, CPU and start time were not measured.
+Also checked: fmt, Clippy `-D warnings` for Windows and both Apple targets (Apple: compile only).
+Not run: the DMG checksum test (needs POSIX symlinks; Windows has no privilege and there is no
+WSL), so it first runs in CI; no macOS tests of any kind.
 ## E0 against E3 at run time
 
 `C:\project\aum-profile-exp\perf.ps1`, results `results\perf-e0-e3.json`. `--demo`, private
@@ -290,10 +368,13 @@ v0.6.2 for this path.
 
 ## Next actions
 
-- Check the Rust CI run of the D3 push.
+- D3 physical QA of the EXE is done; commit the state document when the owner asks.
 - Final release QA also: Codex and Claude refresh in the installed MSIX and EXE with real CLIs (with
   the owner's permission), no processes left behind; if possible on Windows 10 1809.
 - Final release QA also: one real AUM notification after the upgrade (new PNG file).
 - Final release QA, deferred from block B: click "Open release" and install an update on macOS.
 - The block A Mac checks listed above that are still open.
-- Block E is not started. No merge or release without the owner.
+- Block E: check the Rust CI run of its push; `test_dmg_checksum.py` must pass in both macOS jobs.
+- Final release QA also: a look at the Settings buttons (Windows and macOS with VoiceOver: no
+  duplicated button caption); D3 refresh in the installed MSIX.
+- No merge or release without the owner.

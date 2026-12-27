@@ -4870,10 +4870,14 @@ mod tests {
     /// Real element bounds (not just `content-width == width`): every visible
     /// element of the active page lies inside the window, so nothing is
     /// clipped horizontally or pushed below the viewport, and no button
-    /// caption was squeezed narrower than its natural width.
+    /// caption was squeezed narrower than its natural width. Fails when there
+    /// is nothing to check; release builds skip it, they embed no element names.
     #[cfg(any(windows, target_os = "macos"))]
     fn assert_elements_inside_window(window: &SettingsWindow, context: &str) {
         use i_slint_backend_testing::ElementHandle;
+        if !cfg!(debug_assertions) {
+            return;
+        }
         let scale = window.window().scale_factor().max(0.5);
         let size = window.window().size().to_logical(scale);
         for type_name in [
@@ -4883,6 +4887,7 @@ mod tests {
             "SettingsRow",
             "StatusChip",
         ] {
+            let mut checked = 0;
             for element in ElementHandle::find_by_element_type_name(window, type_name) {
                 if element.computed_opacity() <= 0.0 {
                     continue;
@@ -4913,7 +4918,13 @@ mod tests {
                     window.get_settings_about_bottom_padding(),
                     window.get_settings_scroll_content_height()
                 );
+                checked += 1;
             }
+            // Only the active page is searched; every one of the five has text.
+            assert!(
+                checked > 0 || type_name != "Text",
+                "{context}: no visible {type_name}, nothing was checked"
+            );
         }
         for button in ElementHandle::find_by_element_type_name(window, "SettingsButton") {
             if button.computed_opacity() <= 0.0 || button.size().width <= 0.0 {
@@ -4926,16 +4937,17 @@ mod tests {
                     .find_first()
                     .map(|element| element.size().width)
             };
-            if let (Some(shown), Some(natural)) = (
+            let (Some(shown), Some(natural)) = (
                 width_of("SettingsButton::button-label"),
                 width_of("SettingsButton::button-label-natural"),
-            ) {
-                assert!(
-                    shown + 0.5 >= natural,
-                    "{context}: button {:?} caption is squeezed: shown {shown} < natural {natural}",
-                    button.accessible_label()
-                );
-            }
+            ) else {
+                panic!("{context}: button caption elements were not found");
+            };
+            assert!(
+                shown + 0.5 >= natural,
+                "{context}: button {:?} caption is squeezed: shown {shown} < natural {natural}",
+                button.accessible_label()
+            );
         }
     }
 
@@ -4976,7 +4988,8 @@ mod tests {
                 for (step, status) in walk.iter().copied().enumerate() {
                     apply_preview(&window, locale, distribution, status);
                     fit_window_to_content(&window);
-                    for tab in [2, 0, 1, 2] {
+                    // Ends on Updates (3), where the next state change lands.
+                    for tab in [0, 1, 2, 4, 3] {
                         window.invoke_select_settings_tab(tab);
                         assert_eq!(
                             window.get_settings_scroll_max_extent(),
@@ -4988,11 +5001,11 @@ mod tests {
                     if step < ordered.len() {
                         assert_elements_inside_window(
                             &window,
-                            &format!("{locale:?}/{distribution:?} {} tab 2", status.name()),
+                            &format!("{locale:?}/{distribution:?} {} tab 3", status.name()),
                         );
                     }
                 }
-                // The other two tabs, with the tallest and the most unusual states.
+                // The other four tabs, with the tallest and the most unusual states.
                 for status in [
                     AboutPreviewStatus::Idle,
                     AboutPreviewStatus::Invitation,
@@ -5000,7 +5013,7 @@ mod tests {
                 ] {
                     apply_preview(&window, locale, distribution, status);
                     fit_window_to_content(&window);
-                    for tab in [0, 1] {
+                    for tab in [0, 1, 2, 4] {
                         window.invoke_select_settings_tab(tab);
                         assert_elements_inside_window(
                             &window,
@@ -5776,7 +5789,8 @@ mod tests {
     }
 
     /// The two update cards are separated like the Codex and Claude cards.
-    #[cfg(target_os = "macos")]
+    /// Debug builds only: release builds embed no element ids or type names.
+    #[cfg(all(debug_assertions, target_os = "macos"))]
     #[test]
     fn macos_update_cards_keep_the_card_gap() {
         use i_slint_backend_testing::ElementHandle;
@@ -6418,7 +6432,8 @@ mod tests {
     /// the same width and together fill the row (one button takes the whole row),
     /// keep the approved height, and "Update" stays the accent button. Every state,
     /// 4 languages, 3 themes.
-    #[cfg(any(windows, target_os = "macos"))]
+    /// Debug builds only: release builds embed no element ids.
+    #[cfg(all(debug_assertions, any(windows, target_os = "macos")))]
     #[test]
     fn update_actions_have_equal_widths_and_fill_the_row() {
         use i_slint_backend_testing::ElementHandle;
@@ -6533,7 +6548,9 @@ mod tests {
                         required,
                         window
                             .get_general_page_required_height()
+                            .max(window.get_agents_page_required_height())
                             .max(window.get_notifications_page_required_height())
+                            .max(window.get_updates_page_required_height())
                             .max(window.get_about_page_window_required_height()),
                         "{context}"
                     );
@@ -6541,8 +6558,9 @@ mod tests {
                     window
                         .window()
                         .set_size(slint::LogicalSize::new(720.0, required));
-                    for tab in 0..3 {
+                    for tab in 0..5 {
                         window.invoke_select_settings_tab(tab);
+                        settle_layout(&window);
                         let viewport = window.get_settings_scroll_viewport_height();
                         let logical_height = window
                             .window()
@@ -6560,11 +6578,13 @@ mod tests {
                         );
                         window.invoke_scroll_settings_to_bottom();
                         assert_eq!(window.get_settings_scroll_y(), 0.0, "{context} tab {tab}");
-                        if tab == 2 {
+                        if tab == 4 {
                             assert!(
                                 window.get_settings_about_footer_bottom() <= viewport + 0.1,
                                 "{context}: the About footer is clipped"
                             );
+                        }
+                        if tab == 3 {
                             assert!(
                                 (window.get_about_update_button_gap() - 12.0).abs() < 0.1,
                                 "{context}: the update block keeps its 12px gap"

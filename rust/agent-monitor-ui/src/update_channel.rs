@@ -41,32 +41,6 @@ pub fn consent_for(settings: &AppSettings, channel: Channel, demo_or_qa: bool) -
     update_consent(settings.update_checks_choice, channel, demo_or_qa)
 }
 
-/// Persist the separate per-install management choice. Callers must obtain the
-/// identity from current native bundle and signature probes after an explicit
-/// user action; the automatic-check preference is intentionally untouched.
-#[cfg(target_os = "macos")]
-pub fn record_management_consent(
-    settings: &mut AppSettings,
-    identity: agent_usage_monitor_core::update::MacInstallIdentity,
-    granted: bool,
-) {
-    settings.macos_update_management_consent = Some(
-        agent_usage_monitor_core::update::MacUpdateManagementConsent::record(identity, granted),
-    );
-}
-
-/// Missing, revoked, malformed, or stale consent never applies.
-#[cfg(target_os = "macos")]
-pub fn management_consent_applies(
-    settings: &AppSettings,
-    current: &agent_usage_monitor_core::update::MacInstallIdentity,
-) -> bool {
-    settings
-        .macos_update_management_consent
-        .as_ref()
-        .is_some_and(|consent| consent.grants_for(current))
-}
-
 /// Generate the per-install identifier from macOS's system random source.
 #[cfg(target_os = "macos")]
 pub fn new_management_install_id() -> std::io::Result<String> {
@@ -360,12 +334,8 @@ pub fn macos_bundle_root(exe: &Path) -> Option<PathBuf> {
     (is_layout && is_app).then(|| bundle.to_path_buf())
 }
 
-/// Reads `CFBundleIdentifier` from an XML `Info.plist`. A binary or otherwise
+/// Reads a string value from an XML `Info.plist`. A binary or otherwise
 /// unparseable plist returns `None` (treated as unknown, never as a match).
-pub fn plist_bundle_identifier(plist: &[u8]) -> Option<String> {
-    plist_value(plist, "CFBundleIdentifier").map(str::to_string)
-}
-
 fn plist_value<'a>(plist: &'a [u8], key: &str) -> Option<&'a str> {
     let text = std::str::from_utf8(plist).ok()?;
     let key_element = format!("<key>{key}</key>");
@@ -1179,15 +1149,16 @@ mod tests {
     #[test]
     fn plist_identifier_parser_is_strict() {
         assert_eq!(
-            plist_bundle_identifier(plist("a.b").as_bytes()).as_deref(),
+            plist_value(plist("a.b").as_bytes(), "CFBundleIdentifier"),
             Some("a.b")
         );
-        assert_eq!(plist_bundle_identifier(b"\xff\xfe"), None);
-        assert_eq!(plist_bundle_identifier(b"<plist/>"), None);
+        assert_eq!(plist_value(b"\xff\xfe", "CFBundleIdentifier"), None);
+        assert_eq!(plist_value(b"<plist/>", "CFBundleIdentifier"), None);
         // A different key's value must not be taken for the identifier.
         assert_eq!(
-            plist_bundle_identifier(
-                b"<key>CFBundleIdentifier</key><key>X</key><string>evil</string>"
+            plist_value(
+                b"<key>CFBundleIdentifier</key><key>X</key><string>evil</string>",
+                "CFBundleIdentifier"
             ),
             None
         );

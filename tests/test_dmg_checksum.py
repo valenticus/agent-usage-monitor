@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
 
-from write_dmg_checksum import write_checksum
+
+MODULE_PATH = Path(__file__).parents[1] / "packaging/macos/write_dmg_checksum.py"
+SPEC = importlib.util.spec_from_file_location("aum_write_dmg_checksum", MODULE_PATH)
+WRITER = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(WRITER)
 
 
 class WriteDmgChecksumTests(unittest.TestCase):
@@ -21,7 +26,7 @@ class WriteDmgChecksumTests(unittest.TestCase):
             sidecar = directory / "Agent-Usage-Monitor.dmg.sha256"
             sidecar.symlink_to(protected_target.name)
 
-            write_checksum(artifact, sidecar)
+            WRITER.write_checksum(artifact, sidecar)
 
             expected = hashlib.sha256(artifact.read_bytes()).hexdigest()
             self.assertEqual(protected_target.read_text(encoding="utf-8"), "keep this file")
