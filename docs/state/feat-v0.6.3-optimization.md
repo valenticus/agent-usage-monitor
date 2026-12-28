@@ -15,7 +15,8 @@ the CI EXE with real providers PASS (below); MSIX is left to the final release p
 `test_dmg_checksum.py` ran and passed on both macOS runners (7/7). Final Windows QA of the EXE and
 MSIX is done and passed (owner), with the limits listed below. The deferred macOS Intel checks were
 run on 2026-12-27 (below): no regression found. The owner confirmed the physical macOS QA
-(2026-12-27); VoiceOver listening and the published-release update stay BLOCKED in that report.**
+(2026-12-27). The final macOS Intel QA of `581c420` is accepted by the owner (2026-12-28), with
+VoiceOver and a real right click confirmed by the owner; the published-release update stays BLOCKED.**
 
 ## Done (stage A, profile E3)
 
@@ -696,11 +697,39 @@ update checks off); no child processes were started. No code changed, no product
 - **The `0fec48b` packages do not contain this fix.** They are not release candidates any more; the
   release packages have to be built again.
 
+## Final physical macOS Intel QA (2026-12-28, `581c420`, macOS 15.8.1)
+
+Intel bundle of Rust CI 52357813651 (`e0502c5`; no difference from `581c420` outside `docs/`). No code
+changed, no production key.
+
+| Check | Result | Notes |
+|---|---|---|
+| Start, menu bar, Settings | PASS, with a remark | disposable bundle ID, isolated HOME; flyout, menu, five tabs, v0.6.3 |
+| Open at login (after FF-2) | PASS | unmodified CI bundle: off removes the login item, on registers it, state kept after restart |
+| VoiceOver: no double button speech | PASS (owner) | confirmed by the owner: speech is correct; the agent checked the accessibility tree only |
+| Right click on the status item, real mouse | PASS (owner) | confirmed by the owner: the menu opens |
+| Open release | PASS | local build of `581c420` numbered 0.6.1: offers v0.6.2, the click opens its page in Safari |
+| Update v0.6.2 -> v0.6.3 | PASS, isolated | `--macos-update-qa` builds, test keys, local feed; `healthy` in 22 s, installed bundle equals the new one, `codesign --verify` passes |
+| Settings kept after update | PASS | `settings.json` byte-identical (21 keys) |
+| Published v0.6.2 -> signed v0.6.3 | BLOCKED | needs a published release signed with the production key |
+
+- Remark: after "Settings" was chosen from the status menu, a synthetic right click opens the flyout
+  instead of the menu, also with Settings closed. With a real mouse the menu opens (owner), so this is
+  treated as a limit of the synthetic click; its cause was not investigated.
+- Production AUM was closed for the test copies and started again. App files, `settings.json` and
+  `alert-state.json` unchanged; its own daily update check (20:45, before it was closed) rewrote three
+  files in `update/trust`. The login item is back on `/Applications`.
+- Not covered: logout/login, Apple Silicon GUI, Gatekeeper on a downloaded app.
+- **Accepted by the owner (2026-12-28).** The two owner results were reported without steps or build
+  details; the agent did not repeat or observe them.
+- Evidence and a copy of the production data folder:
+  `~/Projects/aum-experiments/v0.6.3-release-qa/`.
+
 ## Next actions
 
 - Windows QA for v0.6.3 is complete; both autostart defects are fixed and accepted.
-- Final macOS QA: update from the published v0.6.2 to the signed v0.6.3; with VoiceOver listen to
-  Settings; after choosing Settings from the status menu, right click the status item again.
+- Final macOS QA is accepted; nothing is pending from it before the release.
+- After the release: update from the published v0.6.2 to the signed v0.6.3.
 - Release preparation: build the packages from a commit that contains `e0502c5`.
 - Windows 10 1809 stays unverified unless a machine is available.
 - Not blocking: the hint says `AgentUsageMonitor`, Windows lists `agent-usage-monitor`.
