@@ -734,3 +734,12 @@ changed, no production key.
 - Windows 10 1809 stays unverified unless a machine is available.
 - Not blocking: the hint says `AgentUsageMonitor`, Windows lists `agent-usage-monitor`.
 - No merge into `main` and no release without the owner.
+
+## Release materials (2026-12-28)
+
+- Drafts: [release notes](../release-notes/v0.6.3.md), [Store text](../store-listing-v0.6.3.md),
+  [readiness and final actions](../release-v0.6.3.md). No code change, build, test, merge or signature.
+- CHANGELOG (four languages) now lists FF-3, FF-4 and the startup refresh and marks the divider fix
+  as macOS. v0.6.3 stays "not released yet"; package sizes are marked preliminary until the final
+  build. README and the WinGet PR are unchanged.
+- A pull request needs a head commit without `[skip ci]`.

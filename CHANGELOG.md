@@ -4,12 +4,15 @@
 
 ### v0.6.3 — not released yet
 
-- Smaller: on Windows the installed app takes about 12% less disk space, and the downloads are 6–8% smaller. On macOS Intel the installed app is about 43% smaller.
+- Smaller: on Windows the installed app takes about 12% less disk space, and the downloads are 6–8% smaller. On macOS Intel the installed app is about 43% smaller. These sizes are preliminary: they were measured on pre-release builds.
 - Fixed (macOS): **GitHub repository**, **Report an issue** and **Open release** did nothing.
 - Fixed (macOS): after switching update management, the **Update** button kept its previous visibility.
 - Fixed (macOS): a CLI could be missed while VS Code was removing old extension versions.
 - Fixed (Windows): a second Claude status-line bridge running at the same moment failed at once.
-- Fixed: an extra divider in **Settings → Notifications** when the duration row is hidden.
+- Fixed (macOS): an extra divider in **Settings → Notifications** where the duration row is hidden.
+- Fixed (Windows): **Launch at sign-in** showed On after AUM had been turned off in Task Manager or in **Settings → Apps → Startup**. It now shows Off with the switch locked, and AUM does not turn it back on (GitHub Installer and Portable ZIP).
+- Fixed (Windows): the **Launch at sign-in** state is read again when Settings is opened or focused, so a change made in Windows appears without restarting AUM (GitHub Installer and Portable ZIP).
+- Changed (Windows): rolling back a failed update now waits before trying a briefly locked file again. It applies to updates started from v0.6.3 or later (GitHub Installer and Portable ZIP).
 - Changed (Windows): the processes started by Codex and Claude CLI are now ended together with them (Windows Job Objects), including when AUM quits.
 - Changed: less repeated work (no unchanged alert-state writes, fewer tray icon redraws, the notification icon is prepared at build time).
 
@@ -44,12 +47,15 @@
 
 ### v0.6.3 — ще не випущена
 
-- Менший розмір: у Windows встановлена програма займає приблизно на 12% менше місця, а файли для завантаження на 6–8% менші. На macOS Intel встановлена програма менша приблизно на 43%.
+- Менший розмір: у Windows встановлена програма займає приблизно на 12% менше місця, а файли для завантаження на 6–8% менші. На macOS Intel встановлена програма менша приблизно на 43%. Ці розміри попередні: їх виміряно на передрелізних збірках.
 - Виправлено (macOS): **Репозиторій GitHub**, **Повідомити про проблему** та **Відкрити реліз** нічого не робили.
 - Виправлено (macOS): після перемикання керування оновленнями кнопка **Оновити** зберігала попередню видимість.
 - Виправлено (macOS): CLI міг не знайтися, поки VS Code видаляв старі версії розширень.
 - Виправлено (Windows): другий міст рядка стану Claude, запущений тієї ж миті, одразу завершувався помилкою.
-- Виправлено: зайвий роздільник у **Налаштування → Сповіщення**, коли рядок тривалості приховано.
+- Виправлено (macOS): зайвий роздільник у **Налаштування → Сповіщення**, де рядок тривалості приховано.
+- Виправлено (Windows): **Запуск під час входу** показував «увімкнено» після того, як AUM вимкнули в Диспетчері завдань або в **Параметри → Програми → Автозавантаження**. Тепер він показаний вимкненим із заблокованим перемикачем, і AUM не вмикає його назад (GitHub Installer і Portable ZIP).
+- Виправлено (Windows): стан **Запуску під час входу** перечитується під час відкриття чи активації налаштувань, тож зміна, зроблена у Windows, видна без перезапуску AUM (GitHub Installer і Portable ZIP).
+- Змінено (Windows): відкат невдалого оновлення тепер чекає перед повторною спробою з ненадовго заблокованим файлом. Це стосується оновлень, запущених із v0.6.3 і новіших (GitHub Installer і Portable ZIP).
 - Змінено (Windows): процеси, запущені Codex і Claude CLI, тепер завершуються разом із ними (Windows Job Objects), зокрема під час виходу з AUM.
 - Змінено: менше повторної роботи (незмінений стан сповіщень не перезаписується, значок у треї перемальовується рідше, значок сповіщення готується під час збирання).
 
@@ -84,12 +90,15 @@
 
 ### v0.6.3 — jeszcze niewydana
 
-- Mniejszy rozmiar: w Windows zainstalowany program zajmuje o około 12% mniej miejsca, a pliki do pobrania są o 6–8% mniejsze. Na macOS Intel zainstalowany program jest o około 43% mniejszy.
+- Mniejszy rozmiar: w Windows zainstalowany program zajmuje o około 12% mniej miejsca, a pliki do pobrania są o 6–8% mniejsze. Na macOS Intel zainstalowany program jest o około 43% mniejszy. Te rozmiary są wstępne: zmierzono je na kompilacjach przedpremierowych.
 - Naprawiono (macOS): **Repozytorium GitHub**, **Zgłoś problem** i **Otwórz wydanie** nie działały.
 - Naprawiono (macOS): po przełączeniu zarządzania aktualizacjami przycisk **Aktualizuj** zachowywał poprzednią widoczność.
 - Naprawiono (macOS): CLI mogło nie zostać znalezione, gdy VS Code usuwał stare wersje rozszerzeń.
 - Naprawiono (Windows): drugi mostek linii stanu Claude uruchomiony w tej samej chwili od razu kończył się błędem.
-- Naprawiono: zbędny separator w **Ustawienia → Powiadomienia**, gdy wiersz czasu trwania jest ukryty.
+- Naprawiono (macOS): zbędny separator w **Ustawienia → Powiadomienia**, gdzie wiersz czasu trwania jest ukryty.
+- Naprawiono (Windows): **Uruchamianie po zalogowaniu** pokazywało stan włączony po wyłączeniu AUM w Menedżerze zadań lub w **Ustawienia → Aplikacje → Autostart**. Teraz pokazuje stan wyłączony z zablokowanym przełącznikiem, a AUM go nie włącza (GitHub Installer i Portable ZIP).
+- Naprawiono (Windows): stan **Uruchamiania po zalogowaniu** jest odczytywany ponownie po otwarciu lub aktywowaniu ustawień, więc zmiana wprowadzona w Windows jest widoczna bez restartu AUM (GitHub Installer i Portable ZIP).
+- Zmieniono (Windows): wycofywanie nieudanej aktualizacji czeka teraz przed kolejną próbą z chwilowo zablokowanym plikiem. Dotyczy to aktualizacji rozpoczętych z v0.6.3 lub nowszej (GitHub Installer i Portable ZIP).
 - Zmieniono (Windows): procesy uruchomione przez Codex i Claude CLI są teraz kończone razem z nimi (Windows Job Objects), także przy zamykaniu AUM.
 - Zmieniono: mniej powtarzanej pracy (niezmieniony stan alertów nie jest zapisywany, ikona w zasobniku jest rzadziej przerysowywana, ikona powiadomienia powstaje podczas budowania).
 
@@ -124,12 +133,15 @@
 
 ### v0.6.3 — ещё не выпущена
 
-- Меньший размер: в Windows установленная программа занимает примерно на 12% меньше места, а файлы для загрузки на 6–8% меньше. На macOS Intel установленная программа меньше примерно на 43%.
+- Меньший размер: в Windows установленная программа занимает примерно на 12% меньше места, а файлы для загрузки на 6–8% меньше. На macOS Intel установленная программа меньше примерно на 43%. Эти размеры предварительные: они измерены на предрелизных сборках.
 - Исправлено (macOS): **Репозиторий GitHub**, **Сообщить о проблеме** и **Открыть релиз** ничего не делали.
 - Исправлено (macOS): после переключения управления обновлениями кнопка **Обновить** сохраняла прежнюю видимость.
 - Исправлено (macOS): CLI мог не находиться, пока VS Code удалял старые версии расширений.
 - Исправлено (Windows): второй мост строки состояния Claude, запущенный в тот же момент, сразу завершался ошибкой.
-- Исправлено: лишний разделитель в **Настройки → Уведомления**, когда строка длительности скрыта.
+- Исправлено (macOS): лишний разделитель в **Настройки → Уведомления**, где строка длительности скрыта.
+- Исправлено (Windows): **Запуск при входе** показывал «включено» после того, как AUM выключили в Диспетчере задач или в **Параметры → Приложения → Автозагрузка**. Теперь он показан выключенным с заблокированным переключателем, и AUM не включает его обратно (GitHub Installer и Portable ZIP).
+- Исправлено (Windows): состояние **Запуска при входе** перечитывается при открытии или активации настроек, поэтому изменение, сделанное в Windows, видно без перезапуска AUM (GitHub Installer и Portable ZIP).
+- Изменено (Windows): откат неудачного обновления теперь ждёт перед повторной попыткой с ненадолго заблокированным файлом. Это относится к обновлениям, запущенным из v0.6.3 и новее (GitHub Installer и Portable ZIP).
 - Изменено (Windows): процессы, запущенные Codex и Claude CLI, теперь завершаются вместе с ними (Windows Job Objects), в том числе при выходе из AUM.
 - Изменено: меньше повторной работы (неизменённое состояние уведомлений не перезаписывается, значок в трее перерисовывается реже, значок уведомления готовится при сборке).
 
