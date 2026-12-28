@@ -615,14 +615,79 @@ production running. Raw data and scripts: `C:\project\aum-profile-exp\ff5`.
 This supersedes the "not implemented" and "not started" notes in the sections above. The packages and
 DMGs built from `7b8bdb6` contain none of FF-1-FF-4. The v0.6.3 release stays deferred.
 
+## Pre-release packages from `0fec48b` (2026-12-28)
+
+These supersede the `7b8bdb6` packages and contain FF-1-FF-4. Unsigned or ad-hoc signed, not
+notarized, no production key, nothing installed. CI artifacts expire after 14 days; a local copy with
+`SHA256SUMS.txt` is in `C:\project\aum-profile-exp\prerelease-0fec48b`.
+
+- Rust CI 52330828735: 4/4 PASS. macOS DMGs 52330834320: 3/3 PASS on attempt 4 (GitHub assigned no
+  `macos-15` arm64 runner to earlier attempts).
+- Versions: Setup 0.6.3.0, Portable marker 0.6.3, MSIX 0.6.3.0 x64, both macOS apps 0.6.3 (minimum
+  14.0, `com.valenticus.agent-usage-monitor`).
+- Checks: artifact digests of the Windows packages and DMGs equal GitHub's; DMGs match their
+  `.sha256`; Portable file hashes match the marker; MSIX carries the same EXE as the ZIP; the app in
+  each DMG equals its bundle and the Rust CI bundle has the same executable.
+
+| Bytes | v0.6.2 | `7b8bdb6` | `0fec48b` | vs v0.6.2 | vs `7b8bdb6` |
+| --- | --- | --- | --- | --- | --- |
+| Setup EXE | 7 763 621 | 7 263 271 | 7 263 071 | -500 550 (-6.4%) | -200 |
+| Portable ZIP | 7 306 851 | 6 735 310 | 6 735 526 | -571 325 (-7.8%) | +216 |
+| MSIX | 7 281 816 | 6 724 654 | 6 725 187 | -556 629 (-7.6%) | +533 |
+| macOS Intel DMG | 9 265 136 | 6 960 405 | 6 958 924 | -2 306 212 (-24.9%) | -1 481 |
+| macOS Apple Silicon DMG | 8 983 690 | 6 602 440 | 6 601 855 | -2 381 835 (-26.5%) | -585 |
+| `agent-usage-monitor.exe` | 16 328 704 | 14 148 608 | 14 149 120 | -2 179 584 (-13.3%) | +512 |
+
+SHA-256:
+
+```
+2f8696de6e7a64c48203507db489ce062a457192c80e050f274b70ab5fe8449f  Setup EXE
+10d540733b7210f3ab2fdd3c0629f9f08559e50754ede4b751ad1c96f3b673e2  Portable ZIP
+ccc71468c1e92a08102c21fc92cd9f28d385534549777aafbab07d1213543c72  MSIX
+3981e891129cf38f9793b863b1578e6cc172e06fc58c8bb0c9f4d38d1dc891ba  macOS Intel DMG
+79099e9311579079f149441bf60852577c25024a02a9ac04b2f21362988fb407  macOS Apple Silicon DMG
+```
+
+Not checked: installing or running any of these packages; symbol archives were not examined. These
+are pre-release checks: release DMGs are built by a run on `main`. The Windows packages were
+installed and run afterwards, in the QA below.
+
+## Final Windows QA of the `0fec48b` packages (2026-12-28): PASS with one defect
+
+Windows 11 (26300), the packages above. Test copies used isolated settings (both providers, alerts and
+update checks off); no child processes were started. No code changed, no production signing key.
+
+- Restore safety: v0.6.2 Setup refuses to downgrade, so production was backed up (install folder,
+  data folder, Start menu shortcut, registry) and both restores were rehearsed before installing. The
+  published v0.6.2 Setup with a matching SHA-256 was the fallback.
+- Installer: silent upgrade over v0.6.2, exit 0, `DisplayVersion` 0.6.3.
+  - Channel: `detect_installed`, run from a release-profile test build of the `0fec48b` source, gives
+    `WindowsInstaller` for the installed EXE (`WindowsPortable` for the extracted ZIP). Settings
+    shows `Distribution: GitHub Installer` and v0.6.3.
+  - Installed size: 20 075 283 bytes, v0.6.2 22 778 379 (-2 703 096, -11.9%). `EstimatedSize` 19 326
+    against 22 029 KB.
+  - Test notification: banner shown with the AUM name and icon (confirmed by the owner).
+- **Defect (not fixed): stale startup state after Enable.** Disable in Task Manager: Settings showed
+  Off with the hint. Enable, then close and reopen Settings, AUM not restarted: still Off, while
+  `StartupApproved` was `02`. The hint also still says `AgentUsageMonitor`, Windows lists
+  `agent-usage-monitor`.
+- Portable: starts, Settings shows `Distribution: GitHub Portable` and v0.6.3, exits from the tray.
+- MSIX: a copy signed with a temporary self-signed certificate installs, starts, keeps the seeded
+  `LocalState` settings, shows `Distribution: Microsoft Store (MSIX)` and v0.6.3, exits from the tray.
+  Package, data and every copy of the certificate and key were removed (`New-SelfSignedCertificate`
+  also leaves one in `CurrentUser\CA`). The older expired test certificate was not touched.
+- Production: v0.6.2 restored; install files, data, shortcut and registry were identical to the backup
+  before it was started again. It runs from the installed path.
+- Not checked: the interactive Setup wizard, uninstall of 0.6.3, the in-app update path, banners of
+  Portable and MSIX, the About tab, the Store-signed package, Windows 10 1809.
+- Evidence and backup (local, not in git): `C:\project\aum-profile-exp\final-qa-0fec48b`.
+
 ## Next actions
 
-- Owner, Windows: confirm the notification banner and its icon once; Windows 10 1809 stays
-  unverified unless a machine is available.
+- Owner's call: fix the stale startup state after Enable before the release, or ship it as known.
+- Windows 10 1809 stays unverified unless a machine is available.
 - Owner, on a Mac: listen to Settings with VoiceOver; after choosing Settings from the status menu,
   right click the status item again.
 - Final release QA: update from the published v0.6.2 to the signed v0.6.3 on macOS.
-- Final v0.6.3 installation on Windows: check Installer channel detection (deferred from FF-1).
-- Build the release packages and DMGs again: those from `7b8bdb6` are out of date.
 - Owner's call, not blocking: the two FF-4 remarks.
 - No merge or release without the owner.
