@@ -7076,6 +7076,35 @@ mod tests {
         assert_eq!(panel.get_labels().title, Locale::En.settings().title);
     }
 
+    /// Windows changes the switch behind AUM's back, so showing a clean (not
+    /// dirty) Settings window must read it again. The test executable has no
+    /// `Run` value, so the fresh read is "off, AUM's to change".
+    #[cfg(windows)]
+    #[test]
+    fn showing_unchanged_settings_still_rereads_the_startup_row() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = MainWindow::new().unwrap();
+        let panel = SettingsWindow::new().unwrap();
+        let config = Arc::new(Mutex::new(AppSettings::default()));
+        let (sender, _receiver) = watch::channel(AppSettings::default());
+        register_settings_sync(AppContext {
+            config,
+            path: PathBuf::new(),
+            sender,
+            window: window.as_weak(),
+            panel: panel.as_weak(),
+            snapshot: Arc::new(Mutex::new(adapter::UiSnapshot::unavailable())),
+        });
+        let mut stale = panel.get_startup();
+        stale.enabled = true;
+        stale.state_known = false;
+        panel.set_startup(stale);
+        flush_settings_before_show(&panel);
+        let row = panel.get_startup();
+        assert!(!row.enabled);
+        assert!(row.state_known);
+    }
+
     #[test]
     fn settings_mutations_preserve_concurrent_independent_updates() {
         let directory = tempfile::tempdir().unwrap();

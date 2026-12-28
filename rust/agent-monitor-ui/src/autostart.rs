@@ -152,10 +152,11 @@ pub fn status_for(executable: &std::path::Path) -> StartupResult {
     })
 }
 
-/// Whether `name` carries the "off" record that Task Manager writes: 12 binary
-/// bytes starting `03 00 00 00` (`02` is on). The format is undocumented, so
-/// anything else, an unreadable value included, counts as on. Read-only: the
-/// record belongs to Windows and the user.
+/// Whether `name` carries an "off" record: 12 binary bytes starting
+/// `03 00 00 00` (Task Manager; `02` is on) or `01 00 00 00` (Settings > Apps >
+/// Startup; `00` is on). The format is undocumented, so anything else, an
+/// unreadable value included, counts as on. Read-only: the record belongs to
+/// Windows and the user.
 #[cfg(windows)]
 fn turned_off_at(key: &str, name: &str) -> bool {
     use windows_sys::Win32::System::Registry::{KEY_QUERY_VALUE, REG_BINARY};
@@ -165,8 +166,9 @@ fn turned_off_at(key: &str, name: &str) -> bool {
     let Ok(Some((REG_BINARY, 12))) = key.probe(name) else {
         return false;
     };
-    key.read(name, 12)
-        .is_ok_and(|(kind, data)| kind == REG_BINARY && data.starts_with(&[3, 0, 0, 0]))
+    key.read(name, 12).is_ok_and(|(kind, data)| {
+        kind == REG_BINARY && matches!(data.get(..4), Some([1 | 3, 0, 0, 0]))
+    })
 }
 
 /// The `Run` state a click on the toggle should write, or `None` when Windows
@@ -859,7 +861,7 @@ mod tests {
     /// Uses only a per-process key under `Software\Valenticus`, removed afterwards.
     #[cfg(windows)]
     #[test]
-    fn only_the_confirmed_off_record_turns_startup_off() {
+    fn only_the_confirmed_off_records_turn_startup_off() {
         use windows_sys::Win32::System::Registry::{
             HKEY_CURRENT_USER, KEY_SET_VALUE, REG_BINARY, REG_SZ, RegDeleteKeyW,
         };
@@ -874,11 +876,12 @@ mod tests {
             data[0] = first;
             data
         };
-        let cases: [(&str, u32, &[u8], bool); 8] = [
-            ("on", REG_BINARY, &record(2), false),
-            ("off", REG_BINARY, &record(3), true),
+        let cases: [(&str, u32, &[u8], bool); 9] = [
+            ("on in Task Manager", REG_BINARY, &record(2), false),
+            ("off in Task Manager", REG_BINARY, &record(3), true),
+            ("on in Settings", REG_BINARY, &record(0), false),
+            ("off in Settings", REG_BINARY, &record(1), true),
             ("unknown odd", REG_BINARY, &record(7), false),
-            ("unknown", REG_BINARY, &record(0), false),
             ("short", REG_BINARY, &[3, 0, 0, 0], false),
             ("long", REG_BINARY, &[3; 16], false),
             ("damaged", REG_BINARY, &[3; 12], false),

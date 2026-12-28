@@ -216,7 +216,56 @@ pub(crate) fn flush_settings_before_show(window: &SettingsWindow) {
             locale,
             claude_bridge_wanted(claude_bridge_argument(), &settings),
         );
+        #[cfg(windows)]
+        refresh_startup_row(window);
     }
+}
+
+/// The sign-in row of a build without a startup controller, read from its
+/// source now.
+fn current_startup_row() -> StartupRow {
+    let status = std::env::current_exe()
+        .map_err(|error| error.to_string())
+        .and_then(|executable| autostart::status_for(&executable))
+        .inspect_err(|error| {
+            eprintln!("AUTOSTART: could not read actual registration state: {error}");
+        });
+    startup_row(Some(&status), false)
+}
+
+fn set_startup_view(
+    window: &SettingsWindow,
+    labels: &localization::SettingsStrings,
+    startup: StartupRow,
+) {
+    window.set_startup(StartupView {
+        enabled: startup.enabled,
+        state_known: startup.interactive,
+        busy: startup.busy,
+        description: startup_text(labels, startup.text).into(),
+    });
+}
+
+/// Windows EXE builds: the user can change the switch in Task Manager or Windows
+/// Settings at any time, so the row is re-read whenever Settings is shown or
+/// activated. Read-only; the MSIX build asks its startup task instead.
+#[cfg(windows)]
+pub(crate) fn refresh_startup_row(window: &SettingsWindow) {
+    if QA_ISOLATED.load(Ordering::Acquire) || startup_controller().is_some() {
+        return;
+    }
+    #[cfg(debug_assertions)]
+    if PREVIEW_STARTUP.get().is_some() {
+        return;
+    }
+    let Some(ctx) = SETTINGS_SYNC_CTX.with(|slot| slot.borrow().clone()) else {
+        return;
+    };
+    set_startup_view(
+        window,
+        locale_of(&ctx.config).settings(),
+        current_startup_row(),
+    );
 }
 
 #[derive(Clone)]
@@ -1449,13 +1498,7 @@ pub(crate) fn update_settings_window(
     } else if let Some(controller) = controller {
         startup_row(controller.last().as_ref(), controller.busy())
     } else {
-        let status = std::env::current_exe()
-            .map_err(|error| error.to_string())
-            .and_then(|executable| autostart::status_for(&executable))
-            .inspect_err(|error| {
-                eprintln!("AUTOSTART: could not read actual registration state: {error}");
-            });
-        startup_row(Some(&status), false)
+        current_startup_row()
     };
     #[cfg(debug_assertions)]
     let startup = if QA_ISOLATED.load(Ordering::Acquire) {
@@ -1477,12 +1520,7 @@ pub(crate) fn update_settings_window(
         .lock()
         .map(|s| s.project_row(startup))
         .unwrap_or(startup);
-    window.set_startup(StartupView {
-        enabled: startup.enabled,
-        state_known: startup.interactive,
-        busy: startup.busy,
-        description: startup_text(labels, startup.text).into(),
-    });
+    set_startup_view(window, labels, startup);
 
     update_provider_views(window, settings, locale, light, snapshot, now);
     window.set_warning_threshold(i32::from(settings.warning_threshold));

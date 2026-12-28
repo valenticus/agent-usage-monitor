@@ -445,6 +445,17 @@ fn schedule_settings_screen_refresh() {
     }
 }
 
+/// Posted out of the window procedure: the row is set from the event loop.
+#[cfg(windows)]
+fn schedule_startup_row_refresh() {
+    let _ = slint::invoke_from_event_loop(|| {
+        let panel = SETTINGS_WINDOW.with(|slot| slot.borrow().clone());
+        if let Some(panel) = panel.and_then(|weak| weak.upgrade()) {
+            settings_ui::refresh_startup_row(&panel);
+        }
+    });
+}
+
 #[cfg(windows)]
 unsafe extern "system" fn settings_size_tracker_proc(
     hwnd: windows_sys::Win32::Foundation::HWND,
@@ -458,9 +469,11 @@ unsafe extern "system" fn settings_size_tracker_proc(
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_NCDESTROY, WM_SIZING,
+        GetClientRect, WA_INACTIVE, WM_ACTIVATE, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_NCDESTROY,
+        WM_SIZING,
     };
     match message {
+        WM_ACTIVATE if (wparam & 0xffff) as u32 != WA_INACTIVE => schedule_startup_row_refresh(),
         WM_ENTERSIZEMOVE => {
             if let Ok(mut layout) = SETTINGS_LAYOUT.try_lock() {
                 layout.size_ownership.enter_size_move();
