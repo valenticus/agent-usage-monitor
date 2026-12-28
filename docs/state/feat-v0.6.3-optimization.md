@@ -568,6 +568,22 @@ production running. Raw data and scripts: `C:\project\aum-profile-exp\ff5`.
 - Lost: only the per-stage latency measurement of the login item path.
 - Not run: the login item switch on a real Mac.
 
+## FF-3: paced rollback restore runs on Windows (2026-12-28) - ACCEPTED
+
+- `refactor/ff3-restore-backoff` fast-forwarded into this branch (no merge commit; that branch is
+  kept). Details: [FF-3 state](refactor-ff3-restore-backoff.md). This supersedes "CONDITIONAL GO" for
+  FF-3 in the Fastframe backlog table. FF-4 is not started.
+- Reproduced first: a 100-500 ms file lock spent all three restore runs within 80 ms and left the
+  transaction `Broken` (Installer and portable). The Windows helper now waits 1 s before the second
+  run and 4 s before the third. Run limit, journal and hash checks unchanged; macOS has no pauses.
+- Code commit `a4c4b01`: independent audit (Antigravity) PASS (reported by the owner), Rust CI
+  52284785701 4/4 PASS (`macos-arm64` by attempt 5; earlier attempts got no hosted runner). Later
+  commits change only state documents.
+- Production code LOC 31 355 -> 31 366 (+11), `#[test]` 852 -> 853.
+- Limits: locks were simulated (`share_mode`), no real antivirus, no physical install or rollback. A
+  lock longer than about 5 s still ends in `Broken`.
+- The packages and DMGs built from `7b8bdb6` do not contain this change either.
+
 ## Next actions
 
 - Owner, Windows: confirm the notification banner and its icon once; Windows 10 1809 stays
