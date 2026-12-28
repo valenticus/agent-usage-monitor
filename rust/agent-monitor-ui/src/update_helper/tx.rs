@@ -131,6 +131,8 @@ pub trait PlatformHelper {
         false
     }
     fn on_installed(&mut self, _journal: &Journal) {}
+    /// Called between restore runs, after `completed_runs` of them.
+    fn restore_retry_pause(&mut self, _completed_runs: u32) {}
 }
 
 pub fn unix_now() -> i64 {
@@ -763,6 +765,9 @@ fn rollback_loop(
     wait_until_closed(ops, wait_exit)?;
     let mut state = read_recovery_state(update_dir, &journal.tx_id)?;
     while state.restore_runs < MAX_RESTORE_RUNS {
+        if state.restore_runs > 0 {
+            ops.restore_retry_pause(state.restore_runs);
+        }
         state.restore_runs += 1;
         // Without a durable count the attempts would not be bounded.
         write_recovery_state(update_dir, &state)?;
