@@ -9,9 +9,13 @@ pace the three rollback restore runs on Windows (1 s before the second, 4 s befo
 the attempt limit, the journal, the hash checks and the rollback guarantees. No macOS behaviour
 change, no FF-4, merge or release.
 
-## Status (2026-12-28) - implemented, CI and audit pending
+## Status (2026-12-28) - ACCEPTED
 
-Branched from `32db9ef`.
+Branched from `32db9ef`. Commit `a4c4b01`. Independent audit (Antigravity): PASS (reported by the
+owner). Rust CI [52284785701](https://github.com/valenticus/agent-usage-monitor/actions/runs/52284785701)
+4/4 PASS on `a4c4b01`. `macos-arm64` was cancelled in the first three attempts because GitHub
+assigned no hosted runner, and passed by attempt 5. The new test is `ok` on `windows-x64` (UI 349,
+2 ignored); both macOS jobs ran core 310 and UI 353 (+1 ignored).
 
 - `tx.rs`: `PlatformHelper::restore_retry_pause(completed_runs)`, a no-op by default, called by
   `rollback_loop` between runs, before the next run is counted.
@@ -39,4 +43,4 @@ Branched from `32db9ef`.
 - Locks were simulated with `share_mode`; no real antivirus, no physical install or rollback.
 - A refused copy of AUM holds its exe briefly (about 1.9 s on its first launch here), so it can cost
   one installer run.
-- macOS was only cross-compiled.
+- macOS behaviour is covered by CI tests only; no rollback was run on a real Mac.
