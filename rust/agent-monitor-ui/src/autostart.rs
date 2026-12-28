@@ -25,6 +25,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 #[cfg(any(windows, test))]
 const VALUE_NAME: &str = "AgentUsageMonitor";
+/// Where Windows keeps the user's Task Manager switch for a `Run` value.
+#[cfg(windows)]
+const APPROVED_KEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 
 /// Configure the AUM-owned HKCU `Run` value (unpackaged builds only). The
 /// value is only updated/deleted by name; no other Run entries are enumerated
@@ -131,12 +135,44 @@ pub struct StartupStatus {
 
 pub type StartupResult = Result<StartupStatus, String>;
 
-/// Reads the HKCU `Run` state of an unpackaged build (synchronous registry read).
+/// Reads the sign-in state of an unpackaged build (synchronous registry reads):
+/// the HKCU `Run` value and, on Windows, whether the user turned it off there.
 pub fn status_for(executable: &std::path::Path) -> StartupResult {
-    is_enabled_for(executable).map(|enabled| StartupStatus {
-        enabled,
+    let registered = is_enabled_for(executable)?;
+    #[cfg(windows)]
+    if registered && turned_off_at(APPROVED_KEY, VALUE_NAME) {
+        return Ok(StartupStatus {
+            enabled: false,
+            control: StartupControl::DisabledInWindows,
+        });
+    }
+    Ok(StartupStatus {
+        enabled: registered,
         control: StartupControl::App,
     })
+}
+
+/// Whether `name` carries the "off" record that Task Manager writes: 12 binary
+/// bytes starting `03 00 00 00` (`02` is on). The format is undocumented, so
+/// anything else, an unreadable value included, counts as on. Read-only: the
+/// record belongs to Windows and the user.
+#[cfg(windows)]
+fn turned_off_at(key: &str, name: &str) -> bool {
+    use windows_sys::Win32::System::Registry::{KEY_QUERY_VALUE, REG_BINARY};
+    let Ok(Some(key)) = crate::registry::Key::open(key, KEY_QUERY_VALUE) else {
+        return false;
+    };
+    let Ok(Some((REG_BINARY, 12))) = key.probe(name) else {
+        return false;
+    };
+    key.read(name, 12)
+        .is_ok_and(|(kind, data)| kind == REG_BINARY && data.starts_with(&[3, 0, 0, 0]))
+}
+
+/// The `Run` state a click on the toggle should write, or `None` when Windows
+/// owns it: the window may still show the toggle as it was before that.
+pub fn click_target(current: StartupStatus) -> Option<bool> {
+    (current.control == StartupControl::App).then_some(!current.enabled)
 }
 
 /// What a change request must do, given the actual current state.
@@ -808,6 +844,59 @@ mod tests {
     use std::path::Path;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn a_click_never_writes_a_state_that_windows_owns() {
+        for (enabled, control, target) in [
+            (true, StartupControl::App, Some(false)),
+            (false, StartupControl::App, Some(true)),
+            (false, StartupControl::DisabledInWindows, None),
+        ] {
+            assert_eq!(click_target(StartupStatus { enabled, control }), target);
+        }
+    }
+
+    /// Uses only a per-process key under `Software\Valenticus`, removed afterwards.
+    #[cfg(windows)]
+    #[test]
+    fn only_the_confirmed_off_record_turns_startup_off() {
+        use windows_sys::Win32::System::Registry::{
+            HKEY_CURRENT_USER, KEY_SET_VALUE, REG_BINARY, REG_SZ, RegDeleteKeyW,
+        };
+        let path = format!(
+            r"Software\Valenticus\AUMTest-Approved-{}",
+            std::process::id()
+        );
+        assert!(!turned_off_at(&path, "absent key"));
+        let key = crate::registry::Key::create(&path, KEY_SET_VALUE).unwrap();
+        let record = |first: u8| {
+            let mut data = [0u8; 12];
+            data[0] = first;
+            data
+        };
+        let cases: [(&str, u32, &[u8], bool); 8] = [
+            ("on", REG_BINARY, &record(2), false),
+            ("off", REG_BINARY, &record(3), true),
+            ("unknown odd", REG_BINARY, &record(7), false),
+            ("unknown", REG_BINARY, &record(0), false),
+            ("short", REG_BINARY, &[3, 0, 0, 0], false),
+            ("long", REG_BINARY, &[3; 16], false),
+            ("damaged", REG_BINARY, &[3; 12], false),
+            ("text", REG_SZ, &record(3), false),
+        ];
+        for (name, kind, data, _) in cases {
+            key.set(name, kind, data).unwrap();
+        }
+        let found: Vec<bool> = cases
+            .iter()
+            .map(|(name, ..)| turned_off_at(&path, name))
+            .collect();
+        let absent = turned_off_at(&path, "absent value");
+        drop(key);
+        unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, crate::registry::wide(&path).as_ptr()) };
+        assert_eq!(found, cases.map(|(.., off)| off));
+        assert!(!absent);
+    }
 
     #[test]
     fn startup_command_quotes_paths_with_spaces_and_unicode() {

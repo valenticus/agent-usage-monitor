@@ -965,15 +965,19 @@ fn toggle_autostart(context: &AppContext) {
             return;
         }
     };
-    let actual_before = match autostart::is_enabled_for(&executable) {
-        Ok(actual) => actual,
+    let current = match autostart::status_for(&executable) {
+        Ok(current) => current,
         Err(error) => {
             eprintln!("AUTOSTART: could not read current registration state: {error}");
             show_autostart_unverified(context);
             return;
         }
     };
-    let requested = !actual_before;
+    // Turned off in Windows since the window was drawn: show that, write nothing.
+    let Some(requested) = autostart::click_target(current) else {
+        context.refresh_settings_panel();
+        return;
+    };
     if let Err(error) = autostart::set_enabled(requested, &executable) {
         eprintln!("AUTOSTART: registration change failed: {error}");
         show_autostart_unverified(context);
