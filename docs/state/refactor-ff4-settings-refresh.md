@@ -1,7 +1,8 @@
 # State: refactor/ff4-settings-refresh
 
-Base: `feat/v0.6.3-optimization` at `1bd5059`. Updated 2026-12-28. **Not committed; waiting for the
-owner.** No merge or release.
+Base: `feat/v0.6.3-optimization` at `1bd5059`. Updated 2026-12-28. **ACCEPTED** by the
+owner: code `e0502c5`, to be fast-forwarded into `feat/v0.6.3-optimization`. No merge into `main`
+and no release.
 
 ## Defects (Windows EXE builds)
 
@@ -39,12 +40,25 @@ owner.** No merge or release.
   is in front, so focus was returned by minimizing it first.
 - Test values, profile and tray record removed; production AUM untouched (same process).
 
+## CI
+
+Rust CI 52357813651 on `e0502c5`: 4/4 PASS on attempt 2 (GitHub assigned no `macos-arm64` runner to
+the first one). Both new or changed tests ran on `windows-x64`.
+
+## Acceptance
+
+- Code commit `e0502c5`; Rust CI 52357813651: 4/4 PASS.
+- Independent audit by Antigravity: PASS. The text of its remarks was not handed to the agent that
+  keeps this file, so none are recorded here yet.
+- Physical QA, Task Manager and Windows Settings: PASS.
+
 ## Limitations
 
 - An open, unfocused Settings window updates only when activated.
 - The hint says `AgentUsageMonitor`; Windows lists the file as `agent-usage-monitor`.
-- CI not run (no commit). Windows 10 not checked.
+- Windows 10 not checked.
 
 ## Next actions
 
-- Owner: commit, CI and integration.
+- None on this branch; it is kept. Remaining v0.6.3 work is in the `feat/v0.6.3-optimization` state
+  document.
