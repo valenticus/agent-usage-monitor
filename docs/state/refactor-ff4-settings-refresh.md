@@ -48,9 +48,18 @@ the first one). Both new or changed tests ran on `windows-x64`.
 ## Acceptance
 
 - Code commit `e0502c5`; Rust CI 52357813651: 4/4 PASS.
-- Independent audit by Antigravity: PASS. The text of its remarks was not handed to the agent that
-  keeps this file, so none are recorded here yet.
+- Independent audit by Antigravity: PASS, with the remarks below.
 - Physical QA, Task Manager and Windows Settings: PASS.
+
+Audit remarks, none blocking (as reported by the owner):
+
+1. Opening Settings can read HKCU twice, through `flush_settings_before_show` and `WM_ACTIVATE`. It
+   creates no loop and no background polling. `WM_ACTIVATE` also does not exclude the minimized state
+   reported in `HIWORD(wparam)`.
+2. A theoretical TOCTOU between the probe and the read in `turned_off_at`: after the size check,
+   `data.len() == 12` is not checked again. The practical risk is minimal.
+3. At audit time this document had an uncommitted update with the CI and physical QA results.
+   Resolved by the acceptance commit.
 
 ## Limitations
 
