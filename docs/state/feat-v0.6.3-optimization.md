@@ -1,6 +1,6 @@
 # State: feat/v0.6.3-optimization
 
-One branch for the whole v0.6.3 cycle. Base: `main` at `f41421f`. Updated 2026-12-27.
+One branch for the whole v0.6.3 cycle. Base: `main` at `f41421f`. Updated 2026-12-28.
 **Block A (release profile E3 and symbols) is complete and accepted**: commit `b2dad22`, audit PASS,
 Rust CI 4/4, macOS DMGs 3/3. **Block B (audit defects B1-B5) is accepted by the owner (2026-12-26)**: independent audits PASS,
 Rust CI 4/4 on `e0ceb23`, physical QA on macOS Intel (below), with the deferred checks listed there.
@@ -584,6 +584,37 @@ production running. Raw data and scripts: `C:\project\aum-profile-exp\ff5`.
   lock longer than about 5 s still ends in `Broken`.
 - The packages and DMGs built from `7b8bdb6` do not contain this change either.
 
+## FF-4: autostart turned off in Windows is shown as off (2026-12-28) - ACCEPTED
+
+- `refactor/ff4-startup-approved` fast-forwarded into this branch (no merge commit; that branch is
+  kept). Details: [FF-4 state](refactor-ff4-startup-approved.md). This supersedes "CONDITIONAL GO" for
+  FF-4 in the Fastframe backlog table.
+- Reproduced first with real Task Manager: after **Disable**, AUM still showed On. The unpackaged
+  build now reads `StartupApproved\Run` (never writes it), shows Off with the toggle locked and the
+  existing hint, and a click from an older window writes nothing. MSIX and macOS unchanged.
+- Code commit `1f47722`: independent audit (Antigravity) PASS (reported by the owner), Rust CI
+  52309245511 4/4 PASS (`macos-arm64` by attempt 4; earlier attempts got no hosted runner), physical
+  Windows QA PASS. Later commits change only state documents.
+- Production code LOC 31 366 -> 31 395 (+29), `#[test]` 853 -> 855.
+- Non-blocking remark 1: the hint says `AgentUsageMonitor`, Windows lists the EXE as
+  `agent-usage-monitor`.
+- Non-blocking remark 2: updating the autostart state after **Enable** without restarting AUM is not
+  confirmed.
+- Not checked: sign-out/sign-in, Windows 10, the installed (Inno) copy.
+
+## Fastframe backlog FF-1-FF-5: complete (2026-12-28)
+
+| Item | Outcome |
+|---|---|
+| FF-1, Windows registry module | implemented, accepted |
+| FF-2, macOS autostart timing trace | removed, accepted |
+| FF-3, paced rollback restore runs | implemented, accepted |
+| FF-4, `StartupApproved` | implemented, accepted |
+| FF-5, background load | measured, completed; no code change |
+
+This supersedes the "not implemented" and "not started" notes in the sections above. The packages and
+DMGs built from `7b8bdb6` contain none of FF-1-FF-4. The v0.6.3 release stays deferred.
+
 ## Next actions
 
 - Owner, Windows: confirm the notification banner and its icon once; Windows 10 1809 stays
@@ -592,4 +623,6 @@ production running. Raw data and scripts: `C:\project\aum-profile-exp\ff5`.
   right click the status item again.
 - Final release QA: update from the published v0.6.2 to the signed v0.6.3 on macOS.
 - Final v0.6.3 installation on Windows: check Installer channel detection (deferred from FF-1).
+- Build the release packages and DMGs again: those from `7b8bdb6` are out of date.
+- Owner's call, not blocking: the two FF-4 remarks.
 - No merge or release without the owner.
