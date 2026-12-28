@@ -682,12 +682,26 @@ update checks off); no child processes were started. No code changed, no product
   Portable and MSIX, the About tab, the Store-signed package, Windows 10 1809.
 - Evidence and backup (local, not in git): `C:\project\aum-profile-exp\final-qa-0fec48b`.
 
+## FF-4 settings refresh: startup toggle follows Windows (2026-12-28) - ACCEPTED
+
+- `refactor/ff4-settings-refresh` fast-forwarded into this branch (no merge commit; that branch is
+  kept). Details: [state](refactor-ff4-settings-refresh.md).
+- Fixes both autostart defects: Settings now re-reads the row when shown and when it regains focus,
+  and the Windows Settings "off" record (`01`) is recognized besides Task Manager's (`03`). The second
+  one was found while fixing the first.
+- Code commit `e0502c5`: independent audit (Antigravity) PASS (reported by the owner), Rust CI
+  52357813651 4/4 PASS, physical QA with Task Manager and Windows Settings PASS.
+- This closes the defect of the `0fec48b` Windows QA above and FF-4 remark 2. Remark 1 (hint name)
+  stays.
+- **The `0fec48b` packages do not contain this fix.** They are not release candidates any more; the
+  release packages have to be built again.
+
 ## Next actions
 
-- Owner's call: fix the stale startup state after Enable before the release, or ship it as known.
+- Windows QA for v0.6.3 is complete; both autostart defects are fixed and accepted.
+- Final macOS QA: update from the published v0.6.2 to the signed v0.6.3; with VoiceOver listen to
+  Settings; after choosing Settings from the status menu, right click the status item again.
+- Release preparation: build the packages from a commit that contains `e0502c5`.
 - Windows 10 1809 stays unverified unless a machine is available.
-- Owner, on a Mac: listen to Settings with VoiceOver; after choosing Settings from the status menu,
-  right click the status item again.
-- Final release QA: update from the published v0.6.2 to the signed v0.6.3 on macOS.
-- Owner's call, not blocking: the two FF-4 remarks.
-- No merge or release without the owner.
+- Not blocking: the hint says `AgentUsageMonitor`, Windows lists `agent-usage-monitor`.
+- No merge into `main` and no release without the owner.
