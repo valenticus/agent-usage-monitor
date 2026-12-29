@@ -632,7 +632,9 @@ component SettingsButton inherits Rectangle {
     // Never shown: its size is the caption's natural width, so the UI tests can
     // tell whether utton-label was squeezed (clipped or elided).
     button-label-natural := Text {
-        visible: false;
+        // Not `visible: false`: the testing backend would not find the element.
+        opacity: 0;
+        accessible-role: none;
         x: 0px;
         y: 0px;
         text: root.text;
@@ -2260,7 +2262,7 @@ export component SettingsWindow inherits Window {
                             checked: root.include-weekly;
                             toggled => { root.toggle-weekly(); }
                         }
-                        Divider { }
+                        if root.duration-setting-visible: Divider { }
                         if root.duration-setting-visible: DropdownRow {
                             title: root.labels.duration-name;
                             description: root.labels.duration-description;

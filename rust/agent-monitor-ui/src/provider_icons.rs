@@ -611,21 +611,36 @@ mod tests {
     }
 
     #[test]
-    fn svg_is_trimmed_to_visible_artwork_and_scaled_to_exact_physical_size() {
-        let directory = tempfile::tempdir().unwrap();
+    fn svg_and_png_are_trimmed_and_scaled_to_exact_physical_size() {
+        let svg = tempfile::tempdir().unwrap();
         // Generic test asset: content is half the canvas, centred.
         std::fs::write(
-            directory.path().join("claude-on-dark.svg"),
+            svg.path().join("claude-on-dark.svg"),
             "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"40\" viewBox=\"0 0 4 4\"><rect x=\"1\" y=\"1\" width=\"2\" height=\"2\" fill=\"#ffffff\"/></svg>",
         )
         .unwrap();
-        let icons = load_from_directory(directory.path());
-        for (scale, expected) in [(1.0, 14), (1.25, 18), (1.5, 21), (2.0, 28)] {
-            let image = icons.icon(Provider::Claude, false, 14.0, scale).unwrap();
-            assert_eq!(image.size().width, expected);
-            assert_eq!(image.size().height, expected);
-            assert_eq!(visible_bounds(&image), (0, 0, expected, expected));
-            assert_eq!(pixel(&image, 0, 0).a, 255);
+        let png = tempfile::tempdir().unwrap();
+        // Content is half the canvas, like the supplied Blossom files.
+        write_png(
+            &png.path().join("claude-on-dark.png"),
+            64,
+            32,
+            [255, 255, 255],
+        );
+        for (format, directory, logical, sizes) in [
+            ("svg", &svg, 14.0, [14, 18, 21, 28]),
+            ("png", &png, 20.0, [20, 25, 30, 40]),
+        ] {
+            let icons = load_from_directory(directory.path());
+            for (scale, expected) in [1.0, 1.25, 1.5, 2.0].into_iter().zip(sizes) {
+                let case = format!("{format} at {scale}");
+                let image = icons.icon(Provider::Claude, false, logical, scale).unwrap();
+                assert_eq!(image.size().width, expected, "{case}");
+                assert_eq!(image.size().height, expected, "{case}");
+                // Margins were trimmed: the corner is fully opaque content.
+                assert_eq!(visible_bounds(&image), (0, 0, expected, expected), "{case}");
+                assert_eq!(pixel(&image, 0, 0).a, 255, "{case}");
+            }
         }
     }
 
@@ -662,26 +677,6 @@ mod tests {
                     );
                 }
             }
-        }
-    }
-
-    #[test]
-    fn png_is_trimmed_and_scaled_to_exact_physical_size() {
-        let directory = tempfile::tempdir().unwrap();
-        // Content is half the canvas, like the supplied Blossom files.
-        write_png(
-            &directory.path().join("claude-on-dark.png"),
-            64,
-            32,
-            [255, 255, 255],
-        );
-        let icons = load_from_directory(directory.path());
-        for (scale, expected) in [(1.0, 20), (1.25, 25), (1.5, 30), (2.0, 40)] {
-            let image = icons.icon(Provider::Claude, false, 20.0, scale).unwrap();
-            assert_eq!(image.size().width, expected);
-            assert_eq!(image.size().height, expected);
-            // Margins were trimmed: the corner is fully opaque content.
-            assert_eq!(pixel(&image, 0, 0).a, 255);
         }
     }
 
@@ -776,6 +771,15 @@ mod tests {
 
         let empty = load_from_directory(&directory.path().join("missing"));
         assert!(empty.icon(Provider::Codex, false, 20.0, 1.0).is_none());
+
+        // Corrupted embedded bytes are ignored as well.
+        let embedded: [(&str, &[u8]); 2] = [
+            ("claude-on-dark.svg", b"not an svg"),
+            ("codex-on-dark.png", b"not a png"),
+        ];
+        let (icons, _) = load_icons(&embedded, &directory.path().join("missing"));
+        assert!(!icons.has(Provider::Claude, false), "embedded svg");
+        assert!(!icons.has(Provider::Codex, false), "embedded png");
     }
 
     #[test]
@@ -830,18 +834,6 @@ mod tests {
         assert_eq!(origin((Provider::Codex, false)), Some(Origin::Bundled));
         assert_eq!(origin((Provider::Claude, false)), Some(Origin::LocalFolder));
         assert_eq!(origin((Provider::Claude, true)), Some(Origin::LocalFolder));
-    }
-
-    #[test]
-    fn corrupted_embedded_bytes_are_ignored() {
-        let directory = tempfile::tempdir().unwrap();
-        let embedded: [(&str, &[u8]); 2] = [
-            ("claude-on-dark.svg", b"not an svg"),
-            ("codex-on-dark.png", b"not a png"),
-        ];
-        let (icons, _) = load_icons(&embedded, directory.path());
-        assert!(!icons.has(Provider::Claude, false));
-        assert!(!icons.has(Provider::Codex, false));
     }
 
     #[test]

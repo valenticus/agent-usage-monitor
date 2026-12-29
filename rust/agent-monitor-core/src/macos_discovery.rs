@@ -467,20 +467,49 @@ struct ExtensionPin {
     obsolete_identity: Option<FileIdentity>,
 }
 
+/// Parts of a pin that VS Code changes while it cleans up other extensions.
+const CATALOG_LISTING: &str = "extension_catalog";
+const OBSOLETE_LIST: &str = "obsolete_list";
+
 impl ExtensionPin {
-    fn still_current(&self) -> bool {
-        FileIdentity::read(&self.root).as_ref() == Some(&self.identity)
-            && FileIdentity::read(&self.root.join("package.json")).as_ref()
-                == Some(&self.manifest_identity)
-            && FileIdentity::read(&self.catalog).as_ref() == Some(&self.catalog_identity)
-            && extension_metadata_matches(
-                &self.catalog.join("extensions.json"),
-                Some(&self.registry_identity),
-            )
-            && extension_metadata_matches(
-                &self.catalog.join(".obsolete"),
-                self.obsolete_identity.as_ref(),
-            )
+    fn changes(&self) -> Vec<&'static str> {
+        let mut changes = Vec::new();
+        if FileIdentity::read(&self.root).as_ref() != Some(&self.identity) {
+            changes.push("extension_root");
+        }
+        if FileIdentity::read(&self.root.join("package.json")).as_ref()
+            != Some(&self.manifest_identity)
+        {
+            changes.push("manifest");
+        }
+        let catalog = FileIdentity::read(&self.catalog);
+        if catalog.as_ref() != Some(&self.catalog_identity) {
+            // Only new contents count as a listing change; a replaced
+            // directory or new ownership or permissions do not.
+            let pinned = &self.catalog_identity;
+            let same_directory = catalog.is_some_and(|now| {
+                (now.device, now.inode, now.mode, now.owner)
+                    == (pinned.device, pinned.inode, pinned.mode, pinned.owner)
+            });
+            changes.push(if same_directory {
+                CATALOG_LISTING
+            } else {
+                "extension_catalog_access"
+            });
+        }
+        if !extension_metadata_matches(
+            &self.catalog.join("extensions.json"),
+            Some(&self.registry_identity),
+        ) {
+            changes.push("registry");
+        }
+        if !extension_metadata_matches(
+            &self.catalog.join(".obsolete"),
+            self.obsolete_identity.as_ref(),
+        ) {
+            changes.push(OBSOLETE_LIST);
+        }
+        changes
     }
 }
 
@@ -496,13 +525,23 @@ struct DiscoveredExecutable {
 }
 
 impl DiscoveredExecutable {
+    /// Names what differs from the verified state; empty when nothing does.
+    fn changes(&self) -> Vec<&'static str> {
+        let mut changes = Vec::new();
+        if fs::canonicalize(&self.source_path).ok().as_deref() != Some(self.path.as_path()) {
+            changes.push("executable_path");
+        }
+        if FileIdentity::read(&self.path).as_ref() != Some(&self.file_identity) {
+            changes.push("executable");
+        }
+        if let Some(extension) = &self.extension {
+            changes.extend(extension.changes());
+        }
+        changes
+    }
+
     fn still_current(&self) -> bool {
-        fs::canonicalize(&self.source_path).ok().as_deref() == Some(self.path.as_path())
-            && FileIdentity::read(&self.path).as_ref() == Some(&self.file_identity)
-            && self
-                .extension
-                .as_ref()
-                .is_none_or(ExtensionPin::still_current)
+        self.changes().is_empty()
     }
 }
 
@@ -754,7 +793,7 @@ impl DiscoveryCache {
             deadline: Instant::now() + DISCOVERY_DEADLINE,
         };
         let task = tokio::task::spawn_blocking(move || {
-            discover_with(
+            discover_stable(
                 &spec,
                 override_path.as_deref(),
                 &context,
@@ -783,9 +822,16 @@ impl DiscoveryCache {
         };
 
         let result = result.and_then(|exec| {
-            exec.still_current()
-                .then_some(exec)
-                .ok_or(DiscoveryError::UnsafeExecutable)
+            let changes = exec.changes();
+            if changes.is_empty() {
+                return Ok(exec);
+            }
+            eprintln!(
+                "{}: stage=final-check result=failed changed={}",
+                spec.trace_prefix,
+                changes.join(",")
+            );
+            Err(DiscoveryError::UnsafeExecutable)
         });
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match result {
@@ -805,6 +851,35 @@ impl DiscoveryCache {
             }
         }
     }
+}
+
+/// Runs discovery, and once more when the only difference after a successful
+/// verification is the extension catalog listing or `.obsolete`, as happens
+/// while VS Code removes old versions. The second run repeats every check under
+/// the same deadline and cancellation; the caller still rejects a changed result.
+fn discover_stable(
+    spec: &ProviderSpec,
+    override_path: Option<&str>,
+    context: &SearchContext,
+    verifier: &dyn ExecutableVerifier,
+    control: &DiscoveryControl,
+) -> Result<DiscoveredExecutable, DiscoveryError> {
+    let found = discover_with(spec, override_path, context, verifier, control)?;
+    let changes = found.changes();
+    if changes.is_empty()
+        || !changes
+            .iter()
+            .all(|part| [CATALOG_LISTING, OBSOLETE_LIST].contains(part))
+    {
+        return Ok(found);
+    }
+    control.check()?;
+    eprintln!(
+        "{}: stage=final-check result=retry changed={}",
+        spec.trace_prefix,
+        changes.join(",")
+    );
+    discover_with(spec, override_path, context, verifier, control)
 }
 
 fn discover_with(
@@ -1345,16 +1420,28 @@ mod tests {
         compat_ok: bool,
         sig_calls: AtomicUsize,
         compat_calls: AtomicUsize,
+        /// Runs inside each compatibility check with its number (from 1), to
+        /// change the fixture while discovery is in progress.
+        during_compat: Box<dyn Fn(usize) + Send + Sync>,
     }
 
     impl MockVerifier {
         fn ok() -> Arc<Self> {
-            Arc::new(Self {
-                sig_ok: true,
+            Self::during_compat(|_| {})
+        }
+
+        fn during_compat(hook: impl Fn(usize) + Send + Sync + 'static) -> Arc<Self> {
+            Arc::new(Self::new(true, hook))
+        }
+
+        fn new(sig_ok: bool, hook: impl Fn(usize) + Send + Sync + 'static) -> Self {
+            Self {
+                sig_ok,
                 compat_ok: true,
                 sig_calls: AtomicUsize::new(0),
                 compat_calls: AtomicUsize::new(0),
-            })
+                during_compat: Box::new(hook),
+            }
         }
     }
 
@@ -1376,7 +1463,8 @@ mod tests {
             _executable: &Path,
             _control: &DiscoveryControl,
         ) -> Result<(), DiscoveryError> {
-            self.compat_calls.fetch_add(1, Ordering::Relaxed);
+            let call = self.compat_calls.fetch_add(1, Ordering::Relaxed) + 1;
+            (self.during_compat)(call);
             self.compat_ok
                 .then_some(())
                 .ok_or(DiscoveryError::Incompatible)
@@ -1406,6 +1494,56 @@ mod tests {
             cancellation: CancellationToken::new(),
             deadline: Instant::now() + Duration::from_secs(30),
         }
+    }
+
+    /// Installs a registered VS Code extension for this architecture and
+    /// returns its folder name under `root`.
+    fn install_extension(
+        root: &Path,
+        publisher: &str,
+        name: &str,
+        version: &str,
+        binary: &str,
+    ) -> String {
+        let suffix = if cfg!(target_arch = "x86_64") {
+            "darwin-x64"
+        } else {
+            "darwin-arm64"
+        };
+        let id = format!("{}.{name}", publisher.to_lowercase());
+        let folder = format!("{id}-{version}-{suffix}");
+        make_macho(&root.join(&folder).join(binary));
+        fs::write(
+            root.join(&folder).join("package.json"),
+            format!(r#"{{"publisher":"{publisher}","name":"{name}","version":"{version}"}}"#),
+        )
+        .unwrap();
+        fs::write(
+            root.join("extensions.json"),
+            format!(
+                r#"[{{"identifier":{{"id":"{id}"}},"version":"{version}","relativeLocation":"{folder}"}}]"#
+            ),
+        )
+        .unwrap();
+        folder
+    }
+
+    async fn resolve_codex(
+        cache: &DiscoveryCache,
+        override_path: Option<&Path>,
+        context: &SearchContext,
+        verifier: &Arc<MockVerifier>,
+    ) -> Result<DiscoveredExecutable, DiscoveryError> {
+        cache
+            .resolve(
+                CODEX_SPEC,
+                override_path.map(|path| path.to_string_lossy().into_owned()),
+                CancellationToken::new(),
+                context.clone(),
+                verifier.clone(),
+                Instant::now(),
+            )
+            .await
     }
 
     #[test]
@@ -1464,45 +1602,27 @@ mod tests {
     fn extension_override_enforces_codesign_for_both_providers() {
         let temp = tempfile::tempdir().unwrap();
         let ext_root = temp.path().join(".vscode/extensions");
-        let suffix = if cfg!(target_arch = "x86_64") {
-            "darwin-x64"
-        } else {
-            "darwin-arm64"
-        };
-        let rel = format!("openai.chatgpt-1.0.0-{suffix}");
-        let ext_dir = ext_root.join(&rel);
-        let exe = ext_dir.join(CODEX_SPEC.inner_binary);
-        make_macho(&exe);
-        fs::write(
-            ext_dir.join("package.json"),
-            r#"{"publisher":"openai","name":"chatgpt","version":"1.0.0"}"#,
-        )
-        .unwrap();
-        fs::write(
-            ext_root.join("extensions.json"),
-            format!(
-                r#"[{{"identifier":{{"id":"openai.chatgpt"}},"version":"1.0.0","relativeLocation":"{rel}"}}]"#
-            ),
-        )
-        .unwrap();
+        let rel = install_extension(
+            &ext_root,
+            "openai",
+            "chatgpt",
+            "1.0.0",
+            CODEX_SPEC.inner_binary,
+        );
+        let exe = ext_root.join(rel).join(CODEX_SPEC.inner_binary);
         let ctx = SearchContext {
             home: Some(temp.path().to_path_buf()),
             path: None,
             extensions: Some(ext_root),
             cwd: temp.path().to_path_buf(),
         };
-        let bad_sig = Arc::new(MockVerifier {
-            sig_ok: false,
-            compat_ok: true,
-            sig_calls: AtomicUsize::new(0),
-            compat_calls: AtomicUsize::new(0),
-        });
+        let bad_sig = MockVerifier::new(false, |_| {});
         assert_eq!(
             discover_with(
                 &CODEX_SPEC,
                 Some(&exe.to_string_lossy()),
                 &ctx,
-                bad_sig.as_ref(),
+                &bad_sig,
                 &control()
             )
             .unwrap_err(),
@@ -1562,28 +1682,8 @@ mod tests {
         };
         let cache = DiscoveryCache::default();
         let v = MockVerifier::ok();
-        let first = cache
-            .resolve(
-                CODEX_SPEC,
-                Some(exe.to_string_lossy().into_owned()),
-                CancellationToken::new(),
-                ctx.clone(),
-                v.clone(),
-                Instant::now(),
-            )
-            .await
-            .unwrap();
-        let second = cache
-            .resolve(
-                CODEX_SPEC,
-                Some(exe.to_string_lossy().into_owned()),
-                CancellationToken::new(),
-                ctx.clone(),
-                v.clone(),
-                Instant::now(),
-            )
-            .await
-            .unwrap();
+        let first = resolve_codex(&cache, Some(&exe), &ctx, &v).await.unwrap();
+        let second = resolve_codex(&cache, Some(&exe), &ctx, &v).await.unwrap();
         assert_eq!(first, second);
         assert_eq!(v.compat_calls.load(Ordering::Relaxed), 1);
 
@@ -1591,15 +1691,7 @@ mod tests {
         fs::write(&exe, b"changed").unwrap();
         fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
-            cache
-                .resolve(
-                    CODEX_SPEC,
-                    Some(exe.to_string_lossy().into_owned()),
-                    CancellationToken::new(),
-                    ctx,
-                    v,
-                    Instant::now(),
-                )
+            resolve_codex(&cache, Some(&exe), &ctx, &v)
                 .await
                 .unwrap_err(),
             DiscoveryError::UnsupportedExecutable
@@ -1610,29 +1702,19 @@ mod tests {
     async fn extension_pin_invalidates_cache_and_rejects_escape_or_non_executable() {
         let temp = tempfile::tempdir().unwrap();
         let ext_root = temp.path().join(".vscode/extensions");
-        let suffix = if cfg!(target_arch = "x86_64") {
-            "darwin-x64"
-        } else {
-            "darwin-arm64"
-        };
-        let rel = format!("openai.chatgpt-1.0.0-{suffix}");
+        let rel = install_extension(
+            &ext_root,
+            "openai",
+            "chatgpt",
+            "1.0.0",
+            CODEX_SPEC.inner_binary,
+        );
         let ext_dir = ext_root.join(&rel);
         let exe = ext_dir.join(CODEX_SPEC.inner_binary);
         let manifest = ext_dir.join("package.json");
         let registry = ext_root.join("extensions.json");
-        make_macho(&exe);
-        fs::write(
-            &manifest,
-            r#"{"publisher":"openai","name":"chatgpt","version":"1.0.0"}"#,
-        )
-        .unwrap();
-        fs::write(
-            &registry,
-            format!(
-                r#"[{{"identifier":{{"id":"openai.chatgpt"}},"version":"1.0.0","relativeLocation":"{rel}"}}]"#
-            ),
-        )
-        .unwrap();
+        let original_manifest = fs::read(&manifest).unwrap();
+        let original_registry = fs::read(&registry).unwrap();
         let ctx = SearchContext {
             home: Some(temp.path().to_path_buf()),
             path: None,
@@ -1641,17 +1723,7 @@ mod tests {
         };
         let cache = DiscoveryCache::default();
         let v = MockVerifier::ok();
-        let first = cache
-            .resolve(
-                CODEX_SPEC,
-                None,
-                CancellationToken::new(),
-                ctx.clone(),
-                v.clone(),
-                Instant::now(),
-            )
-            .await
-            .unwrap();
+        let first = resolve_codex(&cache, None, &ctx, &v).await.unwrap();
         assert!(first.extension.is_some());
         assert_eq!(v.sig_calls.load(Ordering::Relaxed), 1);
 
@@ -1662,62 +1734,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            cache
-                .resolve(
-                    CODEX_SPEC,
-                    None,
-                    CancellationToken::new(),
-                    ctx.clone(),
-                    v.clone(),
-                    Instant::now(),
-                )
-                .await
-                .unwrap_err(),
+            resolve_codex(&cache, None, &ctx, &v).await.unwrap_err(),
             DiscoveryError::InvalidExtension
         );
 
         // Restore manifest, mutate extensions.json to verify registry pin invalidation.
-        fs::write(
-            &manifest,
-            r#"{"publisher":"openai","name":"chatgpt","version":"1.0.0"}"#,
-        )
-        .unwrap();
+        fs::write(&manifest, &original_manifest).unwrap();
         let fresh = DiscoveryCache::default();
-        fresh
-            .resolve(
-                CODEX_SPEC,
-                None,
-                CancellationToken::new(),
-                ctx.clone(),
-                v.clone(),
-                Instant::now(),
-            )
-            .await
-            .unwrap();
+        resolve_codex(&fresh, None, &ctx, &v).await.unwrap();
         fs::write(&registry, b"[]").unwrap();
         assert_eq!(
-            fresh
-                .resolve(
-                    CODEX_SPEC,
-                    None,
-                    CancellationToken::new(),
-                    ctx.clone(),
-                    v.clone(),
-                    Instant::now(),
-                )
-                .await
-                .unwrap_err(),
+            resolve_codex(&fresh, None, &ctx, &v).await.unwrap_err(),
             DiscoveryError::Missing
         );
 
         // Restore registry, test non-executable rejection and symlink escape rejection.
-        fs::write(
-            &registry,
-            format!(
-                r#"[{{"identifier":{{"id":"openai.chatgpt"}},"version":"1.0.0","relativeLocation":"{rel}"}}]"#
-            ),
-        )
-        .unwrap();
+        fs::write(&registry, &original_registry).unwrap();
         fs::set_permissions(&exe, fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(
             discover_with(&CODEX_SPEC, None, &ctx, v.as_ref(), &control()).unwrap_err(),
@@ -1731,6 +1763,181 @@ mod tests {
             discover_with(&CODEX_SPEC, None, &ctx, v.as_ref(), &control()).unwrap_err(),
             DiscoveryError::InvalidExtension
         );
+    }
+
+    /// The v0.6.2 post-reboot layout: one registered Claude extension and an
+    /// older, unregistered folder that VS Code is about to delete.
+    struct ClaudeCatalog {
+        _temp: tempfile::TempDir,
+        root: PathBuf,
+        selected: String,
+        stale: PathBuf,
+        context: SearchContext,
+    }
+
+    fn claude_catalog() -> ClaudeCatalog {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join(".vscode/extensions");
+        let selected = install_extension(
+            &root,
+            "Anthropic",
+            "claude-code",
+            "2.1.358",
+            CLAUDE_SPEC.inner_binary,
+        );
+        let stale = root.join(selected.replace("2.1.358", "2.1.357"));
+        fs::create_dir(&stale).unwrap();
+        let context = SearchContext {
+            home: Some(temp.path().join("home")),
+            path: None,
+            extensions: Some(root.clone()),
+            cwd: temp.path().to_path_buf(),
+        };
+        ClaudeCatalog {
+            _temp: temp,
+            root,
+            selected,
+            stale,
+            context,
+        }
+    }
+
+    async fn resolve_claude(
+        catalog: &ClaudeCatalog,
+        verifier: Arc<MockVerifier>,
+    ) -> Result<DiscoveredExecutable, DiscoveryError> {
+        DiscoveryCache::default()
+            .resolve(
+                CLAUDE_SPEC,
+                None,
+                CancellationToken::new(),
+                catalog.context.clone(),
+                verifier,
+                Instant::now(),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn stale_version_removed_during_discovery_is_verified_again() {
+        let catalog = claude_catalog();
+        let (stale, obsolete) = (catalog.stale.clone(), catalog.root.join(".obsolete"));
+        let v = MockVerifier::during_compat(move |call| {
+            if call == 1 {
+                fs::remove_dir(&stale).unwrap();
+                fs::write(&obsolete, "{}").unwrap();
+            }
+        });
+        let found = resolve_claude(&catalog, v.clone()).await.unwrap();
+        assert_eq!(found.version.as_deref(), Some("2.1.358"));
+        assert_eq!(v.sig_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(v.compat_calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn selected_version_marked_obsolete_during_discovery_is_rejected() {
+        let catalog = claude_catalog();
+        let obsolete = catalog.root.join(".obsolete");
+        let marked = format!(r#"{{"{}":true}}"#, catalog.selected);
+        let v = MockVerifier::during_compat(move |call| {
+            if call == 1 {
+                fs::write(&obsolete, &marked).unwrap();
+            }
+        });
+        assert_eq!(
+            resolve_claude(&catalog, v.clone()).await.unwrap_err(),
+            DiscoveryError::InvalidExtension
+        );
+        assert_eq!(v.compat_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn binary_replaced_during_discovery_is_rejected_without_retry() {
+        // Alone, and together with the cleanup that would otherwise retry.
+        for with_cleanup in [false, true] {
+            let catalog = claude_catalog();
+            let binary = catalog
+                .root
+                .join(&catalog.selected)
+                .join(CLAUDE_SPEC.inner_binary);
+            let stale = catalog.stale.clone();
+            let v = MockVerifier::during_compat(move |call| {
+                if call == 1 {
+                    let replacement = binary.with_extension("new");
+                    make_macho(&replacement);
+                    fs::rename(&replacement, &binary).unwrap();
+                    if with_cleanup {
+                        fs::remove_dir(&stale).unwrap();
+                    }
+                }
+            });
+            assert_eq!(
+                resolve_claude(&catalog, v.clone()).await.unwrap_err(),
+                DiscoveryError::UnsafeExecutable
+            );
+            assert_eq!(v.compat_calls.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn catalog_changed_again_during_the_retry_is_rejected() {
+        let catalog = claude_catalog();
+        let root = catalog.root.clone();
+        let v = MockVerifier::during_compat(move |call| {
+            fs::create_dir(root.join(format!("unrelated-{call}"))).unwrap();
+        });
+        assert_eq!(
+            resolve_claude(&catalog, v.clone()).await.unwrap_err(),
+            DiscoveryError::UnsafeExecutable
+        );
+        assert_eq!(v.sig_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(v.compat_calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn catalog_permission_change_during_discovery_is_not_retried() {
+        let catalog = claude_catalog();
+        let root = catalog.root.clone();
+        let v = MockVerifier::during_compat(move |_| {
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        });
+        assert_eq!(
+            resolve_claude(&catalog, v.clone()).await.unwrap_err(),
+            DiscoveryError::UnsafeExecutable
+        );
+        assert_eq!(v.compat_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn cancellation_or_deadline_during_verification_prevents_the_retry() {
+        for cancel in [true, false] {
+            let catalog = claude_catalog();
+            let mut control = control();
+            if !cancel {
+                control.deadline = Instant::now() + Duration::from_millis(500);
+            }
+            let (token, deadline) = (control.cancellation.clone(), control.deadline);
+            let stale = catalog.stale.clone();
+            let v = MockVerifier::during_compat(move |_| {
+                fs::remove_dir(&stale).unwrap();
+                if cancel {
+                    token.cancel();
+                } else {
+                    std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                }
+            });
+            let expected = if cancel {
+                DiscoveryError::Cancelled
+            } else {
+                DiscoveryError::Timeout
+            };
+            assert_eq!(
+                discover_stable(&CLAUDE_SPEC, None, &catalog.context, v.as_ref(), &control)
+                    .unwrap_err(),
+                expected
+            );
+            assert_eq!(v.compat_calls.load(Ordering::Relaxed), 1);
+        }
     }
 
     #[tokio::test]

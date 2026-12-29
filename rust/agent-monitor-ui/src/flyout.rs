@@ -1637,6 +1637,11 @@ mod tests {
         // even though AUM's own last write was the wanted value.
         assert_eq!(no_activate_action(false, true, 0), StyleAction::Apply);
         assert_eq!(no_activate_action(true, false, 1), StyleAction::Apply);
+        // The last write inside the budget is still made.
+        assert_eq!(
+            no_activate_action(false, true, MAX_NO_ACTIVATE_WRITES - 1),
+            StyleAction::Apply
+        );
         // Budget exhausted: stop instead of writing on every tick.
         assert_eq!(
             no_activate_action(false, true, MAX_NO_ACTIVATE_WRITES),
@@ -1644,89 +1649,11 @@ mod tests {
         );
     }
 
-    /// Simulates one compact show with winit's post-show and post-hide style
-    /// rewrites: the style is restored each time and stays within budget.
-    #[test]
-    fn winit_style_rewrites_are_repaired_within_the_write_budget() {
-        let mut live = false;
-        let mut writes = 0;
-        let sync =
-            |live: &mut bool, writes: &mut u32| match no_activate_action(*live, true, *writes) {
-                StyleAction::Apply => {
-                    *writes += 1;
-                    *live = true;
-                }
-                StyleAction::Keep => {}
-                StyleAction::GiveUp => panic!("budget exhausted in a normal show/hide"),
-            };
-        sync(&mut live, &mut writes); // present(): before the show
-        assert!(live);
-        live = false; // winit: ShowWindow + GWL_EXSTYLE rewrite
-        sync(&mut live, &mut writes); // post-show sync / tick
-        assert!(live);
-        sync(&mut live, &mut writes); // later ticks: no further writes
-        sync(&mut live, &mut writes);
-        live = false; // winit: hide + rewrite
-        sync(&mut live, &mut writes);
-        assert!(live);
-        assert_eq!(writes, 3);
-    }
-
-    #[test]
-    fn a_style_that_keeps_being_reset_stops_after_the_budget() {
-        let mut writes = 0;
-        let mut applied = 0;
-        for _tick in 0..100 {
-            // Something resets the style before every sync.
-            match no_activate_action(false, true, writes) {
-                StyleAction::Apply => {
-                    writes += 1;
-                    applied += 1;
-                }
-                StyleAction::GiveUp => {}
-                StyleAction::Keep => unreachable!(),
-            }
-        }
-        assert_eq!(applied, MAX_NO_ACTIVATE_WRITES);
-    }
-
     fn style(topmost: bool, no_activate: bool) -> NativeStyle {
         NativeStyle {
             topmost,
             no_activate,
         }
-    }
-
-    #[test]
-    fn only_the_visible_compact_preview_is_topmost() {
-        #[cfg(windows)]
-        {
-            // Windows retains TOPMOST while a visible preview is fading out,
-            // even after the controller has transitioned its mode to Hidden.
-            assert!(native_style(WindowRole::Preview, Mode::Hidden, true).topmost);
-            assert!(native_style(WindowRole::Preview, Mode::CompactTemporary, true).topmost);
-            assert!(!native_style(WindowRole::Preview, Mode::CompactTemporary, false).topmost);
-        }
-        #[cfg(target_os = "macos")]
-        {
-            // The realized, off-screen macOS preview host stays at normal level
-            // after its visible compact presentation has ended.
-            assert!(!native_style(WindowRole::Preview, Mode::Hidden, true).topmost);
-            assert!(native_style(WindowRole::Preview, Mode::CompactTemporary, true).topmost);
-            assert!(!native_style(WindowRole::Preview, Mode::CompactTemporary, false).topmost);
-        }
-        assert!(!native_style(WindowRole::Main, Mode::FullPinned, true).topmost);
-        assert!(!native_style(WindowRole::Main, Mode::FullPinned, false).topmost);
-    }
-
-    #[test]
-    fn compact_preview_never_activates_and_full_flyout_always_can() {
-        // Compact: non-activatable before it is shown (style must precede
-        // winit's SW_SHOW), while shown, and while fading out.
-        assert!(native_style(WindowRole::Preview, Mode::Hidden, false).no_activate);
-        assert!(native_style(WindowRole::Preview, Mode::CompactTemporary, true).no_activate);
-        assert!(!native_style(WindowRole::Main, Mode::FullPinned, false).no_activate);
-        assert!(!native_style(WindowRole::Main, Mode::FullPinned, true).no_activate);
     }
 
     #[test]
@@ -1794,35 +1721,6 @@ mod tests {
     }
 
     #[test]
-    fn main_and_preview_lifecycles_are_independent() {
-        let main = Mode::FullPinned;
-        let mut preview = Mode::Hidden;
-
-        // Hover while the main is active leaves it untouched and suppresses preview.
-        assert_eq!(hover_action(preview, true), HoverAction::KeepFull);
-        assert_eq!(main, Mode::FullPinned);
-        assert_eq!(preview, Mode::Hidden);
-
-        // Background hover changes only the reusable preview's lifecycle.
-        assert_eq!(hover_action(preview, false), HoverAction::ShowCompact);
-        preview = Mode::CompactTemporary;
-        assert_eq!(preview, Mode::CompactTemporary);
-        assert_eq!(main, Mode::FullPinned);
-        assert!(!native_style(WindowRole::Main, Mode::FullPinned, true).topmost);
-        assert!(native_style(WindowRole::Preview, Mode::CompactTemporary, true).topmost);
-        assert!(native_style(WindowRole::Preview, Mode::CompactTemporary, true).no_activate);
-
-        // Dismissal hides only the preview; main remains visible and pinned.
-        preview = Mode::Hidden;
-        assert_eq!(main, Mode::FullPinned);
-        assert_eq!(preview, Mode::Hidden);
-
-        // Explicit Open reuses/activates the existing main state.
-        assert_eq!(main, Mode::FullPinned);
-        assert!(!native_style(WindowRole::Main, Mode::FullPinned, true).topmost);
-    }
-
-    #[test]
     fn tray_hover_is_owned_only_by_the_preview_controller() {
         assert!(!compact_presentation(WindowRole::Main));
         assert!(compact_presentation(WindowRole::Preview));
@@ -1867,6 +1765,14 @@ mod tests {
             (
                 (WindowRole::Preview, Mode::CompactTemporary, true),
                 style(true, true),
+            ),
+            (
+                (WindowRole::Main, Mode::FullPinned, false),
+                style(false, false),
+            ),
+            (
+                (WindowRole::Preview, Mode::CompactTemporary, false),
+                style(false, true),
             ),
         ];
         for ((role, mode, visible), expected) in steps {

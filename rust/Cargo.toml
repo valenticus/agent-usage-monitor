@@ -20,7 +20,7 @@ tokio-util = { version = "0.7", default-features = false }
 tempfile = "3"
 slint = { version = "~1.19", default-features = false, features = ["std", "compat-1-2", "accessibility", "backend-winit", "renderer-software", "raw-window-handle-06", "unstable-winit-030"] }
 slint-build = "~1.19"
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_SystemInformation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
 raw-window-handle = "0.6.2"
 # Verification is used by the app; signing is compiled only for the explicit offline-signer feature.
 ed25519-dalek = { version = "2.2", default-features = false, features = ["std"] }
@@ -28,7 +28,13 @@ sha2 = { version = "0.10", default-features = false, features = ["std"] }
 # Already used on macOS; reused on Unix to open offline private-key files without following symlinks.
 libc = "0.2"
 
-# Optimize release binaries for size. Other release settings keep Cargo's
-# defaults; LTO is intentionally not enabled.
+# Optimize release binaries for size: fat LTO with a single codegen unit, at the
+# price of a slower, more memory-hungry release build. Panics keep unwinding
+# (the default). Cargo's `strip` is left unset: on Windows it barely changes the
+# EXE size but may affect whether the PDB is kept, and on macOS
+# packaging/macos/build-app.sh strips the bundled copies itself after saving the
+# diagnostic symbols.
 [profile.release]
 opt-level = "s"
+lto = "fat"
+codegen-units = 1

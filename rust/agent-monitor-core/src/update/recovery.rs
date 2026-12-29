@@ -358,18 +358,6 @@ mod tests {
     }
 
     #[test]
-    fn recovery_is_deterministic() {
-        for phase in PHASES {
-            for backup in [None, Some(false), Some(true)] {
-                for f in all_facts() {
-                    let j = journal(phase, backup);
-                    assert_eq!(recover(&j, &f), recover(&j, &f));
-                }
-            }
-        }
-    }
-
-    #[test]
     fn restore_is_never_chosen_without_a_complete_backup() {
         for phase in PHASES {
             for backup in [None, Some(false)] {

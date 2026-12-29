@@ -388,7 +388,7 @@ mod tests {
     }
 
     #[test]
-    fn diagnostic_parser_distinguishes_unknown_format_from_missing_quota_values() {
+    fn diagnostic_parser_separates_unknown_format_missing_and_partial_quota() {
         assert_eq!(
             parse_claude_cli_usage_diagnostic("A sanitized unfamiliar report", 100),
             Err(ClaudeCliOutputError::UnrecognizedFormat)
@@ -397,10 +397,7 @@ mod tests {
             parse_claude_cli_usage_diagnostic("Current session: unavailable", 100),
             Err(ClaudeCliOutputError::NoQuotaValues)
         );
-    }
-
-    #[test]
-    fn diagnostic_parser_keeps_partial_quota_results_valid() {
+        // Partial results stay valid.
         let parsed = parse_claude_cli_usage_diagnostic("Current session: 23% used", 100).unwrap();
         assert_eq!(parsed.five_hour.unwrap().used_percent, Some(23.0));
         assert!(parsed.weekly.is_none());
@@ -449,29 +446,21 @@ mod tests {
             observed,
         );
         assert_eq!(unknown.five_hour.unwrap().resets_at, None);
-    }
 
-    #[test]
-    fn parses_cli_resets_rounded_to_the_hour() {
-        let zone: Tz = "Europe/Warsaw".parse().unwrap();
-        let observed = zone
-            .with_ymd_and_hms(2026, 11, 21, 12, 0, 0)
-            .single()
-            .unwrap()
-            .timestamp();
-        let parsed = parse_claude_cli_usage(
+        // CLI resets rounded to the hour.
+        let rounded = parse_claude_cli_usage(
             "Current session: 8% used · resets Nov 22, 5pm (Europe/Warsaw)",
-            observed,
+            zone.with_ymd_and_hms(2026, 11, 21, 12, 0, 0)
+                .single()
+                .unwrap()
+                .timestamp(),
         );
-        let reset = parsed.five_hour.unwrap().resets_at.unwrap();
         let local = Utc
-            .timestamp_opt(reset, 0)
+            .timestamp_opt(rounded.five_hour.unwrap().resets_at.unwrap(), 0)
             .single()
             .unwrap()
             .with_timezone(&zone);
-        assert_eq!(local.hour(), 17);
-        assert_eq!(local.minute(), 0);
-        assert_eq!(local.day(), 22);
+        assert_eq!((local.day(), local.hour(), local.minute()), (22, 17, 0));
     }
 
     const OBSERVED_2026_12_14: i64 = 1_797_277_500; // 2026-12-14 19:45 UTC
@@ -485,25 +474,20 @@ mod tests {
     }
 
     #[test]
-    fn parses_current_cli_lines_with_intermediate_segment_and_at_separator() {
-        let input = "You are currently using your subscription\n\nCurrent session: 5% used · 14m of 5h · resets Dec 15 at 1:30am (Europe/Warsaw)\nCurrent week (all models): 29% used · day 4 of 7 · resets Dec 18 at 8pm (Europe/Warsaw)\n";
-        let parsed = parse_claude_cli_usage(input, OBSERVED_2026_12_14);
+    fn parses_current_and_old_cli_reset_lines() {
+        let current = "You are currently using your subscription\n\nCurrent session: 5% used · 14m of 5h · resets Dec 15 at 1:30am (Europe/Warsaw)\nCurrent week (all models): 29% used · day 4 of 7 · resets Dec 18 at 8pm (Europe/Warsaw)\n";
+        let old = "Current session: 8% used · resets Dec 15, 1:30am (Europe/Warsaw)\nCurrent week (all models): 29% used · resets Dec 18, 8pm (Europe/Warsaw)";
+        for (format, input) in [("current", current), ("old", old)] {
+            // 2026-12-15 01:30 and 2026-12-18 20:00 in Europe/Warsaw (UTC+1).
+            assert_eq!(
+                resets(input, OBSERVED_2026_12_14),
+                (Some(1_797_294_600), Some(1_797_620_400)),
+                "{format} format"
+            );
+        }
+        let parsed = parse_claude_cli_usage(current, OBSERVED_2026_12_14);
         assert_eq!(parsed.five_hour.as_ref().unwrap().used_percent, Some(5.0));
         assert_eq!(parsed.weekly.as_ref().unwrap().used_percent, Some(29.0));
-        // 2026-12-15 01:30 and 2026-12-18 20:00 in Europe/Warsaw (UTC+1).
-        assert_eq!(
-            resets(input, OBSERVED_2026_12_14),
-            (Some(1_797_294_600), Some(1_797_620_400))
-        );
-    }
-
-    #[test]
-    fn old_format_without_intermediate_segment_still_parses() {
-        let input = "Current session: 8% used · resets Dec 15, 1:30am (Europe/Warsaw)\nCurrent week (all models): 29% used · resets Dec 18, 8pm (Europe/Warsaw)";
-        assert_eq!(
-            resets(input, OBSERVED_2026_12_14),
-            (Some(1_797_294_600), Some(1_797_620_400))
-        );
     }
 
     #[test]

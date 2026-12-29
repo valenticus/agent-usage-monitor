@@ -2,13 +2,11 @@
 //! (`evaluate_offer -> AuthorizedOffer -> AuthorizedArtifact -> PackageVerifier
 //! -> VerifiedPackage`) and of the staleness checks. Test keys only.
 
-use serde_json::json;
-
 use super::artifact::SelectError;
 use super::authorization::{AuthorizationError, AuthorizedOffer, Current};
 use super::channel::Channel;
 use super::package::{PackageError, PackageVerifier, verify_reader};
-use super::rollback::{OfferInputs, OfferRejected, TrustState, evaluate_offer};
+use super::rollback::{OfferInputs, TrustState, evaluate_offer};
 use super::testkit::*;
 use super::trust::{VerifiedKeyStatus, VerifiedManifest};
 
@@ -81,20 +79,6 @@ fn the_regular_path_goes_through_every_typed_step() {
 // --------------------------------------------------------------- staleness
 
 #[test]
-fn an_old_offer_is_refused_after_status_n_plus_1() {
-    let r = release(5);
-    let state = moved_on(&r, 6);
-    assert_eq!(
-        r.offer.ensure_current(&current(&state)),
-        Err(AuthorizationError::StatementSuperseded)
-    );
-    assert_eq!(
-        r.offer.authorize_artifact(&current(&state)).err(),
-        Some(AuthorizationError::StatementSuperseded)
-    );
-}
-
-#[test]
 fn an_old_artifact_is_refused_everywhere_after_status_n_plus_1() {
     let r = release(5);
     let artifact = r.offer.authorize_artifact(&current(&r.state)).unwrap();
@@ -105,6 +89,15 @@ fn an_old_artifact_is_refused_everywhere_after_status_n_plus_1() {
 
     let state = moved_on(&r, 6);
     let superseded = AuthorizationError::StatementSuperseded;
+    // The old offer itself neither stays current nor issues a new artifact.
+    assert_eq!(
+        r.offer.ensure_current(&current(&state)),
+        Err(superseded.clone())
+    );
+    assert_eq!(
+        r.offer.authorize_artifact(&current(&state)).err(),
+        Some(superseded.clone())
+    );
     assert_eq!(
         artifact.ensure_current(&current(&state)),
         Err(superseded.clone())
@@ -185,10 +178,7 @@ fn a_revoked_key_or_version_stops_the_authorization() {
 
     // Through the real route: a newer statement that revokes the key.
     let revoking = statement_with(6, |v| {
-        v["release_keys"] = json!([
-            { "key_id": id(P2).as_str(), "public_key": hex(&public(P2)), "not_before": 0 }
-        ]);
-        v["revoked_key_ids"] = json!([id(P1).as_str()]);
+        revoke_p1_for_p2(v, 0);
     });
     let state = r.state.accept_status(&revoking, NOW).unwrap();
     assert!(artifact.ensure_current(&current(&state)).is_err());
@@ -329,44 +319,3 @@ fn transition_to_homebrew_invalidates_an_existing_offer_and_package_capability()
 }
 
 // ----------------------------------------------------- no way around the chain
-
-#[test]
-fn the_package_checks_still_apply_to_an_authorized_artifact() {
-    let r = release(5);
-    let artifact = r.offer.authorize_artifact(&current(&r.state)).unwrap();
-    let mut corrupt = PACKAGE.to_vec();
-    corrupt[0] ^= 1;
-    assert_eq!(
-        verify_reader(&artifact, &current(&r.state), &corrupt[..]).err(),
-        Some(PackageError::HashMismatch)
-    );
-    assert_eq!(
-        verify_reader(&artifact, &current(&r.state), &PACKAGE[..PACKAGE.len() - 1]).err(),
-        Some(PackageError::TooShort)
-    );
-}
-
-#[test]
-fn a_failed_offer_issues_nothing() {
-    // No statement, a replayed statement and a downgrade each yield an error,
-    // so there is no value to continue the chain with.
-    let r = release(5);
-    let none = evaluate_offer(OfferInputs {
-        current: "0.5.0",
-        channel: Channel::WindowsInstaller,
-        manifest: Some(&r.manifest),
-        status: None,
-        state: &TrustState::default(),
-        now_unix: NOW,
-    });
-    assert_eq!(none.err(), Some(OfferRejected::MissingTrustMetadata));
-    let newer = evaluate_offer(OfferInputs {
-        current: "0.5.1",
-        channel: Channel::WindowsInstaller,
-        manifest: Some(&r.manifest),
-        status: Some(&r.status),
-        state: &TrustState::default(),
-        now_unix: NOW,
-    });
-    assert_eq!(newer.err(), Some(OfferRejected::AlreadyCurrent));
-}

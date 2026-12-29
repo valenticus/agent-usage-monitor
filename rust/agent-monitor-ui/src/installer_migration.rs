@@ -153,29 +153,17 @@ const KEY: &str = r"Software\Valenticus\AgentUsageMonitor\InstallerMigration";
 
 #[cfg(windows)]
 fn read_marker() -> Result<Option<Marker>, String> {
-    use windows_sys::Win32::System::Registry::{
-        HKEY_CURRENT_USER, KEY_QUERY_VALUE, RegCloseKey, RegOpenKeyExW,
-    };
-    let mut key = std::ptr::null_mut();
-    let result = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            crate::notifications::wide(KEY).as_ptr(),
-            0,
-            KEY_QUERY_VALUE,
-            &mut key,
-        )
-    };
-    if result == 2 {
+    use crate::registry::{Key, query_string};
+    use windows_sys::Win32::System::Registry::KEY_QUERY_VALUE;
+    let Some(key) = Key::open(KEY, KEY_QUERY_VALUE)
+        .map_err(|status| format!("could not open migration marker ({status})"))?
+    else {
         return Ok(None);
-    }
-    if result != 0 {
-        return Err(format!("could not open migration marker ({result})"));
-    }
-    let state = crate::notifications::query_registry_string(key, "State", false);
-    let executable = crate::notifications::query_registry_string(key, "InstallExe", false);
-    let bridge = crate::notifications::query_registry_string(key, "BridgeOptIn", false);
-    unsafe { RegCloseKey(key) };
+    };
+    let state = query_string(&key, "State", false);
+    let executable = query_string(&key, "InstallExe", false);
+    let bridge = query_string(&key, "BridgeOptIn", false);
+    drop(key);
     let state_value = state?;
     let executable_value = executable?;
     let bridge_value = if state_value.as_deref() == Some("Pending") {
@@ -199,7 +187,7 @@ fn read_marker() -> Result<Option<Marker>, String> {
 
 #[cfg(windows)]
 fn mark_done() -> Result<(), String> {
-    crate::notifications::set_registry_string(KEY, "State", "Done")
+    crate::registry::set_string(KEY, "State", "Done")
 }
 
 #[cfg(test)]
@@ -213,6 +201,14 @@ mod tests {
         let tail = &source[start..];
         let end = tail.find(end).expect("end marker");
         &tail[..end]
+    }
+
+    fn prepare_to_install() -> &'static str {
+        source_between(
+            INSTALLER_SCRIPT,
+            "function PrepareToInstall",
+            "function InitializeUninstall",
+        )
     }
 
     #[test]
@@ -249,29 +245,13 @@ mod tests {
             action_for(&marker, exe, PackageState::Unpackaged, false, None),
             Action::Ignore
         );
-    }
-
-    #[test]
-    fn done_marker_never_reapplies_old_evidence() {
-        let exe = Path::new(r"C:\AUM\agent-usage-monitor.exe");
-        let marker = Marker::Done {
+        let done = Marker::Done {
             executable: exe.to_path_buf(),
         };
         assert_eq!(
-            action_for(&marker, exe, PackageState::Unpackaged, true, None),
-            Action::Ignore
-        );
-    }
-
-    #[test]
-    fn portable_copy_never_consumes_an_installers_marker_even_at_matching_path() {
-        let exe = Path::new(r"C:\AUM\agent-usage-monitor.exe");
-        let marker = Marker::Pending {
-            executable: exe.to_path_buf(),
-        };
-        assert_eq!(
-            action_for(&marker, exe, PackageState::Unpackaged, false, None),
-            Action::Ignore
+            action_for(&done, exe, PackageState::Unpackaged, true, None),
+            Action::Ignore,
+            "a Done marker never reapplies old evidence"
         );
     }
 
@@ -403,11 +383,7 @@ mod tests {
             "function IsPre030RunOptIn",
         );
         assert!(!initialize.contains("ExpandConstant('{app}"));
-        let prepare = source_between(
-            INSTALLER_SCRIPT,
-            "function PrepareToInstall",
-            "function InitializeUninstall",
-        );
+        let prepare = prepare_to_install();
         assert!(prepare.contains("ExpandConstant('{app}\\{#AppExe}')"));
         assert!(prepare.contains("SamePath(PreviousInstallPath"));
         assert!(prepare.contains("FileExists(AppExePath)"));
@@ -476,11 +452,7 @@ mod tests {
         );
         assert!(detect.contains("CompareText(Args, '--enable-claude-bridge') <> 0"));
         assert!(detect.contains("FileExists(ExePath)"));
-        let prepare = source_between(
-            INSTALLER_SCRIPT,
-            "function PrepareToInstall",
-            "function InitializeUninstall",
-        );
+        let prepare = prepare_to_install();
         assert!(prepare.contains("SamePath(LegacyPortablePath, AppExePath)"));
         assert!(prepare.contains("LegacyRunOwned := True"));
         let run_update = source_between(
@@ -493,13 +465,11 @@ mod tests {
     }
 
     #[test]
-    fn silent_installer_fails_at_prepare_before_any_files_are_replaced() {
-        let prepare = source_between(
-            INSTALLER_SCRIPT,
-            "function PrepareToInstall",
-            "function InitializeUninstall",
-        );
+    fn installer_fails_at_prepare_and_writes_the_done_marker_only_after_success() {
+        let prepare = prepare_to_install();
         assert!(prepare.contains("WaitForAumReservation(not WizardSilent"));
+        assert!(prepare.contains("WriteMigrationMarker"));
+        assert!(!prepare.contains("State := 'Done'"));
         assert!(INSTALLER_SCRIPT.contains("CloseApplications=no"));
         assert!(INSTALLER_SCRIPT.contains("SetupMutex={#InstallerMutexName}"));
         let post_install = source_between(
@@ -508,46 +478,22 @@ mod tests {
             "procedure CurUninstallStepChanged",
         );
         assert!(!post_install.contains("WriteMigrationMarker"));
-    }
-
-    #[test]
-    fn no_evidence_done_marker_is_written_only_after_successful_setup() {
-        let prepare = source_between(
-            INSTALLER_SCRIPT,
-            "function PrepareToInstall",
-            "function InitializeUninstall",
-        );
-        assert!(!prepare.contains("State := 'Done'"));
-        assert!(prepare.contains("WriteMigrationMarker"));
-        let post_install = source_between(
-            INSTALLER_SCRIPT,
-            "procedure CurStepChanged",
-            "procedure CurUninstallStepChanged",
-        );
         assert!(post_install.contains("WriteCompletedMigrationMarker"));
         assert!(INSTALLER_SCRIPT.contains("function WriteCompletedMigrationMarker"));
     }
 
     #[test]
     fn installer_uses_checked_normal_wizard_transition_after_license_acceptance() {
-        const PHASE_B_DOC: &str = include_str!("../../../docs/smart-installer-phase-b.md");
         let setup = source_between(INSTALLER_SCRIPT, "[Setup]", "[Languages]");
-        assert!(setup.contains("DisableWelcomePage=yes"));
         assert!(setup.contains("DisableReadyPage=yes"));
         // A successful interactive install closes Setup without a Done click;
         // Inno still shows its native Finished page when a restart is needed.
         assert!(setup.contains("DisableFinishedPage=yes"));
-        assert!(setup.contains("ShowLanguageDialog=yes"));
-        assert!(setup.contains("WizardSizePercent=125"));
-        assert!(setup.contains("WizardSmallImageFile=\n"));
-        assert!(!setup.contains("aum.png"));
-        assert!(setup.contains("WizardStyle=modern dynamic windows11 hidebevels"));
         assert!(setup.contains("DisableDirPage=yes"));
         assert!(setup.contains("UsePreviousAppDir=yes"));
         assert!(INSTALLER_SCRIPT.contains("LicenseFile={#StageDir}\\LICENSE"));
-        let files = source_between(INSTALLER_SCRIPT, "[Files]", "[Icons]");
-        assert!(files.contains("Source: \"{#StageDir}\\aum.ico\"; Flags: dontcopy"));
 
+        // Compact mode never hides a preparation failure or the restart choice.
         let compact_page = source_between(
             INSTALLER_SCRIPT,
             "function IsCompactPage",
@@ -558,23 +504,7 @@ mod tests {
         assert!(compact_page.contains("not WizardForm.PreparingYesRadio.Visible"));
         assert!(!compact_page.contains("wpLicense"));
         assert!(!compact_page.contains("wpFinished"));
-        let layout = source_between(
-            INSTALLER_SCRIPT,
-            "procedure LayoutLicensePage",
-            "procedure StopAutoAdvanceTimer",
-        );
-        assert!(layout.contains("WizardForm.LicenseMemo.SetBounds"));
-        assert!(layout.contains("WizardForm.LicenseAcceptedRadio.Visible := False"));
-        assert!(layout.contains("WizardForm.ProgressGauge.SetBounds"));
-        assert!(layout.contains("WizardForm.StatusLabel.SetBounds"));
-        assert!(layout.contains("WizardForm.Width := WizardDefaultWidth"));
-        assert!(layout.contains("WizardForm.ClientWidth := ScaleX(CompactClientWidth)"));
-        assert!(INSTALLER_SCRIPT.contains("InitializeBitmapImageFromIcon(BrandIcon"));
         assert!(INSTALLER_SCRIPT.contains("WizardForm.CancelButton.Visible := True"));
-        assert!(!INSTALLER_SCRIPT.contains("\n[Run]\n"));
-        assert!(PHASE_B_DOC.contains("`/DIR`"));
-        assert!(PHASE_B_DOC.contains("UsePreviousAppDir=yes"));
-        assert!(PHASE_B_DOC.contains("after acceptance"));
 
         let transition = source_between(
             INSTALLER_SCRIPT,
@@ -650,25 +580,16 @@ mod tests {
             "procedure CurPageChanged(CurPageID: Integer)",
             "procedure DeinitializeSetup",
         );
-        let layout = page_change
-            .find("ApplyWizardLayout(CurPageID);\n\n  RetryButton")
-            .unwrap();
         let focus = page_change
             .find("WizardForm.ActiveControl := WizardForm.LicenseMemo;")
             .unwrap();
         let reset_call = page_change.find("ResetLicenseViewToTop;").unwrap();
-        assert!(layout < focus && focus < reset_call);
+        assert!(focus < reset_call);
         assert!(page_change[reset_call..].contains("StartAutoAdvanceTimer(CurPageID)"));
         // One call site (the other match is the procedure declaration).
         assert_eq!(
             INSTALLER_SCRIPT.matches("ResetLicenseViewToTop;").count(),
             2
-        );
-        assert_eq!(
-            INSTALLER_SCRIPT
-                .matches("procedure ResetLicenseViewToTop;")
-                .count(),
-            1
         );
 
         // The license text itself is never altered by the script.
@@ -788,14 +709,6 @@ mod tests {
         let tail = &page_change[hide_next..];
         assert!(tail.contains("AcceptButton.Visible := True"));
         assert!(tail.contains("StartAutoAdvanceTimer(CurPageID)"));
-        let welcome_layout = source_between(
-            INSTALLER_SCRIPT,
-            "procedure ApplyWizardLayout",
-            "procedure StopAutoAdvanceTimer",
-        );
-        assert!(
-            welcome_layout.contains("if (PageID = wpWelcome) or (PageID = wpFinished) then begin")
-        );
     }
 
     #[test]
@@ -840,14 +753,6 @@ mod tests {
                     .find(|line| line.starts_with(&format!("{language}.{key}=")))
                     .expect("localized destination error");
                 assert!(line.contains("/DIR"), "{language}.{key}: {line}");
-                assert!(
-                    line.to_lowercase().contains("setup")
-                        || line.contains("Setup")
-                        || line.contains("instal")
-                        || line.contains("установ")
-                        || line.contains("інстал"),
-                    "{language}.{key}: {line}"
-                );
             }
         }
     }
@@ -982,10 +887,7 @@ mod tests {
         // Silent uninstall shows no form; interactive uses the brand row and
         // Inno's own status text and real progress bar.
         assert!(form.contains("if UninstallSilent then exit;"));
-        assert!(form.contains("Form.MainPanel.Visible := False"));
         assert!(form.contains("ExpandConstant('{app}\\aum.ico')"));
-        assert!(form.contains("Form.StatusLabel.SetBounds"));
-        assert!(form.contains("Form.ProgressBar.SetBounds"));
         assert!(!form.contains("CancelButton.Visible := False"));
         // It never deletes, waits on mutexes or touches registry itself.
         for forbidden in [

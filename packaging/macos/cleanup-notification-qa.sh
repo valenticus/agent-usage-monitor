@@ -21,6 +21,22 @@ add_profile() {
     fi
 }
 
+# Fails (and, with errexit, stops the cleanup) unless the settings are the
+# synthetic QA ones. $2 and $3: expected Codex and Claude bridge flags.
+assert_synthetic_settings() {
+    /usr/bin/python3 - "$@" <<'PY'
+import json, sys
+from pathlib import Path
+data = json.loads(Path(sys.argv[1]).read_text())
+codex, bridge = (value == "True" for value in sys.argv[2:4])
+assert data.get("codex_enabled") is codex and data.get("claude_enabled") is True
+assert data.get("alerts_enabled") is True
+assert data.get("claude_cli_refresh_enabled") is False
+assert data.get("macos_claude_bridge_enabled") is bridge
+assert data.get("automatic_update_checks_enabled") is False
+PY
+}
+
 if [[ -d "$QA_APP" ]]; then
     [[ ! -L "$QA_APP" && -x "$EXECUTABLE" ]] || {
         echo "Refusing an invalid or redirected QA bundle." >&2
@@ -56,16 +72,7 @@ while read -r pid; do
     }
     settings="$profile/Library/Application Support/Agent Usage Monitor/settings.json"
     [[ ! -L "$settings" ]] || { echo "Refusing to trust symlinked QA settings." >&2; exit 1; }
-    /usr/bin/python3 - "$settings" <<'PY'
-import json, sys
-from pathlib import Path
-data = json.loads(Path(sys.argv[1]).read_text())
-assert data.get("codex_enabled") is True and data.get("claude_enabled") is True
-assert data.get("alerts_enabled") is True
-assert data.get("claude_cli_refresh_enabled") is False
-assert data.get("macos_claude_bridge_enabled") is False
-assert data.get("automatic_update_checks_enabled") is False
-PY
+    assert_synthetic_settings "$settings" True False
     marker="$profile/.aum-notification-qa.json"
     if [[ -e "$marker" || -L "$marker" ]]; then
         [[ ! -L "$marker" && -f "$marker" ]] || { echo "Refusing symlinked QA marker." >&2; exit 1; }
@@ -111,16 +118,7 @@ for profile in "$TARGET"/macos-notifications-qa.*; do
         echo "Refusing to remove symlinked QA settings file: $profile" >&2
         exit 1
     }
-    /usr/bin/python3 - "$profile/Library/Application Support/Agent Usage Monitor/settings.json" <<'PY'
-import json, sys
-from pathlib import Path
-d = json.loads(Path(sys.argv[1]).read_text())
-assert d.get("codex_enabled") is True and d.get("claude_enabled") is True
-assert d.get("alerts_enabled") is True
-assert d.get("claude_cli_refresh_enabled") is False
-assert d.get("macos_claude_bridge_enabled") is False
-assert d.get("automatic_update_checks_enabled") is False
-PY
+    assert_synthetic_settings "$profile/Library/Application Support/Agent Usage Monitor/settings.json" True False
     add_profile "$canonical_profile"
 done
 
@@ -136,16 +134,7 @@ if [[ -d "$LEGACY_PROFILE" ]]; then
         echo "Refusing to remove redirected legacy synthetic settings." >&2
         exit 1
     }
-    /usr/bin/python3 - "$LEGACY_PROFILE/Library/Application Support/Agent Usage Monitor/settings.json" <<'PY'
-import json, sys
-from pathlib import Path
-d = json.loads(Path(sys.argv[1]).read_text())
-assert d.get("codex_enabled") is False and d.get("claude_enabled") is True
-assert d.get("alerts_enabled") is True
-assert d.get("claude_cli_refresh_enabled") is False
-assert d.get("macos_claude_bridge_enabled") is True
-assert d.get("automatic_update_checks_enabled") is False
-PY
+    assert_synthetic_settings "$LEGACY_PROFILE/Library/Application Support/Agent Usage Monitor/settings.json" False True
     add_profile "$LEGACY_PROFILE"
 fi
 

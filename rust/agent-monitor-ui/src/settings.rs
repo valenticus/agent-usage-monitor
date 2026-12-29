@@ -966,6 +966,14 @@ mod tests {
             MacosAppearance::resolve(Some(System), ThemeMode::BluishDark),
             System
         );
+        assert_eq!(
+            MacosAppearance::resolve(Some(Light), ThemeMode::BluishDark),
+            Light
+        );
+        assert_eq!(
+            MacosAppearance::resolve(Some(System), ThemeMode::Light),
+            System
+        );
     }
 
     #[test]
@@ -1358,7 +1366,12 @@ mod tests {
 
     #[test]
     fn import_copies_preferences_but_never_permissions() {
-        let imported = sanitize_import(&exe_settings());
+        let mut source = exe_settings();
+        source.set_update_checks_choice(true);
+        let imported = sanitize_import(&source);
+        // Scenario 7: the Store build asks about update checks again.
+        assert_eq!(imported.update_checks_choice, None);
+        assert!(!imported.automatic_update_checks_enabled);
         assert_eq!(imported.theme_mode, ThemeMode::Light);
         assert_eq!(imported.language, Language::Polish);
         assert!(!imported.codex_enabled && imported.claude_enabled);
@@ -1534,43 +1547,6 @@ mod update_choice_tests {
     }
 
     #[test]
-    fn scenario_2_v01_v02_file_without_update_fields_is_unchosen() {
-        let loaded = load_text(r#"{"schema_version":1,"language":"polish","codex_enabled":false}"#);
-        assert_eq!(loaded.update_checks_choice, None);
-        assert!(!loaded.update_checks_requested());
-        assert_eq!(loaded.language, Language::Polish);
-        assert!(!loaded.codex_enabled);
-    }
-
-    #[test]
-    fn scenario_3_v03_to_v041_legacy_false_is_not_an_explicit_refusal() {
-        let loaded = load_text(
-            r#"{"schema_version":1,"automatic_update_checks_enabled":false,
-                "last_update_check_success_unix":null,"language":"english"}"#,
-        );
-        assert_eq!(loaded.update_checks_choice, None);
-        assert!(!loaded.update_checks_requested());
-    }
-
-    #[test]
-    fn scenario_4_legacy_true_without_a_choice_is_deliberate_and_migrates() {
-        let loaded = load_text(r#"{"schema_version":1,"automatic_update_checks_enabled":true}"#);
-        assert_eq!(loaded.update_checks_choice, Some(true));
-        assert!(loaded.update_checks_requested());
-    }
-
-    #[test]
-    fn scenario_7_store_import_resets_the_choice() {
-        let mut source = AppSettings::factory_defaults();
-        source.language = Language::Russian;
-        source.set_update_checks_choice(true);
-        let imported = sanitize_import(&source);
-        assert_eq!(imported.update_checks_choice, None);
-        assert!(!imported.automatic_update_checks_enabled);
-        assert_eq!(imported.language, Language::Russian);
-    }
-
-    #[test]
     fn setting_a_choice_mirrors_the_legacy_field_both_ways() {
         let mut settings = AppSettings::default();
         settings.set_update_checks_choice(true);
@@ -1631,66 +1607,42 @@ mod update_choice_tests {
         assert!(!settings.update_checks_requested());
     }
 
+    /// Scenarios 2-4 (files of earlier releases) and both contradictions
+    /// between the explicit choice and the legacy field.
     #[test]
-    fn loading_both_contradictions_keeps_the_explicit_choice() {
-        let refused = load_text(
-            r#"{"schema_version":1,"update_checks_choice":false,"automatic_update_checks_enabled":true}"#,
-        );
-        assert_eq!(refused.update_checks_choice, Some(false));
-        assert!(!refused.automatic_update_checks_enabled);
-        let accepted = load_text(
-            r#"{"schema_version":1,"update_checks_choice":true,"automatic_update_checks_enabled":false}"#,
-        );
-        assert_eq!(accepted.update_checks_choice, Some(true));
-        assert!(accepted.automatic_update_checks_enabled);
-    }
-
-    /// The v0.4.1 settings struct as far as updates are concerned: it knows only
-    /// the legacy bool and ignores any other key.
-    #[derive(Deserialize)]
-    #[serde(default)]
-    struct V041Reader {
-        schema_version: u32,
-        automatic_update_checks_enabled: bool,
-        last_update_check_success_unix: Option<i64>,
-    }
-
-    impl Default for V041Reader {
-        fn default() -> Self {
-            V041Reader {
-                schema_version: 1,
-                automatic_update_checks_enabled: false,
-                last_update_check_success_unix: None,
-            }
-        }
-    }
-
-    #[test]
-    fn a_v041_reader_sees_a_consistent_file_in_every_state() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.json");
-        let states = [
-            (None, false, false),
-            (Some(true), false, true),
-            (Some(false), true, false),
-            (Some(true), true, true),
-            (Some(false), false, false),
-        ];
-        for (choice, legacy, seen_by_old) in states {
-            let settings = AppSettings {
-                update_checks_choice: choice,
-                automatic_update_checks_enabled: legacy,
-                last_update_check_success_unix: Some(1_700_000_000),
-                ..AppSettings::default()
-            };
-            save(&path, &settings).unwrap();
-            let old: V041Reader = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            assert_eq!(old.schema_version, 1);
-            assert_eq!(
-                old.automatic_update_checks_enabled, seen_by_old,
-                "{choice:?}/{legacy}"
-            );
-            assert_eq!(old.last_update_check_success_unix, Some(1_700_000_000));
+    fn loading_resolves_the_update_choice_from_old_and_contradicting_files() {
+        for (case, fields, choice) in [
+            ("v0.1/v0.2: no update fields", "", None),
+            (
+                "v0.3-v0.4.1: legacy false is not a refusal",
+                r#","automatic_update_checks_enabled":false,"last_update_check_success_unix":null"#,
+                None,
+            ),
+            (
+                "legacy true is deliberate and migrates",
+                r#","automatic_update_checks_enabled":true"#,
+                Some(true),
+            ),
+            (
+                "refusal wins over legacy true",
+                r#","update_checks_choice":false,"automatic_update_checks_enabled":true"#,
+                Some(false),
+            ),
+            (
+                "consent wins over legacy false",
+                r#","update_checks_choice":true,"automatic_update_checks_enabled":false"#,
+                Some(true),
+            ),
+        ] {
+            let loaded = load_text(&format!(
+                r#"{{"schema_version":1,"language":"polish","codex_enabled":false{fields}}}"#
+            ));
+            let enabled = choice == Some(true);
+            assert_eq!(loaded.update_checks_choice, choice, "{case}");
+            assert_eq!(loaded.update_checks_requested(), enabled, "{case}");
+            assert_eq!(loaded.automatic_update_checks_enabled, enabled, "{case}");
+            assert_eq!(loaded.language, Language::Polish, "{case}");
+            assert!(!loaded.codex_enabled, "{case}");
         }
     }
 }

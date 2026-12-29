@@ -640,6 +640,7 @@ pub fn cleanup_swap(portable_dir: &Path, update_dir: &Path, tx_id: &TxId) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::update_helper::win_fs::test_support::{make_junction, set_readonly};
 
     #[test]
     fn marker_matches_packaging_script_format() {
@@ -772,24 +773,8 @@ mod tests {
         assert!(!pdir.join(UPDATE_SUBDIR).exists());
     }
 
-    fn set_readonly(path: &Path, on: bool) {
-        let mut permissions = std::fs::metadata(path).unwrap().permissions();
-        permissions.set_readonly(on);
-        std::fs::set_permissions(path, permissions).unwrap();
-    }
-
     fn is_readonly(path: &Path) -> bool {
         std::fs::metadata(path).unwrap().permissions().readonly()
-    }
-
-    fn junction(link: &Path, target: &Path) {
-        let made = std::process::Command::new("cmd")
-            .args(["/c", "mklink", "/J"])
-            .arg(link)
-            .arg(target)
-            .output()
-            .unwrap();
-        assert!(made.status.success());
     }
 
     /// A finished transaction's folders and sidecar, as a cloud-sync folder leaves them.
@@ -860,7 +845,7 @@ mod tests {
 
         // A junction inside the transaction folder goes away, its target does not.
         let (pdir, udir, tx, tx_dir) = leftover(temp.path());
-        junction(&tx_dir.join("new").join("link"), &outside);
+        make_junction(&tx_dir.join("new").join("link"), &outside);
         cleanup_swap(&pdir, &udir, &tx);
         assert!(!tx_dir.exists());
         assert_eq!(std::fs::read(outside.join("keep.txt")).unwrap(), b"keep");
@@ -871,7 +856,7 @@ mod tests {
         std::fs::create_dir(&empty).unwrap();
         set_readonly(&empty, true);
         let link = temp.path().join("link-to-empty");
-        junction(&link, &empty);
+        make_junction(&link, &empty);
         set_readonly(&link, true);
         let _ = remove_own_empty_dir(&link);
         assert!(empty.exists() && is_readonly(&empty));

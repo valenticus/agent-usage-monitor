@@ -164,20 +164,39 @@ impl AlertStateStore {
         Ok(serde_json::from_str(&serialized)?)
     }
 
+    /// Leaves the file alone when it already holds exactly this state.
     pub fn save(path: &Path, state: &AlertEngineState) -> Result<(), AlertStateStoreError> {
+        let mut serialized = serde_json::to_vec(state)?;
+        serialized.push(b'\n');
+        // Only a regular file of the same length can match, and no more than
+        // that is read. Anything else (missing, damaged, a link) is written.
+        let length = serialized.len() as u64;
+        if std::fs::symlink_metadata(path)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() == length)
+            && std::fs::File::open(path).is_ok_and(|file| reads_exactly(file, &serialized))
+        {
+            return Ok(());
+        }
         let parent = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         std::fs::create_dir_all(parent)?;
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer(&mut file, state)?;
-        file.write_all(b"\n")?;
+        file.write_all(&serialized)?;
         file.as_file().sync_all()?;
         file.persist(path)
             .map_err(|error| AlertStateStoreError::Io(error.error))?;
         Ok(())
     }
+}
+
+/// Whether `reader` yields `expected` and nothing more. Reading one byte past
+/// it shows a tail that appeared after the length check.
+fn reads_exactly(reader: impl Read, expected: &[u8]) -> bool {
+    let limit = (expected.len() as u64).saturating_add(1);
+    let mut current = Vec::new();
+    reader.take(limit).read_to_end(&mut current).is_ok() && current == expected
 }
 
 #[derive(Debug, Clone)]
@@ -782,5 +801,66 @@ mod tests {
         );
         AlertStateStore::save(&path, engine.state()).unwrap();
         assert_eq!(AlertStateStore::load(&path).unwrap(), *engine.state());
+    }
+
+    #[test]
+    fn state_store_writes_only_when_the_file_would_change() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.json");
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        // Saves over a backdated file and reports whether it was written.
+        let writes = |state: &AlertEngineState| {
+            if let Ok(file) = std::fs::File::options().write(true).open(&path) {
+                file.set_modified(old).unwrap();
+            }
+            AlertStateStore::save(&path, state).unwrap();
+            assert_eq!(AlertStateStore::load(&path).unwrap(), *state);
+            std::fs::metadata(&path).unwrap().modified().unwrap() != old
+        };
+        let empty = AlertEngineState::default();
+        let mut engine = engine();
+        engine.refresh(
+            &[provider("codex", Some((80.0, Some(200))), None, Some(100))],
+            100,
+        );
+
+        assert!(writes(&empty), "a missing file is created");
+        assert_eq!((0..10).filter(|_| writes(&empty)).count(), 0);
+        assert!(writes(engine.state()), "a changed state is written");
+        assert_eq!((0..10).filter(|_| writes(engine.state())).count(), 0);
+
+        let stored = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"damaged").unwrap();
+        assert!(writes(engine.state()), "a damaged file is replaced");
+        std::fs::write(&path, vec![b' '; stored.len()]).unwrap();
+        assert!(writes(engine.state()), "same length, other bytes");
+        std::fs::write(&path, [stored.as_slice(), b" "].concat()).unwrap();
+        assert!(writes(engine.state()), "the expected bytes and more");
+        assert_eq!(std::fs::read(&path).unwrap(), stored);
+
+        #[cfg(unix)]
+        {
+            let target = directory.path().join("target.json");
+            std::fs::rename(&path, &target).unwrap();
+            let file = std::fs::File::options().write(true).open(&target).unwrap();
+            file.set_modified(old).unwrap();
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+            AlertStateStore::save(&path, engine.state()).unwrap();
+            assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+            assert_eq!(std::fs::read(&target).unwrap(), stored);
+            assert_eq!(std::fs::metadata(&target).unwrap().modified().unwrap(), old);
+        }
+    }
+
+    #[test]
+    fn comparison_rejects_a_tail_that_appears_after_the_length_check() {
+        let expected = b"{\"windows\":{}}\n";
+        assert!(reads_exactly(&expected[..], expected));
+        assert!(!reads_exactly(expected.chain(&b" "[..]), expected));
+        // An endless tail: the read stays bounded.
+        assert!(!reads_exactly(
+            expected.chain(std::io::repeat(b' ')),
+            expected
+        ));
     }
 }

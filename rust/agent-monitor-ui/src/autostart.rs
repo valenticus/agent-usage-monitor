@@ -21,22 +21,14 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Opt-in, stage-level timing for diagnosing the macOS login-item path.
-/// Nothing is logged during normal application use.
-#[cfg(target_os = "macos")]
-pub(crate) fn trace_macos_timing(stage: &str, elapsed: std::time::Duration) {
-    if std::env::var_os("AUM_AUTOSTART_TRACE").as_deref() == Some(std::ffi::OsStr::new("1")) {
-        eprintln!(
-            "AUTOSTART_TIMING: stage={stage} elapsed_ms={:.3}",
-            elapsed.as_secs_f64() * 1000.0
-        );
-    }
-}
-
 #[cfg(windows)]
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 #[cfg(any(windows, test))]
 const VALUE_NAME: &str = "AgentUsageMonitor";
+/// Where Windows keeps the user's Task Manager switch for a `Run` value.
+#[cfg(windows)]
+const APPROVED_KEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 
 /// Configure the AUM-owned HKCU `Run` value (unpackaged builds only). The
 /// value is only updated/deleted by name; no other Run entries are enumerated
@@ -53,45 +45,13 @@ pub fn set_enabled(enabled: bool, executable: &std::path::Path) -> Result<(), St
         }
     }
     if enabled {
-        return crate::notifications::set_registry_string(
-            RUN_KEY,
-            VALUE_NAME,
-            &startup_command(executable),
-        );
+        return crate::registry::set_string(RUN_KEY, VALUE_NAME, &startup_command(executable));
     }
-    use windows_sys::Win32::System::Registry::{
-        HKEY_CURRENT_USER, KEY_SET_VALUE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW,
-    };
-
-    let mut key = std::ptr::null_mut();
-    let result = unsafe {
-        RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            crate::notifications::wide(RUN_KEY).as_ptr(),
-            0,
-            std::ptr::null(),
-            0,
-            KEY_SET_VALUE,
-            std::ptr::null(),
-            &mut key,
-            std::ptr::null_mut(),
-        )
-    };
-    if result != 0 {
-        return Err(format!("could not open per-user startup key ({result})"));
-    }
-
-    let outcome = unsafe { RegDeleteValueW(key, crate::notifications::wide(VALUE_NAME).as_ptr()) };
-    // Deleting an absent AUM-owned entry is already the requested state.
-    let outcome = if outcome == 2 { 0 } else { outcome };
-    unsafe { RegCloseKey(key) };
-    if outcome == 0 {
-        Ok(())
-    } else {
-        Err(format!(
-            "could not update per-user startup entry ({outcome})"
-        ))
-    }
+    use windows_sys::Win32::System::Registry::KEY_SET_VALUE;
+    crate::registry::Key::create(RUN_KEY, KEY_SET_VALUE)
+        .map_err(|status| format!("could not open per-user startup key ({status})"))?
+        .delete_value(VALUE_NAME)
+        .map_err(|status| format!("could not update per-user startup entry ({status})"))
 }
 
 /// Return whether the exact AUM Run value targets this executable. A stale
@@ -141,28 +101,13 @@ pub fn remove_legacy_bridge_flag(_executable: &std::path::Path) -> Result<(), St
 
 #[cfg(windows)]
 fn read_run_command() -> Result<Option<String>, String> {
-    use windows_sys::Win32::System::Registry::{
-        HKEY_CURRENT_USER, KEY_QUERY_VALUE, RegCloseKey, RegOpenKeyExW,
-    };
-    let mut key = std::ptr::null_mut();
-    let result = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            crate::notifications::wide(RUN_KEY).as_ptr(),
-            0,
-            KEY_QUERY_VALUE,
-            &mut key,
-        )
-    };
-    if result == 2 {
-        return Ok(None);
+    use windows_sys::Win32::System::Registry::KEY_QUERY_VALUE;
+    match crate::registry::Key::open(RUN_KEY, KEY_QUERY_VALUE)
+        .map_err(|status| format!("could not read per-user startup key ({status})"))?
+    {
+        Some(key) => crate::registry::query_string(&key, VALUE_NAME, true),
+        None => Ok(None),
     }
-    if result != 0 {
-        return Err(format!("could not read per-user startup key ({result})"));
-    }
-    let value = crate::notifications::query_registry_string(key, VALUE_NAME, true);
-    unsafe { RegCloseKey(key) };
-    value
 }
 
 /// Who decides whether AUM launches at sign-in.
@@ -190,12 +135,46 @@ pub struct StartupStatus {
 
 pub type StartupResult = Result<StartupStatus, String>;
 
-/// Reads the HKCU `Run` state of an unpackaged build (synchronous registry read).
+/// Reads the sign-in state of an unpackaged build (synchronous registry reads):
+/// the HKCU `Run` value and, on Windows, whether the user turned it off there.
 pub fn status_for(executable: &std::path::Path) -> StartupResult {
-    is_enabled_for(executable).map(|enabled| StartupStatus {
-        enabled,
+    let registered = is_enabled_for(executable)?;
+    #[cfg(windows)]
+    if registered && turned_off_at(APPROVED_KEY, VALUE_NAME) {
+        return Ok(StartupStatus {
+            enabled: false,
+            control: StartupControl::DisabledInWindows,
+        });
+    }
+    Ok(StartupStatus {
+        enabled: registered,
         control: StartupControl::App,
     })
+}
+
+/// Whether `name` carries an "off" record: 12 binary bytes starting
+/// `03 00 00 00` (Task Manager; `02` is on) or `01 00 00 00` (Settings > Apps >
+/// Startup; `00` is on). The format is undocumented, so anything else, an
+/// unreadable value included, counts as on. Read-only: the record belongs to
+/// Windows and the user.
+#[cfg(windows)]
+fn turned_off_at(key: &str, name: &str) -> bool {
+    use windows_sys::Win32::System::Registry::{KEY_QUERY_VALUE, REG_BINARY};
+    let Ok(Some(key)) = crate::registry::Key::open(key, KEY_QUERY_VALUE) else {
+        return false;
+    };
+    let Ok(Some((REG_BINARY, 12))) = key.probe(name) else {
+        return false;
+    };
+    key.read(name, 12).is_ok_and(|(kind, data)| {
+        kind == REG_BINARY && matches!(data.get(..4), Some([1 | 3, 0, 0, 0]))
+    })
+}
+
+/// The `Run` state a click on the toggle should write, or `None` when Windows
+/// owns it: the window may still show the toggle as it was before that.
+pub fn click_target(current: StartupStatus) -> Option<bool> {
+    (current.control == StartupControl::App).then_some(!current.enabled)
 }
 
 /// What a change request must do, given the actual current state.
@@ -303,8 +282,6 @@ impl StartupController {
 
     /// Starts `request` unless another one is still running.
     pub fn submit(&self, request: StartupRequest) -> bool {
-        #[cfg(target_os = "macos")]
-        let submitted_at = std::time::Instant::now();
         if self
             .state
             .busy
@@ -318,18 +295,12 @@ impl StartupController {
         let spawned = std::thread::Builder::new()
             .name("aum-startup-task".into())
             .spawn(move || {
-                #[cfg(target_os = "macos")]
-                trace_macos_timing("worker-queue-wait", submitted_at.elapsed());
-                #[cfg(target_os = "macos")]
-                let backend_started_at = std::time::Instant::now();
                 let result =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match request {
                         StartupRequest::Refresh => backend.query(),
                         StartupRequest::Set(enabled) => backend.set(enabled),
                     }))
                     .unwrap_or_else(|_| Err("startup task worker panicked".into()));
-                #[cfg(target_os = "macos")]
-                trace_macos_timing("worker-backend-total", backend_started_at.elapsed());
                 finish(&state, request, result);
             });
         if let Err(error) = spawned {
@@ -516,8 +487,6 @@ pub fn macos_login_item_available() -> bool {
 /// * any other value -> error.
 #[cfg(any(target_os = "macos", test))]
 mod login_item {
-    #[cfg(target_os = "macos")]
-    use super::trace_macos_timing;
     use super::{StartupControl, StartupResult, StartupStatus};
 
     #[cfg(target_os = "macos")]
@@ -565,31 +534,13 @@ mod login_item {
     /// fresh post-change read handles stale UI safely. A state that needs
     /// approval in System Settings is reported, never overridden.
     pub fn set(service: &dyn Service, want: bool) -> StartupResult {
-        #[cfg(target_os = "macos")]
-        let change_started_at = std::time::Instant::now();
         let outcome = if want {
-            let result = service.register();
-            #[cfg(target_os = "macos")]
-            trace_macos_timing("register-total", change_started_at.elapsed());
-            result
+            service.register()
         } else {
-            let result = service.unregister();
-            #[cfg(target_os = "macos")]
-            trace_macos_timing("unregister-total", change_started_at.elapsed());
-            result
+            service.unregister()
         };
         match outcome {
-            Ok(()) => {
-                #[cfg(target_os = "macos")]
-                let verification_started_at = std::time::Instant::now();
-                let result = query(service);
-                #[cfg(target_os = "macos")]
-                trace_macos_timing(
-                    "verification-status-total",
-                    verification_started_at.elapsed(),
-                );
-                result
-            }
+            Ok(()) => query(service),
             Err(error) => after_failed_change(service, want, &error),
         }
     }
@@ -653,7 +604,6 @@ mod login_item {
             use objc2_foundation::NSError;
             let mut failure = None;
             let unavailable = Self::with_service(|service| {
-                let native_started_at = std::time::Instant::now();
                 let result: Result<(), Retained<NSError>> = unsafe {
                     if register {
                         objc2::msg_send![service, registerAndReturnError: _]
@@ -661,14 +611,6 @@ mod login_item {
                         objc2::msg_send![service, unregisterAndReturnError: _]
                     }
                 };
-                trace_macos_timing(
-                    if register {
-                        "native-register-call"
-                    } else {
-                        "native-unregister-call"
-                    },
-                    native_started_at.elapsed(),
-                );
                 failure = result.err().map(|error| ServiceError {
                     domain: error.domain().to_string(),
                     code: error.code(),
@@ -690,12 +632,7 @@ mod login_item {
     #[cfg(target_os = "macos")]
     impl Service for MainApp {
         fn status(&self) -> Result<isize, String> {
-            Self::with_service(|service| {
-                let native_started_at = std::time::Instant::now();
-                let status = unsafe { objc2::msg_send![service, status] };
-                trace_macos_timing("native-status-call", native_started_at.elapsed());
-                Ok(status)
-            })
+            Self::with_service(|service| Ok(unsafe { objc2::msg_send![service, status] }))
         }
 
         fn register(&self) -> Result<(), ServiceError> {
@@ -821,37 +758,16 @@ mod login_item {
         }
 
         #[test]
-        fn stale_desired_state_requests_are_idempotent_and_report_actual_state() {
-            // Stale UI asked for "on", but the user already enabled it.
-            // SMAppService may return AlreadyRegistered; the follow-up read
-            // still reports the OS state instead of claiming an error.
-            let service = Fake::new(&[ENABLED], Err(error(12)));
-            assert_eq!(set(&service, true), Ok(status(true, StartupControl::App)));
-            assert_eq!(*service.calls.borrow(), ["register"]);
-            // Stale UI asked for "off", but the user already removed it.
-            let service = Fake::new(&[NOT_REGISTERED], Err(error(6)));
-            assert_eq!(set(&service, false), Ok(status(false, StartupControl::App)));
-            assert_eq!(*service.calls.borrow(), ["unregister"]);
-            // Turned off in System Settings: registration is attempted only
-            // because the user explicitly requested it. SMAppService's
-            // approval error is followed by a read and never overridden.
-            let service = Fake::new(&[REQUIRES_APPROVAL], Err(error(11)));
-            assert_eq!(
-                set(&service, true),
-                Ok(status(false, StartupControl::DisabledInWindows))
-            );
-            assert_eq!(*service.calls.borrow(), ["register"]);
-        }
-
-        #[test]
         fn registration_errors_report_the_actual_state_or_fail() {
             use StartupControl::{App, DisabledInWindows};
             // kSMErrorLaunchDeniedByUser: registered behind user approval.
             let service = Fake::new(&[REQUIRES_APPROVAL], Err(error(11)));
             assert_eq!(set(&service, true), Ok(status(false, DisabledInWindows)));
+            assert_eq!(*service.calls.borrow(), ["register"]);
             // kSMErrorAlreadyRegistered: already enabled.
             let service = Fake::new(&[ENABLED], Err(error(12)));
             assert_eq!(set(&service, true), Ok(status(true, App)));
+            assert_eq!(*service.calls.borrow(), ["register"]);
             // kSMErrorInvalidSignature: nothing changed; reported as an error.
             let service = Fake::new(&[NOT_REGISTERED], Err(error(3)));
             let failure = set(&service, true).unwrap_err();
@@ -867,6 +783,7 @@ mod login_item {
             // Unregister reported an error but the item is gone: off.
             let service = Fake::new(&[NOT_REGISTERED], Err(error(6)));
             assert_eq!(set(&service, false), Ok(status(false, App)));
+            assert_eq!(*service.calls.borrow(), ["unregister"]);
             // A successful native mutation is not presented as verified if
             // the subsequent OS status read fails.
             let service = Fake::new(&[0], Ok(()));
@@ -931,6 +848,60 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn a_click_never_writes_a_state_that_windows_owns() {
+        for (enabled, control, target) in [
+            (true, StartupControl::App, Some(false)),
+            (false, StartupControl::App, Some(true)),
+            (false, StartupControl::DisabledInWindows, None),
+        ] {
+            assert_eq!(click_target(StartupStatus { enabled, control }), target);
+        }
+    }
+
+    /// Uses only a per-process key under `Software\Valenticus`, removed afterwards.
+    #[cfg(windows)]
+    #[test]
+    fn only_the_confirmed_off_records_turn_startup_off() {
+        use windows_sys::Win32::System::Registry::{
+            HKEY_CURRENT_USER, KEY_SET_VALUE, REG_BINARY, REG_SZ, RegDeleteKeyW,
+        };
+        let path = format!(
+            r"Software\Valenticus\AUMTest-Approved-{}",
+            std::process::id()
+        );
+        assert!(!turned_off_at(&path, "absent key"));
+        let key = crate::registry::Key::create(&path, KEY_SET_VALUE).unwrap();
+        let record = |first: u8| {
+            let mut data = [0u8; 12];
+            data[0] = first;
+            data
+        };
+        let cases: [(&str, u32, &[u8], bool); 9] = [
+            ("on in Task Manager", REG_BINARY, &record(2), false),
+            ("off in Task Manager", REG_BINARY, &record(3), true),
+            ("on in Settings", REG_BINARY, &record(0), false),
+            ("off in Settings", REG_BINARY, &record(1), true),
+            ("unknown odd", REG_BINARY, &record(7), false),
+            ("short", REG_BINARY, &[3, 0, 0, 0], false),
+            ("long", REG_BINARY, &[3; 16], false),
+            ("damaged", REG_BINARY, &[3; 12], false),
+            ("text", REG_SZ, &record(3), false),
+        ];
+        for (name, kind, data, _) in cases {
+            key.set(name, kind, data).unwrap();
+        }
+        let found: Vec<bool> = cases
+            .iter()
+            .map(|(name, ..)| turned_off_at(&path, name))
+            .collect();
+        let absent = turned_off_at(&path, "absent value");
+        drop(key);
+        unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, crate::registry::wide(&path).as_ptr()) };
+        assert_eq!(found, cases.map(|(.., off)| off));
+        assert!(!absent);
+    }
+
+    #[test]
     fn startup_command_quotes_paths_with_spaces_and_unicode() {
         assert_eq!(
             startup_command(Path::new(
@@ -984,7 +955,7 @@ mod tests {
 
     #[test]
     fn read_run_command_treats_malformed_as_missing_without_silencing_errors() {
-        use crate::notifications::{RegistryProbe, classify_registry_probe};
+        use crate::registry::{RegistryProbe, classify_registry_probe};
 
         const REG_SZ: u32 = 1;
         const REG_EXPAND_SZ: u32 = 2;
@@ -1026,13 +997,6 @@ mod tests {
                     .is_err()
             );
         }
-    }
-
-    #[test]
-    fn test_processes_never_touch_the_run_key_through_the_packaged_path() {
-        // `cargo test` is unpackaged; the packaged controller is a separate
-        // path and plain Run-key reads stay available.
-        assert!(!crate::packaged::is_packaged());
     }
 
     fn status(enabled: bool, control: StartupControl) -> StartupStatus {

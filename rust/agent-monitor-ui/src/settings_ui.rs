@@ -216,7 +216,56 @@ pub(crate) fn flush_settings_before_show(window: &SettingsWindow) {
             locale,
             claude_bridge_wanted(claude_bridge_argument(), &settings),
         );
+        #[cfg(windows)]
+        refresh_startup_row(window);
     }
+}
+
+/// The sign-in row of a build without a startup controller, read from its
+/// source now.
+fn current_startup_row() -> StartupRow {
+    let status = std::env::current_exe()
+        .map_err(|error| error.to_string())
+        .and_then(|executable| autostart::status_for(&executable))
+        .inspect_err(|error| {
+            eprintln!("AUTOSTART: could not read actual registration state: {error}");
+        });
+    startup_row(Some(&status), false)
+}
+
+fn set_startup_view(
+    window: &SettingsWindow,
+    labels: &localization::SettingsStrings,
+    startup: StartupRow,
+) {
+    window.set_startup(StartupView {
+        enabled: startup.enabled,
+        state_known: startup.interactive,
+        busy: startup.busy,
+        description: startup_text(labels, startup.text).into(),
+    });
+}
+
+/// Windows EXE builds: the user can change the switch in Task Manager or Windows
+/// Settings at any time, so the row is re-read whenever Settings is shown or
+/// activated. Read-only; the MSIX build asks its startup task instead.
+#[cfg(windows)]
+pub(crate) fn refresh_startup_row(window: &SettingsWindow) {
+    if QA_ISOLATED.load(Ordering::Acquire) || startup_controller().is_some() {
+        return;
+    }
+    #[cfg(debug_assertions)]
+    if PREVIEW_STARTUP.get().is_some() {
+        return;
+    }
+    let Some(ctx) = SETTINGS_SYNC_CTX.with(|slot| slot.borrow().clone()) else {
+        return;
+    };
+    set_startup_view(
+        window,
+        locale_of(&ctx.config).settings(),
+        current_startup_row(),
+    );
 }
 
 #[derive(Clone)]
@@ -416,28 +465,13 @@ pub(crate) fn wire_settings_callbacks(
     if let Some(controller) = startup_controller() {
         let listener_ctx = Mutex::new(ctx.clone());
         controller.set_listener(move |request, result| {
-            #[cfg(target_os = "macos")]
-            let result_received_at = std::time::Instant::now();
             let Ok(ctx) = listener_ctx.lock().map(|c| c.clone()) else {
                 return;
             };
             let result = result.clone();
-            #[cfg(target_os = "macos")]
-            let enqueue_started_at = std::time::Instant::now();
             let _ = slint::invoke_from_event_loop(move || {
-                #[cfg(target_os = "macos")]
-                autostart::trace_macos_timing(
-                    "event-loop-result-wait",
-                    result_received_at.elapsed(),
-                );
-                #[cfg(target_os = "macos")]
-                let ui_started_at = std::time::Instant::now();
                 apply_packaged_startup_result(&ctx, request, result);
-                #[cfg(target_os = "macos")]
-                autostart::trace_macos_timing("actual-ui-update", ui_started_at.elapsed());
             });
-            #[cfg(target_os = "macos")]
-            autostart::trace_macos_timing("event-loop-enqueue-call", enqueue_started_at.elapsed());
         });
         #[cfg(target_os = "macos")]
         let request = Some(autostart::StartupRequest::Refresh);
@@ -599,9 +633,10 @@ pub(crate) fn wire_settings_callbacks(
                 .is_some_and(|consent| {
                     macos_update_runtime::MacOps::fresh_consented_identity(&consent).is_ok()
                 });
-            if let Ok(mut update_ui) = crate::UPDATE_UI.lock() {
-                update_ui.installer_ready = persisted_consent;
-            }
+            // `save_setting` has already repainted with the previous readiness.
+            crate::store_installer_ready(&crate::UPDATE_UI, persisted_consent, || {
+                ctx.refresh_settings_panel();
+            });
         }
     });
     settings_window.on_toggle_automatic_update_checks({
@@ -880,8 +915,6 @@ fn apply_packaged_startup_result(
     request: autostart::StartupRequest,
     result: autostart::StartupResult,
 ) {
-    #[cfg(target_os = "macos")]
-    let apply_started_at = std::time::Instant::now();
     let _mutation = settings_mutation_guard();
     let mut updated = lock_settings(&context.config);
     #[cfg(target_os = "macos")]
@@ -932,18 +965,10 @@ fn apply_packaged_startup_result(
             context.refresh_settings_panel();
         }
     }
-    #[cfg(target_os = "macos")]
-    autostart::trace_macos_timing("result-apply-publish-settings", apply_started_at.elapsed());
 }
 
 fn toggle_autostart(context: &AppContext) {
-    #[cfg(target_os = "macos")]
-    let callback_started_at = std::time::Instant::now();
-    #[cfg(target_os = "macos")]
-    let mutation_lock_started_at = std::time::Instant::now();
     let _mutation = settings_mutation_guard();
-    #[cfg(target_os = "macos")]
-    autostart::trace_macos_timing("ui-mutation-lock-wait", mutation_lock_started_at.elapsed());
     if let Some(controller) = startup_controller() {
         #[cfg(target_os = "macos")]
         {
@@ -962,10 +987,6 @@ fn toggle_autostart(context: &AppContext) {
                 return;
             }
             let submitted = controller.submit(autostart::StartupRequest::Set(want));
-            autostart::trace_macos_timing(
-                "click-callback-to-controller-submit",
-                callback_started_at.elapsed(),
-            );
             context.refresh_settings_panel();
             if !submitted {
                 if let Ok(mut state) = MACOS_STARTUP.lock() {
@@ -993,15 +1014,19 @@ fn toggle_autostart(context: &AppContext) {
             return;
         }
     };
-    let actual_before = match autostart::is_enabled_for(&executable) {
-        Ok(actual) => actual,
+    let current = match autostart::status_for(&executable) {
+        Ok(current) => current,
         Err(error) => {
             eprintln!("AUTOSTART: could not read current registration state: {error}");
             show_autostart_unverified(context);
             return;
         }
     };
-    let requested = !actual_before;
+    // Turned off in Windows since the window was drawn: show that, write nothing.
+    let Some(requested) = autostart::click_target(current) else {
+        context.refresh_settings_panel();
+        return;
+    };
     if let Err(error) = autostart::set_enabled(requested, &executable) {
         eprintln!("AUTOSTART: registration change failed: {error}");
         show_autostart_unverified(context);
@@ -1418,8 +1443,6 @@ pub(crate) fn update_settings_window(
     snapshot: &adapter::UiSnapshot,
     now: i64,
 ) {
-    #[cfg(target_os = "macos")]
-    let update_started_at = std::time::Instant::now();
     let labels = locale.settings();
     let production_distribution = Distribution::current();
     #[cfg(debug_assertions)]
@@ -1475,13 +1498,7 @@ pub(crate) fn update_settings_window(
     } else if let Some(controller) = controller {
         startup_row(controller.last().as_ref(), controller.busy())
     } else {
-        let status = std::env::current_exe()
-            .map_err(|error| error.to_string())
-            .and_then(|executable| autostart::status_for(&executable))
-            .inspect_err(|error| {
-                eprintln!("AUTOSTART: could not read actual registration state: {error}");
-            });
-        startup_row(Some(&status), false)
+        current_startup_row()
     };
     #[cfg(debug_assertions)]
     let startup = if QA_ISOLATED.load(Ordering::Acquire) {
@@ -1503,12 +1520,7 @@ pub(crate) fn update_settings_window(
         .lock()
         .map(|s| s.project_row(startup))
         .unwrap_or(startup);
-    window.set_startup(StartupView {
-        enabled: startup.enabled,
-        state_known: startup.interactive,
-        busy: startup.busy,
-        description: startup_text(labels, startup.text).into(),
-    });
+    set_startup_view(window, labels, startup);
 
     update_provider_views(window, settings, locale, light, snapshot, now);
     window.set_warning_threshold(i32::from(settings.warning_threshold));
@@ -1726,8 +1738,6 @@ pub(crate) fn update_settings_window(
             checked: management_granted,
         });
     }
-    #[cfg(target_os = "macos")]
-    autostart::trace_macos_timing("settings-window-render-update", update_started_at.elapsed());
 }
 
 #[cfg(target_os = "macos")]

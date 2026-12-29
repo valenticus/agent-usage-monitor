@@ -13,40 +13,27 @@ use super::trust::{TrustError, verify_key_status};
 // ------------------------------------------------ manifest <-> status binding
 
 #[test]
-fn manifest_n_with_status_n_is_allowed() {
-    let n = statement(5);
+fn a_manifest_is_bound_to_exactly_one_status_statement() {
+    let (n, n1) = (statement(5), statement(6));
     let m = manifest_under(5, &n, |_| {}).unwrap();
-    assert!(offer_for(&n, &m, &TrustState::default()).is_ok());
-}
-
-#[test]
-fn manifest_n_under_status_n_plus_1_is_rejected() {
-    let n1 = statement(6);
-    // At verification time.
-    assert_eq!(
-        manifest_under(5, &n1, |_| {}).err(),
-        Some(TrustError::StatusIdMismatch)
+    assert!(
+        offer_for(&n, &m, &TrustState::default()).is_ok(),
+        "manifest N with status N"
     );
-    // And at evaluation time: a manifest verified under N cannot be paired
-    // with the newer statement N+1.
-    let n = statement(5);
-    let m = manifest_under(5, &n, |_| {}).unwrap();
+    // At verification time: an older, newer or absurd statement id.
+    for (manifest_id, status) in [(5, &n1), (6, &n), (u64::MAX, &n)] {
+        assert_eq!(
+            manifest_under(manifest_id, status, |_| {}).err(),
+            Some(TrustError::StatusIdMismatch),
+            "manifest {manifest_id}"
+        );
+    }
+    // At evaluation time: a manifest verified under N cannot be paired with
+    // the newer statement N+1.
     assert_eq!(
         offer_for(&n1, &m, &TrustState::default()).err(),
-        Some(OfferRejected::StatusMismatch)
-    );
-}
-
-#[test]
-fn manifest_n_plus_1_under_status_n_is_rejected() {
-    let n = statement(5);
-    assert_eq!(
-        manifest_under(6, &n, |_| {}).err(),
-        Some(TrustError::StatusIdMismatch)
-    );
-    assert_eq!(
-        manifest_under(u64::MAX, &n, |_| {}).err(),
-        Some(TrustError::StatusIdMismatch)
+        Some(OfferRejected::StatusMismatch),
+        "manifest verified under N, offered with N+1"
     );
 }
 
@@ -63,31 +50,6 @@ fn a_replaced_status_digest_is_rejected() {
         offer_for(&b, &m, &TrustState::default()).err(),
         Some(OfferRejected::StatusMismatch)
     );
-}
-
-#[test]
-fn an_old_manifest_cannot_be_reused_after_the_trust_state_moved_on() {
-    let n = statement(5);
-    let old = manifest_under(5, &n, |_| {}).unwrap();
-    let n1 = statement(6);
-    let new = manifest_under(6, &n1, |v| v["sequence"] = json!(11)).unwrap();
-    let state = TrustState::default()
-        .accept_status(&n, NOW)
-        .unwrap()
-        .accept_status(&n1, NOW)
-        .unwrap();
-    // The old manifest with its own (now outdated) statement.
-    assert_eq!(
-        offer_for(&n, &old, &state).err(),
-        Some(OfferRejected::StatusReplay)
-    );
-    // The old manifest with the current statement.
-    assert_eq!(
-        offer_for(&n1, &old, &state).err(),
-        Some(OfferRejected::StatusMismatch)
-    );
-    // The current pair works.
-    assert!(offer_for(&n1, &new, &state).is_ok());
 }
 
 // ----------------------------------------------------------------- recovery
@@ -140,26 +102,9 @@ fn a_strictly_newer_statement_recovers_poisoned_marks() {
     let offer = offer_for(&n1, &m, &state).unwrap();
     assert_eq!(offer.next_state().sequence_high, 10);
     assert_eq!(offer.next_state().version_high.as_deref(), Some("0.5.1"));
-}
-
-#[test]
-fn recovery_never_goes_back_to_an_older_statement() {
-    let n = statement(5);
-    let n1 = statement(6);
-    let after = poisoned_state(5).accept_status(&n1, NOW).unwrap();
-    // N+1 then N: rejected, and the recovered state is untouched.
-    assert_eq!(
-        after.accept_status(&n, NOW),
-        Err(OfferRejected::StatusReplay)
-    );
-    assert_eq!(after.statement_id, 6);
-    assert_eq!(after.sequence_high, 0);
-    // The same id with another digest is rejected too.
-    let other = statement_with(6, |v| v["sequence_ceiling"] = json!(5000));
-    assert_eq!(
-        after.accept_status(&other, NOW),
-        Err(OfferRejected::StatusReplay)
-    );
+    // Persisting the result and evaluating again is stable.
+    let again = offer_for(&n1, &m, offer.next_state()).unwrap();
+    assert_eq!(again.next_state(), offer.next_state());
 }
 
 #[test]
@@ -195,10 +140,7 @@ fn recovery_does_not_resurrect_revoked_keys_or_versions() {
         .clone();
     assert_eq!(state.revoked_versions, vec!["0.5.0".to_string()]);
     let revoking = statement_with(6, |v| {
-        v["release_keys"] = json!([
-            { "key_id": id(P2).as_str(), "public_key": hex(&public(P2)), "not_before": 0 }
-        ]);
-        v["revoked_key_ids"] = json!([id(P1).as_str()]);
+        revoke_p1_for_p2(v, 0);
     });
     state = state.accept_status(&revoking, NOW).unwrap();
     // A later recovering statement cannot authorise P1 again ...
@@ -214,10 +156,7 @@ fn recovery_does_not_resurrect_revoked_keys_or_versions() {
     );
     // ... and the memory of revoked keys and versions survives every recovery.
     let n7 = statement_with(7, |v| {
-        v["release_keys"] = json!([
-            { "key_id": id(P2).as_str(), "public_key": hex(&public(P2)), "not_before": 0 }
-        ]);
-        v["revoked_key_ids"] = json!([id(P1).as_str()]);
+        revoke_p1_for_p2(v, 0);
     });
     let recovered = state.accept_status(&n7, NOW).unwrap();
     assert_eq!(recovered.revoked_key_ids, vec![id(P1).as_str().to_string()]);
@@ -260,16 +199,4 @@ fn after_recovery_old_or_dangerous_manifests_are_still_rejected() {
         offer_for(&n1, &beyond, &state).err(),
         Some(OfferRejected::AboveVersionCeiling)
     );
-}
-
-#[test]
-fn an_authorised_recovery_followed_by_the_current_release_is_allowed() {
-    // The sanctioned flow: poisoned state, newer statement, its own manifest.
-    let state = poisoned_state(5);
-    let n1 = statement(6);
-    let m = manifest_under(6, &n1, |_| {}).unwrap();
-    let offer = offer_for(&n1, &m, &state).unwrap();
-    // Persisting the result and evaluating again is stable.
-    let again = offer_for(&n1, &m, offer.next_state()).unwrap();
-    assert_eq!(again.next_state(), offer.next_state());
 }

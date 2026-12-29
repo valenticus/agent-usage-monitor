@@ -333,12 +333,17 @@ mod tests {
         std::fs::write(&paths.arm64_dmg, ARM64_BYTES).unwrap();
     }
 
-    #[test]
-    fn signed_status_manifest_and_both_dmg_assets_verify_end_to_end() {
+    /// A temporary release folder holding the signed documents and both DMGs.
+    fn release_fixture(manifest: Value) -> (tempfile::TempDir, MacReleasePaths) {
         let directory = tempfile::tempdir().unwrap();
         let paths = fixture_paths(directory.path());
-        let inputs = signed_inputs(manifest_value());
-        write_inputs(&paths, &inputs);
+        write_inputs(&paths, &signed_inputs(manifest));
+        (directory, paths)
+    }
+
+    #[test]
+    fn signed_status_manifest_and_both_dmg_assets_verify_end_to_end() {
+        let (_directory, paths) = release_fixture(manifest_value());
 
         let result = verify_with_anchors(&paths, &anchors(), NOW).unwrap();
         assert_eq!(result.version, VERSION);
@@ -355,10 +360,7 @@ mod tests {
 
     #[test]
     fn production_release_check_rejects_test_signed_manifest_and_assets() {
-        let directory = tempfile::tempdir().unwrap();
-        let paths = fixture_paths(directory.path());
-        let inputs = signed_inputs(manifest_value());
-        write_inputs(&paths, &inputs);
+        let (_directory, paths) = release_fixture(manifest_value());
 
         // The release CLI has no test-anchor or environment override. Its
         // production root set holds only the owner's root B, so a document
@@ -371,10 +373,7 @@ mod tests {
 
     #[test]
     fn empty_test_anchors_fail_closed_independently_of_production_roots() {
-        let directory = tempfile::tempdir().unwrap();
-        let paths = fixture_paths(directory.path());
-        let inputs = signed_inputs(manifest_value());
-        write_inputs(&paths, &inputs);
+        let (_directory, paths) = release_fixture(manifest_value());
 
         let empty_test_anchors = TrustAnchors::for_tests(&[]);
         assert_eq!(
@@ -385,10 +384,7 @@ mod tests {
 
     #[test]
     fn release_version_must_match_the_signed_manifest() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut paths = fixture_paths(directory.path());
-        let inputs = signed_inputs(manifest_value());
-        write_inputs(&paths, &inputs);
+        let (directory, mut paths) = release_fixture(manifest_value());
         paths.version = "0.5.2".into();
         paths.intel_dmg = directory
             .path()
@@ -406,10 +402,7 @@ mod tests {
 
     #[test]
     fn altered_dmg_bytes_are_rejected() {
-        let directory = tempfile::tempdir().unwrap();
-        let paths = fixture_paths(directory.path());
-        let inputs = signed_inputs(manifest_value());
-        write_inputs(&paths, &inputs);
+        let (_directory, paths) = release_fixture(manifest_value());
         let mut tampered = ARM64_BYTES.to_vec();
         tampered[0] ^= 1;
         std::fs::write(&paths.arm64_dmg, tampered).unwrap();
@@ -421,10 +414,7 @@ mod tests {
 
     #[test]
     fn swapped_architecture_paths_are_rejected() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut paths = fixture_paths(directory.path());
-        let inputs = signed_inputs(manifest_value());
-        write_inputs(&paths, &inputs);
+        let (_directory, mut paths) = release_fixture(manifest_value());
         std::mem::swap(&mut paths.intel_dmg, &mut paths.arm64_dmg);
         assert!(matches!(
             verify_with_anchors(&paths, &anchors(), NOW),
@@ -434,14 +424,8 @@ mod tests {
 
     #[test]
     fn missing_dmg_is_rejected() {
-        let directory = tempfile::tempdir().unwrap();
-        let paths = fixture_paths(directory.path());
-        let inputs = signed_inputs(manifest_value());
-        std::fs::write(&paths.status, &inputs.0).unwrap();
-        std::fs::write(&paths.status_signature, &inputs.1).unwrap();
-        std::fs::write(&paths.manifest, &inputs.2).unwrap();
-        std::fs::write(&paths.manifest_signature, &inputs.3).unwrap();
-        std::fs::write(&paths.intel_dmg, INTEL_BYTES).unwrap();
+        let (_directory, paths) = release_fixture(manifest_value());
+        std::fs::remove_file(&paths.arm64_dmg).unwrap();
         assert!(matches!(
             verify_with_anchors(&paths, &anchors(), NOW),
             Err(MacReleaseError::Io { .. })
@@ -458,10 +442,7 @@ mod tests {
             "extra.dmg",
             VERSION,
         ));
-        let directory = tempfile::tempdir().unwrap();
-        let paths = fixture_paths(directory.path());
-        let inputs = signed_inputs(manifest);
-        write_inputs(&paths, &inputs);
+        let (_directory, paths) = release_fixture(manifest);
         assert!(matches!(
             verify_with_anchors(&paths, &anchors(), NOW),
             Err(MacReleaseError::Trust(TrustError::Manifest(_)))
@@ -470,10 +451,7 @@ mod tests {
 
     #[test]
     fn wrong_dmg_name_is_rejected_before_opening_the_asset() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut paths = fixture_paths(directory.path());
-        let inputs = signed_inputs(manifest_value());
-        write_inputs(&paths, &inputs);
+        let (directory, mut paths) = release_fixture(manifest_value());
         paths.intel_dmg = directory.path().join("wrong-name.dmg");
         assert!(matches!(
             verify_with_anchors(&paths, &anchors(), NOW),
@@ -488,10 +466,7 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .retain(|asset| asset["platform"] != "macos" || asset["arch"] != "arm64");
-        let directory = tempfile::tempdir().unwrap();
-        let paths = fixture_paths(directory.path());
-        let inputs = signed_inputs(manifest);
-        write_inputs(&paths, &inputs);
+        let (_directory, paths) = release_fixture(manifest);
         assert!(matches!(
             verify_with_anchors(&paths, &anchors(), NOW),
             Err(MacReleaseError::WrongDmgCount)

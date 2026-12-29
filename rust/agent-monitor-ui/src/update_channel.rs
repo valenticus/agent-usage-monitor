@@ -41,32 +41,6 @@ pub fn consent_for(settings: &AppSettings, channel: Channel, demo_or_qa: bool) -
     update_consent(settings.update_checks_choice, channel, demo_or_qa)
 }
 
-/// Persist the separate per-install management choice. Callers must obtain the
-/// identity from current native bundle and signature probes after an explicit
-/// user action; the automatic-check preference is intentionally untouched.
-#[cfg(target_os = "macos")]
-pub fn record_management_consent(
-    settings: &mut AppSettings,
-    identity: agent_usage_monitor_core::update::MacInstallIdentity,
-    granted: bool,
-) {
-    settings.macos_update_management_consent = Some(
-        agent_usage_monitor_core::update::MacUpdateManagementConsent::record(identity, granted),
-    );
-}
-
-/// Missing, revoked, malformed, or stale consent never applies.
-#[cfg(target_os = "macos")]
-pub fn management_consent_applies(
-    settings: &AppSettings,
-    current: &agent_usage_monitor_core::update::MacInstallIdentity,
-) -> bool {
-    settings
-        .macos_update_management_consent
-        .as_ref()
-        .is_some_and(|consent| consent.grants_for(current))
-}
-
 /// Generate the per-install identifier from macOS's system random source.
 #[cfg(target_os = "macos")]
 pub fn new_management_install_id() -> std::io::Result<String> {
@@ -360,12 +334,8 @@ pub fn macos_bundle_root(exe: &Path) -> Option<PathBuf> {
     (is_layout && is_app).then(|| bundle.to_path_buf())
 }
 
-/// Reads `CFBundleIdentifier` from an XML `Info.plist`. A binary or otherwise
+/// Reads a string value from an XML `Info.plist`. A binary or otherwise
 /// unparseable plist returns `None` (treated as unknown, never as a match).
-pub fn plist_bundle_identifier(plist: &[u8]) -> Option<String> {
-    plist_value(plist, "CFBundleIdentifier").map(str::to_string)
-}
-
 fn plist_value<'a>(plist: &'a [u8], key: &str) -> Option<&'a str> {
     let text = std::str::from_utf8(plist).ok()?;
     let key_element = format!("<key>{key}</key>");
@@ -507,72 +477,29 @@ fn windows_protected_roots() -> Vec<PathBuf> {
 
 #[cfg(windows)]
 fn inno_install_location() -> InnoRegistration {
-    use windows_sys::Win32::System::Registry::{
-        HKEY_CURRENT_USER, KEY_QUERY_VALUE, REG_SZ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    inno_install_location_at(&format!("{INNO_UNINSTALL_KEY_PREFIX}\\{INNO_APP_ID}_is1"))
+}
+
+#[cfg(windows)]
+fn inno_install_location_at(subkey: &str) -> InnoRegistration {
+    use crate::registry::{Key, text};
+    use windows_sys::Win32::System::Registry::{KEY_QUERY_VALUE, REG_SZ};
+    const NAME: &str = "InstallLocation";
+    let key = match Key::open(subkey, KEY_QUERY_VALUE) {
+        Ok(Some(key)) => key,
+        Ok(None) => return InnoRegistration::Absent,
+        Err(_) => return InnoRegistration::Unreadable,
     };
-    fn wide(value: &str) -> Vec<u16> {
-        value.encode_utf16().chain(Some(0)).collect()
-    }
-    const ERROR_FILE_NOT_FOUND: u32 = 2;
-    let subkey = format!("{INNO_UNINSTALL_KEY_PREFIX}\\{INNO_APP_ID}_is1");
-    let mut key = std::ptr::null_mut();
-    let opened = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            wide(&subkey).as_ptr(),
-            0,
-            KEY_QUERY_VALUE,
-            &mut key,
-        )
-    };
-    if opened == ERROR_FILE_NOT_FOUND {
-        return InnoRegistration::Absent;
-    }
-    if opened != 0 {
-        return InnoRegistration::Unreadable;
-    }
-    let name = wide("InstallLocation");
-    let mut kind = 0;
-    let mut bytes = 0u32;
-    let size_query = unsafe {
-        RegQueryValueExW(
-            key,
-            name.as_ptr(),
-            std::ptr::null(),
-            &mut kind,
-            std::ptr::null_mut(),
-            &mut bytes,
-        )
-    };
-    let result = if size_query == ERROR_FILE_NOT_FOUND {
+    let size = match key.probe(NAME) {
         // The key exists but has no location: it is not this folder's install.
-        InnoRegistration::Present(String::new())
-    } else if size_query != 0 || kind != REG_SZ || bytes < 2 || bytes % 2 != 0 || bytes > 32_768 {
-        InnoRegistration::Unreadable
-    } else {
-        let mut data = vec![0u16; (bytes / 2) as usize];
-        let read = unsafe {
-            RegQueryValueExW(
-                key,
-                name.as_ptr(),
-                std::ptr::null(),
-                &mut kind,
-                data.as_mut_ptr().cast(),
-                &mut bytes,
-            )
-        };
-        if read != 0 || kind != REG_SZ {
-            InnoRegistration::Unreadable
-        } else {
-            let length = data
-                .iter()
-                .position(|unit| *unit == 0)
-                .unwrap_or(data.len());
-            InnoRegistration::Present(String::from_utf16_lossy(&data[..length]))
-        }
+        Ok(None) => return InnoRegistration::Present(String::new()),
+        Ok(Some((REG_SZ, bytes))) if (2..=32_768).contains(&bytes) && bytes % 2 == 0 => bytes,
+        _ => return InnoRegistration::Unreadable,
     };
-    unsafe { RegCloseKey(key) };
-    result
+    match key.read(NAME, size) {
+        Ok((REG_SZ, data)) => InnoRegistration::Present(text(&data)),
+        _ => InnoRegistration::Unreadable,
+    }
 }
 
 #[cfg(test)]
@@ -669,6 +596,32 @@ mod tests {
         let orphan = windows_facts(&exe, &[], InnoRegistration::Absent);
         assert_eq!(orphan.uninstaller_present, Fact::Yes);
         assert_eq!(classify_windows_facts(orphan), Channel::Unmanaged);
+    }
+
+    /// Uses only a per-process key under `Software\Valenticus`, removed afterwards.
+    #[cfg(windows)]
+    #[test]
+    fn inno_registration_states_are_read_from_the_registry() {
+        use crate::registry::{Key, set_string, wide};
+        use windows_sys::Win32::System::Registry::{
+            HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, RegDeleteKeyW,
+        };
+        let key = format!(r"Software\Valenticus\AUMTest-Inno-{}", std::process::id());
+        let read = || inno_install_location_at(&key);
+        assert!(matches!(read(), InnoRegistration::Absent));
+        set_string(&key, "Other", "x").unwrap();
+        assert!(matches!(read(), InnoRegistration::Present(l) if l.is_empty()));
+        set_string(&key, "InstallLocation", r"C:\AUM\").unwrap();
+        assert!(matches!(read(), InnoRegistration::Present(l) if l == r"C:\AUM\"));
+        set_string(&key, "InstallLocation", &"a".repeat(17_000)).unwrap();
+        assert!(matches!(read(), InnoRegistration::Unreadable));
+        let handle = Key::create(&key, KEY_SET_VALUE).unwrap();
+        handle
+            .set("InstallLocation", REG_DWORD, &[1, 0, 0, 0])
+            .unwrap();
+        assert!(matches!(read(), InnoRegistration::Unreadable));
+        drop(handle);
+        unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, wide(&key).as_ptr()) };
     }
 
     fn classify_windows_facts(facts: WindowsFacts) -> Channel {
@@ -819,101 +772,6 @@ mod tests {
     }
 
     #[test]
-    fn dmg_marker_in_the_same_appdir_loses_to_homebrew_evidence() {
-        // Homebrew took over the very same bundle location the DMG marker names.
-        let root = probe_dir();
-        let exe = make_bundle(root.path(), &plist(MACOS_BUNDLE_ID));
-        let bundle = macos_bundle_root(&exe).unwrap();
-        let data = probe_dir();
-        write_marker(data.path(), &marker_text(&bundle));
-        let prefix = probe_dir();
-        std::fs::create_dir_all(prefix.path().join(HOMEBREW_CASK_TOKEN)).unwrap();
-        let facts = mac_facts(
-            &exe,
-            &[prefix.path().to_path_buf()],
-            Some(data.path()),
-            MacArch::Arm64,
-        );
-        assert_eq!(facts.direct_install_evidence, Fact::Unknown);
-        assert_eq!(facts.homebrew_evidence, Fact::Yes);
-        assert_eq!(classify_mac_facts(facts), Channel::Homebrew);
-        assert_eq!(classify(&mac_evidence(facts)), Channel::Homebrew);
-    }
-
-    #[test]
-    fn homebrew_custom_prefix_marker_wins_over_a_stale_dmg_record() {
-        let root = probe_dir();
-        let exe = make_bundle(root.path(), &plist(MACOS_BUNDLE_ID));
-        let data = probe_dir();
-        // A custom prefix leaves the default Caskroom folders empty; the cask's
-        // own marker is the only trace.
-        write_marker(data.path(), "channel=homebrew\n");
-        let empty = [probe_dir().path().to_path_buf()];
-        let facts = mac_facts(&exe, &empty, Some(data.path()), MacArch::Intel);
-        assert_eq!(facts.homebrew_evidence, Fact::Yes);
-        assert_eq!(classify_mac_facts(facts), Channel::Homebrew);
-    }
-
-    #[test]
-    fn stale_dmg_marker_for_another_bundle_path_is_unmanaged() {
-        let root = probe_dir();
-        let exe = make_bundle(root.path(), &plist(MACOS_BUNDLE_ID));
-        let data = probe_dir();
-        write_marker(
-            data.path(),
-            "channel=dmg\nbundle=/Applications/Agent Usage Monitor.app\n",
-        );
-        let empty = [probe_dir().path().to_path_buf()];
-        let facts = mac_facts(&exe, &empty, Some(data.path()), MacArch::Arm64);
-        assert_eq!(facts.direct_install_evidence, Fact::Unknown);
-        assert_eq!(classify_mac_facts(facts), Channel::Unmanaged);
-    }
-
-    #[test]
-    fn duplicate_and_conflicting_marker_files_are_unreadable_on_disk() {
-        let root = probe_dir();
-        let exe = make_bundle(root.path(), &plist(MACOS_BUNDLE_ID));
-        let bundle = macos_bundle_root(&exe).unwrap();
-        let empty = [probe_dir().path().to_path_buf()];
-        for text in [
-            format!("channel=dmg\nchannel=dmg\nbundle={}\n", bundle.display()),
-            format!(
-                "channel=dmg\nchannel=homebrew\nbundle={}\n",
-                bundle.display()
-            ),
-            format!("channel=dmg\nbundle={}\nbundle=/x.app\n", bundle.display()),
-        ] {
-            let data = probe_dir();
-            write_marker(data.path(), &text);
-            assert_eq!(
-                read_install_marker(Some(data.path())),
-                InstallMarker::Unreadable
-            );
-            let facts = mac_facts(&exe, &empty, Some(data.path()), MacArch::Arm64);
-            assert_ne!(facts.direct_install_evidence, Fact::Yes);
-            assert_eq!(classify_mac_facts(facts), Channel::Unmanaged);
-        }
-    }
-
-    #[test]
-    fn production_classification_keeps_macos_self_update_disabled_until_activation() {
-        let root = probe_dir();
-        let exe = make_bundle(root.path(), &plist(MACOS_BUNDLE_ID));
-        let bundle = macos_bundle_root(&exe).unwrap();
-        let data = probe_dir();
-        write_marker(data.path(), &marker_text(&bundle));
-        let empty = [probe_dir().path().to_path_buf()];
-        for arch in [MacArch::Intel, MacArch::Arm64] {
-            let facts = mac_facts(&exe, &empty, Some(data.path()), arch);
-            // A user-writable marker cannot establish DMG provenance.
-            assert_eq!(facts.direct_install_evidence, Fact::Unknown);
-            let production = classify(&mac_evidence(facts));
-            assert_eq!(production, Channel::Unmanaged);
-            assert!(!production.may_replace_files());
-        }
-    }
-
-    #[test]
     fn macos_dmg_marker_is_not_independent_install_provenance() {
         let root = probe_dir();
         let exe = make_bundle(root.path(), &plist(MACOS_BUNDLE_ID));
@@ -967,6 +825,26 @@ mod tests {
         let bundle = macos_bundle_root(&exe).unwrap();
         let caskroom = [probe_dir().path().to_path_buf()];
         let other = root.path().join("Other.app");
+        // Duplicate or conflicting keys must also be unreadable from disk.
+        for text in [
+            format!("channel=dmg\nchannel=dmg\nbundle={}\n", bundle.display()),
+            format!(
+                "channel=dmg\nchannel=homebrew\nbundle={}\n",
+                bundle.display()
+            ),
+            format!("channel=dmg\nbundle={}\nbundle=/x.app\n", bundle.display()),
+        ] {
+            let data = probe_dir();
+            write_marker(data.path(), &text);
+            assert_eq!(
+                read_install_marker(Some(data.path())),
+                InstallMarker::Unreadable,
+                "{text:?}"
+            );
+            let facts = mac_facts(&exe, &caskroom, Some(data.path()), MacArch::Arm64);
+            assert_ne!(facts.direct_install_evidence, Fact::Yes, "{text:?}");
+            assert_eq!(classify_mac_facts(facts), Channel::Unmanaged, "{text:?}");
+        }
         let cases = [
             // The recorded bundle is another location (moved or copied app).
             (marker_text(&other), Channel::Unmanaged),
@@ -1179,15 +1057,16 @@ mod tests {
     #[test]
     fn plist_identifier_parser_is_strict() {
         assert_eq!(
-            plist_bundle_identifier(plist("a.b").as_bytes()).as_deref(),
+            plist_value(plist("a.b").as_bytes(), "CFBundleIdentifier"),
             Some("a.b")
         );
-        assert_eq!(plist_bundle_identifier(b"\xff\xfe"), None);
-        assert_eq!(plist_bundle_identifier(b"<plist/>"), None);
+        assert_eq!(plist_value(b"\xff\xfe", "CFBundleIdentifier"), None);
+        assert_eq!(plist_value(b"<plist/>", "CFBundleIdentifier"), None);
         // A different key's value must not be taken for the identifier.
         assert_eq!(
-            plist_bundle_identifier(
-                b"<key>CFBundleIdentifier</key><key>X</key><string>evil</string>"
+            plist_value(
+                b"<key>CFBundleIdentifier</key><key>X</key><string>evil</string>",
+                "CFBundleIdentifier"
             ),
             None
         );

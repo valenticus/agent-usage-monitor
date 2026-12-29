@@ -19,6 +19,14 @@ fn main() {
     bundle_provider_icons();
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        // The toast sender icon, encoded here instead of at every start.
+        let output = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+        icon_png(256)
+            .and_then(|png| {
+                std::fs::write(output.join("notification-icon.png"), png)
+                    .map_err(|error| error.to_string())
+            })
+            .expect("write notification-icon.png");
         if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
             if let Err(error) = embed_windows_icon() {
                 println!("cargo:warning=Windows icon resource was not embedded: {error}");
@@ -132,8 +140,17 @@ fn embed_windows_icon() -> Result<(), String> {
     let output = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("OUT_DIR is missing")?);
     let frames: Vec<(u32, Vec<u8>)> = ICON_SIZES
         .into_iter()
-        .map(|size| (size, icon_dib(size)))
-        .collect();
+        .map(|size| {
+            // The shell reads PNG frames since Vista; as a DIB the 256 px
+            // frame alone takes 264 KiB.
+            let frame = if size == 256 {
+                icon_png(size)
+            } else {
+                Ok(icon_dib(size))
+            };
+            frame.map(|frame| (size, frame))
+        })
+        .collect::<Result<_, _>>()?;
 
     // Loose .ico for the installer and the Portable ZIP (build-installer.ps1).
     std::fs::write(output.join("aum-app.ico"), ico_file(&frames))
@@ -179,6 +196,22 @@ fn icon_dib(size: u32) -> Vec<u8> {
     }
     dib.resize(dib.len() + (mask_stride * size) as usize, 0);
     dib
+}
+
+fn icon_png(size: u32) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, size, size);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::High);
+    encoder
+        .write_header()
+        .and_then(|mut writer| {
+            writer.write_image_data(&aum_icon::render_rgba(size))?;
+            writer.finish()
+        })
+        .map_err(|error| error.to_string())?;
+    Ok(bytes)
 }
 
 fn dimension_byte(size: u32) -> u8 {

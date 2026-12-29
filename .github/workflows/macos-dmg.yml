@@ -68,6 +68,20 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      # ditto, as for the bundle: a plain upload would drop file permissions.
+      - name: Archive the symbols
+        run: /usr/bin/ditto -c -k --keepParent rust/target/macos-ci-intel/symbols symbols-intel.zip
+
+      # Unstripped binaries and dSYMs of this bundle. Not an input of the dmg
+      # job and never a release asset; kept 90 days (the public repository
+      # maximum) for the hand-started run on main that releases are built from.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aum-macos-symbols-intel-${{ github.sha }}
+          path: symbols-intel.zip
+          if-no-files-found: error
+          retention-days: ${{ github.ref == 'refs/heads/main' && 90 || 14 }}
+
   bundle-arm64:
     name: bundle-arm64
     runs-on: macos-15
@@ -106,6 +120,16 @@ jobs:
           path: bundle-arm64.zip
           if-no-files-found: error
           retention-days: 14
+
+      - name: Archive the symbols
+        run: /usr/bin/ditto -c -k --keepParent rust/target/macos-arm64/symbols symbols-arm64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aum-macos-symbols-arm64-${{ github.sha }}
+          path: symbols-arm64.zip
+          if-no-files-found: error
+          retention-days: ${{ github.ref == 'refs/heads/main' && 90 || 14 }}
 
   dmg:
     name: dmg

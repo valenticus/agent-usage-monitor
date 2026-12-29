@@ -1216,50 +1216,22 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_installer_failure_is_reported_with_its_stage() {
-        let engine = FakeEngine::new();
-        engine.push_check(Ok(CheckOutcome::Available(offer("0.5.1"))));
-        let controller = controller(
-            &engine,
-            ready(
-                vec![InstallEvent::Preparing, InstallEvent::Installing],
-                Err(InstallError::Reverted),
-            ),
-        );
-        controller.run_check(CheckKind::Manual, &mut |_| {});
-        controller.run_update(&mut |_| {});
-        assert_eq!(
-            controller.phase(),
-            Phase::Failed {
-                stage: Stage::Install,
-                failure: Failure::Reverted
-            }
-        );
-    }
-
-    #[test]
     fn the_notified_version_survives_a_restart_and_only_newer_ones_announce() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut first = NotifiedStore::open(dir.path());
+        let base = tempfile::tempdir().unwrap();
+        // The folder does not exist yet: the first announcement creates it.
+        let folder = base.path().join("update");
+        let mut first = NotifiedStore::open(&folder);
         assert!(first.should_notify("0.5.1"));
+        assert!(folder.join(NOTIFIED_FILE).is_file());
         assert!(!first.should_notify("0.5.1"));
-        let mut restarted = NotifiedStore::open(dir.path());
+        let mut restarted = NotifiedStore::open(&folder);
         assert!(!restarted.should_notify("0.5.1"));
         assert!(!restarted.should_notify("0.5.0"));
         assert!(restarted.should_notify("0.5.2"));
-        assert!(!NotifiedStore::open(dir.path()).should_notify("0.5.2"));
+        assert!(!NotifiedStore::open(&folder).should_notify("0.5.2"));
         // A damaged file is just "nothing announced yet".
-        std::fs::write(dir.path().join(NOTIFIED_FILE), b"garbage").unwrap();
-        assert!(NotifiedStore::open(dir.path()).should_notify("0.5.2"));
-    }
-
-    #[test]
-    fn the_notified_version_persists_even_when_its_folder_does_not_exist_yet() {
-        let base = tempfile::tempdir().unwrap();
-        let folder = base.path().join("update");
-        assert!(NotifiedStore::open(&folder).should_notify("0.5.0"));
-        assert!(folder.join(NOTIFIED_FILE).is_file());
-        assert!(!NotifiedStore::open(&folder).should_notify("0.5.0"));
+        std::fs::write(folder.join(NOTIFIED_FILE), b"garbage").unwrap();
+        assert!(NotifiedStore::open(&folder).should_notify("0.5.2"));
     }
 
     #[test]

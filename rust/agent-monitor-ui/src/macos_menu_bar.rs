@@ -980,38 +980,20 @@ mod tests {
     }
 
     #[test]
-    fn command_shortcuts_ignore_shift_and_option_combinations() {
+    fn command_w_rejects_extra_modifiers_that_command_q_accepts() {
         let command = NSEventModifierFlags::Command;
-        assert!(command_w_shortcut(command));
-        assert!(!command_w_shortcut(
-            command.union(NSEventModifierFlags::Shift)
-        ));
-        assert!(!command_w_shortcut(
-            command.union(NSEventModifierFlags::Option)
-        ));
-        assert!(!command_w_shortcut(
-            command
-                .union(NSEventModifierFlags::Shift)
-                .union(NSEventModifierFlags::Option)
-        ));
-        assert!(!command_w_shortcut(NSEventModifierFlags::Shift));
-    }
-
-    #[test]
-    fn command_q_keeps_accepted_shift_and_option_modifier_behavior() {
-        let command = NSEventModifierFlags::Command;
-        for modifiers in [
-            command,
-            command.union(NSEventModifierFlags::Shift),
-            command.union(NSEventModifierFlags::Option),
-            command
-                .union(NSEventModifierFlags::Shift)
-                .union(NSEventModifierFlags::Option),
+        let shift = NSEventModifierFlags::Shift;
+        let option = NSEventModifierFlags::Option;
+        for (modifiers, closes, quits) in [
+            (command, true, true),
+            (command.union(shift), false, true),
+            (command.union(option), false, true),
+            (command.union(shift).union(option), false, true),
+            (shift, false, false),
         ] {
-            assert!(command_q_shortcut(modifiers));
+            assert_eq!(command_w_shortcut(modifiers), closes, "W {modifiers:?}");
+            assert_eq!(command_q_shortcut(modifiers), quits, "Q {modifiers:?}");
         }
-        assert!(!command_q_shortcut(NSEventModifierFlags::Shift));
-        assert!(shortcut_key_matches(Some("й"), KEY_CODE_Q, 'q', KEY_CODE_Q));
     }
 
     #[test]
@@ -1054,128 +1036,110 @@ mod tests {
         assert!(options.contains(NSTrackingAreaOptions::ActiveAlways));
     }
 
-    #[test]
-    fn native_click_dispatch_is_single_click_inert_and_consumes_handled_actions() {
-        let mut state = NativeClickDispatchState::default();
-        let single = state.classify(NativeMouseEvent::LeftMouseDown, 0, false, 1, true, 1);
-        assert_eq!(single, NativeClickDispatch::pass_through());
+    /// One native event: (kind, button, control held, click count, inside the
+    /// status host, event number) and the dispatch it must produce.
+    type ClickStep = (
+        NativeMouseEvent,
+        isize,
+        bool,
+        isize,
+        bool,
+        isize,
+        NativeClickDispatch,
+    );
 
-        let double = state.classify(NativeMouseEvent::LeftMouseDown, 0, false, 2, true, 2);
-        assert_eq!(
-            double,
-            NativeClickDispatch {
-                action: Some(NativeClickAction::Open),
-                consume: true,
-                duplicate: false,
-            }
-        );
-    }
-
-    #[test]
-    fn triple_click_does_not_dispatch_a_second_open() {
+    /// Runs one event sequence on a fresh state. The menu is closed after the
+    /// step with index `close_menu_after`.
+    fn assert_click_sequence(case: &str, steps: &[ClickStep], close_menu_after: Option<usize>) {
         let mut state = NativeClickDispatchState::default();
-        let mut open_dispatches = 0;
-        for (click_count, event_number) in [(1, 10), (2, 11), (3, 12)] {
-            let dispatch = state.classify(
-                NativeMouseEvent::LeftMouseDown,
-                0,
-                false,
-                click_count,
-                true,
-                event_number,
-            );
-            if dispatch.action == Some(NativeClickAction::Open) {
-                open_dispatches += 1;
-            }
-            if click_count == 3 {
-                assert_eq!(dispatch, NativeClickDispatch::pass_through());
+        for (index, &(event, button, control, count, inside, number, expected)) in
+            steps.iter().enumerate()
+        {
+            let actual = state.classify(event, button, control, count, inside, number);
+            assert_eq!(actual, expected, "{case}, step {index}");
+            if close_menu_after == Some(index) {
+                state.context_menu_closed();
             }
         }
-        assert_eq!(open_dispatches, 1);
     }
 
-    #[test]
-    fn right_mouse_up_dispatches_and_consumes_context_menu() {
-        let mut state = NativeClickDispatchState::default();
-        let dispatch = state.classify(NativeMouseEvent::RightMouseUp, 1, false, 1, true, 20);
-        assert_eq!(dispatch.action, Some(NativeClickAction::ContextMenu));
-        assert!(dispatch.consume);
-        assert!(!dispatch.duplicate);
+    fn handled(action: NativeClickAction) -> NativeClickDispatch {
+        NativeClickDispatch {
+            action: Some(action),
+            consume: true,
+            duplicate: false,
+        }
     }
 
-    #[test]
-    fn control_left_mouse_down_dispatches_context_menu_before_double_open() {
-        let mut state = NativeClickDispatchState::default();
-        let dispatch = state.classify(NativeMouseEvent::LeftMouseDown, 0, true, 2, true, 30);
-        assert_eq!(dispatch.action, Some(NativeClickAction::ContextMenu));
-        assert!(dispatch.consume);
-        assert!(!dispatch.duplicate);
-    }
+    const REPEATED_CLICK: NativeClickDispatch = NativeClickDispatch {
+        action: None,
+        consume: true,
+        duplicate: true,
+    };
 
     #[test]
-    fn alternate_control_click_event_path_does_not_open_context_menu_twice() {
-        let mut state = NativeClickDispatchState::default();
-        let down = state.classify(NativeMouseEvent::LeftMouseDown, 0, true, 1, true, 40);
-        assert_eq!(down.action, Some(NativeClickAction::ContextMenu));
-        assert!(down.consume);
-
-        state.context_menu_closed();
-        let alternate_path = state.classify(NativeMouseEvent::RightMouseUp, 1, true, 1, true, 40);
-        assert_eq!(
-            alternate_path,
-            NativeClickDispatch {
-                action: None,
-                consume: true,
-                duplicate: true,
-            }
+    fn open_is_dispatched_once_per_double_click_inside_the_status_host() {
+        use NativeMouseEvent::LeftMouseDown as Left;
+        let pass = NativeClickDispatch::pass_through();
+        let open = handled(NativeClickAction::Open);
+        assert_click_sequence(
+            "single click is inert, triple click does not open again",
+            &[
+                (Left, 0, false, 1, true, 10, pass),
+                (Left, 0, false, 2, true, 11, open),
+                (Left, 0, false, 3, true, 12, pass),
+            ],
+            None,
         );
-
-        let next_click = state.classify(NativeMouseEvent::RightMouseUp, 1, false, 1, true, 41);
-        assert_eq!(next_click.action, Some(NativeClickAction::ContextMenu));
-    }
-
-    #[test]
-    fn menu_reentrant_context_event_is_consumed_without_second_dispatch() {
-        let mut state = NativeClickDispatchState::default();
-        let first = state.classify(NativeMouseEvent::LeftMouseDown, 0, true, 1, true, 50);
-        assert_eq!(first.action, Some(NativeClickAction::ContextMenu));
-        let nested = state.classify(NativeMouseEvent::RightMouseUp, 1, false, 1, true, 51);
-        assert_eq!(
-            nested,
-            NativeClickDispatch {
-                action: None,
-                consume: true,
-                duplicate: true,
-            }
+        assert_click_sequence(
+            "duplicate open event is consumed",
+            &[
+                (Left, 0, false, 2, true, 60, open),
+                (Left, 0, false, 2, true, 60, REPEATED_CLICK),
+            ],
+            None,
         );
-        state.context_menu_closed();
-        let later = state.classify(NativeMouseEvent::RightMouseUp, 1, false, 1, true, 52);
-        assert_eq!(later.action, Some(NativeClickAction::ContextMenu));
-    }
-
-    #[test]
-    fn duplicate_open_event_is_consumed_without_second_dispatch() {
-        let mut state = NativeClickDispatchState::default();
-        let first = state.classify(NativeMouseEvent::LeftMouseDown, 0, false, 2, true, 60);
-        assert_eq!(first.action, Some(NativeClickAction::Open));
-        let duplicate = state.classify(NativeMouseEvent::LeftMouseDown, 0, false, 2, true, 60);
-        assert_eq!(
-            duplicate,
-            NativeClickDispatch {
-                action: None,
-                consume: true,
-                duplicate: true,
-            }
+        assert_click_sequence(
+            "an outside event is not consumed or recorded",
+            &[
+                (Left, 0, false, 2, false, 70, pass),
+                (Left, 0, false, 2, true, 70, open),
+            ],
+            None,
         );
     }
 
     #[test]
-    fn events_outside_status_host_are_not_consumed_or_recorded() {
-        let mut state = NativeClickDispatchState::default();
-        let outside = state.classify(NativeMouseEvent::LeftMouseDown, 0, false, 2, false, 70);
-        assert_eq!(outside, NativeClickDispatch::pass_through());
-        let inside_same_event =
-            state.classify(NativeMouseEvent::LeftMouseDown, 0, false, 2, true, 70);
-        assert_eq!(inside_same_event.action, Some(NativeClickAction::Open));
+    fn context_menu_is_dispatched_once_per_right_or_control_click() {
+        use NativeMouseEvent::{LeftMouseDown as Left, RightMouseUp as Right};
+        let menu = handled(NativeClickAction::ContextMenu);
+        assert_click_sequence(
+            "right mouse up",
+            &[(Right, 1, false, 1, true, 20, menu)],
+            None,
+        );
+        assert_click_sequence(
+            "control-click wins over double-click open",
+            &[(Left, 0, true, 2, true, 30, menu)],
+            None,
+        );
+        assert_click_sequence(
+            "alternate control-click path after the menu closed",
+            &[
+                (Left, 0, true, 1, true, 40, menu),
+                (Right, 1, true, 1, true, 40, REPEATED_CLICK),
+                (Right, 1, false, 1, true, 41, menu),
+            ],
+            Some(0),
+        );
+        assert_click_sequence(
+            "reentrant event while the menu is open",
+            &[
+                (Left, 0, true, 1, true, 50, menu),
+                (Right, 1, false, 1, true, 51, REPEATED_CLICK),
+                (Right, 1, false, 1, true, 52, menu),
+            ],
+            Some(1),
+        );
     }
 }

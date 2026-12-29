@@ -991,6 +991,8 @@ mod tests {
             CheckPermit::issue_automatic(&conditions(WIN), &restarted, &clock).err(),
             Some(CheckBlocked::NotDue)
         );
+        // A permit lives in memory only; a manual check is still possible.
+        assert!(CheckPermit::issue_manual(&conditions(WIN), &clock).is_ok());
         clock.advance(Duration::from_secs(25 * 3600));
         assert!(CheckPermit::issue_automatic(&conditions(WIN), &restarted, &clock).is_ok());
     }
@@ -1126,31 +1128,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_offer_carries_the_exact_documents_it_was_verified_from() {
-        let f = fixture();
-        let transport = release_routes(MockTransport::new(), 5);
-        let source = || conditions(WIN);
-        let offer =
-            check_for_update(&f.env(&transport), auto_permit(&f), &source, "0.5.0").unwrap();
-        let mut status = status_value();
-        status["statement_id"] = json!(5);
-        let (status_doc, status_sig) = signed_status(&status);
-        let mut manifest = manifest_value();
-        manifest["key_status_id"] = json!(5);
-        manifest["sequence"] = json!(10);
-        let (manifest_doc, manifest_sig) = signed_manifest(&manifest);
-        assert_eq!(
-            offer.documents(),
-            Some(&SignedBundle {
-                status: status_doc,
-                status_sig,
-                manifest: manifest_doc,
-                manifest_sig,
-            })
-        );
-    }
-
     /// The production chain of GitHub (the v0.5.2 fix): each fixed
     /// `latest/download` URL answers 302 to the tagged asset, which answers 302
     /// to the asset CDN, which answers 200. The offer must still carry all four
@@ -1225,26 +1202,6 @@ mod tests {
     }
 
     #[test]
-    fn a_restart_between_permit_and_use_needs_a_new_permit() {
-        // The permit lives in memory only: a restarted application has none and
-        // cannot reuse the reservation; the persisted attempt keeps the next
-        // automatic check away for the interval.
-        let d = ledger_dir();
-        let clock = ManualClock::new(NOW);
-        let ledger = AttemptLedger::open(d.path()).unwrap();
-        let _lost_in_the_crash =
-            CheckPermit::issue_automatic(&conditions(WIN), &ledger, &clock).unwrap();
-        drop(ledger);
-        let restarted = AttemptLedger::open(d.path()).unwrap();
-        assert_eq!(
-            CheckPermit::issue_automatic(&conditions(WIN), &restarted, &clock).err(),
-            Some(CheckBlocked::NotDue)
-        );
-        // A manual check is still possible.
-        assert!(CheckPermit::issue_manual(&conditions(WIN), &clock).is_ok());
-    }
-
-    #[test]
     fn the_check_runs_for_the_channel_of_the_permit_not_a_hard_coded_one() {
         let f = fixture();
         let transport = release_routes(MockTransport::new(), 5);
@@ -1269,6 +1226,23 @@ mod tests {
         let transport = release_routes(MockTransport::new(), 5);
         let offer = check(&f, &transport).unwrap();
         assert_eq!(offer.target().to_string(), "0.5.1");
+        // The offer carries exactly the documents it was verified from.
+        let mut status = status_value();
+        status["statement_id"] = json!(5);
+        let (status_doc, status_sig) = signed_status(&status);
+        let mut manifest = manifest_value();
+        manifest["key_status_id"] = json!(5);
+        manifest["sequence"] = json!(10);
+        let (manifest_doc, manifest_sig) = signed_manifest(&manifest);
+        assert_eq!(
+            offer.documents(),
+            Some(&SignedBundle {
+                status: status_doc,
+                status_sig,
+                manifest: manifest_doc,
+                manifest_sig,
+            })
+        );
         // Statement first, marks second: two committed generations.
         let loaded = f.store.load().unwrap();
         assert_eq!(loaded.generation, 2);
@@ -1436,69 +1410,35 @@ mod tests {
 
     #[test]
     fn staged_reauthorization_issues_a_fresh_typed_package_for_its_channel() {
-        let f = fixture();
         let (status, status_signature, manifest, manifest_signature) = signed_macos_documents();
-        let package = reauthorize_staged_package(
-            &f.store,
-            f.clock.as_ref(),
-            &f.anchors,
-            WIN,
-            "0.5.0",
-            StagedReleaseDocuments {
-                status: &status,
-                status_signature: &status_signature,
-                manifest: &manifest,
-                manifest_signature: &manifest_signature,
-            },
-            PACKAGE,
-        )
-        .unwrap();
+        // Re-authorization writes to the trust store, so every scenario gets
+        // its own.
+        let reauthorize = |channel, package: &[u8]| {
+            let f = fixture();
+            reauthorize_staged_package(
+                &f.store,
+                f.clock.as_ref(),
+                &f.anchors,
+                channel,
+                "0.5.0",
+                StagedReleaseDocuments {
+                    status: &status,
+                    status_signature: &status_signature,
+                    manifest: &manifest,
+                    manifest_signature: &manifest_signature,
+                },
+                package,
+            )
+        };
+        let package = reauthorize(WIN, PACKAGE).unwrap();
         assert_eq!(package.channel(), WIN);
         assert_eq!(package.target().to_string(), "0.5.1");
         assert_eq!(package.artifact().name.as_str(), "AUM-Setup-0.5.1.exe");
-    }
-
-    #[test]
-    fn staged_reauthorization_rejects_replaced_package_bytes() {
-        let f = fixture();
-        let (status, status_signature, manifest, manifest_signature) = signed_macos_documents();
-        let error = reauthorize_staged_package(
-            &f.store,
-            f.clock.as_ref(),
-            &f.anchors,
-            WIN,
-            "0.5.0",
-            StagedReleaseDocuments {
-                status: &status,
-                status_signature: &status_signature,
-                manifest: &manifest,
-                manifest_signature: &manifest_signature,
-            },
-            b"replaced bytes".as_slice(),
-        )
-        .unwrap_err();
-        assert!(matches!(error, StagedPackageError::Package(_)));
-    }
-
-    #[test]
-    fn staged_macos_reauthorization_is_no_longer_blocked_by_the_release_flag() {
-        let f = fixture();
-        let (status, status_signature, manifest, manifest_signature) = signed_macos_documents();
-        let error = reauthorize_staged_package(
-            &f.store,
-            f.clock.as_ref(),
-            &f.anchors,
-            Channel::MacDmgIntel,
-            "0.5.0",
-            StagedReleaseDocuments {
-                status: &status,
-                status_signature: &status_signature,
-                manifest: &manifest,
-                manifest_signature: &manifest_signature,
-            },
-            PACKAGE,
-        )
-        .err();
+        // Replaced package bytes.
+        let error = reauthorize(WIN, b"replaced bytes").unwrap_err();
+        assert!(matches!(error, StagedPackageError::Package(_)), "{error:?}");
+        // macOS is no longer blocked by the release flag.
+        let error = reauthorize(Channel::MacDmgIntel, PACKAGE).err();
         assert!(error.is_none(), "{error:?}");
     }
 
@@ -1562,39 +1502,19 @@ mod tests {
                 DownloadError::Package(PackageError::HashMismatch),
             ),
             (
-                Route::Body {
-                    status: 200,
-                    bytes: PACKAGE[..10].to_vec(),
-                    declared: None,
-                    fail_after: None,
-                },
+                Route::body(&PACKAGE[..10], None),
                 DownloadError::Transport(TransportError::Incomplete),
             ),
             (
-                Route::Body {
-                    status: 200,
-                    bytes: [PACKAGE, b"extra"].concat(),
-                    declared: None,
-                    fail_after: None,
-                },
+                Route::body(&[PACKAGE, b"extra"].concat(), None),
                 DownloadError::Transport(TransportError::TooLarge),
             ),
             (
-                Route::Body {
-                    status: 200,
-                    bytes: PACKAGE.to_vec(),
-                    declared: Some(PACKAGE.len() as u64 + 1),
-                    fail_after: None,
-                },
+                Route::body(PACKAGE, Some(PACKAGE.len() as u64 + 1)),
                 DownloadError::Transport(TransportError::TooLarge),
             ),
             (
-                Route::Body {
-                    status: 200,
-                    bytes: PACKAGE.to_vec(),
-                    declared: Some(PACKAGE.len() as u64 - 1),
-                    fail_after: None,
-                },
+                Route::body(PACKAGE, Some(PACKAGE.len() as u64 - 1)),
                 DownloadError::Transport(TransportError::LengthMismatch),
             ),
             (

@@ -341,11 +341,7 @@ mod tests {
         let mut previous = status_value();
         previous["statement_id"] = serde_json::json!(4);
         previous["issued_at"] = serde_json::json!(NOW - 2 * 86_400);
-        previous["release_keys"] = serde_json::json!([
-            { "key_id": crate::update::testkit::id(0x33).as_str(),
-              "public_key": crate::update::testkit::hex(&public(0x33)), "not_before": NOW - 100 }
-        ]);
-        previous["revoked_key_ids"] = serde_json::json!([crate::update::testkit::id(P1).as_str()]);
+        crate::update::testkit::revoke_p1_for_p2(&mut previous, NOW - 100);
         let (previous_doc, previous_sig) = signed_status(&previous);
 
         let mut current = status_value();
@@ -469,11 +465,7 @@ mod tests {
         }
 
         let mut status: Value = serde_json::from_slice(&status_doc).unwrap();
-        status["release_keys"] = serde_json::json!([
-            { "key_id": crate::update::testkit::id(0x33).as_str(),
-              "public_key": crate::update::testkit::hex(&public(0x33)), "not_before": NOW - 100 }
-        ]);
-        status["revoked_key_ids"] = serde_json::json!([crate::update::testkit::id(P1).as_str()]);
+        crate::update::testkit::revoke_p1_for_p2(&mut status, NOW - 100);
         let revoked_status_doc = bytes(&status);
         let revoked_status_sig = key(ROOT).sign(&signing_input(
             SignedKind::KeyStatus,

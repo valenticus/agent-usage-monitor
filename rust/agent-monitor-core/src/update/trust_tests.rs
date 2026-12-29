@@ -29,20 +29,14 @@ fn manifest_with(edit: impl FnOnce(&mut Value)) -> (Vec<u8>, Vec<u8>) {
     signed_manifest(&value)
 }
 
-fn verified_status() -> VerifiedKeyStatus {
-    let (doc, sig) = signed_status(&status_value());
-    verify_key_status(&doc, &sig, &anchors(), NOW, &TrustState::default()).unwrap()
-}
-
 fn verified_manifest() -> (VerifiedKeyStatus, VerifiedManifest) {
-    let status = verified_status();
-    let (doc, sig) = signed_manifest(&manifest_value());
-    let manifest = verify_manifest(&doc, &sig, &status, &anchors(), NOW).unwrap();
+    let status = statement(5);
+    let manifest = manifest_for(&status);
     (status, manifest)
 }
 
 fn manifest_result(edit: impl FnOnce(&mut Value)) -> Result<VerifiedManifest, TrustError> {
-    let status = verified_status();
+    let status = statement(5);
     let (doc, sig) = manifest_with(edit);
     verify_manifest(&doc, &sig, &status, &anchors(), NOW)
 }
@@ -84,7 +78,7 @@ fn a_valid_chain_verifies_end_to_end() {
 
 #[test]
 fn a_damaged_signature_is_rejected() {
-    let status = verified_status();
+    let status = statement(5);
     let (doc, mut sig) = signed_manifest(&manifest_value());
     let last = sig.len() - 2;
     sig[last] = if sig[last] == b'0' { b'1' } else { b'0' };
@@ -113,7 +107,7 @@ fn a_damaged_signature_is_rejected() {
 
 #[test]
 fn any_change_to_the_signed_bytes_is_rejected() {
-    let status = verified_status();
+    let status = statement(5);
     let (doc, sig) = signed_manifest(&manifest_value());
     let mut changed = doc.clone();
     changed.push(b' ');
@@ -146,7 +140,7 @@ fn any_change_to_the_signed_bytes_is_rejected() {
 
 #[test]
 fn the_wrong_key_is_rejected() {
-    let status = verified_status();
+    let status = statement(5);
     let doc = bytes(&manifest_value());
     let sig = sign(SignedKind::Manifest, TrustChannel::Test, &doc, ROGUE);
     assert_eq!(
@@ -208,10 +202,7 @@ fn the_manifest_must_name_the_key_that_signed_it() {
 #[test]
 fn a_revoked_release_key_is_rejected_and_a_rotated_key_works() {
     let mut value = status_value();
-    value["release_keys"] = json!([
-        { "key_id": id(P2).as_str(), "public_key": hex(&public(P2)), "not_before": NOW - 86_400 }
-    ]);
-    value["revoked_key_ids"] = json!([id(P1).as_str()]);
+    revoke_p1_for_p2(&mut value, NOW - 86_400);
     let (sdoc, ssig) = signed_status(&value);
     let status = verify_key_status(&sdoc, &ssig, &anchors(), NOW, &TrustState::default()).unwrap();
     let (doc, sig) = signed_manifest(&manifest_value());
@@ -288,28 +279,6 @@ fn contradictory_or_malformed_key_statements_are_rejected() {
     assert_eq!(
         verify_key_status(&big, &sig, &anchors(), NOW, &TrustState::default()),
         Err(TrustError::Oversized)
-    );
-}
-
-#[test]
-fn an_expired_or_future_key_status_is_rejected() {
-    let (doc, sig) = signed_status(&status_value());
-    let state = TrustState::default();
-    let expiry = NOW + 100 * 86_400;
-    assert!(verify_key_status(&doc, &sig, &anchors(), expiry - 1, &state).is_ok());
-    assert_eq!(
-        verify_key_status(&doc, &sig, &anchors(), expiry, &state),
-        Err(TrustError::StatusExpired)
-    );
-    assert_eq!(
-        verify_key_status(&doc, &sig, &anchors(), NOW - 3 * 86_400, &state),
-        Err(TrustError::StatusFromFuture)
-    );
-    let status = verified_status();
-    let (mdoc, msig) = signed_manifest(&manifest_value());
-    assert_eq!(
-        verify_manifest(&mdoc, &msig, &status, &anchors(), expiry + 1),
-        Err(TrustError::StatusExpired)
     );
 }
 
@@ -417,7 +386,7 @@ fn the_channel_and_the_context_separate_test_from_production() {
         verify_key_status(&pdoc, &psig, &anchors(), NOW, &TrustState::default()),
         Err(TrustError::WrongChannel)
     );
-    let status = verified_status();
+    let status = statement(5);
     let (mdoc, msig) = manifest_with(|v| v["channel"] = json!("production"));
     assert_eq!(
         verify_manifest(&mdoc, &msig, &status, &anchors(), NOW),
@@ -525,7 +494,7 @@ fn without_the_qa_feature_the_test_channel_has_no_root_and_production_keeps_its_
 
 #[test]
 fn malformed_and_ambiguous_manifests_are_rejected() {
-    let status = verified_status();
+    let status = statement(5);
     let check = |doc: Vec<u8>| {
         let sig = sign(SignedKind::Manifest, TrustChannel::Test, &doc, P1);
         verify_manifest(&doc, &sig, &status, &anchors(), NOW)
@@ -618,7 +587,7 @@ fn artifacts_result(artifacts: Value) -> Result<VerifiedManifest, TrustError> {
     let mut value = manifest_value();
     value["artifacts"] = artifacts;
     let (doc, sig) = signed_manifest(&value);
-    verify_manifest(&doc, &sig, &verified_status(), &anchors(), NOW)
+    verify_manifest(&doc, &sig, &statement(5), &anchors(), NOW)
 }
 
 #[test]
@@ -733,14 +702,14 @@ fn each_confirmed_channel_gets_exactly_its_artifact() {
     let name = |channel| {
         select_in(&manifest.manifest().artifacts, channel).map(|a| a.name.as_str().to_string())
     };
-    assert_eq!(
-        name(Channel::WindowsInstaller).unwrap(),
-        "AUM-Setup-0.5.1.exe"
-    );
-    assert_eq!(
-        name(Channel::WindowsPortable).unwrap(),
-        "AUM-Portable-0.5.1.zip"
-    );
+    for (channel, expected) in [
+        (Channel::WindowsInstaller, "AUM-Setup-0.5.1.exe"),
+        (Channel::WindowsPortable, "AUM-Portable-0.5.1.zip"),
+        (Channel::MacDmgIntel, "AUM-Intel-0.5.1.dmg"),
+        (Channel::MacDmgArm64, "AUM-ARM64-0.5.1.dmg"),
+    ] {
+        assert_eq!(name(channel).as_deref(), Ok(expected), "{channel:?}");
+    }
     for channel in [
         Channel::Msix,
         Channel::Homebrew,
@@ -752,16 +721,7 @@ fn each_confirmed_channel_gets_exactly_its_artifact() {
             Err(SelectError::NotSelfUpdating),
             "{channel:?}"
         );
-        assert!(!channel.may_replace_files());
-    }
-}
-
-#[test]
-fn macos_artifacts_are_selectable_in_production_per_architecture() {
-    let (_, manifest) = verified_manifest();
-    for channel in [Channel::MacDmgIntel, Channel::MacDmgArm64] {
-        let selected = select_in(&manifest.manifest().artifacts, channel).unwrap();
-        assert!(selected.name.as_str().ends_with(".dmg"), "{channel:?}");
+        assert!(!channel.may_replace_files(), "{channel:?}");
     }
 }
 
@@ -784,13 +744,9 @@ fn a_manifest_without_the_channels_artifact_selects_nothing() {
 
 // --------------------------------------------------- package verification
 
-fn manifest_for_package(edit: impl FnOnce(&mut Value)) -> VerifiedManifest {
-    manifest_result(edit).unwrap()
-}
-
 #[test]
 fn a_matching_package_verifies_in_chunks_and_from_a_reader() {
-    let manifest = manifest_for_package(|_| {});
+    let manifest = manifest_result(|_| {}).unwrap();
     let (selected, state) = authorized(&manifest);
     let cur = current(&state);
     verify_reader(&selected, &cur, PACKAGE).unwrap();
@@ -798,12 +754,13 @@ fn a_matching_package_verifies_in_chunks_and_from_a_reader() {
     for chunk in PACKAGE.chunks(3) {
         verifier.update(chunk).unwrap();
     }
+    assert!(!verifier.is_failed());
     verifier.finish(&cur).unwrap();
 }
 
 #[test]
 fn a_corrupt_short_long_or_wrongly_hashed_package_is_rejected() {
-    let manifest = manifest_for_package(|_| {});
+    let manifest = manifest_result(|_| {}).unwrap();
     let (selected, state) = authorized(&manifest);
     let cur = current(&state);
     let mut corrupt = PACKAGE.to_vec();
@@ -827,23 +784,24 @@ fn a_corrupt_short_long_or_wrongly_hashed_package_is_rejected() {
         Err(PackageError::TooLong)
     );
 
-    let manifest = manifest_for_package(|v| {
+    let manifest = manifest_result(|v| {
         v["artifacts"][0]["sha256"] = json!(sha_hex(b"something else"));
-    });
+    })
+    .unwrap();
     let (selected, state) = authorized(&manifest);
     let cur = current(&state);
     assert_eq!(
         verify_reader(&selected, &cur, PACKAGE),
         Err(PackageError::HashMismatch)
     );
-    let manifest = manifest_for_package(|v| v["artifacts"][0]["size"] = json!(5));
+    let manifest = manifest_result(|v| v["artifacts"][0]["size"] = json!(5)).unwrap();
     let (selected, state) = authorized(&manifest);
     let cur = current(&state);
     assert_eq!(
         verify_reader(&selected, &cur, PACKAGE),
         Err(PackageError::TooLong)
     );
-    let manifest = manifest_for_package(|v| v["artifacts"][0]["size"] = json!(500));
+    let manifest = manifest_result(|v| v["artifacts"][0]["size"] = json!(500)).unwrap();
     let (selected, state) = authorized(&manifest);
     let cur = current(&state);
     assert_eq!(
@@ -862,7 +820,7 @@ fn an_endless_stream_is_stopped_at_the_declared_size() {
             Ok(buf.len())
         }
     }
-    let manifest = manifest_for_package(|_| {});
+    let manifest = manifest_result(|_| {}).unwrap();
     let (selected, state) = authorized(&manifest);
     let cur = current(&state);
     let mut reader = Endless(0);
@@ -881,7 +839,7 @@ fn a_read_error_is_reported_not_swallowed() {
             Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
         }
     }
-    let manifest = manifest_for_package(|_| {});
+    let manifest = manifest_result(|_| {}).unwrap();
     let (selected, state) = authorized(&manifest);
     let cur = current(&state);
     assert_eq!(

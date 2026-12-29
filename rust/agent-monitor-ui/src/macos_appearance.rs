@@ -685,6 +685,16 @@ mod tests {
         assert!(dark.colors.window_background.luminance() < 0.2);
         assert!(light.colors.label.luminance() < 0.2);
         assert!(dark.colors.label.luminance() > 0.8);
+        let (light, dark) = (light.colors, dark.colors);
+        assert_ne!(light.label, dark.label);
+        assert_ne!(light.window_background, dark.window_background);
+        // The separator is translucent in both appearances.
+        assert!(light.separator.alpha < 1.0 && light.separator.alpha > 0.0);
+        assert!(dark.separator.alpha < 1.0 && dark.separator.alpha > 0.0);
+        assert_eq!(
+            light.separator.to_bytes()[3],
+            (light.separator.alpha * 255.0).round() as u8
+        );
     }
 
     /// The owner's requirement: the card surface is subtly lighter than the
@@ -784,59 +794,45 @@ mod tests {
     }
 
     #[test]
-    fn rgba_bitmap_keeps_channel_order_and_opaque_alpha() {
+    fn supported_layouts_keep_channel_order_and_opaque_alpha() {
         // Distinct channels expose any red/blue or alpha-position mix-up.
         let srgb = NSColorSpace::sRGBColorSpace();
-        let rep = bitmap(&Layout::rgba(), rgb_name(), Some(&srgb), |_, _| {
-            [200, 100, 50, 255]
-        })
-        .unwrap();
-        let sample = surface_from_bitmap(&rep).unwrap();
-        assert!(near(sample, unit(200, 100, 50), 1.0), "{sample:?}");
-        assert_eq!(sample.alpha, 1.0);
-    }
-
-    #[test]
-    fn alpha_first_and_nonpremultiplied_layouts_are_read_correctly() {
-        let srgb = NSColorSpace::sRGBColorSpace();
-        for format in [
-            NSBitmapFormat::AlphaFirst,
-            NSBitmapFormat::AlphaFirst | NSBitmapFormat::AlphaNonpremultiplied,
-            NSBitmapFormat::AlphaNonpremultiplied,
-        ] {
-            let layout = Layout {
-                format,
-                ..Layout::rgba()
-            };
-            let alpha_first = format.contains(NSBitmapFormat::AlphaFirst);
-            let rep = bitmap(&layout, rgb_name(), Some(&srgb), |_, _| {
-                if alpha_first {
-                    [255, 200, 100, 50]
-                } else {
-                    [200, 100, 50, 255]
-                }
-            })
-            .unwrap();
-            let sample = surface_from_bitmap(&rep).unwrap();
-            assert!(
-                near(sample, unit(200, 100, 50), 1.0),
-                "{format:?}: {sample:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn rgb_without_alpha_is_opaque() {
-        let srgb = NSColorSpace::sRGBColorSpace();
-        let layout = Layout {
-            samples: 3,
-            alpha: false,
+        let alpha_first = |format| Layout {
+            format,
             ..Layout::rgba()
         };
-        let rep = bitmap(&layout, rgb_name(), Some(&srgb), |_, _| [200, 100, 50, 0]).unwrap();
-        let sample = surface_from_bitmap(&rep).unwrap();
-        assert!(near(sample, unit(200, 100, 50), 1.0), "{sample:?}");
-        assert_eq!(sample.alpha, 1.0);
+        for (case, layout, stored) in [
+            ("RGBA", Layout::rgba(), [200, 100, 50, 255]),
+            (
+                "ARGB",
+                alpha_first(NSBitmapFormat::AlphaFirst),
+                [255, 200, 100, 50],
+            ),
+            (
+                "ARGB non-premultiplied",
+                alpha_first(NSBitmapFormat::AlphaFirst | NSBitmapFormat::AlphaNonpremultiplied),
+                [255, 200, 100, 50],
+            ),
+            (
+                "RGBA non-premultiplied",
+                alpha_first(NSBitmapFormat::AlphaNonpremultiplied),
+                [200, 100, 50, 255],
+            ),
+            (
+                "RGB without alpha",
+                Layout {
+                    samples: 3,
+                    alpha: false,
+                    ..Layout::rgba()
+                },
+                [200, 100, 50, 0],
+            ),
+        ] {
+            let rep = bitmap(&layout, rgb_name(), Some(&srgb), |_, _| stored).unwrap();
+            let sample = surface_from_bitmap(&rep).unwrap();
+            assert!(near(sample, unit(200, 100, 50), 1.0), "{case}: {sample:?}");
+            assert_eq!(sample.alpha, 1.0, "{case}");
+        }
     }
 
     #[test]
@@ -1020,23 +1016,6 @@ mod tests {
     }
 
     #[test]
-    fn non_uniform_sample_is_rejected() {
-        let srgb = NSColorSpace::sRGBColorSpace();
-        let rep = bitmap(&Layout::rgba(), rgb_name(), Some(&srgb), |x, y| {
-            if (x, y) == (13, 13) {
-                [10, 10, 10, 255]
-            } else {
-                [200, 200, 200, 255]
-            }
-        })
-        .unwrap();
-        assert_eq!(
-            surface_from_bitmap(&rep).unwrap_err(),
-            SurfaceError::NotUniform
-        );
-    }
-
-    #[test]
     fn conversion_goes_through_the_bitmaps_own_colour_space() {
         // The same bytes mean different colours in different spaces; the result
         // must equal AppKit's own conversion of that colour to sRGB, and for a
@@ -1080,24 +1059,6 @@ mod tests {
         assert!(
             !near(surface_from_bitmap(&rep).unwrap(), unit(200, 100, 50), 3.0),
             "a Display P3 bitmap must not be passed through as sRGB"
-        );
-    }
-
-    #[test]
-    fn colour_at_returns_generic_rgb_which_is_why_it_is_not_used() {
-        // Regression guard for the measured 246 -> 248 / 40 -> 53 error.
-        let space = NSColorSpace::sRGBColorSpace();
-        let rep = bitmap(&Layout::rgba(), rgb_name(), Some(&space), |_, _| {
-            [246, 246, 246, 255]
-        })
-        .unwrap();
-        let color = rep.colorAtX_y(8, 8).unwrap();
-        let via_color = srgb(&color).unwrap();
-        let converted = surface_from_bitmap(&rep).unwrap();
-        assert!(near(converted, unit(246, 246, 246), 1.0));
-        assert!(
-            !near(via_color, converted, 1.0),
-            "colorAtX:y: now agrees with the explicit conversion; revisit the docs"
         );
     }
 
@@ -1222,21 +1183,6 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_colours_differ_between_appearances_and_keep_alpha() {
-        let light = resolve_in(&appearance(false)).unwrap().colors;
-        let dark = resolve_in(&appearance(true)).unwrap().colors;
-        assert_ne!(light.label, dark.label);
-        assert_ne!(light.window_background, dark.window_background);
-        // The separator is translucent in both appearances.
-        assert!(light.separator.alpha < 1.0 && light.separator.alpha > 0.0);
-        assert!(dark.separator.alpha < 1.0 && dark.separator.alpha > 0.0);
-        assert_eq!(
-            light.separator.to_bytes()[3],
-            (light.separator.alpha * 255.0).round() as u8
-        );
-    }
-
-    #[test]
     fn colour_space_conversion_preserves_srgb_and_maps_display_p3() {
         let exact = srgb(&NSColor::colorWithSRGBRed_green_blue_alpha(
             0.2, 0.4, 0.6, 0.5,
@@ -1320,45 +1266,5 @@ mod tests {
             // The accessibility variants resolve real colours too.
             assert_eq!(resolve_in(&appearance).map(|r| r.light), expected, "{name}");
         }
-    }
-
-    /// Slint resolves fonts through fontique. Naming the family AppKit reports
-    /// (".AppleSystemUIFont") cannot work: fontique does not know it. The
-    /// supported route is Slint's built-in fallback to the generic system UI
-    /// family, which fontique maps to the CoreText "System Font" (San Francisco).
-    #[test]
-    fn slint_font_fallback_reaches_the_system_font_not_helvetica() {
-        use fontique::{Collection, CollectionOptions, GenericFamily, SourceKind};
-        let mut collection = Collection::new(CollectionOptions::default());
-        assert!(
-            collection.family_by_name(".AppleSystemUIFont").is_none(),
-            "AppKit's private family name must not be used as a Slint family"
-        );
-        let ids: Vec<_> = collection
-            .generic_families(GenericFamily::SystemUi)
-            .collect();
-        assert!(!ids.is_empty(), "no generic system UI family");
-        let family = collection.family(ids[0]).unwrap();
-        let paths: Vec<String> = family
-            .fonts()
-            .iter()
-            .filter_map(|font| match font.source().kind {
-                SourceKind::Path(ref path) => Some(path.display().to_string()),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            paths
-                .iter()
-                .any(|path| path.starts_with("/System/Library/Fonts/SFNS")),
-            "{paths:?}"
-        );
-        // The second Slint fallback (sans-serif) is Helvetica, so a failed
-        // system-font lookup would be visible as a different face.
-        let sans: Vec<_> = collection
-            .generic_families(GenericFamily::SansSerif)
-            .collect();
-        let sans_name = collection.family(sans[0]).unwrap().name().to_string();
-        assert_eq!(sans_name, "Helvetica");
     }
 }

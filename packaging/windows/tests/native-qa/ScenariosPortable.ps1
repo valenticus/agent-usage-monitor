@@ -77,7 +77,6 @@ function Start-Bridge([string]$dir) {
     $psi.UseShellExecute = $false; $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.CreateNoWindow = $true
     [Diagnostics.Process]::Start($psi)   # stdin stays open: the process keeps running from its image
 }
-function Wait-Terminal { Wait-Until { (Phase-Now) -in @('healthy', 'rolledback', 'failed') } 120 500 }
 function Restart-And-Settle([int]$seconds = 120) {
     # The start gate refuses for HELPER_START_GRACE_SECONDS (20 s) after the last journal update
     # of a blocking phase (a helper may still be starting). That is by design, so the first

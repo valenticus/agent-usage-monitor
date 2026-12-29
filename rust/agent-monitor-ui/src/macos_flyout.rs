@@ -546,6 +546,8 @@ mod tests {
         let active = NSRect::new(TestPoint::new(1440.0, 100.0), TestSize::new(1920.0, 1200.0));
         let primary_top = primary_screen_top([primary, active].into_iter()).unwrap();
         assert_eq!(primary_top, 900.0);
+        // Without a primary screen no coordinate is guessed.
+        assert_eq!(primary_screen_top(std::iter::empty()), None);
 
         let rect_on_active = NSRect::new(TestPoint::new(1500.0, 1100.0), TestSize::new(30.0, 24.0));
         let converted = appkit_rect_to_winit(rect_on_active, primary_top);
@@ -582,11 +584,6 @@ mod tests {
             (below.left, below.top, below.right, below.bottom),
             (1700, 1230, 1740, 1250)
         );
-    }
-
-    #[test]
-    fn missing_primary_screen_is_handled_without_a_coordinate_guess() {
-        assert_eq!(primary_screen_top(std::iter::empty()), None);
     }
 
     #[test]

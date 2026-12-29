@@ -176,6 +176,29 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      # The upload below only fails when it finds no file at all, so require
+      # each PDB by name.
+      - name: Require both PDBs before uploading symbols
+        shell: pwsh
+        run: |
+          $release = "$env:RUNNER_TEMP\aum-target\x86_64-pc-windows-msvc\release"
+          foreach ($pdb in 'agent_usage_monitor.pdb', 'agent_usage_monitor_claude_bridge.pdb') {
+            if (-not (Test-Path -LiteralPath (Join-Path $release $pdb) -PathType Leaf)) { throw "Missing diagnostic symbols: $pdb" }
+          }
+
+      # PDBs of exactly these binaries (EXE ZIP, installer and MSIX), kept
+      # apart from every distributable and never attached to a GitHub release.
+      # Releases are built by the push run on main; 90 days is the longest a
+      # public repository can keep an artifact.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-usage-monitor-windows-symbols-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/aum-target/x86_64-pc-windows-msvc/release/agent_usage_monitor.pdb
+            ${{ runner.temp }}/aum-target/x86_64-pc-windows-msvc/release/agent_usage_monitor_claude_bridge.pdb
+          if-no-files-found: error
+          retention-days: ${{ github.ref == 'refs/heads/main' && 90 || 14 }}
+
       # The real (unsigned) Store upload package from the same release
       # binaries. Partner Center signs Store submissions; the package is not
       # installable on a normal PC without a locally trusted test certificate,

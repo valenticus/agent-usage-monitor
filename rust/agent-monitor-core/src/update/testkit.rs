@@ -56,6 +56,14 @@ pub fn status_value() -> Value {
     })
 }
 
+/// Rotation edit of a status document: P1 is revoked, P2 takes over.
+pub fn revoke_p1_for_p2(value: &mut Value, not_before: i64) {
+    value["release_keys"] = json!([
+        { "key_id": id(P2).as_str(), "public_key": hex(&public(P2)), "not_before": not_before }
+    ]);
+    value["revoked_key_ids"] = json!([id(P1).as_str()]);
+}
+
 pub fn sha_hex(data: &[u8]) -> String {
     hex(&Sha256::digest(data))
 }

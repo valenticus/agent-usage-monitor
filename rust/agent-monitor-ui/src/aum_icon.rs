@@ -85,3 +85,34 @@ fn in_rounded_rect(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, radius:
     let dy = (y0 + radius - py).max(py - (y1 - radius)).max(0.0);
     dx * dx + dy * dy <= radius * radius
 }
+
+// Reads the .ico this crate's build script wrote for the MSVC targets.
+#[cfg(all(test, windows, target_env = "msvc"))]
+mod tests {
+    #[test]
+    fn built_icon_stores_only_the_256_px_frame_as_png() {
+        let ico: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/aum-app.ico"));
+        let word = |at: usize| u32::from_le_bytes(ico[at..at + 4].try_into().unwrap());
+        let count = usize::from(u16::from_le_bytes([ico[4], ico[5]]));
+        assert_eq!(count, 8);
+        for entry in (0..count).map(|index| 6 + index * 16) {
+            let size = match ico[entry] {
+                0 => 256,
+                size => u32::from(size),
+            };
+            let frame = &ico[word(entry + 12) as usize..][..word(entry + 8) as usize];
+            if size != 256 {
+                assert_eq!(frame[..4], 40u32.to_le_bytes(), "{size} px stays a DIB");
+                continue;
+            }
+            let mut reader = png::Decoder::new(std::io::Cursor::new(frame))
+                .read_info()
+                .unwrap();
+            let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+            let info = reader.next_frame(&mut pixels).unwrap();
+            assert_eq!((info.width, info.height), (256, 256));
+            assert_eq!(info.color_type, png::ColorType::Rgba);
+            assert_eq!(pixels, super::render_rgba(256));
+        }
+    }
+}

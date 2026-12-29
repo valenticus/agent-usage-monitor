@@ -207,11 +207,6 @@ fn now_unix() -> Result<i64, String> {
     i64::try_from(seconds).map_err(|_| "system time is out of range".to_owned())
 }
 
-#[cfg(all(test, unix))]
-fn load_signing_key(path: &str) -> Result<SigningKey, String> {
-    load_signing_key_with(path, &mut Terminal)
-}
-
 /// Reads a private-key file and returns the signing key. Nothing is written;
 /// decrypted bytes live only in zeroizing buffers.
 fn load_signing_key_with(
@@ -563,80 +558,9 @@ fn write_new(path: &str, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(all(test, unix))]
-mod loader_tests {
-    use std::fs;
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::{PermissionsExt, symlink};
-    use std::time::Instant;
-
-    use super::*;
-
-    fn private_file(bytes: &[u8]) -> (tempfile::TempDir, std::path::PathBuf) {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("seed");
-        fs::write(&path, bytes).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        (directory, path)
-    }
-
-    #[test]
-    fn loads_valid_private_32_byte_key() {
-        let seed = [0x5a; 32];
-        let (_directory, path) = private_file(&seed);
-        let loaded = load_signing_key(path.to_str().unwrap()).unwrap();
-        assert_eq!(loaded.to_bytes(), seed);
-    }
-
-    #[test]
-    fn rejects_group_or_other_permissions() {
-        let (_directory, path) = private_file(&[0x5a; 32]);
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(load_signing_key(path.to_str().unwrap()).is_err());
-    }
-
-    #[test]
-    fn rejects_metadata_for_another_owner_without_chown() {
-        let (_directory, path) = private_file(&[0x5a; 32]);
-        let metadata = fs::metadata(path).unwrap();
-        let uid = unsafe { libc::geteuid() };
-        assert_eq!(
-            validate_private_key_metadata(&metadata, uid.wrapping_add(1)),
-            Err("private-key file must be owned by the current user".to_owned())
-        );
-    }
-
-    #[test]
-    fn rejects_symbolic_link() {
-        let (directory, target) = private_file(&[0x5a; 32]);
-        let link = directory.path().join("link");
-        symlink(target, &link).unwrap();
-        assert!(load_signing_key(link.to_str().unwrap()).is_err());
-    }
-
-    #[test]
-    fn rejects_fifo_without_blocking() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("pipe");
-        let path_c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(path_c.as_ptr(), 0o600) }, 0);
-        let start = Instant::now();
-        assert!(load_signing_key(path.to_str().unwrap()).is_err());
-        assert!(start.elapsed() < std::time::Duration::from_secs(2));
-    }
-
-    #[test]
-    fn rejects_short_and_oversized_key_files() {
-        for bytes in [&[0x5a; 31][..], &[0x5a; 33][..]] {
-            let (_directory, path) = private_file(bytes);
-            assert!(load_signing_key(path.to_str().unwrap()).is_err());
-        }
-    }
-}
-
 #[cfg(test)]
 mod age_tests {
-    use agent_usage_monitor_core::update::seed_age::{MIN_PASSPHRASE_CHARS, SeedFileError};
+    use agent_usage_monitor_core::update::seed_age::MIN_PASSPHRASE_CHARS;
     use ed25519_dalek::Signer;
 
     use super::*;
@@ -913,46 +837,6 @@ mod age_tests {
     }
 
     #[test]
-    fn the_key_id_of_a_migrated_seed_is_unchanged() {
-        let before = KeyId::of_public_key(&public_of_seed(&SEED));
-        let key = key_from_bytes(&encrypted(), false, &mut Scripted::new(&[PASS])).unwrap();
-        let after = KeyId::of_public_key(&key.verifying_key().to_bytes());
-        assert_eq!(before.as_str(), after.as_str());
-    }
-
-    #[test]
-    fn a_wrong_passphrase_is_refused() {
-        let error = key_from_bytes(
-            &encrypted(),
-            true,
-            &mut Scripted::new(&["not the right passphrase"]),
-        )
-        .unwrap_err();
-        assert_eq!(error, SeedFileError::WrongPassphraseOrAltered.to_string());
-    }
-
-    #[test]
-    fn a_damaged_file_is_refused_for_every_single_byte_change() {
-        let file = encrypted();
-        for index in 0..file.len() {
-            let mut changed = file.clone();
-            changed[index] ^= 0x80;
-            assert!(
-                key_from_bytes(&changed, true, &mut Scripted::new(&[PASS])).is_err(),
-                "byte {index}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_truncated_file_is_refused() {
-        let file = encrypted();
-        assert!(
-            key_from_bytes(&file[..file.len() - 1], true, &mut Scripted::new(&[PASS])).is_err()
-        );
-    }
-
-    #[test]
     fn raw_seeds_are_refused_where_they_are_not_allowed_and_never_ask_for_a_passphrase() {
         let mut terminal = Scripted::new(&[PASS]);
         let error = key_from_bytes(&SEED, false, &mut terminal).unwrap_err();
@@ -1054,40 +938,31 @@ mod age_tests {
     }
 
     #[test]
-    fn migration_refuses_a_key_that_is_not_the_expected_one_and_writes_nothing() {
-        let dir = temp_dir();
-        let output = dir.path().join("out.age");
-        let wrong = public_of_seed(&[0x11; 32]);
-        let error = encrypt_seed_to_file(
-            &SEED,
-            output.to_str().unwrap(),
-            &wrong,
-            &mut Scripted::new(&[PASS, PASS]),
-            FAST,
-        )
-        .unwrap_err();
-        assert!(error.contains("does not match"), "{error}");
-        assert!(!output.exists());
-    }
-
-    #[test]
-    fn migration_refuses_mismatched_or_weak_passphrases_and_writes_nothing() {
+    fn migration_refuses_a_wrong_key_or_bad_passphrases_and_writes_nothing() {
         let dir = temp_dir();
         let expected = public_of_seed(&SEED);
-        for answers in [
-            vec![PASS, "a different passphrase!"],
-            vec!["short", "short"],
+        let other = public_of_seed(&[0x11; 32]);
+        for (case, expected, answers, message) in [
+            ("unexpected key", other, [PASS, PASS], "does not match"),
+            (
+                "mismatched passphrases",
+                expected,
+                [PASS, "a different passphrase!"],
+                "",
+            ),
+            ("weak passphrase", expected, ["short", "short"], ""),
         ] {
-            let output = dir.path().join(format!("o{}.age", answers[1].len()));
-            let result = encrypt_seed_to_file(
+            let output = dir.path().join("out.age");
+            let error = encrypt_seed_to_file(
                 &SEED,
                 output.to_str().unwrap(),
                 &expected,
                 &mut Scripted::new(&answers),
                 FAST,
-            );
-            assert!(result.is_err(), "{answers:?}");
-            assert!(!output.exists());
+            )
+            .expect_err(case);
+            assert!(error.contains(message), "{case}: {error}");
+            assert!(!output.exists(), "{case}");
         }
         assert!("short".chars().count() < MIN_PASSPHRASE_CHARS);
     }
@@ -1139,6 +1014,22 @@ mod age_tests {
         fs::write(&ok, SEED).unwrap();
         fs::set_permissions(&ok, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(load_signing_key_with(ok.to_str().unwrap(), &mut Scripted::new(&[])).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_metadata_for_another_owner_without_chown() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir();
+        let path = dir.path().join("seed");
+        fs::write(&path, SEED).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let metadata = fs::metadata(path).unwrap();
+        let uid = unsafe { libc::geteuid() };
+        assert_eq!(
+            validate_private_key_metadata(&metadata, uid.wrapping_add(1)),
+            Err("private-key file must be owned by the current user".to_owned())
+        );
     }
 
     #[cfg(unix)]

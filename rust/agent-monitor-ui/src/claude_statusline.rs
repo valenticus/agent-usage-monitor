@@ -643,36 +643,33 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
+    /// The alias form is checked on every platform, the unpackaged path form
+    /// on Windows.
     #[test]
-    fn snippet_is_valid_json_and_recognised_as_aum() {
-        for directory in [r"C:\Users\me\AUM", r"C:\Program Files (x86)\AUM"] {
+    fn generated_snippets_are_valid_json_and_recognised_as_aum() {
+        let directories: &[&str] = if cfg!(windows) {
+            &[r"C:\Users\me\AUM", r"C:\Program Files (x86)\AUM"]
+        } else {
+            &[]
+        };
+        let mut commands = vec![suggested_command(true, None).unwrap()];
+        for directory in directories {
             let command = suggested_command(false, Some(Path::new(directory))).unwrap();
-            assert!(command.starts_with("C':/"));
-            assert!(command.ends_with(".exe'"));
-            let snippet = setting_snippet(&command);
-            let parsed: Value = serde_json::from_str(&format!("{{{snippet}}}")).unwrap();
-            assert_eq!(parsed["statusLine"]["type"], "command");
+            assert!(command.starts_with("C':/"), "{command}");
+            assert!(command.ends_with(".exe'"), "{command}");
+            commands.push(command);
+        }
+        for command in commands {
+            let document = format!("{{{}}}", setting_snippet(&command));
+            let parsed: Value = serde_json::from_str(&document).unwrap();
+            assert_eq!(parsed["statusLine"]["type"], "command", "{command}");
             assert_eq!(parsed["statusLine"]["command"], command.as_str());
             assert_eq!(
-                classify(format!("{{{snippet}}}").as_bytes()),
-                StatusLineState::ConfiguredForAum
+                classify(document.as_bytes()),
+                StatusLineState::ConfiguredForAum,
+                "{command}"
             );
         }
-    }
-
-    #[test]
-    fn generated_alias_snippet_round_trips_on_any_platform() {
-        let command = suggested_command(true, None).unwrap();
-        let snippet = setting_snippet(&command);
-        let document = format!("{{{snippet}}}");
-        let parsed: Value = serde_json::from_str(&document).unwrap();
-        assert_eq!(parsed["statusLine"]["type"], "command");
-        assert_eq!(parsed["statusLine"]["command"], command.as_str());
-        assert_eq!(
-            classify(document.as_bytes()),
-            StatusLineState::ConfiguredForAum
-        );
     }
 
     #[cfg(unix)]

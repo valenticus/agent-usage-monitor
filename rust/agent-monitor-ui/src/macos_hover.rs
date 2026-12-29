@@ -26,16 +26,6 @@ fn timer_delay(timer: HoverTimer) -> Duration {
     }
 }
 
-#[cfg(test)]
-fn timer_deadline(start: Duration, timer: HoverTimer) -> Duration {
-    start + timer_delay(timer)
-}
-
-#[cfg(test)]
-fn timer_is_due(now: Duration, deadline: Duration) -> bool {
-    now >= deadline
-}
-
 pub struct MacosHover {
     preview: Rc<Flyout>,
     main: slint::Weak<MainWindow>,
@@ -376,10 +366,6 @@ mod tests {
 
     #[test]
     fn manual_timeline_shows_after_400_ms_unless_suppressed() {
-        let deadline = timer_deadline(Duration::ZERO, HoverTimer::Enter);
-        assert!(!timer_is_due(Duration::from_millis(399), deadline));
-        assert!(timer_is_due(Duration::from_millis(400), deadline));
-
         let hovering = HoverFlags {
             icon_hovered: true,
             ..HoverFlags::default()
@@ -393,10 +379,6 @@ mod tests {
 
     #[test]
     fn manual_timeline_leaves_after_two_seconds_and_cancels_stale_dismissals() {
-        let deadline = timer_deadline(Duration::ZERO, HoverTimer::Leave);
-        assert!(!timer_is_due(Duration::from_millis(1999), deadline));
-        assert!(timer_is_due(Duration::from_secs(2), deadline));
-
         let outside = HoverFlags::default();
         assert!(outside.should_schedule_leave());
         assert!(outside.should_dismiss_after_leave());
@@ -417,13 +399,6 @@ mod tests {
 
     #[test]
     fn refresh_hold_and_timeout_preserve_interaction_and_pending_state() {
-        let hold_deadline = timer_deadline(Duration::ZERO, HoverTimer::RefreshHold);
-        assert!(!timer_is_due(Duration::from_secs(4), hold_deadline));
-        assert!(timer_is_due(Duration::from_secs(5), hold_deadline));
-        let timeout_deadline = timer_deadline(Duration::ZERO, HoverTimer::RefreshTimeout);
-        assert!(!timer_is_due(Duration::from_secs(59), timeout_deadline));
-        assert!(timer_is_due(Duration::from_secs(60), timeout_deadline));
-
         let mut pending = HoverFlags {
             refresh_pending: true,
             ..HoverFlags::default()

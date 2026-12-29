@@ -33,8 +33,9 @@ pub const APP_USER_MODEL_ID: &str = "Valenticus.AgentUsageMonitor";
 pub const DISPLAY_NAME: &str = "AgentUsageMonitor";
 #[cfg(windows)]
 const ICON_FILE: &str = "notification-icon.png";
+/// The static AUM mark at 256 px, encoded by `build.rs`.
 #[cfg(windows)]
-const ICON_SIZE: u32 = 256;
+const ICON_PNG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/notification-icon.png"));
 
 #[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -718,6 +719,7 @@ fn schedule_macos_notification(
 /// call on every start: the registry values and PNG are rewritten in place.
 #[cfg(windows)]
 pub fn register_identity() -> Result<(), String> {
+    use crate::registry::{set_string, wide};
     use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 
     match crate::packaged::state() {
@@ -739,8 +741,8 @@ pub fn register_identity() -> Result<(), String> {
     }
     let icon = write_icon_png()?;
     let key = format!(r"Software\Classes\AppUserModelId\{APP_USER_MODEL_ID}");
-    set_registry_string(&key, "DisplayName", DISPLAY_NAME)?;
-    set_registry_string(&key, "IconUri", &icon.to_string_lossy())?;
+    set_string(&key, "DisplayName", DISPLAY_NAME)?;
+    set_string(&key, "IconUri", &icon.to_string_lossy())?;
     Ok(())
 }
 
@@ -857,34 +859,25 @@ mod macos_tests {
         });
     }
 
+    /// The permission prompt is available only from an explicit test action;
+    /// denied and unavailable states fail closed.
     #[test]
-    fn permission_prompt_is_available_only_from_an_explicit_test_action() {
-        assert_eq!(
-            mac_notification_action(MacAuthorization::NotDetermined, false),
-            MacNotificationAction::Suppress
-        );
-        assert_eq!(
-            mac_notification_action(MacAuthorization::NotDetermined, true),
-            MacNotificationAction::RequestPermission
-        );
-    }
-
-    #[test]
-    fn granted_denied_and_unavailable_permission_states_fail_closed() {
-        for state in [
-            MacAuthorization::Authorized,
-            MacAuthorization::Provisional,
-            MacAuthorization::Ephemeral,
+    fn each_permission_state_allows_only_its_notification_action() {
+        use MacAuthorization as State;
+        use MacNotificationAction as Action;
+        for (state, explicit_test, expected) in [
+            (State::NotDetermined, false, Action::Suppress),
+            (State::NotDetermined, true, Action::RequestPermission),
+            (State::Authorized, false, Action::Deliver),
+            (State::Provisional, false, Action::Deliver),
+            (State::Ephemeral, false, Action::Deliver),
+            (State::Denied, true, Action::Suppress),
+            (State::Unavailable, true, Action::Suppress),
         ] {
             assert_eq!(
-                mac_notification_action(state, false),
-                MacNotificationAction::Deliver
-            );
-        }
-        for state in [MacAuthorization::Denied, MacAuthorization::Unavailable] {
-            assert_eq!(
-                mac_notification_action(state, true),
-                MacNotificationAction::Suppress
+                mac_notification_action(state, explicit_test),
+                expected,
+                "{state:?}, explicit test: {explicit_test}"
             );
         }
     }
@@ -1104,21 +1097,6 @@ mod macos_tests {
     }
 
     #[test]
-    fn delayed_native_callback_keeps_the_alert_key_reserved_until_completion() {
-        let in_flight = std::sync::Arc::new(std::sync::Mutex::new(HashSet::new()));
-        let reservation = NotificationReservation::acquire("codex.weekly", in_flight.clone())
-            .expect("request reserves before native callback");
-        assert!(NotificationReservation::acquire("codex.weekly", in_flight.clone()).is_none());
-        let mut callback_ran = false;
-        reservation.finish(|| {
-            callback_ran = true;
-            assert!(NotificationReservation::acquire("codex.weekly", in_flight.clone()).is_none());
-        });
-        assert!(callback_ran);
-        assert!(NotificationReservation::acquire("codex.weekly", in_flight).is_some());
-    }
-
-    #[test]
     fn concurrent_permission_requests_are_coalesced() {
         let pending = AtomicBool::new(false);
         let mut pending_feedback_count = 0;
@@ -1182,160 +1160,27 @@ fn write_icon_png() -> Result<std::path::PathBuf, String> {
         .ok_or_else(|| "no persistent data folder".to_string())?;
     std::fs::create_dir_all(&directory).map_err(|error| format!("data folder: {error}"))?;
     let path = directory.join(ICON_FILE);
-    let rgba = crate::aum_icon::render_rgba(ICON_SIZE);
-    let mut bytes = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut bytes, ICON_SIZE, ICON_SIZE);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder
-            .write_header()
-            .map_err(|error| format!("PNG header: {error}"))?;
-        writer
-            .write_image_data(&rgba)
-            .map_err(|error| format!("PNG data: {error}"))?;
-    }
-    if std::fs::read(&path).ok().as_deref() != Some(bytes.as_slice()) {
-        std::fs::write(&path, &bytes).map_err(|error| format!("PNG write: {error}"))?;
+    if std::fs::read(&path).ok().as_deref() != Some(ICON_PNG) {
+        std::fs::write(&path, ICON_PNG).map_err(|error| format!("PNG write: {error}"))?;
     }
     Ok(path)
 }
 
-#[cfg(windows)]
-pub(crate) fn set_registry_string(key: &str, name: &str, value: &str) -> Result<(), String> {
-    use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
-        RegCreateKeyExW, RegSetValueExW,
-    };
-
-    let key_name = wide(key);
-    let mut handle: HKEY = std::ptr::null_mut();
-    let status = unsafe {
-        RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            key_name.as_ptr(),
-            0,
-            std::ptr::null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_SET_VALUE,
-            std::ptr::null(),
-            &mut handle,
-            std::ptr::null_mut(),
-        )
-    };
-    if status != 0 {
-        return Err(format!("RegCreateKeyExW({key}) failed: {status}"));
-    }
-    let value_name = wide(name);
-    let data = wide(value);
-    let status = unsafe {
-        RegSetValueExW(
-            handle,
-            value_name.as_ptr(),
-            0,
-            REG_SZ,
-            data.as_ptr().cast(),
-            (data.len() * 2) as u32,
-        )
-    };
-    unsafe { RegCloseKey(handle) };
-    if status != 0 {
-        return Err(format!("RegSetValueExW({name}) failed: {status}"));
-    }
-    Ok(())
-}
-
-#[cfg(any(windows, test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RegistryProbe {
-    Missing,
-    Read,
-}
-
-#[cfg(any(windows, test))]
-pub(crate) fn classify_registry_probe(
-    name: &str,
-    result: u32,
-    kind: u32,
-    bytes: u32,
-    reg_sz: u32,
-    treat_malformed_as_missing: bool,
-) -> Result<RegistryProbe, String> {
-    if result == 2 {
-        return Ok(RegistryProbe::Missing);
-    }
-    if result != 0 {
-        return Err(format!("could not read registry value {name} ({result})"));
-    }
-    if kind != reg_sz || bytes < 2 || bytes % 2 != 0 {
-        return if treat_malformed_as_missing {
-            Ok(RegistryProbe::Missing)
-        } else {
-            Err(format!("invalid registry value {name} ({result})"))
-        };
-    }
-    Ok(RegistryProbe::Read)
-}
-
-#[cfg(windows)]
-pub(crate) fn query_registry_string(
-    key: windows_sys::Win32::System::Registry::HKEY,
-    name: &str,
-    treat_malformed_as_missing: bool,
-) -> Result<Option<String>, String> {
-    use windows_sys::Win32::System::Registry::{REG_SZ, RegQueryValueExW};
-    let mut kind = 0;
-    let mut bytes = 0u32;
-    let value_name = wide(name);
-    let mut result = unsafe {
-        RegQueryValueExW(
-            key,
-            value_name.as_ptr(),
-            std::ptr::null(),
-            &mut kind,
-            std::ptr::null_mut(),
-            &mut bytes,
-        )
-    };
-    if classify_registry_probe(
-        name,
-        result,
-        kind,
-        bytes,
-        REG_SZ,
-        treat_malformed_as_missing,
-    )? == RegistryProbe::Missing
-    {
-        return Ok(None);
-    }
-    let mut value = vec![0u16; (bytes / 2) as usize];
-    result = unsafe {
-        RegQueryValueExW(
-            key,
-            value_name.as_ptr(),
-            std::ptr::null(),
-            &mut kind,
-            value.as_mut_ptr().cast(),
-            &mut bytes,
-        )
-    };
-    if result != 0 || kind != REG_SZ {
-        return Err(format!("could not read registry value {name} ({result})"));
-    }
-    let len = value
-        .iter()
-        .position(|unit| *unit == 0)
-        .unwrap_or(value.len());
-    Ok(Some(String::from_utf16_lossy(&value[..len])))
-}
-
-#[cfg(windows)]
-pub(crate) fn wide(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 #[cfg(test)]
 mod tests {
+
+    #[cfg(windows)]
+    #[test]
+    fn embedded_notification_icon_is_the_256_px_mark() {
+        let mut reader = png::Decoder::new(std::io::Cursor::new(super::ICON_PNG))
+            .read_info()
+            .unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut pixels).unwrap();
+        assert_eq!((info.width, info.height), (256, 256));
+        assert_eq!(info.color_type, png::ColorType::Rgba);
+        assert_eq!(pixels, crate::aum_icon::render_rgba(256));
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

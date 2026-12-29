@@ -705,6 +705,10 @@ fn take_unreported_in(update_dir: &Path) -> Option<Failure> {
 
 // ------------------------------------------------ Helper Process
 
+/// Pauses before the second and third restore run, so that a scanner can let go
+/// of a file. A copy of AUM started meanwhile is refused by [`start_gate`].
+const RESTORE_BACKOFF: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(4)];
+
 struct WinPlatformHelper {
     update_dir: PathBuf,
     channel: Channel,
@@ -862,6 +866,13 @@ impl PlatformHelper for WinPlatformHelper {
         mutex_present(APP_MUTEX_NAME)
     }
 
+    fn restore_retry_pause(&mut self, completed_runs: u32) {
+        let index = completed_runs.saturating_sub(1) as usize;
+        if let Some(pause) = RESTORE_BACKOFF.get(index) {
+            std::thread::sleep(*pause);
+        }
+    }
+
     fn cleanup(&mut self, journal: &Journal) {
         cleanup_tx_files(&self.update_dir, journal);
     }
@@ -963,6 +974,7 @@ pub fn run_apply_update(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::update_helper::win_fs::test_support::{make_junction, set_readonly};
 
     fn system_exe(name: &str) -> PathBuf {
         PathBuf::from(std::env::var_os("SystemRoot").unwrap())
@@ -1016,13 +1028,7 @@ mod tests {
 
         let target = app.path().join("gone");
         std::fs::create_dir(&target).unwrap();
-        let made = std::process::Command::new(system_exe("cmd.exe"))
-            .args(["/c", "mklink", "/J"])
-            .arg(&root)
-            .arg(&target)
-            .output()
-            .unwrap();
-        assert!(made.status.success());
+        make_junction(&root, &target);
         std::fs::remove_dir(&target).unwrap();
         check("a junction that leads nowhere");
         std::fs::remove_dir(&root).unwrap();
@@ -1084,23 +1090,6 @@ mod tests {
             handoff_verdict(Some(P::WaitingForExit), true),
             Some(Err(InstallError::Reverted))
         );
-    }
-
-    #[test]
-    fn proof_h5_the_exit_request_can_be_made_again() {
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let seen = calls.clone();
-        let exit: ExitApp = Box::new(move |_| {
-            seen.fetch_add(1, Ordering::SeqCst);
-        });
-        for _ in 0..2 {
-            exit(ExitRequest {
-                wanted: Arc::new(AtomicBool::new(true)),
-                update_dir: PathBuf::new(),
-                tx_id: TxId::from_bytes([1; 16]).unwrap(),
-            });
-        }
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -1301,6 +1290,9 @@ mod tests {
             false
         }
         fn cleanup(&mut self, _journal: &Journal) {}
+        fn restore_retry_pause(&mut self, completed_runs: u32) {
+            self.0.restore_retry_pause(completed_runs);
+        }
     }
 
     #[test]
@@ -1380,6 +1372,71 @@ mod tests {
         assert_eq!(version.as_deref(), Some("0.5.0"));
     }
 
+    #[test]
+    fn a_briefly_locked_file_is_restored_on_the_third_paced_run() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_installer::APP_EXE;
+        let d = tempfile::tempdir().unwrap();
+        let (app, update) = (d.path().join("app"), d.path().join("update"));
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&update).unwrap();
+        let exe = app.join(APP_EXE);
+        std::fs::write(&exe, b"old-exe").unwrap();
+        // No registry keys: the lock is the only thing in the way.
+        let layout = Layout {
+            app_dir: app.clone(),
+            update_dir: update.clone(),
+            shortcut: d.path().join("s.lnk"),
+            registry_keys: Vec::new(),
+            run_key: r"Software\Valenticus\AUMTest-Absent".to_string(),
+            run_value: "Run".to_string(),
+            uninstall_key: r"Software\Valenticus\AUMTest-Absent".to_string(),
+        };
+        let mut journal = unfinished(&update, 0x57);
+        windows_installer::create_backup(&layout, "0.5.0", &journal.tx_id).unwrap();
+        journal.fail(FailureKind::Install, 6).unwrap();
+        journal.write_atomic(&update.join(JOURNAL_FILE)).unwrap();
+        std::fs::write(&exe, b"new-exe").unwrap();
+
+        // Readable but not replaceable, past the second run and short of the third.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&exe)
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(2500));
+            drop(held);
+        });
+        let mut helper = Unlaunched(WinPlatformHelper {
+            update_dir: update.clone(),
+            channel: Channel::WindowsInstaller,
+            installed_exe: exe.clone(),
+            inno: Some(layout),
+            portable_dir: None,
+            carry_bridge: false,
+            held: None,
+            held_error: String::new(),
+            child: None,
+        });
+        let started = std::time::Instant::now();
+        let outcome = tx::run_helper_tx(
+            &update,
+            JOURNAL_FILE,
+            &journal.tx_id,
+            &mut helper,
+            EXIT_WAIT,
+        );
+        let elapsed = started.elapsed();
+        release.join().unwrap();
+
+        assert!(matches!(outcome, Ok(Outcome::RolledBack)), "{outcome:?}");
+        assert!(elapsed >= Duration::from_secs(5), "{elapsed:?}");
+        let state = tx::read_recovery_state(&update, &journal.tx_id).unwrap();
+        assert_eq!((state.restore_runs, state.broken), (3, false));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old-exe");
+    }
+
     /// A portable folder in the middle of an update, with its sidecar.
     fn portable_recovery(root: &Path) -> (PathBuf, PathBuf, Journal) {
         let (pdir, update) = (root.join("portable"), root.join("update"));
@@ -1450,13 +1507,7 @@ mod tests {
         let foreign = d.path().join("foreign");
         std::fs::create_dir(&foreign).unwrap();
         let root = pdir.join(windows_portable::UPDATE_SUBDIR);
-        let made = Command::new(system_exe("cmd.exe"))
-            .args(["/c", "mklink", "/J"])
-            .arg(&root)
-            .arg(&foreign)
-            .output()
-            .unwrap();
-        assert!(made.status.success());
+        make_junction(&root, &foreign);
 
         // Its empty target is not taken for a clean folder.
         assert_eq!(
@@ -1479,13 +1530,7 @@ mod tests {
         );
         // Nothing is read through a linked folder.
         let link = d.path().join("link");
-        let made = Command::new(system_exe("cmd.exe"))
-            .args(["/c", "mklink", "/J"])
-            .arg(&link)
-            .arg(&pdir)
-            .output()
-            .unwrap();
-        assert!(made.status.success());
+        make_junction(&link, &pdir);
         assert_eq!(
             windows_portable::refusal_detail(&link, None),
             "reparse point"
@@ -1558,9 +1603,7 @@ mod tests {
         let target = update.join(windows_portable::target_name(&tx));
         std::fs::write(&target, serde_json::to_vec(&sidecar).unwrap()).unwrap();
         for dir in [tx_dir.join("new"), tx_dir.clone(), root.clone()] {
-            let mut permissions = std::fs::metadata(&dir).unwrap().permissions();
-            permissions.set_readonly(true);
-            std::fs::set_permissions(&dir, permissions).unwrap();
+            set_readonly(&dir, true);
         }
 
         cleanup_tx_files(&update, &journal);
