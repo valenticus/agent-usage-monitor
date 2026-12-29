@@ -1,31 +1,31 @@
 # State: docs/v0.6.3-postrelease
 
 Post-release documentation for v0.6.3. Base: `origin/main` at `343f77d` (merge of PR #47).
-Updated 2026-12-29. Documentation only: no code changes, tests are not repeated.
+Updated 2026-12-29. Documentation and the repository Homebrew cask only: no application code changes,
+tests and QA are not repeated.
 
 ## Done
 
-- Final post-release macOS Intel QA of the published v0.6.3: PASS, accepted by the owner. Results,
-  observations and limits: [v0.6.3 state](feat-v0.6.3-optimization.md), section "Post-release macOS
-  Intel QA". Production AUM on the Mac stays on v0.6.3.
+- Post-release macOS Intel QA and Windows Installer / Portable QA of the published v0.6.3: PASS, accepted
+  by the owner. Results and limits: [v0.6.3 state](feat-v0.6.3-optimization.md), the two "Post-release"
+  sections. Production AUM on both machines stays on v0.6.3.
+- Microsoft Store publication confirmed by the owner; the public Store catalog listed 0.6.3.0 x64.
+- READMEs (four), `CHANGELOG.md` (no date, by the owner's choice), release notes, Store text, update
+  behaviour and the [release record](../release-v0.6.3.md) describe v0.6.3 as released, with the final
+  sizes. The release notes equal the published release text.
+- Homebrew cask in the repository prepared for 0.6.3 with the published DMG hashes. Not built or run:
+  there is no Homebrew on the Windows PC, the cask workflow checks it on the pull request.
 
-## Next actions (on Windows)
+## Next actions
 
-v0.6.3 is published (2026-12-29), but these files still describe it as unreleased or give
-preliminary sizes (found by text search, not reviewed in full):
-
-- `CHANGELOG.md`: "not released yet" headings (all languages) and the preliminary size line.
-- `docs/release-notes/v0.6.3.md`: draft notice and preliminary sizes.
-- `docs/release-v0.6.3.md`: readiness document; size claims to re-check on the published assets.
-- `docs/store-listing-v0.6.3.md`: "Not released yet" and the preliminary download size. Whether the
-  Store submission is done is not recorded here: ask the owner.
+- The owner accepted the documentation. Open the pull request into `main` and wait for the required
+  checks; merge is the owner's decision.
+- After the merge: copy the cask to `valenticus/homebrew-tap` (still 0.6.2), then a real `brew upgrade`.
+- Winget: after PR #513631 is merged. Signing archive: owner's approval.
+- `docs/state/main.md` was brought up to date from this branch at the owner's request.
 
 ## Limits carried over
 
 - macOS: Apple Silicon GUI not verified; no start of the downloaded copy after "Open Anyway";
   logout/login not run.
-- Windows: see the v0.6.3 state document (Windows 10 1809 unverified, among others).
-
-## Notes
-
-- A pull request needs a head commit without `[skip ci]`.
+- Windows: Windows 10 1809 and the Store-signed package unverified.

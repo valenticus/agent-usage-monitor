@@ -1,11 +1,13 @@
-# Microsoft Store update text — v0.6.3 draft
+# Microsoft Store update text — v0.6.3
 
 Product: AgentUsageMonitor
 Store ID: 9N20DHG8SSS1
-Package: MSIX 0.6.3.0 (x64), updates 0.6.2.0. Not released yet.
+Package: MSIX 0.6.3.0 (x64), updates 0.6.2.0.
 
-The "download is smaller" line is preliminary (measured on a pre-release MSIX): confirm it on the
-final package before submitting.
+**Published.** Confirmed by the owner, and on 2026-12-29 the public Store catalog listed
+`ValentynFetisov.AgentUsageMonitor_0.6.3.0_x64` (download size 6,742,988 bytes). The submitted package,
+from the final CI run, was 6,725,955 bytes (0.6.2.0: 7,281,816, so 7.6% smaller). The Store-signed
+package has not been installed or tested.
 
 Only "What's new" changes; the descriptions stay as they are. The macOS changes, the Task Manager
 startup fix and the update rollback change are not part of the Store text: they do not concern the

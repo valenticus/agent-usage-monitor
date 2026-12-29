@@ -1,18 +1,59 @@
 # State: main
 
-## Goal and constraints
-- v0.2.0 is the latest published GitHub release; v0.3.0 release preparation is in progress and remains unreleased. v0.1.0 and v0.1.1 stay published unchanged.
-- Do not modify the published v0.1.0, v0.1.1 or v0.2.0 releases or tags.
-- Microsoft Store v0.2.0.0 is published. The installed package reports `SignatureKind=Store` and `Status=Ok`.
-- Never run authenticated Claude requests, read credentials or transcripts, use private OAuth APIs, or change global Claude settings (see `AGENTS.md`).
-- Commit and push only on explicit request; never force-push.
+Updated 2026-12-29, after the v0.6.3 release.
+
+## Current state
+- **v0.6.3** is the latest GitHub release (published 2026-12-29, stable): tag `v0.6.3` on `343f77d`
+  (merge of PR #47), nine assets, signed documents statement 7 / sequence 7.
+- **Microsoft Store:** 0.6.3.0 x64 is published (confirmed by the owner; the public Store catalog
+  listed it on 2026-12-29). The Store-signed package has not been tested.
+- **Homebrew:** `valenticus/homebrew-tap` still offers 0.6.2. The repository cask is updated to 0.6.3
+  on `docs/v0.6.3-postrelease`.
+- **Winget:** the package is not in `microsoft/winget-pkgs` yet. PR
+  [#513631](https://github.com/microsoft/winget-pkgs/pull/513631) (0.5.1) is open,
+  `Validation-Completed`; the earlier PR #486060 (0.1.1) was closed on 2026-12-21.
+- Post-release QA passed on Windows (Installer, Portable) and macOS Intel; production AUM on both
+  machines stays on v0.6.3.
+- Details: [release record](../release-v0.6.3.md), [v0.6.3 state](feat-v0.6.3-optimization.md).
+
+## Constraints
+- Do not modify published releases or tags.
+- Never run authenticated Claude requests, read credentials or transcripts, use private OAuth APIs, or
+  change global Claude settings (see `AGENTS.md`).
+- `main` is protected: changes go through a pull request with the four Rust CI checks
+  (`windows-x64`, `windows-packaging`, `macos-intel`, `macos-arm64`); a head commit with `[skip ci]`
+  runs none of them. Commit and push only on explicit request; never force-push.
+- Release signing is done by the owner offline: [release signing](../release-signing.md).
 
 ## Releases
-| Release | Tag → commit | Published (UTC) | Assets |
+| Release | Commit | Published (UTC) | Note |
 | --- | --- | --- | --- |
-| v0.1.0 | `v0.1.0` → `ddd862b` | 2026-11-21 19:08:31 | setup 7,652,335 B; portable ZIP 7,821,645 B |
-| v0.1.1 | `v0.1.1` (annotated, `c82e1bc`) → `b24d207` | 2026-11-21 20:43:30 | see below |
-| v0.2.0 (Latest GitHub release) | `v0.2.0` (annotated, `11f76e0`) → `e278a90` | 2026-11-23 16:00:35 | see "v0.2.0" below; Microsoft Store package is also published |
+| v0.6.3 | `343f77d` | 2026-12-29 | latest; Microsoft Store 0.6.3.0 |
+| v0.6.2 | `bcbbd7a` | 2026-12-26 | |
+| v0.6.1 | `96f959c` | 2026-12-25 | first GitHub release with the v0.6.0 changes |
+| v0.6.0 | `09ee032` | - | Microsoft Store only; the GitHub release stays a draft |
+| v0.5.2 | `a087716` | 2026-12-22 | |
+| v0.5.1 | `823abc8` | 2026-12-21 | |
+| v0.5.0 | `6c9d586` | 2026-12-18 | first signed in-app updater |
+| v0.4.1 | `fd6d933` | 2026-12-06 | |
+| v0.4.0 | `dcf3b5f` | 2026-12-05 | first macOS release |
+| v0.3.0 | `ddf8874` | 2026-11-29 | |
+| v0.2.0 | `e278a90` | 2026-11-23 | |
+| v0.1.1 | `b24d207` | 2026-11-21 | |
+| v0.1.0 | `ddd862b` | 2026-11-21 | |
+
+## Next actions
+1. Homebrew: after the post-release pull request is merged, copy the cask unchanged to the tap
+   (owner's approval), then `brew upgrade` on a real Mac.
+2. Winget: leave PR #513631 alone while it waits; after it is merged, submit 0.6.3.
+3. Signing archive: move the v0.6.3 documents and move the "previous release" values forward
+   (owner's approval).
+4. Unverified: Apple Silicon GUI, Windows 10 1809, the Store-signed package, start of a downloaded
+   macOS copy after "Open Anyway". Developer ID signing and notarization are not done.
+
+## History: v0.1.x - v0.2.0
+The sections below are the record written at that time; "latest", "unreleased" and similar words in
+them refer to November 2026.
 
 v0.1.1: https://github.com/valenticus/agent-usage-monitor/releases/tag/v0.1.1
 
@@ -56,16 +97,6 @@ Decision: B (`opt-level = "s"`, no Thin LTO); no further size experiments. The s
 - No MSIX on GitHub. The unsigned Store upload package (`C347C544…`) and handoff notes are in `AUM-recovery\store-handoff\v0.2.0\` (outside the repo); Partner Center signing is reflected in the published Store package. Windows S mode remains untested.
 - The installed Microsoft Store package on this PC is version 0.2.0.0 (`SignatureKind=Store`, `Status=Ok`).
 
-## v0.3.0 release preparation (unreleased)
-- v0.3.0 is the current release-preparation target, not a published release. No v0.3.0 tag or GitHub Release exists; final release packages must wait until the preparation changes are merged.
-- Release-readiness work covers the release-mode test compilation gate for `AboutPreview`, README v0.3.0 metadata/asset names and update-check description, plus the Inno Setup 0.3.0 fallback.
-- Update checking in v0.3.0 is metadata-only: manual checks and optional automatic checks, with no downloading or installing packages. Microsoft Store updates continue through the Store.
-- The v0.3.0 installer and portable asset names are `AgentUsageMonitor-0.3.0-win-x64-setup.exe` and `AgentUsageMonitor-0.3.0-win-x64-portable.zip` when published.
-
-## Roadmap after v0.3.0
-- **v0.4.0:** Antigravity integration.
-- **v0.5.0:** automatic update installation. This is separate from v0.3.0 metadata checks and from the v0.4.0 Antigravity integration.
-
 ## Merged pull requests through #12
 | PR | Merged change |
 | --- | --- |
@@ -81,11 +112,6 @@ Decision: B (`opt-level = "s"`, no Thin LTO); no further size experiments. The s
 | [#10](https://github.com/valenticus/agent-usage-monitor/pull/10) | Declare supported MSIX package languages |
 | [#11](https://github.com/valenticus/agent-usage-monitor/pull/11) | README hero image |
 | [#12](https://github.com/valenticus/agent-usage-monitor/pull/12) | Typed Claude background-refresh failure diagnostics |
-
-## Git state
-- `main` was synchronized at `d91ab70` (PR #12 merge) before creating `release/v0.3.0-prep`; this preparation branch is not merged.
-- The unpublished history was cleaned before the first push, so the obsolete design reference images were never published.
-- Worktrees: `C:\project\agent-usage-monitor` and the Kilo Code pool worktree `flaxen-marmoset` (managed by Kilo; leave it). The merged worktrees `agent-usage-monitor-msix` and `agent-usage-monitor-tray` were removed in the post-v0.2.0 cleanup; remote branches were kept.
 
 ## PR #1 — tray resume and flyout reliability (merged 2026-11-22)
 - PR https://github.com/valenticus/agent-usage-monitor/pull/1 was merged into `main` with a merge commit (no squash or rebase), preserving all three feature commits: `2d66f12`, `5920747`, and `4c77301`.
@@ -133,7 +159,7 @@ Decisions since the audit:
 
 MSIX implementation is **complete** and merged (PR #2, `89def68`). Tests, Clippy, MSIX build, WACK (22 PASS / 1 optional FAIL "Blocked executables" / 1 DPI WARNING) and runtime checks on this PC were done; a clean VM / second PC was not available. Details: `docs/state/feat-store-msix.md`, architecture and build steps: `docs/msix.md`. The table above is the pre-implementation audit.
 
-## Decisions (and why)
+## Decisions (and why, as of v0.2.0)
 - Provider marks: tracked approved SVGs (`rust/agent-monitor-ui/assets/providers/`) are embedded by `build.rs`; provenance and approval are in `docs/design/brand-assets.md`. Local overrides in `%APPDATA%\Agent Usage Monitor\provider-icons` win over bundled files; build-time overrides apply only with `AUM_PROVIDER_ICONS_DIR`. All sources are trimmed to visible artwork; the optical scale is per provider (Codex 0.90, Claude 1.00).
 - Release size: `opt-level = "s"` without LTO, chosen from the benchmark above.
 - Claude integration stays opt-in: StatusLine bridge plus optional `claude -p --no-session-persistence /usage` refresh (90 s timeout, hidden process, process-tree cleanup, 5 min success interval, 10 min failure cooldown). Undocumented CLI text is parsed best-effort; unknown values stay unavailable. Disabling during a refresh cancels and awaits the child process.
@@ -141,9 +167,3 @@ MSIX implementation is **complete** and merged (PR #2, `89def68`). Tests, Clippy
 - Single-instance mutex `Local\AgentUsageMonitor.Singleton`: a dev build cannot start while the installed AUM runs. For visual QA, use the debug flags `--demo`, `--preview-theme=<graphite|bluish|light>`, `--preview-flyout` and `--preview-settings=<tab>` (in memory only) with an isolated `APPDATA`.
 - Every AUM start rewrites `HKCU\Software\Classes\AppUserModelId\Valenticus.AgentUsageMonitor` `IconUri` to `<APPDATA>\Agent Usage Monitor\notification-icon.png`. A test run with an isolated `APPDATA` redirects it until the installed app starts again, so snapshot and restore it around tests.
 - Packaging always goes into a new empty output folder (`build-installer.ps1 -OutputDirectory …`); the script refuses to overwrite.
-
-## Next actions
-1. Microsoft Store: submit 0.2.0.0 in Partner Center — only after explicit user approval (steps in `AUM-recovery\store-handoff\v0.2.0\STORE-HANDOFF.md`).
-2. WinGet: PR #486060 is for 0.1.1; check its status (Policy-Test-1.2 false-positive waiver, admin review). A 0.2.0 manifest is a separate, not yet approved step.
-3. Untested in v0.2.0: Inno installer on a clean machine, tray on a light taskbar, Explorer restart, launch at real sign-in, Windows S mode, provider icons at 125/150/200 %.
-4. Deferred feature: configurable refresh interval (fixed 5 min now; see design spec).

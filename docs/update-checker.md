@@ -1,6 +1,6 @@
 # Update behavior
 
-## Current behavior (v0.6.2)
+## Current behavior (v0.6.3)
 
 Starting with v0.5.0, AUM includes a signed, one-click updater. The master switch
 `APP_UPDATES_ENABLED` is `true`; the production trust root is compiled in and the
@@ -48,7 +48,9 @@ are enabled.
 
 ## Verification
 
-- Real updates through the public release channel: 0.5.2 to 0.6.1 on Windows, and
+- Published 0.6.2 to 0.6.3 through the public release channel: Windows Installer,
+  Windows Portable and an Intel Mac reached `healthy` and kept their settings.
+- Earlier real updates through the public release channel: 0.5.2 to 0.6.1 on Windows, and
   0.6.1 to 0.6.2 on an Intel Mac, after the unfinished transaction of an earlier
   attempt had been moved aside by hand.
 - Physical QA of 0.6.2 on an Intel Mac: update, recovery from a stuck transaction,

@@ -752,15 +752,28 @@ No code or release asset changed. Production was updated and stays on v0.6.3.
 - Backup and evidence (on the Mac, not in git):
   `~/Projects/aum-experiments/v0.6.3-postrelease-qa/`.
 
+## Post-release Windows QA of published v0.6.3 (2026-12-29, Windows 11 26300): PASS
+
+No code, tag or release asset changed. Production was updated and stays on v0.6.3.
+
+| Check | Result | Notes |
+|---|---|---|
+| Backup of production v0.6.2 | done | taken at 18:46Z for the pre-signing smoke test: files, data, shortcut, registry |
+| Installer 0.6.2 -> 0.6.3 through the app | PASS, with limit | journal `healthy`, attempt 1. The update ran at 19:12:21Z, before the agent's checks: click and restart not observed |
+| Installer afterwards | PASS | executable equals the release, v0.6.3, `GitHub installer`, settings 19/19 as in v0.6.2, Run value and shortcut kept, staging empty |
+| Portable: isolated published 0.6.2 -> 0.6.3 | PASS | observed; `healthy` in 8 s, both executables equal the release, 15/15 seeded settings unchanged |
+| Updater afterwards | PASS | both report the latest version; Portable helper, download and backup removed at the next start |
+
+- **Accepted by the owner (2026-12-29).**
+- Evidence (on the Windows PC, not in git): `C:\project\aum-profile-exp\post-release-v0.6.3`.
+
 ## Next actions
 
-- Windows QA for v0.6.3 is complete; both autostart defects are fixed and accepted.
-- Final macOS QA is accepted; nothing is pending from it before the release.
-- The published v0.6.2 -> v0.6.3 update on macOS Intel is done (above).
-- Release preparation: build the packages from a commit that contains `e0502c5`.
+- v0.6.3 is released: GitHub (2026-12-29) and Microsoft Store (0.6.3.0, confirmed by the owner).
+- Post-release QA passed on Windows and on macOS Intel (above).
+- Remaining: Homebrew tap, Winget, signing archive; see the [release record](../release-v0.6.3.md).
 - Windows 10 1809 stays unverified unless a machine is available.
 - Not blocking: the hint says `AgentUsageMonitor`, Windows lists `agent-usage-monitor`.
-- No merge into `main` and no release without the owner.
 
 ## Release materials (2026-12-28)
 
