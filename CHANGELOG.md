@@ -2,9 +2,9 @@
 
 ## English
 
-### v0.6.3 — not released yet
+### v0.6.3
 
-- Smaller: on Windows the installed app takes about 12% less disk space, and the downloads are 6–8% smaller. On macOS Intel the installed app is about 43% smaller. These sizes are preliminary: they were measured on pre-release builds.
+- Smaller, compared with v0.6.2: on Windows the installed app takes about 12% less disk space, and the downloads are 6–8% smaller. The macOS DMGs are about a quarter smaller, and on Intel the installed app is about 43% smaller.
 - Fixed (macOS): **GitHub repository**, **Report an issue** and **Open release** did nothing.
 - Fixed (macOS): after switching update management, the **Update** button kept its previous visibility.
 - Fixed (macOS): a CLI could be missed while VS Code was removing old extension versions.
@@ -45,9 +45,9 @@
 
 ## Українська
 
-### v0.6.3 — ще не випущена
+### v0.6.3
 
-- Менший розмір: у Windows встановлена програма займає приблизно на 12% менше місця, а файли для завантаження на 6–8% менші. На macOS Intel встановлена програма менша приблизно на 43%. Ці розміри попередні: їх виміряно на передрелізних збірках.
+- Менший розмір порівняно з v0.6.2: у Windows встановлена програма займає приблизно на 12% менше місця, а файли для завантаження на 6–8% менші. DMG для macOS приблизно на чверть менші, а на Intel встановлена програма менша приблизно на 43%.
 - Виправлено (macOS): **Репозиторій GitHub**, **Повідомити про проблему** та **Відкрити реліз** нічого не робили.
 - Виправлено (macOS): після перемикання керування оновленнями кнопка **Оновити** зберігала попередню видимість.
 - Виправлено (macOS): CLI міг не знайтися, поки VS Code видаляв старі версії розширень.
@@ -88,9 +88,9 @@
 
 ## Polski
 
-### v0.6.3 — jeszcze niewydana
+### v0.6.3
 
-- Mniejszy rozmiar: w Windows zainstalowany program zajmuje o około 12% mniej miejsca, a pliki do pobrania są o 6–8% mniejsze. Na macOS Intel zainstalowany program jest o około 43% mniejszy. Te rozmiary są wstępne: zmierzono je na kompilacjach przedpremierowych.
+- Mniejszy rozmiar w porównaniu z v0.6.2: w Windows zainstalowany program zajmuje o około 12% mniej miejsca, a pliki do pobrania są o 6–8% mniejsze. Obrazy DMG dla macOS są o około jedną czwartą mniejsze, a na Intel zainstalowany program jest o około 43% mniejszy.
 - Naprawiono (macOS): **Repozytorium GitHub**, **Zgłoś problem** i **Otwórz wydanie** nie działały.
 - Naprawiono (macOS): po przełączeniu zarządzania aktualizacjami przycisk **Aktualizuj** zachowywał poprzednią widoczność.
 - Naprawiono (macOS): CLI mogło nie zostać znalezione, gdy VS Code usuwał stare wersje rozszerzeń.
@@ -131,9 +131,9 @@
 
 ## Русский
 
-### v0.6.3 — ещё не выпущена
+### v0.6.3
 
-- Меньший размер: в Windows установленная программа занимает примерно на 12% меньше места, а файлы для загрузки на 6–8% меньше. На macOS Intel установленная программа меньше примерно на 43%. Эти размеры предварительные: они измерены на предрелизных сборках.
+- Меньший размер по сравнению с v0.6.2: в Windows установленная программа занимает примерно на 12% меньше места, а файлы для загрузки на 6–8% меньше. DMG для macOS примерно на четверть меньше, а на Intel установленная программа меньше примерно на 43%.
 - Исправлено (macOS): **Репозиторий GitHub**, **Сообщить о проблеме** и **Открыть релиз** ничего не делали.
 - Исправлено (macOS): после переключения управления обновлениями кнопка **Обновить** сохраняла прежнюю видимость.
 - Исправлено (macOS): CLI мог не находиться, пока VS Code удалял старые версии расширений.
