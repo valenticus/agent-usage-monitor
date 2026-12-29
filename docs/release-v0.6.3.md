@@ -1,8 +1,8 @@
-# v0.6.3 release record and remaining actions
+# v0.6.3 release record
 
-Status: **released.** GitHub Release [v0.6.3](https://github.com/valenticus/agent-usage-monitor/releases/tag/v0.6.3)
-was published on 2026-12-29 (stable, latest) and Microsoft Store offers 0.6.3.0. Homebrew and Winget are
-listed below.
+Status: **released; the release cycle is complete** (2026-12-29). GitHub Release [v0.6.3](https://github.com/valenticus/agent-usage-monitor/releases/tag/v0.6.3)
+was published on 2026-12-29 (stable, latest) and Microsoft Store offers 0.6.3.0. The Homebrew tap offers
+0.6.3 (accepted conditionally) and the signing archive is verified. Winget waits for a moderator.
 
 Texts: [release notes](release-notes/v0.6.3.md), [Store "What's new"](store-listing-v0.6.3.md).
 
@@ -47,21 +47,32 @@ or memory claim is made: none was accepted as measured.
 
 The Gatekeeper check of the DMG was planned on the draft release and was done after publication.
 
-## Remaining actions
+## Closeout
 
-### Homebrew
+### Homebrew: conditionally accepted
 
-1. `packaging/homebrew/Casks/agent-usage-monitor.rb` carries version 0.6.3 and the hashes of the published
-   `SHA256SUMS.txt`. Open the pull request; the Homebrew cask workflow must pass on Intel and ARM.
-2. Copy the cask unchanged to `valenticus/homebrew-tap` `main` (owner's approval) and compare. The tap
-   still offers 0.6.2.
-3. `brew upgrade --cask valenticus/tap/agent-usage-monitor` on a real Mac (owner's approval).
+- The cask was copied unchanged to `valenticus/homebrew-tap` `main` (commit `7ddf247`); it equals
+  `packaging/homebrew/Casks/agent-usage-monitor.rb`. Both DMG URLs answer and the hashes match.
+- Open condition: `brew update && brew upgrade --cask valenticus/tap/agent-usage-monitor` on a real
+  Mac has not been run (owner's approval).
+
+### Signing archive: verified
+
+- `_archive\aum\releases\v0.6.3` holds the signed documents, `SHA256SUMS.txt`, signing scripts, DMGs,
+  MSIX, symbols and provenance. Windows Setup and Portable are kept in the GitHub release.
+- The archived documents and DMGs equal the published files, the signatures verify (statement 7),
+  the four published packages match the signed manifest and the provenance hashes match.
+- The "previous release" values are v0.6.3, statement 7, sequence 7; `check-setup.ps1` reports
+  `SETUP OK` with 8 / 8 next.
+- `work\v0.6.3` and local build caches were removed with the owner's approval.
+
+## Waiting and follow-ups
 
 ### Winget
 
-State on 2026-12-28: the package is not in `microsoft/winget-pkgs` yet. PR
-[#513631](https://github.com/microsoft/winget-pkgs/pull/513631) (new version 0.5.1) was open,
-`Validation-Completed`, waiting for a moderator. It was not checked again after the release.
+Waiting for a moderator. State on 2026-12-29: the package is not in `microsoft/winget-pkgs` yet. PR
+[#513631](https://github.com/microsoft/winget-pkgs/pull/513631) (new version 0.5.1) is open,
+`Validation-Completed`, review required.
 
 1. Do not push to #513631 while it waits: a change restarts validation.
 2. Once it is merged, submit 0.6.3 from the published installer URL and SHA-256
@@ -71,11 +82,8 @@ State on 2026-12-28: the package is not in `microsoft/winget-pkgs` yet. PR
    `winget upgrade` or a manual install to move on.
 4. Do not run `winget install --manifest` on a machine with a production AUM without approval.
 
-### Local
+### Other
 
-- Move the signed documents, `SHA256SUMS.txt`, signing scripts and DMGs to the signing archive, delete
-  `work\v0.6.3` and move the "previous release" values forward ([release-signing.md](release-signing.md),
-  step 5): owner's approval.
 - The release date is deliberately not added to `CHANGELOG.md`.
 
 ## Not verified
