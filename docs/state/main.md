@@ -1,17 +1,27 @@
 # State: main
 
-Updated 2026-12-29, after the v0.6.3 release.
+Updated 2026-12-29. **The v0.6.3 release cycle is complete.**
 
 ## Current state
 - **v0.6.3** is the latest GitHub release (published 2026-12-29, stable): tag `v0.6.3` on `343f77d`
   (merge of PR #47), nine assets, signed documents statement 7 / sequence 7.
 - **Microsoft Store:** 0.6.3.0 x64 is published (confirmed by the owner; the public Store catalog
   listed it on 2026-12-29). The Store-signed package has not been tested.
-- **Homebrew:** `valenticus/homebrew-tap` still offers 0.6.2. The repository cask is updated to 0.6.3
-  on `docs/v0.6.3-postrelease`.
-- **Winget:** the package is not in `microsoft/winget-pkgs` yet. PR
+- **Homebrew:** conditionally accepted by the owner. `valenticus/homebrew-tap` offers 0.6.3 (commit
+  `7ddf247`); the cask equals the repository copy (PR #48, `2ba8dce`), both DMG URLs answer and the
+  hashes match. `brew upgrade` on a real Mac has **not** been run.
+- **Winget:** waiting for a moderator. The package is not in `microsoft/winget-pkgs` yet; PR
   [#513631](https://github.com/microsoft/winget-pkgs/pull/513631) (0.5.1) is open,
-  `Validation-Completed`; the earlier PR #486060 (0.1.1) was closed on 2026-12-21.
+  `Validation-Completed`, review required (checked 2026-12-29); the earlier PR #486060 (0.1.1) was
+  closed on 2026-12-21.
+- **Signing archive:** verified and accepted by the owner. `_archive\aum\releases\v0.6.3` (outside
+  git) holds the signed documents, `SHA256SUMS.txt`, scripts, DMGs, MSIX, symbols and provenance;
+  Windows Setup and Portable are kept in the GitHub release. The next signing starts from v0.6.3,
+  statement 7 / sequence 7 (`check-setup.ps1`: `SETUP OK`, next 8 / 8).
+- **Local cleanup (owner's approval):** removed `aum-signing\work\v0.6.3`, the repository
+  `rust\target`, `aum-profile-exp\target` and temporary build caches (47 GiB freed). The next build
+  starts from a clean cache. QA evidence, backups, the isolated `rustup` and all of `_archive` were
+  kept.
 - Post-release QA passed on Windows (Installer, Portable) and macOS Intel; production AUM on both
   machines stays on v0.6.3.
 - Details: [release record](../release-v0.6.3.md), [v0.6.3 state](feat-v0.6.3-optimization.md).
@@ -43,11 +53,12 @@ Updated 2026-12-29, after the v0.6.3 release.
 | v0.1.0 | `ddd862b` | 2026-11-21 | |
 
 ## Next actions
-1. Homebrew: after the post-release pull request is merged, copy the cask unchanged to the tap
-   (owner's approval), then `brew upgrade` on a real Mac.
+No release step is open. Follow-ups:
+1. Homebrew: run `brew update && brew upgrade --cask valenticus/tap/agent-usage-monitor` on a real
+   Mac (owner's approval).
 2. Winget: leave PR #513631 alone while it waits; after it is merged, submit 0.6.3.
-3. Signing archive: move the v0.6.3 documents and move the "previous release" values forward
-   (owner's approval).
+3. The v0.6.3 branch state predates the tap update and the archive; this file and the
+   [release record](../release-v0.6.3.md) are current.
 4. Unverified: Apple Silicon GUI, Windows 10 1809, the Store-signed package, start of a downloaded
    macOS copy after "Open Anyway". Developer ID signing and notarization are not done.
 
