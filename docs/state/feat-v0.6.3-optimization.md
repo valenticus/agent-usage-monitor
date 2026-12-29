@@ -725,11 +725,38 @@ changed, no production key.
 - Evidence and a copy of the production data folder:
   `~/Projects/aum-experiments/v0.6.3-release-qa/`.
 
+## Post-release macOS Intel QA of published v0.6.3 (2026-12-29, macOS 15.8.1): PASS
+
+No code or release asset changed. Production was updated and stays on v0.6.3.
+
+| Check | Result | Notes |
+|---|---|---|
+| Backup of production v0.6.2 | done | app and data identical to the originals, signature valid |
+| Published v0.6.2 -> signed v0.6.3 through Settings | PASS | `healthy` 75 s after "Update", attempt 1; trust digests equal the published manifest and key status |
+| Settings | PASS | `settings.json` byte-identical; five tabs show the same choices |
+| Restart, menu bar, updater | PASS | quit from the status menu, relaunch; re-check says latest version; login item kept |
+| DMG from Safari | PASS | SHA-256 equals `SHA256SUMS.txt`, quarantine set; app in it equals the updated install |
+| Gatekeeper | PASS (expected block) | quarantined Finder copy: "Not Opened", process held and never ran; "Done", no override |
+
+- **Accepted by the owner (2026-12-29).**
+- Observation: about 20 s after a start, Agents showed Claude "Needs setup"; about 4 min after the
+  start it showed "Connected". Whether v0.6.2 does the same was not compared.
+- Observation: a staged v0.6.1 download from an earlier update is still in `update/staging` (about 9 MB).
+- Observation: on a v0.6.2 process running since the previous day, a synthetic right click and Control
+  click did not open the status menu; after a restart the right click did. Not checked with a real
+  mouse.
+- Observation: the app from the downloaded DMG is ad-hoc signed and not notarized, so a user cannot
+  start it without allowing it by hand in System Settings.
+- Limits: Apple Silicon GUI **not verified**; "Open Anyway" not used, so no start from the downloaded
+  copy; logout/login not run. GUI actions were synthetic clicks by the agent.
+- Backup and evidence (on the Mac, not in git):
+  `~/Projects/aum-experiments/v0.6.3-postrelease-qa/`.
+
 ## Next actions
 
 - Windows QA for v0.6.3 is complete; both autostart defects are fixed and accepted.
 - Final macOS QA is accepted; nothing is pending from it before the release.
-- After the release: update from the published v0.6.2 to the signed v0.6.3.
+- The published v0.6.2 -> v0.6.3 update on macOS Intel is done (above).
 - Release preparation: build the packages from a commit that contains `e0502c5`.
 - Windows 10 1809 stays unverified unless a machine is available.
 - Not blocking: the hint says `AgentUsageMonitor`, Windows lists `agent-usage-monitor`.
